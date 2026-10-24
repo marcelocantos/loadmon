@@ -26,11 +26,14 @@ if CommandLine.arguments.contains("--help") || CommandLine.arguments.contains("-
         --help-agent:
         Other agents should use this API instead of opening metrics.sqlite.
         Sentinel probes GET http://127.0.0.1:\(LoadmonAPI.defaultPort)/health and keeps 512 bytes.
-        Explore with /v1/latest, /v1/samples, /v1/processes, /v1/processes/{id}/samples,
-        /v1/lives, /v1/directories, /v1/directories/problems, and
-        /v1/directories/growth. problems is stored size: the largest directories
-        until they cover the cutoff (default 0.6) at each level. growth is recent
-        file I/O, and the same bytes-per-second figure is on each problem node.
+        Explore with /v1/latest, /v1/samples, /v1/processes, /v1/processes/tree,
+        /v1/processes/{id}/samples, /v1/lives, /v1/directories,
+        /v1/directories/problems, and /v1/directories/growth.
+        /v1/processes/tree rolls each process up with the processes it started
+        and keeps the largest children until they cover the cutoff (default 0.6).
+        /v1/processes/{id} is that process alone. problems is stored size, the
+        same cutoff on directory bytes. growth is recent file I/O, and the same
+        bytes-per-second figure is on each problem node.
         The root helper fills the size census. Do not start a second writer.
         """
     )

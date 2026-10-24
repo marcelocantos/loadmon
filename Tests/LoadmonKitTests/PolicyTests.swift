@@ -104,6 +104,55 @@ import Testing
     #expect(proj.children[0].bytes == 700)
 }
 
+@Test func processTreeRollsChildrenIntoTheParentAndStopsAtTheCutoff() {
+    let tree = ProcessRanker.tree([
+        ProcessDemand(pid: 1, name: "launchd", cpu: 0, gpu: 0, net: 0, score: 0),
+        ProcessDemand(pid: 2, name: "chrome", cpu: 10, gpu: 0, net: 0, score: 1, ppid: 1),
+        ProcessDemand(pid: 3, name: "helper", cpu: 70, gpu: 0, net: 0, score: 1, ppid: 2),
+        ProcessDemand(pid: 4, name: "plugin", cpu: 20, gpu: 0, net: 0, score: 1, ppid: 2),
+    ])
+    #expect(tree.map(\.name) == ["launchd"])
+    #expect(tree[0].cpu == 100)
+    #expect(tree[0].children.map(\.name) == ["chrome"])
+    let chrome = tree[0].children[0]
+    #expect(chrome.cpu == 100)
+    #expect(chrome.ownCPU == 10)
+    #expect(chrome.children.map(\.name) == ["helper"])
+    #expect(chrome.children[0].cpu == 70)
+    #expect(chrome.children[0].ownCPU == 70)
+}
+
+@Test func processTreeKeepsTheSiblingThatCrossesTheCutoff() {
+    let tree = ProcessRanker.tree([
+        ProcessDemand(pid: 1, name: "parent", cpu: 0, gpu: 0, net: 0, score: 0),
+        ProcessDemand(pid: 2, name: "a", cpu: 50, gpu: 0, net: 0, score: 1, ppid: 1),
+        ProcessDemand(pid: 3, name: "b", cpu: 30, gpu: 0, net: 0, score: 1, ppid: 1),
+        ProcessDemand(pid: 4, name: "c", cpu: 20, gpu: 0, net: 0, score: 1, ppid: 1),
+    ])
+    #expect(tree[0].children.map(\.name) == ["a", "b"])
+    #expect(abs(tree[0].children[0].share - 0.5) < 1e-9)
+    #expect(abs(tree[0].children[1].share - 0.3) < 1e-9)
+}
+
+@Test func processCycleIsShownOnceAndStillAddsBothLoads() {
+    let tree = ProcessRanker.tree([
+        ProcessDemand(pid: 2, name: "b", cpu: 30, gpu: 0, net: 0, score: 1, ppid: 1),
+        ProcessDemand(pid: 1, name: "a", cpu: 10, gpu: 0, net: 0, score: 1, ppid: 2),
+    ])
+    #expect(tree.map(\.name) == ["a"])
+    #expect(tree[0].cpu == 40)
+    #expect(tree[0].children.map(\.name) == ["b"])
+    #expect(tree[0].children[0].children.isEmpty)
+}
+
+@Test func missingParentStaysARoot() {
+    let tree = ProcessRanker.tree([
+        ProcessDemand(pid: 9, name: "orphan", cpu: 15, gpu: 0, net: 0, score: 1, ppid: 99),
+    ])
+    #expect(tree.map(\.name) == ["orphan"])
+    #expect(tree[0].ppid == 99)
+}
+
 @Test func problemTreeIncludesTheChildThatCrossesTheCutoff() {
     let tree = DirectoryRanker.problems([
         DirectoryObservation(directory: "/a", bytes: 40),

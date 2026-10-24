@@ -40,6 +40,7 @@ public struct SeriesBin: Equatable, Sendable {
 
 public struct ProcessSample: Equatable, Sendable {
     public var pid: Int32
+    public var ppid: Int32
     public var name: String
     public var cpu: Double
     public var gpu: Double
@@ -54,9 +55,11 @@ public struct ProcessSample: Equatable, Sendable {
         gpu: Double,
         net: Double,
         key: Data = Data(),
-        started: Double = 0
+        started: Double = 0,
+        ppid: Int32 = 0
     ) {
         self.pid = pid
+        self.ppid = ppid
         self.name = name
         self.cpu = cpu
         self.gpu = gpu
@@ -75,6 +78,16 @@ public struct ProcessDemand: Equatable, Sendable {
     public var score: Double
     /// Durable process identity. Empty when the kernel start time could not be read.
     public var id: Data
+    /// Parent pid. Zero when the parent is init, missing, or this process itself.
+    public var ppid: Int32
+    /// Indent of this row in the ranked tree. Zero for a stored own-load row.
+    public var depth: Int
+    /// This process alone. `cpu`, `gpu`, `net`, and `score` on a ranked row include descendants.
+    public var ownCPU: Double
+    public var ownGPU: Double
+    public var ownNet: Double
+    /// Fraction of the sibling scores at this level, or 1 when this row is the only one.
+    public var share: Double
 
     public init(
         pid: Int32,
@@ -83,7 +96,13 @@ public struct ProcessDemand: Equatable, Sendable {
         gpu: Double,
         net: Double,
         score: Double,
-        id: Data = Data()
+        id: Data = Data(),
+        ppid: Int32 = 0,
+        depth: Int = 0,
+        ownCPU: Double = 0,
+        ownGPU: Double = 0,
+        ownNet: Double = 0,
+        share: Double = 1
     ) {
         self.pid = pid
         self.name = name
@@ -92,6 +111,12 @@ public struct ProcessDemand: Equatable, Sendable {
         self.net = net
         self.score = score
         self.id = id
+        self.ppid = ppid
+        self.depth = depth
+        self.ownCPU = ownCPU
+        self.ownGPU = ownGPU
+        self.ownNet = ownNet
+        self.share = share
     }
 
     public var rowID: String {
@@ -175,6 +200,9 @@ public struct Tick: Equatable, Sendable {
     public var diskDevice: String
     public var root: Bool
     public var processes: [ProcessDemand]
+    /// Own load of each live process, plus idle ancestors, before the tree cut.
+    /// Empty on a tick that only carries the ranked rows.
+    public var processLoads: [ProcessDemand]
     public var directories: [DirectoryDemand]
     /// Every process we could identify this tick, including idle ones. Not the ranked list.
     public var series: [ProcessObservation]
@@ -199,7 +227,8 @@ public struct Tick: Equatable, Sendable {
         directories: [DirectoryDemand],
         series: [ProcessObservation] = [],
         directoryObservations: [DirectoryObservation] = [],
-        directoryWindowSeconds: Double = 0
+        directoryWindowSeconds: Double = 0,
+        processLoads: [ProcessDemand] = []
     ) {
         self.ts = ts
         self.cpu = cpu
@@ -213,6 +242,7 @@ public struct Tick: Equatable, Sendable {
         self.diskDevice = diskDevice
         self.root = root
         self.processes = processes
+        self.processLoads = processLoads
         self.directories = directories
         self.series = series
         self.directoryObservations = directoryObservations

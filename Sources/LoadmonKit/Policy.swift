@@ -181,6 +181,8 @@ public struct ProcessSmoother {
                 previous.cpu = previous.cpu * decay + sample.cpu * (1 - decay)
                 previous.gpu = previous.gpu * decay + sample.gpu * (1 - decay)
                 previous.net = previous.net * decay + sample.net * (1 - decay)
+                previous.ppid = sample.ppid
+                previous.key = sample.key.isEmpty ? previous.key : sample.key
                 state[sample.pid] = previous
             } else {
                 state[sample.pid] = sample
@@ -207,7 +209,11 @@ public struct ProcessSmoother {
                     gpu: sample.gpu,
                     net: sample.net,
                     score: DemandScore.process(cpu: sample.cpu, gpu: sample.gpu, net: sample.net),
-                    id: sample.key
+                    id: sample.key,
+                    ppid: sample.ppid,
+                    ownCPU: sample.cpu,
+                    ownGPU: sample.gpu,
+                    ownNet: sample.net
                 )
             }
             .filter { $0.score >= 0.2 }
@@ -215,8 +221,269 @@ public struct ProcessSmoother {
                 if lhs.score == rhs.score { return lhs.pid < rhs.pid }
                 return lhs.score > rhs.score
             }
-            .prefix(12)
-            .map { $0 }
+    }
+}
+
+/// One process in the ranked tree. `cpu`, `gpu`, `net`, and `score` include descendants.
+public struct ProcessNode: Equatable, Sendable {
+    public var pid: Int32
+    public var ppid: Int32
+    public var name: String
+    public var id: Data
+    public var cpu: Double
+    public var gpu: Double
+    public var net: Double
+    public var score: Double
+    public var ownCPU: Double
+    public var ownGPU: Double
+    public var ownNet: Double
+    public var share: Double
+    public var children: [ProcessNode]
+
+    public init(
+        pid: Int32,
+        ppid: Int32,
+        name: String,
+        id: Data,
+        cpu: Double,
+        gpu: Double,
+        net: Double,
+        score: Double,
+        ownCPU: Double,
+        ownGPU: Double,
+        ownNet: Double,
+        share: Double,
+        children: [ProcessNode]
+    ) {
+        self.pid = pid
+        self.ppid = ppid
+        self.name = name
+        self.id = id
+        self.cpu = cpu
+        self.gpu = gpu
+        self.net = net
+        self.score = score
+        self.ownCPU = ownCPU
+        self.ownGPU = ownGPU
+        self.ownNet = ownNet
+        self.share = share
+        self.children = children
+    }
+}
+
+public enum ProcessRanker {
+    /// Same sibling cut as the directory trees.
+    public static let cutoff = DirectoryRanker.problemCutoff
+    public static let maxRows = DirectoryRanker.maxRows
+    /// Parent walks stop here. A longer chain is treated as a cycle.
+    static let maxChain = 64
+
+    /// Own-load rows become a forest. `cpu` on each input is that process alone.
+    /// Children are ordered by cumulative score and kept until they cover `cutoff`.
+    public static func tree(_ loads: [ProcessDemand], cutoff: Double = cutoff) -> [ProcessNode] {
+        let members = link(loads)
+        guard !members.isEmpty else { return [] }
+        let scores = rollup(members)
+        let roots = members.keys
+            .filter { parent in
+                let ppid = members[parent]!.ppid
+                return ppid == 0 || members[ppid] == nil
+            }
+            .sorted { compare($0, $1, scores: scores) }
+        return prune(pids: roots, members: members, scores: scores, cutoff: cutoff, depth: 0)
+    }
+
+    /// Preorder rows for the popover. `limit` stops the list; the parent score still includes the omitted children.
+    public static func rows(_ loads: [ProcessDemand], cutoff: Double = cutoff, limit: Int = maxRows) -> [ProcessDemand] {
+        var flat: [ProcessDemand] = []
+        flatten(tree(loads, cutoff: cutoff), depth: 0, limit: limit, into: &flat)
+        return flat
+    }
+
+    private struct Linked {
+        var load: ProcessDemand
+        var ppid: Int32
+        var children: [Int32]
+    }
+
+    private struct Rolled {
+        var cpu: Double
+        var gpu: Double
+        var net: Double
+        var score: Double
+    }
+
+    private static func link(_ loads: [ProcessDemand]) -> [Int32: Linked] {
+        var members: [Int32: Linked] = [:]
+        for load in loads where load.pid > 0 {
+            let own = load.cpu + load.gpu + load.net
+            if let existing = members[load.pid] {
+                let previous = existing.load.cpu + existing.load.gpu + existing.load.net
+                if own < previous { continue }
+            }
+            let ppid = load.ppid > 0 && load.ppid != load.pid ? load.ppid : 0
+            members[load.pid] = Linked(load: load, ppid: ppid, children: [])
+        }
+        for pid in Array(members.keys) {
+            let parent = members[pid]!.ppid
+            guard parent > 0, members[parent] != nil else { continue }
+            members[parent]!.children.append(pid)
+        }
+        breakCycles(in: &members)
+        return members
+    }
+
+    /// A process whose parent chain loops back is shown at the top instead of disappearing.
+    private static func breakCycles(in members: inout [Int32: Linked]) {
+        var reachable = Set<Int32>()
+        func mark(_ pid: Int32) {
+            guard reachable.insert(pid).inserted else { return }
+            for child in members[pid]?.children ?? [] {
+                mark(child)
+            }
+        }
+        for pid in members.keys where members[pid]!.ppid == 0 || members[members[pid]!.ppid] == nil {
+            mark(pid)
+        }
+        var leftover = members.keys.filter { !reachable.contains($0) }.sorted()
+        while let start = leftover.first {
+            var path: [Int32] = []
+            var index: [Int32: Int] = [:]
+            var pid = start
+            var steps = 0
+            while steps < maxChain {
+                steps += 1
+                if reachable.contains(pid) { break }
+                if let at = index[pid] {
+                    let cut = path[at...].min() ?? pid
+                    let parent = members[cut]!.ppid
+                    if members[parent] != nil {
+                        members[parent]!.children.removeAll { $0 == cut }
+                    }
+                    members[cut]!.ppid = 0
+                    mark(cut)
+                    break
+                }
+                index[pid] = path.count
+                path.append(pid)
+                let parent = members[pid]!.ppid
+                guard parent > 0, members[parent] != nil else {
+                    mark(pid)
+                    break
+                }
+                pid = parent
+            }
+            if steps >= maxChain, !reachable.contains(start) {
+                members[start]!.ppid = 0
+                mark(start)
+            }
+            leftover = members.keys.filter { !reachable.contains($0) }.sorted()
+        }
+    }
+
+    private static func rollup(_ members: [Int32: Linked]) -> [Int32: Rolled] {
+        var scores: [Int32: Rolled] = [:]
+        var visiting = Set<Int32>()
+        func visit(_ pid: Int32) -> Rolled {
+            if let done = scores[pid] { return done }
+            if !visiting.insert(pid).inserted {
+                return Rolled(cpu: 0, gpu: 0, net: 0, score: 0)
+            }
+            let own = members[pid]!.load
+            var cpu = max(0, own.cpu)
+            var gpu = max(0, own.gpu)
+            var net = max(0, own.net)
+            for child in members[pid]!.children where !visiting.contains(child) {
+                let sub = visit(child)
+                cpu += sub.cpu
+                gpu += sub.gpu
+                net += sub.net
+            }
+            let rolled = Rolled(cpu: cpu, gpu: gpu, net: net, score: DemandScore.process(cpu: cpu, gpu: gpu, net: net))
+            scores[pid] = rolled
+            visiting.remove(pid)
+            return rolled
+        }
+        for pid in members.keys {
+            _ = visit(pid)
+        }
+        return scores
+    }
+
+    private static func compare(_ lhs: Int32, _ rhs: Int32, scores: [Int32: Rolled]) -> Bool {
+        let left = scores[lhs]?.score ?? 0
+        let right = scores[rhs]?.score ?? 0
+        if left == right { return lhs < rhs }
+        return left > right
+    }
+
+    private static func prune(
+        pids: [Int32],
+        members: [Int32: Linked],
+        scores: [Int32: Rolled],
+        cutoff: Double,
+        depth: Int
+    ) -> [ProcessNode] {
+        let ordered = pids
+            .filter { (scores[$0]?.score ?? 0) > 0 }
+            .sorted { compare($0, $1, scores: scores) }
+        let level = ordered.reduce(0) { $0 + (scores[$1]?.score ?? 0) }
+        var chosen: [Int32] = []
+        var covered = 0.0
+        for pid in ordered {
+            chosen.append(pid)
+            covered += scores[pid]?.score ?? 0
+            if level == 0 || covered >= cutoff * level { break }
+        }
+        let nodes = chosen.map { pid -> ProcessNode in
+            let load = members[pid]!.load
+            let rolled = scores[pid]!
+            let childShareLevel = members[pid]!.children
+            let below = depth + 1 < maxChain
+                ? prune(pids: childShareLevel, members: members, scores: scores, cutoff: cutoff, depth: depth + 1)
+                : []
+            let share = level > 0 ? rolled.score / level : 0
+            return ProcessNode(
+                pid: pid,
+                ppid: members[pid]!.ppid,
+                name: load.name,
+                id: load.id,
+                cpu: rolled.cpu,
+                gpu: rolled.gpu,
+                net: rolled.net,
+                score: rolled.score,
+                ownCPU: max(0, load.cpu),
+                ownGPU: max(0, load.gpu),
+                ownNet: max(0, load.net),
+                share: share,
+                children: below
+            )
+        }
+        return nodes
+    }
+
+    private static func flatten(_ nodes: [ProcessNode], depth: Int, limit: Int, into rows: inout [ProcessDemand]) {
+        for node in nodes {
+            if rows.count >= limit { return }
+            rows.append(
+                ProcessDemand(
+                    pid: node.pid,
+                    name: node.name,
+                    cpu: node.cpu,
+                    gpu: node.gpu,
+                    net: node.net,
+                    score: node.score,
+                    id: node.id,
+                    ppid: node.ppid,
+                    depth: depth,
+                    ownCPU: node.ownCPU,
+                    ownGPU: node.ownGPU,
+                    ownNet: node.ownNet,
+                    share: node.share
+                )
+            )
+            flatten(node.children, depth: depth + 1, limit: limit, into: &rows)
+        }
     }
 }
 

@@ -246,7 +246,41 @@ private func tick(ts: Double, cpu: Double, name: String = "worker", id: Data = D
 private func routesContainTrees(store: Store, now: Double) -> Bool {
     let catalog = (try? jsonObject(LoadmonAPI.reply(method: "GET", target: "/v1", store: store, now: now).body)) ?? [:]
     let routes = catalog["routes"] as? [String]
-    return routes?.contains("/v1/directories/problems") == true && routes?.contains("/v1/directories/growth") == true
+    return routes?.contains("/v1/directories/problems") == true
+        && routes?.contains("/v1/directories/growth") == true
+        && routes?.contains("/v1/processes/tree") == true
+}
+
+@Test func processTreeRouteRollsAChildIntoItsParent() throws {
+    let store = try tempStore()
+    let when = 1_800_000_000.0
+    var sample = tick(ts: when, cpu: 1)
+    sample.processes = [
+        ProcessDemand(pid: 1, name: "launchd", cpu: 0, gpu: 0, net: 0, score: 0),
+        ProcessDemand(pid: 2, name: "chrome", cpu: 10, gpu: 0, net: 0, score: 1, ppid: 1),
+        ProcessDemand(pid: 3, name: "helper", cpu: 70, gpu: 0, net: 0, score: 1, ppid: 2),
+        ProcessDemand(pid: 4, name: "plugin", cpu: 20, gpu: 0, net: 0, score: 1, ppid: 2),
+    ]
+    try store.record(sample, retaining: Store.retention)
+
+    let listed = try jsonObject(LoadmonAPI.reply(method: "GET", target: "/v1/processes", store: store, now: when).body)
+    let rows = listed["processes"] as? [[String: Any]]
+    #expect(rows?.map { $0["name"] as? String } == ["launchd", "chrome", "helper"])
+    #expect((rows?[1]["cpu"] as? NSNumber)?.doubleValue == 100)
+    #expect((rows?[1]["own_cpu"] as? NSNumber)?.doubleValue == 10)
+    #expect((rows?[1]["depth"] as? NSNumber)?.intValue == 1)
+
+    let treeReply = LoadmonAPI.reply(method: "GET", target: "/v1/processes/tree", store: store, now: when)
+    let tree = try jsonObject(treeReply.body)
+    #expect(treeReply.status == 200)
+    #expect(tree["measure"] as? String == "process_subtree")
+    let top = tree["processes"] as? [[String: Any]]
+    let chrome = (top?.first?["children"] as? [[String: Any]])?.first
+    let helper = (chrome?["children"] as? [[String: Any]])?.first
+    #expect(chrome?["name"] as? String == "chrome")
+    #expect(helper?["name"] as? String == "helper")
+    let badCutoff = LoadmonAPI.reply(method: "GET", target: "/v1/processes/tree?cutoff=2", store: store, now: when)
+    #expect(badCutoff.status == 400)
 }
 
 private func jsonObject(_ data: Data) throws -> [String: Any] {

@@ -254,9 +254,9 @@ final class DashboardModel: ObservableObject {
                 if let focus, let row = latest.tick.processes.first(where: { $0.id == focus.id }) {
                     self.focus?.name = row.name
                     self.focus?.pid = row.pid
-                    self.focus?.cpu = row.cpu
-                    self.focus?.gpu = row.gpu
-                    self.focus?.net = row.net
+                    self.focus?.cpu = row.ownCPU
+                    self.focus?.gpu = row.ownGPU
+                    self.focus?.net = row.ownNet
                 }
             }
             refreshHistory()
@@ -274,9 +274,9 @@ final class DashboardModel: ObservableObject {
             id: row.id,
             name: row.name,
             pid: row.pid,
-            cpu: row.cpu,
-            gpu: row.gpu,
-            net: row.net
+            cpu: row.ownCPU,
+            gpu: row.ownGPU,
+            net: row.ownNet
         )
         refreshHistory()
     }
@@ -561,7 +561,7 @@ struct Dashboard: View {
     private var processSection: some View {
         VStack(alignment: .leading, spacing: 4) {
             Text("Processes").font(.subheadline.weight(.semibold))
-            Text("Ranked by the size of CPU, GPU, and network together. Select a row to graph that process.")
+            Text("A row is that process plus the ones it started. The largest children stay listed until they cover 60% of the level. Select a row to graph that process alone.")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
             if let rows = model.reading?.tick.processes, !rows.isEmpty {
@@ -570,9 +570,15 @@ struct Dashboard: View {
                         model.selectProcess(row)
                     } label: {
                         HStack(spacing: 8) {
+                            Color.clear.frame(width: CGFloat(min(row.depth, 8)) * 12)
                             VStack(alignment: .leading, spacing: 0) {
                                 Text(row.name).lineLimit(1)
-                                Text("pid \(row.pid)").font(.caption2).foregroundStyle(.secondary)
+                                HStack(spacing: 4) {
+                                    Text("pid \(row.pid)").font(.caption2).foregroundStyle(.secondary)
+                                    if includesChildren(row) {
+                                        Text("includes children").font(.caption2).foregroundStyle(.secondary)
+                                    }
+                                }
                             }
                             Sparkline(bins: model.sparklines[row.id] ?? [])
                                 .frame(width: 72, height: 16)
@@ -654,6 +660,11 @@ struct Dashboard: View {
         case 2: return tick.net
         default: return tick.disk
         }
+    }
+
+    private func includesChildren(_ row: ProcessDemand) -> Bool {
+        let own = DemandScore.process(cpu: row.ownCPU, gpu: row.ownGPU, net: row.ownNet)
+        return row.score > own + 0.5
     }
 
     private func directoryTitle(_ row: DirectoryDemand) -> String {

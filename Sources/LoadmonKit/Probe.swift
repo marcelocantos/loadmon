@@ -28,6 +28,7 @@ struct RawReading {
     var procName: [Int32: String]
     var procKey: [Int32: Data]
     var procStarted: [Int32: Double]
+    var procPPID: [Int32: Int32]
 }
 
 final class SystemProbe {
@@ -75,19 +76,23 @@ final class SystemProbe {
             procCPU: procs.cpu,
             procName: procs.names,
             procKey: procs.keys,
-            procStarted: procs.started
+            procStarted: procs.started,
+            procPPID: procs.ppid
         )
     }
 
     /// Pid plus kernel start time. The same call after this pid has been reused returns a new key.
-    func processIdentity(_ pid: Int32) -> (key: Data, started: Double)? {
+    func processIdentity(_ pid: Int32) -> (key: Data, started: Double, ppid: Int32)? {
         var info = proc_bsdinfo()
         let size = Int32(MemoryLayout<proc_bsdinfo>.size)
         guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size, info.pbi_start_tvsec > 0 else {
             return nil
         }
         let started = Double(info.pbi_start_tvsec) + Double(info.pbi_start_tvusec) / 1_000_000
-        return (ProcessKey.make(pid: pid, startSeconds: info.pbi_start_tvsec, startMicroseconds: info.pbi_start_tvusec).bytes, started)
+        let key = ProcessKey.make(pid: pid, startSeconds: info.pbi_start_tvsec, startMicroseconds: info.pbi_start_tvusec).bytes
+        let parent = Int32(truncatingIfNeeded: info.pbi_ppid)
+        let ppid: Int32 = parent > 0 && parent != pid ? parent : 0
+        return (key, started, ppid)
     }
 
     private func readCPU() -> (busy: UInt32, total: UInt32) {
@@ -340,27 +345,29 @@ final class SystemProbe {
         return name
     }
 
-    private func readProcesses() -> (cpu: [Int32: UInt64], names: [Int32: String], keys: [Int32: Data], started: [Int32: Double]) {
+    private func readProcesses() -> (cpu: [Int32: UInt64], names: [Int32: String], keys: [Int32: Data], started: [Int32: Double], ppid: [Int32: Int32]) {
         let pids = listAllPids()
         var cpu: [Int32: UInt64] = [:]
         var names: [Int32: String] = [:]
         var keys: [Int32: Data] = [:]
         var started: [Int32: Double] = [:]
+        var ppid: [Int32: Int32] = [:]
         cpu.reserveCapacity(pids.count)
         for pid in pids where pid > 0 {
             if let identity = processIdentity(pid) {
                 keys[pid] = identity.key
                 started[pid] = identity.started
+                ppid[pid] = identity.ppid
+            }
+            if let name = processName(pid) {
+                names[pid] = name
             }
             var info = proc_taskinfo()
             let got = proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &info, Int32(MemoryLayout<proc_taskinfo>.size))
             guard got == Int32(MemoryLayout<proc_taskinfo>.size) else { continue }
             cpu[pid] = info.pti_total_user &+ info.pti_total_system
-            if let name = processName(pid) {
-                names[pid] = name
-            }
         }
-        return (cpu, names, keys, started)
+        return (cpu, names, keys, started, ppid)
     }
 
     private func processName(_ pid: Int32) -> String? {

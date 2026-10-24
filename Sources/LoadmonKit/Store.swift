@@ -97,12 +97,16 @@ public final class Store {
               gpu REAL NOT NULL,
               net REAL NOT NULL,
               score REAL NOT NULL,
-              id BLOB NOT NULL DEFAULT X''
+              id BLOB NOT NULL DEFAULT X'',
+              ppid INTEGER NOT NULL DEFAULT 0
             )
             """
         )
         if !columnNames("proc_now").contains("id") {
             try exec("ALTER TABLE proc_now ADD COLUMN id BLOB NOT NULL DEFAULT X''")
+        }
+        if !columnNames("proc_now").contains("ppid") {
+            try exec("ALTER TABLE proc_now ADD COLUMN ppid INTEGER NOT NULL DEFAULT 0")
         }
         try exec(
             """
@@ -183,7 +187,7 @@ public final class Store {
             try exec("BEGIN IMMEDIATE")
             do {
                 try insertSample(tick)
-                try replaceProcesses(tick.processes)
+                try replaceProcesses(tick.processLoads.isEmpty ? tick.processes : tick.processLoads)
                 try replaceDirectories(tick.directories)
                 try replaceDirectoryObservations(tick.directoryObservations)
                 try putMeta(tick)
@@ -266,7 +270,7 @@ public final class Store {
                 interfaceName: meta["iface"] ?? "",
                 diskDevice: meta["disk"] ?? "",
                 root: meta["root"] == "1",
-                processes: readProcesses(),
+                processes: ProcessRanker.rows(readProcessLoads()),
                 directories: readDirectories()
             )
             let writer = Int32(meta["pid"] ?? "") ?? 0
@@ -523,7 +527,7 @@ public final class Store {
 
     private func replaceProcesses(_ rows: [ProcessDemand]) throws {
         try exec("DELETE FROM proc_now")
-        let sql = "INSERT INTO proc_now (pid, name, cpu, gpu, net, score, id) VALUES (?, ?, ?, ?, ?, ?, ?)"
+        let sql = "INSERT INTO proc_now (pid, name, cpu, gpu, net, score, id, ppid) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
         for row in rows {
             var stmt: OpaquePointer?
             defer { sqlite3_finalize(stmt) }
@@ -537,6 +541,7 @@ public final class Store {
             sqlite3_bind_double(stmt, 5, row.net)
             sqlite3_bind_double(stmt, 6, row.score)
             bindBlob(stmt, 7, row.id)
+            sqlite3_bind_int(stmt, 8, row.ppid)
             guard sqlite3_step(stmt) == SQLITE_DONE else { throw StoreError.exec(lastError) }
         }
     }
@@ -794,25 +799,37 @@ public final class Store {
         return out
     }
 
-    private func readProcesses() -> [ProcessDemand] {
+    /// Own load of each stored process. The ranked tree is derived from this.
+    public func processLoads() -> [ProcessDemand] {
+        queue.sync { readProcessLoads() }
+    }
+
+    private func readProcessLoads() -> [ProcessDemand] {
         guard let db else { return [] }
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
-        guard sqlite3_prepare_v2(db, "SELECT pid, name, cpu, gpu, net, score, id FROM proc_now ORDER BY score DESC", -1, &stmt, nil) == SQLITE_OK else {
+        guard sqlite3_prepare_v2(db, "SELECT pid, name, cpu, gpu, net, score, id, ppid FROM proc_now", -1, &stmt, nil) == SQLITE_OK else {
             return []
         }
         var rows: [ProcessDemand] = []
         while sqlite3_step(stmt) == SQLITE_ROW {
             let name = sqlite3_column_text(stmt, 1).map { String(cString: $0) } ?? ""
+            let cpu = sqlite3_column_double(stmt, 2)
+            let gpu = sqlite3_column_double(stmt, 3)
+            let net = sqlite3_column_double(stmt, 4)
             rows.append(
                 ProcessDemand(
                     pid: sqlite3_column_int(stmt, 0),
                     name: name,
-                    cpu: sqlite3_column_double(stmt, 2),
-                    gpu: sqlite3_column_double(stmt, 3),
-                    net: sqlite3_column_double(stmt, 4),
+                    cpu: cpu,
+                    gpu: gpu,
+                    net: net,
                     score: sqlite3_column_double(stmt, 5),
-                    id: columnBlob(stmt, 6) ?? Data()
+                    id: columnBlob(stmt, 6) ?? Data(),
+                    ppid: sqlite3_column_int(stmt, 7),
+                    ownCPU: cpu,
+                    ownGPU: gpu,
+                    ownNet: net
                 )
             )
         }

@@ -54,6 +54,8 @@ public enum LoadmonAPI {
             return systemSamples(store: store, query: query, now: now)
         case "/v1/processes":
             return processes(store: store)
+        case "/v1/processes/tree":
+            return processTree(store: store, query: query)
         case "/v1/lives":
             return lives(store: store, query: query)
         case "/v1/directories":
@@ -94,6 +96,7 @@ public enum LoadmonAPI {
                 "/v1/latest",
                 "/v1/samples",
                 "/v1/processes",
+                "/v1/processes/tree",
                 "/v1/processes/{id}",
                 "/v1/processes/{id}/samples",
                 "/v1/lives",
@@ -146,6 +149,18 @@ public enum LoadmonAPI {
         guard let store else { return unavailable() }
         let rows = store.latest()?.tick.processes ?? []
         return jsonReply(["processes": rows.map(processJSON)])
+    }
+
+    /// Cumulative load. Children stay, largest first, until they cover the cutoff of that level.
+    private static func processTree(store: Store?, query: [String: String]) -> APIReply {
+        guard let store else { return unavailable() }
+        guard let cutoff = cutoff(from: query) else { return bad("bad query") }
+        let nodes = ProcessRanker.tree(store.processLoads(), cutoff: cutoff)
+        return jsonReply([
+            "measure": "process_subtree",
+            "cutoff": cutoff,
+            "processes": nodes.map(processNodeJSON),
+        ])
     }
 
     private static func directories(store: Store?) -> APIReply {
@@ -326,11 +341,35 @@ public enum LoadmonAPI {
         [
             "id": row.id.count == 16 ? ProcessKey(bytes: row.id).text : NSNull(),
             "pid": Int(row.pid),
+            "ppid": Int(row.ppid),
             "name": row.name,
             "cpu": row.cpu,
             "gpu": row.gpu,
             "net": row.net,
             "score": row.score,
+            "own_cpu": row.ownCPU,
+            "own_gpu": row.ownGPU,
+            "own_net": row.ownNet,
+            "depth": row.depth,
+            "share": row.share,
+        ]
+    }
+
+    private static func processNodeJSON(_ node: ProcessNode) -> [String: Any] {
+        [
+            "id": node.id.count == 16 ? ProcessKey(bytes: node.id).text : NSNull(),
+            "pid": Int(node.pid),
+            "ppid": Int(node.ppid),
+            "name": node.name,
+            "cpu": node.cpu,
+            "gpu": node.gpu,
+            "net": node.net,
+            "score": node.score,
+            "own_cpu": node.ownCPU,
+            "own_gpu": node.ownGPU,
+            "own_net": node.ownNet,
+            "share": node.share,
+            "children": node.children.map(processNodeJSON),
         ]
     }
 

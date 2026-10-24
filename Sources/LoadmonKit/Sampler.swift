@@ -93,9 +93,10 @@ final class Sampler {
                 ?? netSnap.rows[pid]?.name
                 ?? "pid \(pid)"
             let identity = reading.procKey[pid].map { (key: $0, started: reading.procStarted[pid] ?? 0) }
-                ?? probe.processIdentity(pid)
+                ?? probe.processIdentity(pid).map { (key: $0.key, started: $0.started) }
             let key = identity?.key
             let started = identity?.started ?? 0
+            let ppid = reading.procPPID[pid] ?? 0
             if let key {
                 observations.append(
                     ProcessObservation(
@@ -118,7 +119,8 @@ final class Sampler {
                     gpu: gpuPct,
                     net: processNet[pid] ?? 0,
                     key: key ?? Data(),
-                    started: started
+                    started: started,
+                    ppid: ppid
                 )
             )
         }
@@ -129,7 +131,8 @@ final class Sampler {
                 observations[index].gpu = gpu
             }
         }
-        let ranked = smoother.push(scaled)
+        let loads = withAncestors(smoother.push(scaled), reading: reading)
+        let ranked = ProcessRanker.rows(loads)
 
         let dirHits = DirectoryRanker.rank(directoryWindow.observations)
         let totalDirBytes = directoryWindow.observations.reduce(UInt64(0)) { $0 + $1.bytes }
@@ -162,8 +165,38 @@ final class Sampler {
             directories: directories,
             series: observations,
             directoryObservations: directoryWindow.observations,
-            directoryWindowSeconds: windowSeconds
+            directoryWindowSeconds: windowSeconds,
+            processLoads: loads
         )
+    }
+
+    /// Idle parents stay in the stored set so a hot child still rolls up to the process that started it.
+    private func withAncestors(_ loads: [ProcessDemand], reading: RawReading) -> [ProcessDemand] {
+        var byPid: [Int32: ProcessDemand] = [:]
+        for load in loads where load.pid > 0 {
+            byPid[load.pid] = load
+        }
+        for load in loads where load.pid > 0 {
+            var pid = load.ppid
+            var steps = 0
+            while pid > 0, steps < ProcessRanker.maxChain, byPid[pid] == nil {
+                steps += 1
+                let parent = reading.procPPID[pid] ?? 0
+                let ppid = parent > 0 && parent != pid ? parent : 0
+                byPid[pid] = ProcessDemand(
+                    pid: pid,
+                    name: reading.procName[pid] ?? "pid \(pid)",
+                    cpu: 0,
+                    gpu: 0,
+                    net: 0,
+                    score: 0,
+                    id: reading.procKey[pid] ?? Data(),
+                    ppid: ppid
+                )
+                pid = ppid
+            }
+        }
+        return Array(byPid.values)
     }
 
     private func networkPercents(
@@ -210,7 +243,8 @@ final class Sampler {
                 gpu: sample.gpu * scale,
                 net: sample.net,
                 key: sample.key,
-                started: sample.started
+                started: sample.started,
+                ppid: sample.ppid
             )
         }
     }
