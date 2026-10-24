@@ -5,7 +5,9 @@ import Foundation
 
 /// Log age axis. The right edge is `recentAge` seconds ago and the left edge is `distantAge`.
 public enum TimeScale {
-    public static let recentAge: Double = 5
+    /// Stored sample and the finest graph step. Finer than this is not drawn.
+    public static let interval: Double = 5
+    public static let recentAge: Double = interval
     public static let distantAge: Double = 7 * 24 * 60 * 60
     public static let columns = 320
 
@@ -68,27 +70,79 @@ public enum TimeScale {
 }
 
 public enum GraphSeries {
+    /// Mean of the samples in each `TimeScale.interval` window, painted across every
+    /// column that window overlaps. A one-second spike cannot occupy its own column,
+    /// and a narrow column still has a value so the stroke stays connected.
+    ///
+    /// A sample timestamp is the end of the interval it measured. The window is
+    /// `(ts - interval, ts]`. A timestamp that lands on a boundary belongs to the
+    /// window that ends there.
     public static func bins(samples: [SamplePoint], now: Double, columns: Int) -> [SeriesBin] {
         guard columns > 0 else { return [] }
-        var bins = [SeriesBin](repeating: SeriesBin(), count: columns)
+        struct Acc {
+            var cpu = 0.0
+            var gpu = 0.0
+            var net = 0.0
+            var disk = 0.0
+            var count = 0
+        }
+        var buckets: [Int: Acc] = [:]
         for sample in samples {
             let age = now - sample.ts
             guard age >= TimeScale.recentAge, age <= TimeScale.distantAge else { continue }
-            var index = Int(TimeScale.fraction(age: age) * Double(columns))
-            if index == columns { index = columns - 1 }
-            guard bins.indices.contains(index) else { continue }
-            bins[index].cpu += sample.cpu
-            bins[index].gpu += sample.gpu
-            bins[index].net += sample.net
-            bins[index].disk += sample.disk
-            bins[index].count += 1
+            let key = Int(floor((sample.ts - 1e-9) / TimeScale.interval))
+            var acc = buckets[key] ?? Acc()
+            acc.cpu += sample.cpu
+            acc.gpu += sample.gpu
+            acc.net += sample.net
+            acc.disk += sample.disk
+            acc.count += 1
+            buckets[key] = acc
         }
-        for index in bins.indices where bins[index].count > 0 {
-            let n = Double(bins[index].count)
-            bins[index].cpu /= n
-            bins[index].gpu /= n
-            bins[index].net /= n
-            bins[index].disk /= n
+        for key in Array(buckets.keys) {
+            guard var acc = buckets[key], acc.count > 0 else { continue }
+            let n = Double(acc.count)
+            acc.cpu /= n
+            acc.gpu /= n
+            acc.net /= n
+            acc.disk /= n
+            buckets[key] = acc
+        }
+
+        var edge = [Double](repeating: 0, count: columns + 1)
+        for index in 0...columns {
+            edge[index] = now - TimeScale.age(fraction: Double(index) / Double(columns))
+        }
+        var bins = [SeriesBin](repeating: SeriesBin(), count: columns)
+        for index in 0..<columns {
+            let start = edge[index]
+            let end = edge[index + 1]
+            let keyLo = Int(floor(start / TimeScale.interval)) - 1
+            let keyHi = Int(floor((end - 1e-9) / TimeScale.interval))
+            guard keyHi >= keyLo else { continue }
+            var cpu = 0.0
+            var gpu = 0.0
+            var net = 0.0
+            var disk = 0.0
+            var count = 0
+            for key in keyLo...keyHi {
+                guard let acc = buckets[key], acc.count > 0 else { continue }
+                let bucketStart = Double(key) * TimeScale.interval
+                let bucketEnd = bucketStart + TimeScale.interval
+                guard bucketEnd >= start, bucketStart < end else { continue }
+                cpu += acc.cpu
+                gpu += acc.gpu
+                net += acc.net
+                disk += acc.disk
+                count += 1
+            }
+            guard count > 0 else { continue }
+            let n = Double(count)
+            bins[index].cpu = cpu / n
+            bins[index].gpu = gpu / n
+            bins[index].net = net / n
+            bins[index].disk = disk / n
+            bins[index].count = count
         }
         return bins
     }

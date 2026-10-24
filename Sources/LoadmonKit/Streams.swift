@@ -99,7 +99,8 @@ final class DirectoryFeed {
     private let lock = NSLock()
     private var slices: [[String: DirAccum]] = []
     private var current: [String: DirAccum] = [:]
-    private let window = 30
+    /// Wall time the ranked list covers. Slice count follows the sample period.
+    static let windowSeconds = 30.0
 
     func ingest(line: String) {
         guard let event = FsUsageLine.parse(line),
@@ -112,18 +113,22 @@ final class DirectoryFeed {
         lock.unlock()
     }
 
-    /// Folds the current second into the window and returns directory totals plus the window length.
-    func rotate() -> (observations: [DirectoryObservation], seconds: Double) {
+    /// Folds the open slice into the window. `sliceSeconds` is the sample period,
+    /// so six slices at 5s are still the last 30 seconds. Returns directory totals
+    /// and that window's length, which is what bytes/sec divides by.
+    func rotate(sliceSeconds: Double) -> (observations: [DirectoryObservation], seconds: Double) {
         lock.lock()
         defer { lock.unlock() }
+        let secondsEach = max(sliceSeconds, 0.1)
+        let keep = max(1, Int((Self.windowSeconds / secondsEach).rounded()))
         if !current.isEmpty || !slices.isEmpty {
             slices.append(current)
             current = [:]
         }
-        if slices.count > window {
-            slices.removeFirst(slices.count - window)
+        if slices.count > keep {
+            slices.removeFirst(slices.count - keep)
         }
-        guard !slices.isEmpty else { return ([], 1) }
+        guard !slices.isEmpty else { return ([], secondsEach) }
         var totals: [String: DirAccum] = [:]
         for slice in slices {
             for (directory, accum) in slice {
@@ -144,7 +149,7 @@ final class DirectoryFeed {
                 hottestFileBytes: hot?.value ?? 0
             )
         }
-        return (observations, Double(slices.count))
+        return (observations, Double(slices.count) * secondsEach)
     }
 }
 

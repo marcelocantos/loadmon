@@ -9,11 +9,20 @@ final class Sampler {
     private var previous: RawReading?
     private var previousNetAt: UInt64 = 0
     private var previousNet: [Int32: (rx: UInt64, tx: UInt64)] = [:]
-    private var smoother = ProcessSmoother()
+    /// 0.6 was the per-second keep. A sample now covers `interval` seconds, so the
+    /// same wall-clock memory is `0.6^interval`. A 5s counter delta is already smoothed;
+    /// this only stops a process that just exited from sitting on the list.
+    private var smoother = ProcessSmoother(decay: pow(0.6, TimeScale.interval))
 
-    func poll(net: NettopCounters, dirs: DirectoryFeed) -> Tick? {
+    func deviceUtilization() -> Double {
+        probe.deviceUtilization()
+    }
+
+    /// `gpuGauges` are Device Utilization reads taken during the interval. The
+    /// registry value is a gauge, unlike the CPU, network, and disk counters.
+    func poll(net: NettopCounters, dirs: DirectoryFeed, gpuGauges: [Double] = []) -> Tick? {
         let reading = probe.read()
-        let directoryWindow = dirs.rotate()
+        let directoryWindow = dirs.rotate(sliceSeconds: TimeScale.interval)
         guard let prior = previous else {
             previous = reading
             let snap = net.snapshot()
@@ -32,7 +41,8 @@ final class Sampler {
         let cpuBusyTicks = reading.cpuBusy &- prior.cpuBusy
         let cpu = cpuDeltaTicks == 0 ? 0 : clamp(100 * Double(cpuBusyTicks) / Double(cpuDeltaTicks))
 
-        let gpu = clamp(reading.gpuDevice)
+        let gauges = [reading.gpuDevice] + gpuGauges
+        let gpu = clamp(gauges.reduce(0, +) / Double(gauges.count))
 
         let rx = Double(reading.netRx &- prior.netRx)
         let tx = Double(reading.netTx &- prior.netTx)
@@ -210,7 +220,7 @@ public final class Collector {
         }
     }
 
-    /// Two samples, one second apart, for a smoke check. The first sample only arms the deltas.
+    /// Two samples, one short gap apart, for a smoke check. The first sample only arms the deltas.
     public func sampleOnce() -> Tick? {
         setDetail(true)
         defer { stop() }
@@ -243,18 +253,29 @@ public final class Collector {
     }
 
     private func loop() {
+        let period = UInt64(TimeScale.interval * 1_000_000_000)
+        let slice = period / UInt64(max(1, Int(TimeScale.interval)))
+        var gauges: [Double] = []
         while !stopped {
             let started = clock_gettime_nsec_np(CLOCK_MONOTONIC)
-            if let tick = sampler.poll(net: net, dirs: dirs) {
+            if let tick = sampler.poll(net: net, dirs: dirs, gpuGauges: gauges) {
                 do {
                     try store.record(tick)
                 } catch {
                     fputs("loadmon: \(error)\n", stderr)
                 }
             }
-            let elapsed = clock_gettime_nsec_np(CLOCK_MONOTONIC) &- started
-            if elapsed < 1_000_000_000 {
-                usleep(useconds_t((1_000_000_000 - elapsed) / 1000))
+            gauges = []
+            // One device-utilization read per second. The other counters integrate
+            // across the whole period, so they are sampled once, at the end.
+            var elapsed = clock_gettime_nsec_np(CLOCK_MONOTONIC) &- started
+            while !stopped, elapsed + slice < period {
+                usleep(useconds_t(slice / 1000))
+                gauges.append(sampler.deviceUtilization())
+                elapsed = clock_gettime_nsec_np(CLOCK_MONOTONIC) &- started
+            }
+            if !stopped, elapsed < period {
+                usleep(useconds_t((period - elapsed) / 1000))
             }
         }
     }

@@ -162,9 +162,38 @@ public final class Store {
         }
     }
 
-    /// True when a root collector has published a sample in the last few seconds and is still alive.
+    /// Mean of the four percentages with `from < ts <= to`, in seconds.
+    /// Nil when that window has no rows.
+    public func average(from: Double, to: Double) -> SamplePoint? {
+        queue.sync {
+            guard let db else { return nil }
+            var stmt: OpaquePointer?
+            defer { sqlite3_finalize(stmt) }
+            let sql = """
+                SELECT AVG(cpu), AVG(gpu), AVG(net), AVG(disk), COUNT(*)
+                FROM sample WHERE ts > ? AND ts <= ?
+                """
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
+            sqlite3_bind_int64(stmt, 1, Int64(from * 1000))
+            sqlite3_bind_int64(stmt, 2, Int64(to * 1000))
+            guard sqlite3_step(stmt) == SQLITE_ROW, sqlite3_column_int(stmt, 4) > 0 else { return nil }
+            return SamplePoint(
+                ts: to,
+                cpu: sqlite3_column_double(stmt, 0),
+                gpu: sqlite3_column_double(stmt, 1),
+                net: sqlite3_column_double(stmt, 2),
+                disk: sqlite3_column_double(stmt, 3)
+            )
+        }
+    }
+
+    /// How long a 5s writer may go quiet before this process treats it as dead.
+    /// One skipped period must not start a second writer.
+    public static let writerStaleAfter: Double = TimeScale.interval * 2 + 2
+
+    /// True when a root collector has published a sample recently and is still alive.
     /// A root pid fails `kill(pid, 0)` with EPERM for this user, which still means the process exists.
-    public func rootWriterIsLive(at now: Double, within: Double = 3) -> Bool {
+    public func rootWriterIsLive(at now: Double, within: Double = Store.writerStaleAfter) -> Bool {
         guard let latest = latest(), latest.tick.root, now - latest.updatedAt <= within else {
             return false
         }
@@ -210,7 +239,7 @@ public final class Store {
         }
     }
 
-    public func isFresh(at now: Double, within: Double = 3) -> Bool {
+    public func isFresh(at now: Double, within: Double = Store.writerStaleAfter) -> Bool {
         guard let latest = latest() else { return false }
         return now - latest.updatedAt <= within
     }

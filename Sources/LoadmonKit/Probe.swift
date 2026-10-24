@@ -92,6 +92,31 @@ final class SystemProbe {
         return (busy, busy &+ idle)
     }
 
+    /// Instantaneous device gauge. Cheap enough to read several times inside one
+    /// sample period; the per-process client walk stays on the period itself.
+    func deviceUtilization() -> Double {
+        var device = 0.0
+        for className in ["AGXAccelerator", "IOAccelerator"] {
+            var iter: io_iterator_t = 0
+            guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching(className), &iter) == KERN_SUCCESS else {
+                continue
+            }
+            defer { IOObjectRelease(iter) }
+            var service = IOIteratorNext(iter)
+            while service != 0 {
+                if let props = registryProperties(service),
+                   let stats = props["PerformanceStatistics"] as? NSDictionary,
+                   let util = stats["Device Utilization %"] as? NSNumber {
+                    device = max(device, util.doubleValue)
+                }
+                IOObjectRelease(service)
+                service = IOIteratorNext(iter)
+            }
+            if device > 0 { break }
+        }
+        return min(100, max(0, device))
+    }
+
     private func readGPU() -> (device: Double, timeByPid: [Int32: UInt64], nameByPid: [Int32: String]) {
         var device = 0.0
         var timeByPid: [Int32: UInt64] = [:]

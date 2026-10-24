@@ -84,6 +84,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
         model.onChange = { [weak self] in self?.redraw() }
         redraw()
+        // One second, not the sample period. refresh() publishes numbers every
+        // five seconds; this tick only keeps the detail flag and the helper check warm.
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             self?.model.refresh()
         }
@@ -222,20 +224,28 @@ final class DashboardModel: ObservableObject {
             collector.start()
             self.collector = collector
         }
-        if let latest = store.latest() {
-            reading = latest
-            values = [latest.tick.cpu, latest.tick.gpu, latest.tick.net, latest.tick.disk]
-            status = ""
+        // The timer stays at 1s so the detail flag and the helper check do not
+        // go stale. The numbers and the graph publish once per sample interval.
+        historyTick += 1
+        if historyTick % max(1, Int(TimeScale.interval.rounded())) == 1 || reading == nil {
+            if var latest = store.latest() {
+                if let mean = store.average(from: latest.tick.ts - TimeScale.interval, to: latest.tick.ts) {
+                    latest.tick.cpu = mean.cpu
+                    latest.tick.gpu = mean.gpu
+                    latest.tick.net = mean.net
+                    latest.tick.disk = mean.disk
+                }
+                reading = latest
+                values = [latest.tick.cpu, latest.tick.gpu, latest.tick.net, latest.tick.disk]
+                status = ""
+            }
+            refreshHistory()
         }
         if detail {
             collector?.setDetail(true)
             touchDetailFlag()
         }
         onChange?()
-        historyTick += 1
-        if historyTick % 5 == 0 {
-            refreshHistory()
-        }
     }
 
     func refreshHistory() {

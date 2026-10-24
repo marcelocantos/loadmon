@@ -2,7 +2,7 @@
 
 Menu-bar monitor for CPU, GPU, network, and the main volume's disk. The status item is four meters. Clicking it opens a popover, not a window.
 
-The graph's vertical axis is 0–100%. The horizontal axis is logarithmic in age: the right edge is 5 seconds ago and the left edge is 7 days ago, a little over five orders of magnitude. Samples are stored once a second in SQLite for eight days, under `~/Library/Application Support/Loadmon/metrics.sqlite`.
+The graph's vertical axis is 0–100%. The horizontal axis is logarithmic in age: the right edge is 5 seconds ago and the left edge is 7 days ago, a little over five orders of magnitude. Samples are stored every five seconds in SQLite for eight days, under `~/Library/Application Support/Loadmon/metrics.sqlite`. The meters and the graph use that same five-second step. CPU, network, and disk are counter deltas over the step. GPU device utilization is a gauge, so it is read once a second and the five readings are averaged into the stored sample.
 
 ## What 100% means
 

@@ -53,7 +53,22 @@ import Testing
     let bins = GraphSeries.bins(samples: samples, now: now, columns: 100)
     #expect(bins.last?.cpu == 10)
     #expect(bins.first?.cpu == 90)
-    #expect(bins.dropFirst().dropLast().allSatisfy { $0.count == 0 })
+    #expect(bins.allSatisfy { $0.cpu != 50 })
+    // The sample at the right edge covers the 5s window that ends there, so more
+    // than the last column is filled, and nothing else in between is.
+    let recent = bins.dropFirst().filter { $0.count > 0 }
+    #expect(recent.count > 1)
+    #expect(recent.allSatisfy { $0.cpu == 10 })
+}
+
+@Test func graphBinsAverageASpikeIntoItsFiveSecondWindow() {
+    let now = 1_000_000.0
+    let samples = (0..<5).map { index in
+        SamplePoint(ts: 999_991 + Double(index), cpu: index == 4 ? 100 : 0, gpu: 0, net: 0, disk: 0)
+    }
+    let bins = GraphSeries.bins(samples: samples, now: now, columns: 100)
+    #expect(bins.contains { abs($0.cpu - 20) < 1e-9 })
+    #expect(bins.allSatisfy { $0.count == 0 || abs($0.cpu - 20) < 1e-9 })
 }
 
 @Test func oneSaturatedDimensionOutranksAMildSpread() {
@@ -164,6 +179,13 @@ import Testing
     #expect(store.rootWriterIsLive(at: now) == false)
     try store.record(sample(ts: now, cpu: 7, root: true), retaining: Store.retention)
     #expect(store.rootWriterIsLive(at: now))
+    try store.record(sample(ts: now - 4, cpu: 0), retaining: Store.retention)
+    try store.record(sample(ts: now - 3, cpu: 0), retaining: Store.retention)
+    try store.record(sample(ts: now - 2, cpu: 0), retaining: Store.retention)
+    try store.record(sample(ts: now - 1, cpu: 0), retaining: Store.retention)
+    try store.record(sample(ts: now, cpu: 100, root: true), retaining: Store.retention)
+    let mean = store.average(from: now - 5, to: now)
+    #expect(abs((mean?.cpu ?? -1) - 20) < 1e-6)
 }
 
 @Test func launchdCountsAsAliveEvenThoughThisUserCannotSignalIt() {

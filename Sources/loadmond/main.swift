@@ -18,7 +18,7 @@ if CommandLine.arguments.contains("--help") || CommandLine.arguments.contains("-
         usage: loadmond [--once]
 
         Root collector for Loadmon. Samples CPU, GPU, network, and the main volume
-        once a second and writes them to the console user's Loadmon database.
+        every five seconds and writes them to the console user's Loadmon database.
         --once prints a single sample and exits. Directory attribution starts only
         when this process is root (fs_usage).
 
