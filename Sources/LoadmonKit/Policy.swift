@@ -34,9 +34,8 @@ public enum TimeScale {
     /// takes over at `until`. Labels sit only on those handoffs, plus the 5s edge.
     private static let bands: [GridBand] = [
         GridBand(step: 5, until: 60, label: "1m"),
-        GridBand(step: 60, until: 5 * 60, label: "5m"),
-        GridBand(step: 5 * 60, until: 15 * 60, label: "15m"),
-        GridBand(step: 15 * 60, until: 60 * 60, label: "1h"),
+        GridBand(step: 60, until: 10 * 60, label: "10m"),
+        GridBand(step: 10 * 60, until: 60 * 60, label: "1h"),
         GridBand(step: 60 * 60, until: 6 * 60 * 60, label: "6h"),
         GridBand(step: 6 * 60 * 60, until: 24 * 60 * 60, label: "1d"),
         GridBand(step: 24 * 60 * 60, until: 7 * 24 * 60 * 60, label: "7d"),

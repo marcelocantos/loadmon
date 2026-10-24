@@ -22,22 +22,20 @@ import Testing
     #expect(ticks.map(\.fraction) == ticks.map(\.fraction).sorted())
 
     #expect(covers(ages, from: 5, through: 60, by: 5))
-    #expect(covers(ages, from: 60, through: 5 * 60, by: 60))
-    #expect(covers(ages, from: 5 * 60, through: 15 * 60, by: 5 * 60))
-    #expect(covers(ages, from: 15 * 60, through: 60 * 60, by: 15 * 60))
+    #expect(covers(ages, from: 60, through: 10 * 60, by: 60))
+    #expect(covers(ages, from: 10 * 60, through: 60 * 60, by: 10 * 60))
     #expect(covers(ages, from: 60 * 60, through: 6 * 60 * 60, by: 60 * 60))
     #expect(covers(ages, from: 6 * 60 * 60, through: 24 * 60 * 60, by: 6 * 60 * 60))
     #expect(covers(ages, from: 24 * 60 * 60, through: 7 * 24 * 60 * 60, by: 24 * 60 * 60))
 
-    // The minute band owns 1m–5m, so 2m, 3m, and 4m are present and 6m is not (that band is 5m).
-    #expect(ages.contains(2 * 60))
-    #expect(ages.contains(3 * 60))
-    #expect(ages.contains(4 * 60))
-    #expect(!ages.contains(6 * 60))
-    #expect(!ages.contains(20 * 60))
+    // Minutes run through 10m. From there the step is 10m, so 15m is not a line and 20m is.
+    #expect(ages.contains(6 * 60))
+    #expect(ages.contains(9 * 60))
+    #expect(!ages.contains(15 * 60))
+    #expect(ages.contains(20 * 60))
 
     let labels = ticks.compactMap(\.label)
-    #expect(labels == ["7d", "1d", "6h", "1h", "15m", "5m", "1m", "5s"])
+    #expect(labels == ["7d", "1d", "6h", "1h", "10m", "1m", "5s"])
     #expect(labels.allSatisfy { $0.range(of: #"^\d+[smhd]$"#, options: .regularExpression) != nil })
     let labeled = ticks.filter { $0.label != nil }.map(\.fraction)
     for pair in zip(labeled, labeled.dropFirst()) {
