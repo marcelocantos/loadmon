@@ -1,0 +1,248 @@
+// Copyright 2026 Marcelo Cantos
+// SPDX-License-Identifier: Apache-2.0
+
+import Darwin
+import Foundation
+
+/// Identity of one mounted file system. A walk does not enter a different one.
+public struct VolumeID: Equatable, Sendable {
+    public var a: Int32
+    public var b: Int32
+
+    public init(a: Int32, b: Int32) {
+        self.a = a
+        self.b = b
+    }
+}
+
+public struct VolumeEntry: Equatable, Sendable {
+    public var name: String
+    public var bytes: UInt64
+    public var isDirectory: Bool
+    public var blocked: Bool
+
+    public init(name: String, bytes: UInt64, isDirectory: Bool, blocked: Bool = false) {
+        self.name = name
+        self.bytes = bytes
+        self.isDirectory = isDirectory
+        self.blocked = blocked
+    }
+}
+
+public protocol VolumeFS {
+    func volumeID(_ path: String) -> VolumeID?
+    /// Nil means the directory could not be read.
+    func readDir(_ path: String) -> [VolumeEntry]?
+}
+
+/// One finished pass over a volume. `observations` are bytes of files that sit
+/// directly in each directory. Child directories are not included; the problem
+/// tree adds those up. `blocked` is a short sample, `blockedCount` is the full number.
+public struct VolumeCensus: Equatable, Sendable {
+    public var observations: [DirectoryObservation]
+    public var blocked: [String]
+    public var blockedCount: Int
+    public var mounts: [String]
+    public var directories: Int
+    public var files: Int
+
+    public init(
+        observations: [DirectoryObservation],
+        blocked: [String],
+        blockedCount: Int,
+        mounts: [String],
+        directories: Int,
+        files: Int
+    ) {
+        self.observations = observations
+        self.blocked = blocked
+        self.blockedCount = blockedCount
+        self.mounts = mounts
+        self.directories = directories
+        self.files = files
+    }
+}
+
+public enum VolumeWalk {
+    public static let blockedSample = 32
+
+    /// Lists `root` and stays on `volumeID`. A different id is a mount and is not entered.
+    public static func list(root: String, volumeID: VolumeID, fs: VolumeFS) -> VolumeCensus {
+        var observations: [DirectoryObservation] = []
+        var blocked: [String] = []
+        var blockedCount = 0
+        var mounts: [String] = []
+        var directories = 0
+        var files = 0
+
+        func noteBlocked(_ path: String) {
+            blockedCount += 1
+            if blocked.count < blockedSample {
+                blocked.append(path)
+            }
+        }
+
+        func walk(_ path: String) {
+            guard let id = fs.volumeID(path) else {
+                noteBlocked(path)
+                return
+            }
+            if path != root, id != volumeID {
+                mounts.append(path)
+                return
+            }
+            guard let entries = fs.readDir(path) else {
+                noteBlocked(path)
+                return
+            }
+            directories += 1
+            var own: UInt64 = 0
+            for entry in entries.sorted(by: { $0.name < $1.name }) {
+                let child = path == "/" ? "/" + entry.name : path + "/" + entry.name
+                if entry.blocked {
+                    noteBlocked(child)
+                    continue
+                }
+                if entry.isDirectory {
+                    walk(child)
+                    continue
+                }
+                files += 1
+                own += entry.bytes
+            }
+            if own > 0 {
+                observations.append(DirectoryObservation(directory: path, bytes: own))
+            }
+        }
+
+        walk(root)
+        mounts.sort()
+        return VolumeCensus(
+            observations: observations,
+            blocked: blocked,
+            blockedCount: blockedCount,
+            mounts: mounts,
+            directories: directories,
+            files: files
+        )
+    }
+}
+
+public enum VolumeMount {
+    public static func containing(_ path: String) -> (mount: String, id: VolumeID)? {
+        var info = statfs()
+        guard statfs(path, &info) == 0 else { return nil }
+        let id = VolumeID(a: info.f_fsid.val.0, b: info.f_fsid.val.1)
+        let mount = withUnsafePointer(to: info.f_mntonname) { pointer -> String in
+            pointer.withMemoryRebound(to: CChar.self, capacity: MemoryLayout.size(ofValue: info.f_mntonname)) {
+                String(cString: $0)
+            }
+        }
+        guard !mount.isEmpty else { return nil }
+        return (mount, id)
+    }
+}
+
+struct OSVolumeFS: VolumeFS {
+    func volumeID(_ path: String) -> VolumeID? {
+        VolumeMount.containing(path)?.id
+    }
+
+    func readDir(_ path: String) -> [VolumeEntry]? {
+        let url = URL(fileURLWithPath: path, isDirectory: true)
+        let keys: [URLResourceKey] = [.isSymbolicLinkKey, .isDirectoryKey, .totalFileAllocatedSizeKey, .fileSizeKey]
+        let items: [URL]
+        do {
+            items = try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: keys, options: [])
+        } catch {
+            return nil
+        }
+        var entries: [VolumeEntry] = []
+        for item in items {
+            let values = try? item.resourceValues(forKeys: Set(keys))
+            if values?.isSymbolicLink == true {
+                continue
+            }
+            let name = item.lastPathComponent
+            if values?.isDirectory == true {
+                entries.append(VolumeEntry(name: name, bytes: 0, isDirectory: true))
+                continue
+            }
+            let allocated = values?.totalFileAllocatedSize.map { UInt64(max(0, $0)) }
+            let logical = values?.fileSize.map { UInt64(max(0, $0)) }
+            entries.append(VolumeEntry(name: name, bytes: allocated ?? logical ?? 0, isDirectory: false))
+        }
+        return entries
+    }
+}
+
+/// Root helper only. A full pass is rare: once at start, then once a day.
+/// The menu bar app does not walk the disk.
+public final class VolumeWalker {
+    public static let interval: TimeInterval = 24 * 60 * 60
+
+    private let store: Store
+    private let root: String
+    private let volumeID: VolumeID
+    private let fs: VolumeFS
+    private var stopped = false
+
+    public init(store: Store, root: String, volumeID: VolumeID) {
+        self.store = store
+        self.root = root
+        self.volumeID = volumeID
+        self.fs = OSVolumeFS()
+    }
+
+    public func start() {
+        let thread = Thread { [weak self] in self?.loop() }
+        thread.name = "loadmon-volume"
+        thread.start()
+    }
+
+    public func stop() {
+        stopped = true
+    }
+
+    private func loop() {
+        while !stopped {
+            pass()
+            let deadline = Date().addingTimeInterval(Self.interval)
+            while !stopped, Date() < deadline {
+                Thread.sleep(forTimeInterval: 1)
+            }
+        }
+    }
+
+    private func pass() {
+        let started = Date()
+        let census = VolumeWalk.list(root: root, volumeID: volumeID, fs: fs)
+        if stopped { return }
+        let bytes = census.observations.reduce(UInt64(0)) { $0 + $1.bytes }
+        do {
+            try store.replaceVolume(
+                observations: census.observations,
+                blocked: census.blocked,
+                blockedCount: census.blockedCount,
+                measuredAt: Date().timeIntervalSince1970
+            )
+        } catch {
+            fputs("loadmon: volume census: \(error)\n", stderr)
+            return
+        }
+        let duration = Date().timeIntervalSince(started)
+        fputs(
+            String(
+                format: "loadmon: volume census root=%@ bytes=%llu dirs=%d files=%d blocked=%d mounts=%d duration=%.1fs\n",
+                root,
+                bytes,
+                census.directories,
+                census.files,
+                census.blockedCount,
+                census.mounts.count,
+                duration
+            ),
+            stderr
+        )
+    }
+}

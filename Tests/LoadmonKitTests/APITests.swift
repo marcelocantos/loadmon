@@ -145,25 +145,46 @@ import Testing
     let listed = lives["lives"] as? [[String: Any]]
     #expect(listed?.first?["id"] as? String == key.text)
 
-    let problems = LoadmonAPI.reply(
+    let growth = LoadmonAPI.reply(
         method: "GET",
-        target: "/v1/directories/problems?cutoff=0.6",
+        target: "/v1/directories/growth?cutoff=0.6",
         store: store,
         now: when
     )
+    let growing = try jsonObject(growth.body)
+    #expect(growth.status == 200)
+    #expect(growing["measure"] as? String == "directory_io_bytes")
+    let growthTree = growing["tree"] as? [String: Any]
+    let growthTop = growthTree?["children"] as? [[String: Any]]
+    #expect(growthTop?.map { $0["path"] as? String } == ["/vol"])
+
+    let unmeasured = try jsonObject(LoadmonAPI.reply(method: "GET", target: "/v1/directories/problems", store: store, now: when).body)
+    #expect(unmeasured["measure"] as? String == "directory_bytes")
+    #expect(unmeasured["measured"] as? Bool == false)
+
+    try store.replaceVolume(
+        observations: [
+            DirectoryObservation(directory: "/disk/big", bytes: 800),
+            DirectoryObservation(directory: "/disk/small", bytes: 200),
+        ],
+        blocked: ["/disk/secret"],
+        blockedCount: 1,
+        measuredAt: when
+    )
+    let problems = LoadmonAPI.reply(method: "GET", target: "/v1/directories/problems?cutoff=0.6", store: store, now: when)
     let problem = try jsonObject(problems.body)
     #expect(problems.status == 200)
-    #expect(problem["measure"] as? String == "directory_io_bytes")
-    #expect((problem["cutoff"] as? NSNumber)?.doubleValue == 0.6)
-    #expect((problem["window_seconds"] as? NSNumber)?.doubleValue == 30)
+    #expect(problem["measure"] as? String == "directory_bytes")
+    #expect(problem["measured"] as? Bool == true)
+    #expect(problem["partial"] as? Bool == true)
+    #expect((problem["bytes"] as? NSNumber)?.uint64Value == 1000)
     let tree = problem["tree"] as? [String: Any]
     let top = tree?["children"] as? [[String: Any]]
-    #expect(top?.map { $0["path"] as? String } == ["/vol"])
-    let keep = top?.first?["children"] as? [[String: Any]]
-    #expect(keep?.map { $0["path"] as? String } == ["/vol/keep"])
-    let big = keep?.first?["children"] as? [[String: Any]]
-    #expect(big?.map { $0["path"] as? String } == ["/vol/keep/big"])
-    #expect(routesContainProblems(store: store, now: when))
+    #expect(top?.map { $0["path"] as? String } == ["/disk"])
+    let kept = top?.first?["children"] as? [[String: Any]]
+    #expect(kept?.map { $0["path"] as? String } == ["/disk/big"])
+    #expect((kept?.first?["bytes"] as? NSNumber)?.uint64Value == 800)
+    #expect(routesContainTrees(store: store, now: when))
 
     let badCutoff = LoadmonAPI.reply(method: "GET", target: "/v1/directories/problems?cutoff=2", store: store, now: when)
     #expect(badCutoff.status == 400)
@@ -222,10 +243,10 @@ private func tick(ts: Double, cpu: Double, name: String = "worker", id: Data = D
     )
 }
 
-private func routesContainProblems(store: Store, now: Double) -> Bool {
+private func routesContainTrees(store: Store, now: Double) -> Bool {
     let catalog = (try? jsonObject(LoadmonAPI.reply(method: "GET", target: "/v1", store: store, now: now).body)) ?? [:]
     let routes = catalog["routes"] as? [String]
-    return routes?.contains("/v1/directories/problems") == true
+    return routes?.contains("/v1/directories/problems") == true && routes?.contains("/v1/directories/growth") == true
 }
 
 private func jsonObject(_ data: Data) throws -> [String: Any] {

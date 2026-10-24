@@ -58,6 +58,8 @@ public enum LoadmonAPI {
             return lives(store: store, query: query)
         case "/v1/directories":
             return directories(store: store)
+        case "/v1/directories/growth":
+            return directoryGrowth(store: store, query: query)
         case "/v1/directories/problems":
             return directoryProblems(store: store, query: query)
         default:
@@ -96,6 +98,7 @@ public enum LoadmonAPI {
                 "/v1/processes/{id}/samples",
                 "/v1/lives",
                 "/v1/directories",
+                "/v1/directories/growth",
                 "/v1/directories/problems",
             ],
         ]
@@ -151,17 +154,18 @@ public enum LoadmonAPI {
         return jsonReply(["directories": rows.map(directoryJSON)])
     }
 
-    /// Sibling directories whose subtree I/O covers the cutoff, expanded the same way.
-    /// This is file I/O over the ranking window, not bytes stored on disk.
-    private static func directoryProblems(store: Store?, query: [String: String]) -> APIReply {
-        guard let store else { return unavailable() }
-        let cutoff: Double
+    private static func cutoff(from query: [String: String]) -> Double? {
         if let raw = query["cutoff"] {
-            guard let value = Double(raw), value > 0, value <= 1 else { return bad("bad query") }
-            cutoff = value
-        } else {
-            cutoff = DirectoryRanker.problemCutoff
+            guard let value = Double(raw), value > 0, value <= 1 else { return nil }
+            return value
         }
+        return DirectoryRanker.problemCutoff
+    }
+
+    /// Recent file I/O. Useful when a tree is growing quickly. Not disk occupancy.
+    private static func directoryGrowth(store: Store?, query: [String: String]) -> APIReply {
+        guard let store else { return unavailable() }
+        guard let cutoff = cutoff(from: query) else { return bad("bad query") }
         let stored = store.directoryObservations()
         let tree = DirectoryRanker.problems(stored.observations, cutoff: cutoff)
         let window = stored.windowSeconds
@@ -171,8 +175,35 @@ public enum LoadmonAPI {
             "cutoff": cutoff,
             "bytes": NSNumber(value: tree.bytes),
             "bytes_per_sec": window > 0 ? Double(tree.bytes) / window : 0,
-            "tree": problemJSON(tree, window: window),
+            "tree": growthJSON(tree, window: window),
         ])
+    }
+
+    /// Directories whose stored bytes cover the cutoff at each level.
+    /// `bytes_per_sec` on a node is recent I/O under that directory, when the collector has any.
+    private static func directoryProblems(store: Store?, query: [String: String]) -> APIReply {
+        guard let store else { return unavailable() }
+        guard let cutoff = cutoff(from: query) else { return bad("bad query") }
+        let volume = store.volumeSnapshot()
+        let growth = store.directoryObservations()
+        let tree = DirectoryRanker.problems(volume.observations, cutoff: cutoff)
+        var body: [String: Any] = [
+            "measure": "directory_bytes",
+            "cutoff": cutoff,
+            "measured": volume.measuredAt != nil,
+            "partial": volume.partial,
+            "blocked_count": volume.blockedCount,
+            "blocked": volume.blocked,
+            "bytes": NSNumber(value: tree.bytes),
+            "window_seconds": growth.windowSeconds,
+            "tree": volumeJSON(tree, growth: growth.observations, window: growth.windowSeconds),
+        ]
+        if let measuredAt = volume.measuredAt {
+            body["measured_at"] = measuredAt
+        } else {
+            body["measured_at"] = NSNull()
+        }
+        return jsonReply(body)
     }
 
     private static func lives(store: Store?, query: [String: String]) -> APIReply {
@@ -313,13 +344,31 @@ public enum LoadmonAPI {
         ]
     }
 
-    private static func problemJSON(_ node: DirectoryProblem, window: Double) -> [String: Any] {
+    private static func growthBytes(under path: String, observations: [DirectoryObservation]) -> UInt64 {
+        observations.reduce(0) { sum, row in
+            let inside = path == "/" || row.directory == path || row.directory.hasPrefix(path + "/")
+            return inside ? sum + row.bytes : sum
+        }
+    }
+
+    private static func volumeJSON(_ node: DirectoryProblem, growth: [DirectoryObservation], window: Double) -> [String: Any] {
+        let io = growthBytes(under: node.path, observations: growth)
+        return [
+            "path": node.path,
+            "bytes": NSNumber(value: node.bytes),
+            "share": node.share,
+            "bytes_per_sec": window > 0 ? Double(io) / window : 0,
+            "children": node.children.map { volumeJSON($0, growth: growth, window: window) },
+        ]
+    }
+
+    private static func growthJSON(_ node: DirectoryProblem, window: Double) -> [String: Any] {
         [
             "path": node.path,
             "bytes": NSNumber(value: node.bytes),
             "bytes_per_sec": window > 0 ? Double(node.bytes) / window : 0,
             "share": node.share,
-            "children": node.children.map { problemJSON($0, window: window) },
+            "children": node.children.map { growthJSON($0, window: window) },
         ]
     }
 

@@ -148,6 +148,21 @@ public final class Store {
         )
         try exec(
             """
+            CREATE TABLE IF NOT EXISTS dir_size (
+              path TEXT PRIMARY KEY,
+              bytes INTEGER NOT NULL
+            )
+            """
+        )
+        try exec(
+            """
+            CREATE TABLE IF NOT EXISTS dir_blocked (
+              path TEXT PRIMARY KEY
+            )
+            """
+        )
+        try exec(
+            """
             CREATE TABLE IF NOT EXISTS meta (
               key TEXT PRIMARY KEY,
               value TEXT NOT NULL
@@ -565,6 +580,72 @@ public final class Store {
         }
     }
 
+    public struct VolumeSnapshot: Equatable, Sendable {
+        public var observations: [DirectoryObservation]
+        public var blocked: [String]
+        public var blockedCount: Int
+        public var measuredAt: Double?
+        public var partial: Bool
+    }
+
+    /// Stored sizes of files sitting directly in each directory. Nil `measuredAt` means no census yet.
+    public func volumeSnapshot() -> VolumeSnapshot {
+        queue.sync {
+            let meta = readMeta()
+            let measured = Double(meta["volume_measured_at"] ?? "")
+            let count = Int(meta["volume_blocked_count"] ?? "") ?? 0
+            return VolumeSnapshot(
+                observations: readVolumeObservations(),
+                blocked: readBlocked(),
+                blockedCount: count,
+                measuredAt: measured,
+                partial: count > 0
+            )
+        }
+    }
+
+    public func replaceVolume(
+        observations: [DirectoryObservation],
+        blocked: [String],
+        blockedCount: Int,
+        measuredAt: Double
+    ) throws {
+        try queue.sync {
+            try exec("BEGIN IMMEDIATE")
+            do {
+                try exec("DELETE FROM dir_size")
+                try exec("DELETE FROM dir_blocked")
+                let sql = "INSERT INTO dir_size (path, bytes) VALUES (?, ?)"
+                for row in observations where row.bytes > 0 {
+                    var stmt: OpaquePointer?
+                    defer { sqlite3_finalize(stmt) }
+                    guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                        throw StoreError.exec(lastError)
+                    }
+                    bindText(stmt, 1, row.directory)
+                    sqlite3_bind_int64(stmt, 2, Int64(row.bytes))
+                    guard sqlite3_step(stmt) == SQLITE_DONE else { throw StoreError.exec(lastError) }
+                }
+                let blockSQL = "INSERT OR IGNORE INTO dir_blocked (path) VALUES (?)"
+                for path in blocked {
+                    var stmt: OpaquePointer?
+                    defer { sqlite3_finalize(stmt) }
+                    guard sqlite3_prepare_v2(db, blockSQL, -1, &stmt, nil) == SQLITE_OK else {
+                        throw StoreError.exec(lastError)
+                    }
+                    bindText(stmt, 1, path)
+                    guard sqlite3_step(stmt) == SQLITE_DONE else { throw StoreError.exec(lastError) }
+                }
+                try putMetaValue("volume_measured_at", String(measuredAt))
+                try putMetaValue("volume_blocked_count", String(blockedCount))
+                try exec("COMMIT")
+            } catch {
+                sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+                throw error
+            }
+        }
+    }
+
     /// Directory I/O over the ranking window, before the popover collapses it.
     public func directoryObservations() -> (observations: [DirectoryObservation], windowSeconds: Double) {
         queue.sync {
@@ -639,6 +720,42 @@ public final class Store {
             }
             guard sqlite3_step(stmt) == SQLITE_DONE else { throw StoreError.exec(lastError) }
         }
+    }
+
+    private func putMetaValue(_ key: String, _ value: String) throws {
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", -1, &stmt, nil) == SQLITE_OK else {
+            throw StoreError.exec(lastError)
+        }
+        bindText(stmt, 1, key)
+        bindText(stmt, 2, value)
+        guard sqlite3_step(stmt) == SQLITE_DONE else { throw StoreError.exec(lastError) }
+    }
+
+    private func readVolumeObservations() -> [DirectoryObservation] {
+        guard let db else { return [] }
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, "SELECT path, bytes FROM dir_size", -1, &stmt, nil) == SQLITE_OK else { return [] }
+        var rows: [DirectoryObservation] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let path = sqlite3_column_text(stmt, 0).map { String(cString: $0) } ?? ""
+            rows.append(DirectoryObservation(directory: path, bytes: UInt64(sqlite3_column_int64(stmt, 1))))
+        }
+        return rows
+    }
+
+    private func readBlocked() -> [String] {
+        guard let db else { return [] }
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, "SELECT path FROM dir_blocked ORDER BY path", -1, &stmt, nil) == SQLITE_OK else { return [] }
+        var rows: [String] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            rows.append(sqlite3_column_text(stmt, 0).map { String(cString: $0) } ?? "")
+        }
+        return rows
     }
 
     private func putMeta(_ tick: Tick) throws {

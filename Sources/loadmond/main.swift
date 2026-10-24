@@ -80,6 +80,9 @@ do {
 }
 collector.start()
 let home = LoadmonPaths.homeDirectory()
+if geteuid() == 0, let home, let volume = VolumeMount.containing(home) {
+    VolumeWalker(store: store, root: volume.mount, volumeID: volume.id).start()
+}
 while true {
     let detail = home.map { LoadmonPaths.detailIsFresh(home: $0) } ?? false
     collector.setDetail(detail)

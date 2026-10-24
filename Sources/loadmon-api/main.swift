@@ -27,9 +27,11 @@ if CommandLine.arguments.contains("--help") || CommandLine.arguments.contains("-
         Other agents should use this API instead of opening metrics.sqlite.
         Sentinel probes GET http://127.0.0.1:\(LoadmonAPI.defaultPort)/health and keeps 512 bytes.
         Explore with /v1/latest, /v1/samples, /v1/processes, /v1/processes/{id}/samples,
-        /v1/lives, /v1/directories, and /v1/directories/problems. The problems
-        route is a tree of recent directory I/O. It is not disk occupancy, and
-        it is not the popover's dominance list. Do not start a second writer.
+        /v1/lives, /v1/directories, /v1/directories/problems, and
+        /v1/directories/growth. problems is stored size: the largest directories
+        until they cover the cutoff (default 0.6) at each level. growth is recent
+        file I/O, and the same bytes-per-second figure is on each problem node.
+        The root helper fills the size census. Do not start a second writer.
         """
     )
     exit(0)
