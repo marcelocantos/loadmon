@@ -163,11 +163,12 @@ public final class Store {
     }
 
     /// True when a root collector has published a sample in the last few seconds and is still alive.
+    /// A root pid fails `kill(pid, 0)` with EPERM for this user, which still means the process exists.
     public func rootWriterIsLive(at now: Double, within: Double = 3) -> Bool {
         guard let latest = latest(), latest.tick.root, now - latest.updatedAt <= within else {
             return false
         }
-        return latest.writerPID > 0 && kill(latest.writerPID, 0) == 0
+        return ProcessPresence.isAlive(latest.writerPID)
     }
 
     public func bins(now: Double, columns: Int) -> [SeriesBin] {
@@ -388,4 +389,63 @@ public final class Store {
 public enum StoreError: Error, Equatable {
     case open(String)
     case exec(String)
+}
+
+/// `proc_listallpids(nil, 0)` returns a pid count. The filled call returns how many
+/// pids it wrote, and that equals the capacity when the buffer was too small.
+func listAllPids() -> [pid_t] {
+    var count = max(Int(proc_listallpids(nil, 0)), 256)
+    for _ in 0..<5 {
+        var pids = [pid_t](repeating: 0, count: count)
+        let placed = proc_listallpids(&pids, Int32(MemoryLayout<pid_t>.size * count))
+        if placed < 0 { return [] }
+        if placed < Int32(count) {
+            return Array(pids.prefix(Int(placed)))
+        }
+        count *= 2
+    }
+    return []
+}
+
+public enum ProcessPresence {
+    /// `kill(pid, 0)` returns EPERM for a live process the caller may not signal.
+    /// A root LaunchDaemon looks dead to the menu-bar app if that is treated as absence.
+    public static func isAlive(_ pid: pid_t) -> Bool {
+        guard pid > 0 else { return false }
+        errno = 0
+        if kill(pid, 0) == 0 { return true }
+        return errno == EPERM
+    }
+}
+
+public enum RootHelper {
+    private static let lock = NSLock()
+    private static var cachedPID: pid_t = 0
+    private static var cachedPath = ""
+
+    /// True when `binary` is a live process. The default is the installed loadmond.
+    public static func isRunning(binary: String = LoadmonPaths.helperBinary) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if cachedPath == binary, ProcessPresence.isAlive(cachedPID), executablePath(cachedPID) == binary {
+            return true
+        }
+        cachedPID = 0
+        cachedPath = ""
+        for pid in listAllPids() where pid > 0 {
+            if executablePath(pid) == binary {
+                cachedPID = pid
+                cachedPath = binary
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func executablePath(_ pid: pid_t) -> String? {
+        var buf = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        let n = proc_pidpath(pid, &buf, UInt32(buf.count))
+        guard n > 0 else { return nil }
+        return String(cString: buf)
+    }
 }

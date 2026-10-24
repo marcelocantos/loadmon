@@ -191,6 +191,9 @@ final class DashboardModel: ObservableObject {
     @Published var status = "Measuring…"
     @Published var installError: String?
     @Published var installing = false
+    /// The installed LaunchDaemon, not the latest sample's root bit. That bit flips
+    /// while the menu-bar app and loadmond both write, which flickered the banner.
+    @Published var rootHelperRunning = false
 
     var onChange: (() -> Void)?
     private var store: Store?
@@ -209,7 +212,9 @@ final class DashboardModel: ObservableObject {
     func refresh() {
         guard let store else { return }
         let now = Date().timeIntervalSince1970
-        if store.rootWriterIsLive(at: now) {
+        let helper = RootHelper.isRunning()
+        rootHelperRunning = helper
+        if helper || store.rootWriterIsLive(at: now) {
             collector?.stop()
             collector = nil
         } else if collector == nil {
@@ -354,7 +359,7 @@ struct Dashboard: View {
         VStack(alignment: .leading, spacing: 10) {
             header
             graph
-            if let reading = model.reading, !reading.tick.root {
+            if !model.rootHelperRunning {
                 rootBanner
             }
             ScrollView {
@@ -469,7 +474,7 @@ struct Dashboard: View {
             Text("Main volume, last 30 seconds. A folder stays collapsed while its I/O is spread out, and opens while one child holds at least a quarter of it.")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
-            if model.reading?.tick.root != true {
+            if !model.rootHelperRunning {
                 Text("Directory attribution starts once the root collector is running.")
                     .font(.caption)
                     .foregroundStyle(.secondary)

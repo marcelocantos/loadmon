@@ -131,9 +131,47 @@ import Testing
     #expect(latest?.tick.cpu == 42)
     #expect(latest?.tick.processes.first?.name == "worker")
     #expect(latest?.tick.directories.first?.path == "/Users/marcelo/proj")
+    #expect(store.rootWriterIsLive(at: now) == false)
+    try store.record(sample(ts: now, cpu: 7, root: true), retaining: Store.retention)
+    #expect(store.rootWriterIsLive(at: now))
 }
 
-private func sample(ts: Double, cpu: Double) -> Tick {
+@Test func launchdCountsAsAliveEvenThoughThisUserCannotSignalIt() {
+    #expect(ProcessPresence.isAlive(1))
+    #expect(ProcessPresence.isAlive(getpid()))
+    #expect(!ProcessPresence.isAlive(0))
+    var pid: pid_t = 2_000_000
+    var foundDead = false
+    while pid > 100_000 {
+        errno = 0
+        if kill(pid, 0) != 0, errno == ESRCH {
+            #expect(!ProcessPresence.isAlive(pid))
+            foundDead = true
+            break
+        }
+        pid -= 997
+    }
+    #expect(foundDead)
+}
+
+@Test func rootHelperTracksALiveExecutable() throws {
+    let binary = "/bin/sleep"
+    let already = RootHelper.isRunning(binary: binary)
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: binary)
+    proc.arguments = ["30"]
+    try proc.run()
+    #expect(RootHelper.isRunning(binary: binary))
+    #expect(ProcessPresence.isAlive(proc.processIdentifier))
+    proc.terminate()
+    proc.waitUntilExit()
+    #expect(!ProcessPresence.isAlive(proc.processIdentifier))
+    if !already {
+        #expect(!RootHelper.isRunning(binary: binary))
+    }
+}
+
+private func sample(ts: Double, cpu: Double, root: Bool = false) -> Tick {
     Tick(
         ts: ts,
         cpu: cpu,
@@ -145,7 +183,7 @@ private func sample(ts: Double, cpu: Double) -> Tick {
         linkMbps: 2401,
         interfaceName: "en0",
         diskDevice: "disk0s2",
-        root: false,
+        root: root,
         processes: [ProcessDemand(pid: 9, name: "worker", cpu: cpu, gpu: 0, net: 0, score: 10)],
         directories: [DirectoryDemand(path: "/Users/marcelo/proj", bytesPerSec: 50, share: 100, scattered: false, hottestFile: nil)]
     )

@@ -301,7 +301,7 @@ final class SystemProbe {
     }
 
     private func readProcesses() -> (cpu: [Int32: UInt64], names: [Int32: String]) {
-        let pids = allPids()
+        let pids = listAllPids()
         var cpu: [Int32: UInt64] = [:]
         var names: [Int32: String] = [:]
         cpu.reserveCapacity(pids.count)
@@ -315,22 +315,6 @@ final class SystemProbe {
             }
         }
         return (cpu, names)
-    }
-
-    /// `proc_listallpids(nil, 0)` returns a pid count. The filled call returns how many
-    /// pids it wrote, and that equals the capacity when the buffer was too small.
-    private func allPids() -> [pid_t] {
-        var count = max(Int(proc_listallpids(nil, 0)), 256)
-        for _ in 0..<5 {
-            var pids = [pid_t](repeating: 0, count: count)
-            let placed = proc_listallpids(&pids, Int32(MemoryLayout<pid_t>.size * count))
-            if placed < 0 { return [] }
-            if placed < Int32(count) {
-                return Array(pids.prefix(Int(placed)))
-            }
-            count *= 2
-        }
-        return []
     }
 
     private func processName(_ pid: Int32) -> String? {
