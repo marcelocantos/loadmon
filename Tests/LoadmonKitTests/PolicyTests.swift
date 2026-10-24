@@ -1,0 +1,152 @@
+// Copyright 2026 Marcelo Cantos
+// SPDX-License-Identifier: Apache-2.0
+
+import Foundation
+import LoadmonKit
+import Testing
+
+@Test func logAxisPinsTheEdgesAndTheGeometricMiddle() {
+    #expect(abs(TimeScale.fraction(age: TimeScale.recentAge) - 1) < 1e-9)
+    #expect(abs(TimeScale.fraction(age: TimeScale.distantAge)) < 1e-9)
+    let middle = (TimeScale.recentAge * TimeScale.distantAge).squareRoot()
+    #expect(abs(TimeScale.fraction(age: middle) - 0.5) < 1e-9)
+    #expect(TimeScale.logSpan / log(10) > 5)
+}
+
+@Test func graphBinsKeepRecentOnTheRightAndDropTheIncompleteEdge() {
+    let now = 1_000_000.0
+    let samples = [
+        SamplePoint(ts: now - TimeScale.recentAge, cpu: 10, gpu: 0, net: 0, disk: 0),
+        SamplePoint(ts: now - TimeScale.distantAge, cpu: 90, gpu: 0, net: 0, disk: 0),
+        SamplePoint(ts: now - 1, cpu: 50, gpu: 0, net: 0, disk: 0),
+    ]
+    let bins = GraphSeries.bins(samples: samples, now: now, columns: 100)
+    #expect(bins.last?.cpu == 10)
+    #expect(bins.first?.cpu == 90)
+    #expect(bins.dropFirst().dropLast().allSatisfy { $0.count == 0 })
+}
+
+@Test func oneSaturatedDimensionOutranksAMildSpread() {
+    let peg = DemandScore.process(cpu: 100, gpu: 0, net: 0)
+    let spread = DemandScore.process(cpu: 40, gpu: 40, net: 40)
+    let full = DemandScore.process(cpu: 100, gpu: 100, net: 100)
+    #expect(abs(full - 100) < 1e-9)
+    #expect(abs(peg - (100 / 3.squareRoot())) < 1e-9)
+    #expect(peg > spread)
+    #expect(DemandScore.process(cpu: -5, gpu: 0, net: 0) == 0)
+}
+
+@Test func smootherHoldsAProcessThenDecaysIt() {
+    var smoother = ProcessSmoother(decay: 0.5)
+    let first = smoother.push([ProcessSample(pid: 1, name: "a", cpu: 100, gpu: 0, net: 0)])
+    #expect(first.count == 1)
+    #expect(abs(first[0].score - DemandScore.process(cpu: 100, gpu: 0, net: 0)) < 1e-6)
+    let second = smoother.push([ProcessSample(pid: 1, name: "a", cpu: 0, gpu: 0, net: 0)])
+    #expect(abs(second[0].cpu - 50) < 1e-6)
+}
+
+@Test func wideForestCollapsesToTheParentDirectory() {
+    let observations = (0..<10).map { index in
+        DirectoryObservation(directory: "/Users/marcelo/Library/Caches/app/bucket\(index)", bytes: 100)
+    }
+    let hits = DirectoryRanker.rank(observations)
+    #expect(hits.count == 1)
+    #expect(hits[0].path == "/Users/marcelo/Library/Caches/app")
+    #expect(hits[0].bytes == 1000)
+    #expect(!hits[0].scattered)
+}
+
+@Test func dominantChildIsDrilledAndSmallSiblingsStayAsAResidual() {
+    var observations = [
+        DirectoryObservation(directory: "/Users/marcelo/proj/hot", bytes: 800),
+    ]
+    observations += (0..<10).map { index in
+        DirectoryObservation(directory: "/Users/marcelo/proj/dust\(index)", bytes: 20)
+    }
+    let hits = DirectoryRanker.rank(observations)
+    #expect(hits.contains { $0.path == "/Users/marcelo/proj/hot" && $0.bytes == 800 })
+    #expect(hits.contains { $0.path == "/Users/marcelo/proj" && $0.scattered && $0.bytes == 200 })
+    #expect(!hits.contains { $0.path == "/Users" || $0.path == "/" })
+}
+
+@Test func aSingleHotLeafIsShownInsteadOfItsGenericParents() {
+    let hits = DirectoryRanker.rank([
+        DirectoryObservation(directory: "/Users/marcelo/code/huge/build", bytes: 500),
+    ])
+    #expect(hits.map(\.path) == ["/Users/marcelo/code/huge/build"])
+}
+
+@Test func aFileThatIsMostOfADirectoryIsNamed() {
+    let hits = DirectoryRanker.rank([
+        DirectoryObservation(
+            directory: "/Users/marcelo/proj",
+            bytes: 100,
+            hottestFile: "big.dat",
+            hottestFileBytes: 80
+        ),
+    ])
+    #expect(hits.count == 1)
+    #expect(hits[0].path == "/Users/marcelo/proj")
+    #expect(hits[0].hottestFile == "big.dat")
+}
+
+@Test func pathsOnTheDataVolumeAndPrivatePrefixesCollapse() {
+    let data = PathCanon.directory(ofFilePath: "/System/Volumes/Data/Users/marcelo/My Files/a.dat")
+    #expect(data?.directory == "/Users/marcelo/My Files")
+    #expect(data?.file == "a.dat")
+    let log = PathCanon.directory(ofFilePath: "/private/var/log/system.log")
+    #expect(log?.directory == "/var/log")
+    #expect(PathCanon.directory(ofFilePath: "/Volumes/External/a") == nil)
+    #expect(PathCanon.directory(ofFilePath: "/dev/disk0s2") == nil)
+}
+
+@Test func fsUsageLineKeepsAPathThatContainsSpaces() {
+    let line = "14:56:52.386 RdData[A] D=0x1 B=0x1000 /Users/marcelo/My Files/a.dat 0.000234 W TextEdit.1"
+    let parsed = FsUsageLine.parse(line)
+    #expect(parsed?.bytes == 0x1000)
+    #expect(parsed?.path == "/Users/marcelo/My Files/a.dat")
+    #expect(FsUsageLine.parse("no bytes here") == nil)
+}
+
+@Test func nettopRowSplitsThePidFromTheTruncatedName() {
+    let row = parseNettop("CoreDeviceServi.3393,383657,20581,")
+    #expect(row?.pid == 3393)
+    #expect(row?.name == "CoreDeviceServi")
+    #expect(row?.rx == 383657)
+    #expect(row?.tx == 20581)
+    #expect(parseNettop(",bytes_in,bytes_out,") == nil)
+}
+
+@Test func storeKeepsRecentSamplesAndDropsRowsPastRetention() throws {
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("loadmon-test-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = try Store(path: root.appendingPathComponent("metrics.sqlite").path)
+    let now = Date().timeIntervalSince1970
+    try store.record(sample(ts: now - 10 * 24 * 60 * 60, cpu: 1), retaining: Store.retention)
+    try store.record(sample(ts: now, cpu: 42), retaining: Store.retention)
+    #expect(store.sampleCount() == 1)
+    let latest = store.latest()
+    #expect(latest?.tick.cpu == 42)
+    #expect(latest?.tick.processes.first?.name == "worker")
+    #expect(latest?.tick.directories.first?.path == "/Users/marcelo/proj")
+}
+
+private func sample(ts: Double, cpu: Double) -> Tick {
+    Tick(
+        ts: ts,
+        cpu: cpu,
+        gpu: 2,
+        net: 3,
+        disk: 4,
+        netBytesPerSec: 1000,
+        diskBytesPerSec: 2000,
+        linkMbps: 2401,
+        interfaceName: "en0",
+        diskDevice: "disk0s2",
+        root: false,
+        processes: [ProcessDemand(pid: 9, name: "worker", cpu: cpu, gpu: 0, net: 0, score: 10)],
+        directories: [DirectoryDemand(path: "/Users/marcelo/proj", bytesPerSec: 50, share: 100, scattered: false, hottestFile: nil)]
+    )
+}

@@ -1,0 +1,261 @@
+// Copyright 2026 Marcelo Cantos
+// SPDX-License-Identifier: Apache-2.0
+
+import Darwin
+import Foundation
+
+final class Sampler {
+    private let probe = SystemProbe()
+    private var previous: RawReading?
+    private var previousNetAt: UInt64 = 0
+    private var previousNet: [Int32: (rx: UInt64, tx: UInt64)] = [:]
+    private var smoother = ProcessSmoother()
+
+    func poll(net: NettopCounters, dirs: DirectoryFeed) -> Tick? {
+        let reading = probe.read()
+        let directoryWindow = dirs.rotate()
+        guard let prior = previous else {
+            previous = reading
+            let snap = net.snapshot()
+            previousNetAt = snap.at
+            previousNet = snap.rows.mapValues { ($0.rx, $0.tx) }
+            return nil
+        }
+        let wall = reading.mono > prior.mono ? reading.mono &- prior.mono : 0
+        guard wall >= 200_000_000, wall <= 10_000_000_000 else {
+            previous = reading
+            return nil
+        }
+        let seconds = Double(wall) / 1e9
+
+        let cpuDeltaTicks = reading.cpuTotal &- prior.cpuTotal
+        let cpuBusyTicks = reading.cpuBusy &- prior.cpuBusy
+        let cpu = cpuDeltaTicks == 0 ? 0 : clamp(100 * Double(cpuBusyTicks) / Double(cpuDeltaTicks))
+
+        let gpu = clamp(reading.gpuDevice)
+
+        let rx = Double(reading.netRx &- prior.netRx)
+        let tx = Double(reading.netTx &- prior.netTx)
+        let netBytes = reading.wifi ? rx + tx : max(rx, tx)
+        let capacity = reading.linkMbps * 1_000_000 / 8
+        let netPercent = capacity > 1 ? clamp(100 * (netBytes / seconds) / capacity) : 0
+
+        var disk = 0.0
+        var diskBytes = 0.0
+        if reading.diskDevice == prior.diskDevice, !reading.diskDevice.isEmpty,
+           reading.diskReadTime >= prior.diskReadTime, reading.diskWriteTime >= prior.diskWriteTime {
+            let service = (reading.diskReadTime - prior.diskReadTime) + (reading.diskWriteTime - prior.diskWriteTime)
+            disk = clamp(100 * Double(service) / Double(wall))
+            let bytes = (reading.diskReadBytes &- prior.diskReadBytes) + (reading.diskWriteBytes &- prior.diskWriteBytes)
+            diskBytes = Double(bytes) / seconds
+        }
+
+        let netSnap = net.snapshot()
+        let processNet = networkPercents(
+            snap: netSnap,
+            wifi: reading.wifi,
+            capacity: capacity
+        )
+
+        var samples: [ProcessSample] = []
+        var pids = Set(reading.procCPU.keys)
+        pids.formUnion(reading.gpuTimeByPid.keys)
+        pids.formUnion(processNet.keys)
+        for pid in pids {
+            let cpuNs: UInt64
+            if let now = reading.procCPU[pid], let then = prior.procCPU[pid], now >= then {
+                cpuNs = probe.machToNanoseconds(now - then)
+            } else {
+                cpuNs = 0
+            }
+            let cpuPct = clamp(100 * Double(cpuNs) / Double(wall) / Double(probe.ncpu))
+            let gpuNs: UInt64
+            if let now = reading.gpuTimeByPid[pid], let then = prior.gpuTimeByPid[pid], now >= then {
+                gpuNs = now - then
+            } else {
+                gpuNs = 0
+            }
+            let gpuPct = clamp(100 * Double(gpuNs) / Double(wall))
+            let name = reading.procName[pid]
+                ?? reading.gpuNameByPid[pid]
+                ?? netSnap.rows[pid]?.name
+                ?? "pid \(pid)"
+            if cpuPct == 0, gpuPct == 0, (processNet[pid] ?? 0) == 0 { continue }
+            samples.append(ProcessSample(pid: pid, name: name, cpu: cpuPct, gpu: gpuPct, net: processNet[pid] ?? 0))
+        }
+        let scaled = scaleGPU(samples, device: gpu)
+        let ranked = smoother.push(scaled)
+
+        let dirHits = DirectoryRanker.rank(directoryWindow.observations)
+        let totalDirBytes = directoryWindow.observations.reduce(UInt64(0)) { $0 + $1.bytes }
+        let windowSeconds = max(directoryWindow.seconds, 1)
+        let directories: [DirectoryDemand] = dirHits.map { hit in
+            let share = totalDirBytes > 0 ? 100 * Double(hit.bytes) / Double(totalDirBytes) : 0
+            return DirectoryDemand(
+                path: hit.path,
+                bytesPerSec: Double(hit.bytes) / windowSeconds,
+                share: share,
+                scattered: hit.scattered,
+                hottestFile: hit.hottestFile
+            )
+        }
+
+        previous = reading
+        return Tick(
+            ts: Date().timeIntervalSince1970,
+            cpu: cpu,
+            gpu: gpu,
+            net: netPercent,
+            disk: disk,
+            netBytesPerSec: netBytes / seconds,
+            diskBytesPerSec: diskBytes,
+            linkMbps: reading.linkMbps,
+            interfaceName: reading.netIface,
+            diskDevice: reading.diskDevice,
+            root: geteuid() == 0,
+            processes: ranked,
+            directories: directories
+        )
+    }
+
+    private func networkPercents(
+        snap: (at: UInt64, rows: [Int32: (rx: UInt64, tx: UInt64, name: String)]),
+        wifi: Bool,
+        capacity: Double
+    ) -> [Int32: Double] {
+        guard previousNetAt > 0, snap.at > previousNetAt, capacity > 1 else {
+            if snap.at > 0 {
+                previousNetAt = snap.at
+                previousNet = snap.rows.mapValues { ($0.rx, $0.tx) }
+            }
+            return [:]
+        }
+        let dt = Double(snap.at - previousNetAt) / 1e9
+        guard dt > 0.2 else { return [:] }
+        var out: [Int32: Double] = [:]
+        for (pid, row) in snap.rows {
+            let before = previousNet[pid]
+            let rx = row.rx >= (before?.rx ?? row.rx) ? row.rx - (before?.rx ?? row.rx) : 0
+            let tx = row.tx >= (before?.tx ?? row.tx) ? row.tx - (before?.tx ?? row.tx) : 0
+            let used = wifi ? Double(rx + tx) : Double(max(rx, tx))
+            let pct = clamp(100 * (used / dt) / capacity)
+            if pct > 0 { out[pid] = pct }
+        }
+        previousNetAt = snap.at
+        previousNet = snap.rows.mapValues { ($0.rx, $0.tx) }
+        return out
+    }
+
+    /// Per-process GPU time is in the same unit as device utilization on Apple Silicon
+    /// (about 1 second of accumulated time per second at 100%). If the sum overshoots
+    /// the device reading, scale the processes back so the list cannot claim more GPU
+    /// than the device is reporting.
+    private func scaleGPU(_ samples: [ProcessSample], device: Double) -> [ProcessSample] {
+        let sum = samples.reduce(0) { $0 + $1.gpu }
+        guard sum > device + 5, sum > 0 else { return samples }
+        let scale = device / sum
+        return samples.map { sample in
+            ProcessSample(
+                pid: sample.pid,
+                name: sample.name,
+                cpu: sample.cpu,
+                gpu: sample.gpu * scale,
+                net: sample.net
+            )
+        }
+    }
+}
+
+private func clamp(_ value: Double) -> Double {
+    min(100, max(0, value))
+}
+
+public final class Collector {
+    public let store: Store
+    private let sampler = Sampler()
+    private let net = NettopCounters()
+    private let dirs = DirectoryFeed()
+    private var netPump: LinePump?
+    private var fsPump: LinePump?
+    private var thread: Thread?
+    private var stopped = false
+
+    public init(store: Store) {
+        self.store = store
+    }
+
+    public func start() {
+        let thread = Thread { [weak self] in self?.loop() }
+        thread.name = "loadmon-sample"
+        thread.start()
+        self.thread = thread
+    }
+
+    public func stop() {
+        stopped = true
+        setDetail(false)
+    }
+
+    /// Per-process network (and, as root, directory I/O) is expensive. Callers turn it
+    /// on while the popover is open and off otherwise.
+    public func setDetail(_ enabled: Bool) {
+        if enabled {
+            if netPump == nil { startNettop() }
+            if fsPump == nil, geteuid() == 0 { startFsUsage() }
+        } else {
+            netPump?.stop()
+            netPump = nil
+            fsPump?.stop()
+            fsPump = nil
+        }
+    }
+
+    /// Two samples, one second apart, for a smoke check. The first sample only arms the deltas.
+    public func sampleOnce() -> Tick? {
+        setDetail(true)
+        defer { stop() }
+        _ = sampler.poll(net: net, dirs: dirs)
+        // nettop needs two sealed snapshots before per-process network rates exist.
+        Thread.sleep(forTimeInterval: 2.4)
+        return sampler.poll(net: net, dirs: dirs)
+    }
+
+    private func startNettop() {
+        let netPump = LinePump { [net] line in net.ingest(line: line) }
+        do {
+            try netPump.start(
+                executable: "/usr/bin/nettop",
+                arguments: ["-P", "-L", "0", "-x", "-c", "-s", "1", "-t", "external", "-J", "bytes_in,bytes_out", "-n"]
+            )
+            self.netPump = netPump
+        } catch {
+            fputs("loadmon: nettop: \(error)\n", stderr)
+        }
+    }
+
+    private func startFsUsage() {
+        let fsPump = LinePump { [dirs] line in dirs.ingest(line: line) }
+        try? fsPump.start(
+            executable: "/usr/bin/fs_usage",
+            arguments: ["-w", "-f", "diskio", "-e", String(getpid())]
+        )
+        self.fsPump = fsPump
+    }
+
+    private func loop() {
+        while !stopped {
+            let started = clock_gettime_nsec_np(CLOCK_MONOTONIC)
+            if let tick = sampler.poll(net: net, dirs: dirs) {
+                do {
+                    try store.record(tick)
+                } catch {
+                    fputs("loadmon: \(error)\n", stderr)
+                }
+            }
+            let elapsed = clock_gettime_nsec_np(CLOCK_MONOTONIC) &- started
+            if elapsed < 1_000_000_000 {
+                usleep(useconds_t((1_000_000_000 - elapsed) / 1000))
+            }
+        }
+    }
+}

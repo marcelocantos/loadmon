@@ -1,0 +1,44 @@
+# Loadmon
+
+Menu-bar monitor for CPU, GPU, network, and the main volume's disk. The status item is four meters. Clicking it opens a popover, not a window.
+
+The graph's vertical axis is 0–100%. The horizontal axis is logarithmic in age: the right edge is 5 seconds ago and the left edge is 7 days ago, a little over five orders of magnitude. Samples are stored once a second in SQLite for eight days, under `~/Library/Application Support/Loadmon/metrics.sqlite`.
+
+## What 100% means
+
+- **CPU** — fraction of host CPU time that is not idle, across every core.
+- **GPU** — Apple GPU `Device Utilization %`.
+- **Network** — bytes on the default-route interface against its current link rate. Wi-Fi is treated as half duplex (`in + out`). The legend shows the rate in MB/s, because a quiet link is a small percent of a multi-gigabit PHY.
+- **Disk** — command service time of the APFS physical store behind `/`, capped at 100%. Parallel commands on an SSD make this hit 100% before the drive's throughput limit, so the popover also shows MB/s. Other disks are ignored.
+
+## Process score
+
+Processes are sorted by
+
+```
+sqrt(cpu² + gpu² + net²) / sqrt(3)
+```
+
+with each term already a percent of machine capacity. A process saturated on all three scores 100. A process saturated on one scores about 57.7, which still ranks above a process at 40 on all three. Disk is not part of this score; it is ranked by directory.
+
+Per-process CPU for other users, and per-directory disk I/O, require the root helper. GPU client time is readable without it. Per-process network uses `nettop`, which is started only while the popover is open. The popover's **Enable full monitoring** button installs `loadmond` as a LaunchDaemon. The helper records the four system series continuously and turns on directory tracing only while the popover is open.
+
+## Directory granularity
+
+File I/O is charged to the parent directory. The list then walks the tree:
+
+- Generic roots (`/`, `/Users`, `/Library`, `/Applications`, `/System`, `/var`, `/tmp`, `/usr`, `/opt`) are always opened.
+- Any other directory whose hottest child holds at least 25% of its bytes is opened, and children under 8% are folded into an "other in …" row.
+- Otherwise the directory itself is the row. A wide forest of small leaves shows up as that folder instead of disappearing, and a single hot child keeps opening until the hot directory is the one on screen.
+- A file is named on the row only when it is at least half of that row's bytes.
+
+The window for this list is the last 30 seconds. The root helper reads `fs_usage -f diskio`.
+
+## Build
+
+```
+make test
+make run
+```
+
+`make run` builds a release `.app` at `.build/Loadmon.app` and opens it. Quit from the popover, or control-click the meters.

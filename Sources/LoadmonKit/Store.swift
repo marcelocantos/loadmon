@@ -1,0 +1,391 @@
+// Copyright 2026 Marcelo Cantos
+// SPDX-License-Identifier: Apache-2.0
+
+import Darwin
+import Foundation
+import SQLite3
+import SystemConfiguration
+
+public enum LoadmonPaths {
+    public static let systemSupport = "/Library/Application Support/Loadmon"
+    public static let helperBinary = systemSupport + "/loadmond"
+    public static let launchDaemon = "/Library/LaunchDaemons/com.marcelocantos.loadmond.plist"
+
+    public static func databasePath(home: String) -> String {
+        (home as NSString).appendingPathComponent("Library/Application Support/Loadmon/metrics.sqlite")
+    }
+
+    /// Touched by the menu bar app while its popover is open. The root collector
+    /// watches this so per-process network tracing does not run all day.
+    public static func detailFlag(home: String) -> String {
+        (home as NSString).appendingPathComponent("Library/Application Support/Loadmon/detail")
+    }
+
+    /// Home directory the collector should write into. Root uses the console user,
+    /// because a menu-bar app in that session has to be able to read the file.
+    public static func homeDirectory() -> String? {
+        if geteuid() == 0 {
+            var uid: uid_t = 0
+            var gid: gid_t = 0
+            guard let cfName = SCDynamicStoreCopyConsoleUser(nil, &uid, &gid) else { return nil }
+            let name = cfName as String
+            if name.isEmpty || name == "loginwindow" { return nil }
+            guard let pwd = getpwnam(name) else { return nil }
+            let dir = String(cString: pwd.pointee.pw_dir)
+            return dir.isEmpty ? nil : dir
+        }
+        let home = NSHomeDirectory()
+        return home.isEmpty ? nil : home
+    }
+}
+
+public final class Store {
+    public static let retention: Double = 8 * 24 * 60 * 60
+
+    private var db: OpaquePointer?
+    private let queue = DispatchQueue(label: "com.marcelocantos.loadmon.store")
+    public let path: String
+
+    public init(path: String) throws {
+        self.path = path
+        let directory = (path as NSString).deletingLastPathComponent
+        try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+        var handle: OpaquePointer?
+        let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
+        guard sqlite3_open_v2(path, &handle, flags, nil) == SQLITE_OK else {
+            let message = handle.flatMap { String(cString: sqlite3_errmsg($0)) } ?? "open failed"
+            if let handle { sqlite3_close(handle) }
+            throw StoreError.open(message)
+        }
+        db = handle
+        sqlite3_busy_timeout(handle, 2000)
+        // Rollback journal, not WAL. A root writer and a user reader share this file,
+        // and WAL needs a writable shared-memory file that fights mixed credentials.
+        try exec("PRAGMA journal_mode=DELETE")
+        try exec("PRAGMA synchronous=NORMAL")
+        try exec(
+            """
+            CREATE TABLE IF NOT EXISTS sample (
+              ts INTEGER PRIMARY KEY,
+              cpu REAL NOT NULL,
+              gpu REAL NOT NULL,
+              net REAL NOT NULL,
+              disk REAL NOT NULL
+            )
+            """
+        )
+        try exec(
+            """
+            CREATE TABLE IF NOT EXISTS proc_now (
+              pid INTEGER PRIMARY KEY,
+              name TEXT NOT NULL,
+              cpu REAL NOT NULL,
+              gpu REAL NOT NULL,
+              net REAL NOT NULL,
+              score REAL NOT NULL
+            )
+            """
+        )
+        try exec(
+            """
+            CREATE TABLE IF NOT EXISTS dir_now (
+              path TEXT PRIMARY KEY,
+              bytes_per_sec REAL NOT NULL,
+              share REAL NOT NULL,
+              scattered INTEGER NOT NULL,
+              hottest_file TEXT
+            )
+            """
+        )
+        try exec(
+            """
+            CREATE TABLE IF NOT EXISTS meta (
+              key TEXT PRIMARY KEY,
+              value TEXT NOT NULL
+            )
+            """
+        )
+        if geteuid() == 0 {
+            handToConsoleUser(directory: directory)
+        }
+    }
+
+    deinit {
+        if let db { sqlite3_close(db) }
+    }
+
+    public func record(_ tick: Tick, retaining seconds: Double = Store.retention) throws {
+        try queue.sync {
+            try exec("BEGIN IMMEDIATE")
+            do {
+                try insertSample(tick)
+                try replaceProcesses(tick.processes)
+                try replaceDirectories(tick.directories)
+                try putMeta(tick)
+                let cutoff = Int64((tick.ts - seconds) * 1000)
+                try exec("DELETE FROM sample WHERE ts < \(cutoff)")
+                try exec("COMMIT")
+            } catch {
+                sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+                throw error
+            }
+        }
+    }
+
+    public func latest() -> LatestReading? {
+        queue.sync {
+            guard let db else { return nil }
+            var stmt: OpaquePointer?
+            defer { sqlite3_finalize(stmt) }
+            guard sqlite3_prepare_v2(db, "SELECT ts, cpu, gpu, net, disk FROM sample ORDER BY ts DESC LIMIT 1", -1, &stmt, nil) == SQLITE_OK,
+                  sqlite3_step(stmt) == SQLITE_ROW
+            else { return nil }
+            let ts = Double(sqlite3_column_int64(stmt, 0)) / 1000
+            let meta = readMeta()
+            let tick = Tick(
+                ts: ts,
+                cpu: sqlite3_column_double(stmt, 1),
+                gpu: sqlite3_column_double(stmt, 2),
+                net: sqlite3_column_double(stmt, 3),
+                disk: sqlite3_column_double(stmt, 4),
+                netBytesPerSec: Double(meta["net_bps"] ?? "") ?? 0,
+                diskBytesPerSec: Double(meta["disk_bps"] ?? "") ?? 0,
+                linkMbps: Double(meta["link_mbps"] ?? "") ?? 0,
+                interfaceName: meta["iface"] ?? "",
+                diskDevice: meta["disk"] ?? "",
+                root: meta["root"] == "1",
+                processes: readProcesses(),
+                directories: readDirectories()
+            )
+            let writer = Int32(meta["pid"] ?? "") ?? 0
+            return LatestReading(tick: tick, updatedAt: ts, writerPID: writer)
+        }
+    }
+
+    /// True when a root collector has published a sample in the last few seconds and is still alive.
+    public func rootWriterIsLive(at now: Double, within: Double = 3) -> Bool {
+        guard let latest = latest(), latest.tick.root, now - latest.updatedAt <= within else {
+            return false
+        }
+        return latest.writerPID > 0 && kill(latest.writerPID, 0) == 0
+    }
+
+    public func bins(now: Double, columns: Int) -> [SeriesBin] {
+        queue.sync {
+            guard let db, columns > 0 else { return [] }
+            let from = Int64((now - TimeScale.distantAge) * 1000)
+            let to = Int64((now - TimeScale.recentAge) * 1000)
+            var stmt: OpaquePointer?
+            defer { sqlite3_finalize(stmt) }
+            let sql = "SELECT ts, cpu, gpu, net, disk FROM sample WHERE ts >= ? AND ts <= ? ORDER BY ts"
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+            sqlite3_bind_int64(stmt, 1, from)
+            sqlite3_bind_int64(stmt, 2, to)
+            var samples: [SamplePoint] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                samples.append(
+                    SamplePoint(
+                        ts: Double(sqlite3_column_int64(stmt, 0)) / 1000,
+                        cpu: sqlite3_column_double(stmt, 1),
+                        gpu: sqlite3_column_double(stmt, 2),
+                        net: sqlite3_column_double(stmt, 3),
+                        disk: sqlite3_column_double(stmt, 4)
+                    )
+                )
+            }
+            return GraphSeries.bins(samples: samples, now: now, columns: columns)
+        }
+    }
+
+    public func sampleCount() -> Int {
+        queue.sync {
+            guard let db else { return 0 }
+            var stmt: OpaquePointer?
+            defer { sqlite3_finalize(stmt) }
+            guard sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM sample", -1, &stmt, nil) == SQLITE_OK,
+                  sqlite3_step(stmt) == SQLITE_ROW
+            else { return 0 }
+            return Int(sqlite3_column_int(stmt, 0))
+        }
+    }
+
+    public func isFresh(at now: Double, within: Double = 3) -> Bool {
+        guard let latest = latest() else { return false }
+        return now - latest.updatedAt <= within
+    }
+
+    private func insertSample(_ tick: Tick) throws {
+        let sql = "INSERT OR REPLACE INTO sample (ts, cpu, gpu, net, disk) VALUES (?, ?, ?, ?, ?)"
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw StoreError.exec(lastError)
+        }
+        sqlite3_bind_int64(stmt, 1, Int64(tick.ts * 1000))
+        sqlite3_bind_double(stmt, 2, tick.cpu)
+        sqlite3_bind_double(stmt, 3, tick.gpu)
+        sqlite3_bind_double(stmt, 4, tick.net)
+        sqlite3_bind_double(stmt, 5, tick.disk)
+        guard sqlite3_step(stmt) == SQLITE_DONE else { throw StoreError.exec(lastError) }
+    }
+
+    private func replaceProcesses(_ rows: [ProcessDemand]) throws {
+        try exec("DELETE FROM proc_now")
+        let sql = "INSERT INTO proc_now (pid, name, cpu, gpu, net, score) VALUES (?, ?, ?, ?, ?, ?)"
+        for row in rows {
+            var stmt: OpaquePointer?
+            defer { sqlite3_finalize(stmt) }
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                throw StoreError.exec(lastError)
+            }
+            sqlite3_bind_int(stmt, 1, row.pid)
+            bindText(stmt, 2, row.name)
+            sqlite3_bind_double(stmt, 3, row.cpu)
+            sqlite3_bind_double(stmt, 4, row.gpu)
+            sqlite3_bind_double(stmt, 5, row.net)
+            sqlite3_bind_double(stmt, 6, row.score)
+            guard sqlite3_step(stmt) == SQLITE_DONE else { throw StoreError.exec(lastError) }
+        }
+    }
+
+    private func replaceDirectories(_ rows: [DirectoryDemand]) throws {
+        try exec("DELETE FROM dir_now")
+        let sql = "INSERT INTO dir_now (path, bytes_per_sec, share, scattered, hottest_file) VALUES (?, ?, ?, ?, ?)"
+        for row in rows {
+            var stmt: OpaquePointer?
+            defer { sqlite3_finalize(stmt) }
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                throw StoreError.exec(lastError)
+            }
+            bindText(stmt, 1, row.path)
+            sqlite3_bind_double(stmt, 2, row.bytesPerSec)
+            sqlite3_bind_double(stmt, 3, row.share)
+            sqlite3_bind_int(stmt, 4, row.scattered ? 1 : 0)
+            if let file = row.hottestFile {
+                bindText(stmt, 5, file)
+            } else {
+                sqlite3_bind_null(stmt, 5)
+            }
+            guard sqlite3_step(stmt) == SQLITE_DONE else { throw StoreError.exec(lastError) }
+        }
+    }
+
+    private func putMeta(_ tick: Tick) throws {
+        let pairs: [(String, String)] = [
+            ("net_bps", String(tick.netBytesPerSec)),
+            ("disk_bps", String(tick.diskBytesPerSec)),
+            ("link_mbps", String(tick.linkMbps)),
+            ("iface", tick.interfaceName),
+            ("disk", tick.diskDevice),
+            ("root", tick.root ? "1" : "0"),
+            ("pid", String(getpid())),
+        ]
+        for (key, value) in pairs {
+            var stmt: OpaquePointer?
+            defer { sqlite3_finalize(stmt) }
+            guard sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", -1, &stmt, nil) == SQLITE_OK else {
+                throw StoreError.exec(lastError)
+            }
+            bindText(stmt, 1, key)
+            bindText(stmt, 2, value)
+            guard sqlite3_step(stmt) == SQLITE_DONE else { throw StoreError.exec(lastError) }
+        }
+    }
+
+    private func readMeta() -> [String: String] {
+        guard let db else { return [:] }
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, "SELECT key, value FROM meta", -1, &stmt, nil) == SQLITE_OK else { return [:] }
+        var out: [String: String] = [:]
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            guard let keyC = sqlite3_column_text(stmt, 0), let valueC = sqlite3_column_text(stmt, 1) else { continue }
+            out[String(cString: keyC)] = String(cString: valueC)
+        }
+        return out
+    }
+
+    private func readProcesses() -> [ProcessDemand] {
+        guard let db else { return [] }
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, "SELECT pid, name, cpu, gpu, net, score FROM proc_now ORDER BY score DESC", -1, &stmt, nil) == SQLITE_OK else {
+            return []
+        }
+        var rows: [ProcessDemand] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let name = sqlite3_column_text(stmt, 1).map { String(cString: $0) } ?? ""
+            rows.append(
+                ProcessDemand(
+                    pid: sqlite3_column_int(stmt, 0),
+                    name: name,
+                    cpu: sqlite3_column_double(stmt, 2),
+                    gpu: sqlite3_column_double(stmt, 3),
+                    net: sqlite3_column_double(stmt, 4),
+                    score: sqlite3_column_double(stmt, 5)
+                )
+            )
+        }
+        return rows
+    }
+
+    private func readDirectories() -> [DirectoryDemand] {
+        guard let db else { return [] }
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        let sql = "SELECT path, bytes_per_sec, share, scattered, hottest_file FROM dir_now ORDER BY bytes_per_sec DESC"
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+        var rows: [DirectoryDemand] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let path = sqlite3_column_text(stmt, 0).map { String(cString: $0) } ?? ""
+            let file = sqlite3_column_type(stmt, 4) == SQLITE_NULL
+                ? nil
+                : sqlite3_column_text(stmt, 4).map { String(cString: $0) }
+            rows.append(
+                DirectoryDemand(
+                    path: path,
+                    bytesPerSec: sqlite3_column_double(stmt, 1),
+                    share: sqlite3_column_double(stmt, 2),
+                    scattered: sqlite3_column_int(stmt, 3) != 0,
+                    hottestFile: file
+                )
+            )
+        }
+        return rows
+    }
+
+    private func exec(_ sql: String) throws {
+        guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else {
+            throw StoreError.exec(lastError)
+        }
+    }
+
+    private var lastError: String {
+        guard let db else { return "closed" }
+        return String(cString: sqlite3_errmsg(db))
+    }
+
+    private func bindText(_ stmt: OpaquePointer?, _ index: Int32, _ value: String) {
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        sqlite3_bind_text(stmt, index, value, -1, transient)
+    }
+
+    private func handToConsoleUser(directory: String) {
+        var uid: uid_t = 0
+        var gid: gid_t = 0
+        guard let cfName = SCDynamicStoreCopyConsoleUser(nil, &uid, &gid) else { return }
+        let name = cfName as String
+        guard !name.isEmpty, name != "loginwindow", let pwd = getpwnam(name) else { return }
+        let user = pwd.pointee.pw_uid
+        let group = pwd.pointee.pw_gid
+        chown(directory, user, group)
+        chmod(directory, 0o755)
+        chown(path, user, group)
+        chmod(path, 0o644)
+    }
+}
+
+public enum StoreError: Error, Equatable {
+    case open(String)
+    case exec(String)
+}

@@ -1,0 +1,370 @@
+// Copyright 2026 Marcelo Cantos
+// SPDX-License-Identifier: Apache-2.0
+
+import CoreWLAN
+import Darwin
+import Foundation
+import IOKit
+import SystemConfiguration
+
+struct RawReading {
+    var mono: UInt64
+    var cpuBusy: UInt32
+    var cpuTotal: UInt32
+    var gpuDevice: Double
+    var gpuTimeByPid: [Int32: UInt64]
+    var gpuNameByPid: [Int32: String]
+    var diskReadTime: UInt64
+    var diskWriteTime: UInt64
+    var diskReadBytes: UInt64
+    var diskWriteBytes: UInt64
+    var diskDevice: String
+    var netRx: UInt32
+    var netTx: UInt32
+    var netIface: String
+    var linkMbps: Double
+    var wifi: Bool
+    var procCPU: [Int32: UInt64]
+    var procName: [Int32: String]
+}
+
+final class SystemProbe {
+    let ncpu: Int
+    private let ticksToNsNumer: UInt64
+    private let ticksToNsDenom: UInt64
+    private var diskBSD: String?
+
+    init() {
+        ncpu = max(1, ProcessInfo.processInfo.processorCount)
+        var timebase = mach_timebase_info_data_t(numer: 1, denom: 1)
+        mach_timebase_info(&timebase)
+        ticksToNsNumer = UInt64(timebase.numer)
+        ticksToNsDenom = UInt64(max(1, timebase.denom))
+    }
+
+    /// `proc_taskinfo` CPU times are mach absolute ticks, not nanoseconds.
+    func machToNanoseconds(_ ticks: UInt64) -> UInt64 {
+        ticks * ticksToNsNumer / ticksToNsDenom
+    }
+
+    func read() -> RawReading {
+        let cpu = readCPU()
+        let gpu = readGPU()
+        let disk = readDisk()
+        let net = readNet()
+        let procs = readProcesses()
+        return RawReading(
+            mono: clock_gettime_nsec_np(CLOCK_MONOTONIC),
+            cpuBusy: cpu.busy,
+            cpuTotal: cpu.total,
+            gpuDevice: gpu.device,
+            gpuTimeByPid: gpu.timeByPid,
+            gpuNameByPid: gpu.nameByPid,
+            diskReadTime: disk.readTime,
+            diskWriteTime: disk.writeTime,
+            diskReadBytes: disk.readBytes,
+            diskWriteBytes: disk.writeBytes,
+            diskDevice: disk.device,
+            netRx: net.rx,
+            netTx: net.tx,
+            netIface: net.iface,
+            linkMbps: net.linkMbps,
+            wifi: net.wifi,
+            procCPU: procs.cpu,
+            procName: procs.names
+        )
+    }
+
+    private func readCPU() -> (busy: UInt32, total: UInt32) {
+        var info = host_cpu_load_info()
+        var count = mach_msg_type_number_t(MemoryLayout<host_cpu_load_info>.size / MemoryLayout<integer_t>.size)
+        let kr: kern_return_t = withUnsafeMutablePointer(to: &info) { ptr in
+            ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { intPtr in
+                host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, intPtr, &count)
+            }
+        }
+        guard kr == KERN_SUCCESS else { return (0, 0) }
+        let user = info.cpu_ticks.0
+        let system = info.cpu_ticks.1
+        let idle = info.cpu_ticks.2
+        let nice = info.cpu_ticks.3
+        let busy = user &+ system &+ nice
+        return (busy, busy &+ idle)
+    }
+
+    private func readGPU() -> (device: Double, timeByPid: [Int32: UInt64], nameByPid: [Int32: String]) {
+        var device = 0.0
+        var timeByPid: [Int32: UInt64] = [:]
+        var nameByPid: [Int32: String] = [:]
+        for className in ["AGXAccelerator", "IOAccelerator"] {
+            var iter: io_iterator_t = 0
+            guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching(className), &iter) == KERN_SUCCESS else {
+                continue
+            }
+            defer { IOObjectRelease(iter) }
+            var service = IOIteratorNext(iter)
+            while service != 0 {
+                if let props = registryProperties(service),
+                   let stats = props["PerformanceStatistics"] as? NSDictionary,
+                   let util = stats["Device Utilization %"] as? NSNumber {
+                    device = max(device, util.doubleValue)
+                }
+                accumulateGPUClients(of: service, time: &timeByPid, names: &nameByPid)
+                IOObjectRelease(service)
+                service = IOIteratorNext(iter)
+            }
+            if device > 0 || !timeByPid.isEmpty { break }
+        }
+        return (min(100, max(0, device)), timeByPid, nameByPid)
+    }
+
+    private func accumulateGPUClients(
+        of parent: io_registry_entry_t,
+        time: inout [Int32: UInt64],
+        names: inout [Int32: String]
+    ) {
+        var iter: io_iterator_t = 0
+        guard IORegistryEntryGetChildIterator(parent, kIOServicePlane, &iter) == KERN_SUCCESS else { return }
+        defer { IOObjectRelease(iter) }
+        var child = IOIteratorNext(iter)
+        while child != 0 {
+            if let props = registryProperties(child),
+               let creator = props["IOUserClientCreator"] as? String,
+               let parsed = parseCreator(creator) {
+                var sum: UInt64 = 0
+                if let usage = props["AppUsage"] as? [NSDictionary] {
+                    for item in usage {
+                        if let n = item["accumulatedGPUTime"] as? NSNumber {
+                            sum &+= n.uint64Value
+                        }
+                    }
+                }
+                time[parsed.pid, default: 0] &+= sum
+                if names[parsed.pid] == nil, !parsed.name.isEmpty {
+                    names[parsed.pid] = parsed.name
+                }
+            }
+            IOObjectRelease(child)
+            child = IOIteratorNext(iter)
+        }
+    }
+
+    private func readDisk() -> (readTime: UInt64, writeTime: UInt64, readBytes: UInt64, writeBytes: UInt64, device: String) {
+        let bsd = resolveDiskBSD()
+        guard !bsd.isEmpty else { return (0, 0, 0, 0, "") }
+        let media = IOServiceGetMatchingService(kIOMainPortDefault, IOBSDNameMatching(kIOMainPortDefault, 0, bsd))
+        guard media != 0 else { return (0, 0, 0, 0, bsd) }
+        var entry = media
+        var driver: io_registry_entry_t = 0
+        for _ in 0..<8 {
+            if IOObjectConformsTo(entry, "IOBlockStorageDriver") != 0 {
+                driver = entry
+                break
+            }
+            var parent: io_registry_entry_t = 0
+            let kr = IORegistryEntryGetParentEntry(entry, kIOServicePlane, &parent)
+            if entry != media { IOObjectRelease(entry) }
+            guard kr == KERN_SUCCESS else { return (0, 0, 0, 0, bsd) }
+            entry = parent
+        }
+        guard driver != 0 else { return (0, 0, 0, 0, bsd) }
+        defer { IOObjectRelease(driver) }
+        guard let props = registryProperties(driver),
+              let stats = props["Statistics"] as? NSDictionary else {
+            return (0, 0, 0, 0, bsd)
+        }
+        func u(_ key: String) -> UInt64 { (stats[key] as? NSNumber)?.uint64Value ?? 0 }
+        return (u("Total Time (Read)"), u("Total Time (Write)"), u("Bytes (Read)"), u("Bytes (Write)"), bsd)
+    }
+
+    private func resolveDiskBSD() -> String {
+        if let diskBSD { return diskBSD }
+        if let found = diskutilPhysicalStore() ?? largestBlockDevice() {
+            diskBSD = found
+            return found
+        }
+        return ""
+    }
+
+    private func diskutilPhysicalStore() -> String? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/sbin/diskutil")
+        process.arguments = ["info", "-plist", "/"]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+        } catch {
+            return nil
+        }
+        process.waitUntilExit()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        guard process.terminationStatus == 0,
+              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              let stores = plist["APFSPhysicalStores"] as? [[String: Any]],
+              let name = stores.first?["APFSPhysicalStore"] as? String,
+              !name.isEmpty
+        else { return nil }
+        return name
+    }
+
+    private func largestBlockDevice() -> String? {
+        var iter: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOBlockStorageDriver"), &iter) == KERN_SUCCESS else {
+            return nil
+        }
+        defer { IOObjectRelease(iter) }
+        var bestBytes: UInt64 = 0
+        var best: String?
+        var service = IOIteratorNext(iter)
+        while service != 0 {
+            if let props = registryProperties(service),
+               let stats = props["Statistics"] as? NSDictionary {
+                let bytes = ((stats["Bytes (Read)"] as? NSNumber)?.uint64Value ?? 0)
+                    &+ ((stats["Bytes (Write)"] as? NSNumber)?.uint64Value ?? 0)
+                if bytes > bestBytes {
+                    bestBytes = bytes
+                    best = bsdName(near: service)
+                }
+            }
+            IOObjectRelease(service)
+            service = IOIteratorNext(iter)
+        }
+        return best
+    }
+
+    private func bsdName(near entry: io_registry_entry_t) -> String? {
+        if let props = registryProperties(entry), let name = props["BSD Name"] as? String, !name.isEmpty {
+            return name
+        }
+        var iter: io_iterator_t = 0
+        guard IORegistryEntryGetChildIterator(entry, kIOServicePlane, &iter) == KERN_SUCCESS else { return nil }
+        defer { IOObjectRelease(iter) }
+        var child = IOIteratorNext(iter)
+        while child != 0 {
+            let name = (registryProperties(child)?["BSD Name"] as? String)
+            IOObjectRelease(child)
+            if let name, !name.isEmpty { return name }
+            child = IOIteratorNext(iter)
+        }
+        return nil
+    }
+
+    private func readNet() -> (rx: UInt32, tx: UInt32, iface: String, linkMbps: Double, wifi: Bool) {
+        let iface = primaryInterface() ?? "en0"
+        var rx: UInt32 = 0
+        var tx: UInt32 = 0
+        var baud: UInt32 = 0
+        var head: UnsafeMutablePointer<ifaddrs>?
+        if getifaddrs(&head) == 0, let head {
+            defer { freeifaddrs(head) }
+            var cursor: UnsafeMutablePointer<ifaddrs>? = head
+            while let current = cursor {
+                let name = String(cString: current.pointee.ifa_name)
+                if name == iface,
+                   let addr = current.pointee.ifa_addr,
+                   addr.pointee.sa_family == sa_family_t(AF_LINK),
+                   let data = current.pointee.ifa_data {
+                    let stats = data.assumingMemoryBound(to: if_data.self).pointee
+                    rx = stats.ifi_ibytes
+                    tx = stats.ifi_obytes
+                    baud = stats.ifi_baudrate
+                }
+                cursor = current.pointee.ifa_next
+            }
+        }
+        let wifi = CWWiFiClient.shared().interface(withName: iface)
+        let txRate = wifi?.transmitRate() ?? 0
+        let mbps: Double
+        let isWifi: Bool
+        if txRate > 1 {
+            mbps = txRate
+            isWifi = true
+        } else if baud > 1_000_000 {
+            mbps = Double(baud) / 1_000_000
+            isWifi = false
+        } else {
+            mbps = 1000
+            isWifi = false
+        }
+        return (rx, tx, iface, mbps, isWifi)
+    }
+
+    private func primaryInterface() -> String? {
+        guard let store = SCDynamicStoreCreate(nil, "loadmon" as CFString, nil, nil),
+              let value = SCDynamicStoreCopyValue(store, "State:/Network/Global/IPv4" as CFString) as? NSDictionary,
+              let name = value["PrimaryInterface"] as? String,
+              !name.isEmpty
+        else { return nil }
+        return name
+    }
+
+    private func readProcesses() -> (cpu: [Int32: UInt64], names: [Int32: String]) {
+        let pids = allPids()
+        var cpu: [Int32: UInt64] = [:]
+        var names: [Int32: String] = [:]
+        cpu.reserveCapacity(pids.count)
+        for pid in pids where pid > 0 {
+            var info = proc_taskinfo()
+            let got = proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &info, Int32(MemoryLayout<proc_taskinfo>.size))
+            guard got == Int32(MemoryLayout<proc_taskinfo>.size) else { continue }
+            cpu[pid] = info.pti_total_user &+ info.pti_total_system
+            if let name = processName(pid) {
+                names[pid] = name
+            }
+        }
+        return (cpu, names)
+    }
+
+    /// `proc_listallpids(nil, 0)` returns a pid count. The filled call returns how many
+    /// pids it wrote, and that equals the capacity when the buffer was too small.
+    private func allPids() -> [pid_t] {
+        var count = max(Int(proc_listallpids(nil, 0)), 256)
+        for _ in 0..<5 {
+            var pids = [pid_t](repeating: 0, count: count)
+            let placed = proc_listallpids(&pids, Int32(MemoryLayout<pid_t>.size * count))
+            if placed < 0 { return [] }
+            if placed < Int32(count) {
+                return Array(pids.prefix(Int(placed)))
+            }
+            count *= 2
+        }
+        return []
+    }
+
+    private func processName(_ pid: Int32) -> String? {
+        var buf = [CChar](repeating: 0, count: 256)
+        let n = proc_name(pid, &buf, UInt32(buf.count))
+        if n > 0 {
+            let name = String(cString: buf)
+            if !name.isEmpty { return name }
+        }
+        var path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        let pn = proc_pidpath(pid, &path, UInt32(path.count))
+        guard pn > 0 else { return nil }
+        let full = String(cString: path)
+        let base = URL(fileURLWithPath: full).lastPathComponent
+        return base.isEmpty ? nil : base
+    }
+}
+
+private func registryProperties(_ entry: io_registry_entry_t) -> NSDictionary? {
+    var raw: Unmanaged<CFMutableDictionary>?
+    guard IORegistryEntryCreateCFProperties(entry, &raw, kCFAllocatorDefault, 0) == KERN_SUCCESS, let raw else {
+        return nil
+    }
+    return raw.takeRetainedValue() as NSDictionary
+}
+
+private func parseCreator(_ text: String) -> (pid: Int32, name: String)? {
+    guard let range = text.range(of: "pid ") else { return nil }
+    let rest = text[range.upperBound...]
+    let digits = rest.prefix { $0.isNumber }
+    guard let pid = Int32(digits), pid > 0 else { return nil }
+    var name = ""
+    if let comma = rest.firstIndex(of: ",") {
+        name = rest[rest.index(after: comma)...].trimmingCharacters(in: .whitespaces)
+    }
+    return (pid, name)
+}
