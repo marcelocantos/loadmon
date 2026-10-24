@@ -571,7 +571,8 @@ struct HistoryGraph: View {
 
     var body: some View {
         Canvas { context, size in
-            let plot = CGRect(x: 28, y: 4, width: size.width - 32, height: size.height - 8)
+            // Vertical inset keeps the 0 and 100 captions inside the rounded clip.
+            let plot = CGRect(x: 28, y: 12, width: size.width - 32, height: size.height - 24)
             for mark in [0.0, 0.25, 0.5, 0.75, 1.0] {
                 let y = plot.maxY - plot.height * mark
                 var line = Path()
@@ -579,7 +580,7 @@ struct HistoryGraph: View {
                 line.addLine(to: CGPoint(x: plot.maxX, y: y))
                 context.stroke(line, with: .color(.primary.opacity(0.12)), lineWidth: 1)
                 let label = Text("\(Int(mark * 100))").font(.system(size: 9)).foregroundStyle(.secondary)
-                context.draw(label, at: CGPoint(x: 0, y: y), anchor: .leading)
+                context.draw(label, at: CGPoint(x: 3, y: y), anchor: .leading)
             }
             for tick in TimeScale.ticks {
                 let x = plot.minX + plot.width * CGFloat(tick.fraction)
