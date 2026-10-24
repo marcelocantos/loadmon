@@ -31,9 +31,10 @@ public enum TimeScale {
     }
 
     /// Recent to old. Each band draws every multiple of its step, then the next band
-    /// takes over at `until`. Labels sit on those handoffs, the 5s edge, and the
-    /// midpoints of the two widest recent bands.
+    /// takes over at `until`. Labels sit on those handoffs, the 5s edge, and
+    /// 15s, 30s, and 5m, where a band would otherwise be a long unlabeled stretch.
     private static let extraLabels: [Int: String] = [
+        15: "15s",
         30: "30s",
         5 * 60: "5m",
     ]

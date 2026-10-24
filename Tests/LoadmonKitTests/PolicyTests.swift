@@ -35,7 +35,7 @@ import Testing
     #expect(ages.contains(20 * 60))
 
     let labels = ticks.compactMap(\.label)
-    #expect(labels == ["7d", "1d", "6h", "1h", "10m", "5m", "1m", "30s", "5s"])
+    #expect(labels == ["7d", "1d", "6h", "1h", "10m", "5m", "1m", "30s", "15s", "5s"])
     #expect(labels.allSatisfy { $0.range(of: #"^\d+[smhd]$"#, options: .regularExpression) != nil })
     let labeled = ticks.filter { $0.label != nil }.map(\.fraction)
     for pair in zip(labeled, labeled.dropFirst()) {
