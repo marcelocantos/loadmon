@@ -22,17 +22,28 @@ public enum TimeScale {
         return recentAge * exp((1 - f) * logSpan)
     }
 
+    /// Vertical grid, old to recent. Every age is a multiple of 5 seconds.
+    /// The step stays 5s while neighbors are at least ~3.5% of the axis apart
+    /// (5s, 10s, 15s). Past that, 5s lines would stack, so the step grows
+    /// through 30s, minutes, hours, and days. A label is omitted when the
+    /// caption would collide with its neighbors.
     public static let ticks: [AxisTick] = {
-        let marks: [(Double, String)] = [
-            (5, "5s"),
-            (15, "15s"),
-            (60, "1m"),
-            (5 * 60, "5m"),
-            (60 * 60, "1h"),
-            (6 * 60 * 60, "6h"),
-            (24 * 60 * 60, "1d"),
-            (3 * 24 * 60 * 60, "3d"),
+        let marks: [(Double, String?)] = [
             (7 * 24 * 60 * 60, "7d"),
+            (3 * 24 * 60 * 60, "3d"),
+            (24 * 60 * 60, "1d"),
+            (6 * 60 * 60, "6h"),
+            (3 * 60 * 60, nil),
+            (60 * 60, "1h"),
+            (30 * 60, nil),
+            (15 * 60, "15m"),
+            (5 * 60, "5m"),
+            (2 * 60, nil),
+            (60, "1m"),
+            (30, nil),
+            (15, "15s"),
+            (10, nil),
+            (5, "5s"),
         ]
         return marks.map { AxisTick(age: $0.0, label: $0.1, fraction: fraction(age: $0.0)) }
     }()

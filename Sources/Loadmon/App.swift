@@ -402,19 +402,40 @@ struct Dashboard: View {
             }
             HistoryGraph(bins: model.bins)
                 .frame(height: 200)
-            HStack {
-                Text("7 days").font(.caption2).foregroundStyle(.secondary)
-                Spacer()
-                Text("older").font(.caption2).foregroundStyle(.tertiary)
-                Spacer()
-                Text("5 seconds ago").font(.caption2).foregroundStyle(.secondary)
-            }
+            timeAxis
             if let tick = model.reading?.tick {
                 Text("Net \(RateFormat.bytesPerSecond(tick.netBytesPerSec)) of the link · Disk \(RateFormat.bytesPerSecond(tick.diskBytesPerSec)) on \(tick.diskDevice)")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
         }
+    }
+
+    /// Captions share the plot inset of `HistoryGraph` so they sit on the grid lines.
+    private var timeAxis: some View {
+        GeometryReader { geo in
+            let plotLeft: CGFloat = 28
+            let plotWidth = max(0, geo.size.width - 32)
+            ZStack(alignment: .topLeading) {
+                ForEach(TimeScale.ticks, id: \.age) { tick in
+                    if let label = tick.label {
+                        Text(label)
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .fixedSize()
+                            .frame(width: 0, height: 14, alignment: timeLabelAlignment(tick.fraction))
+                            .offset(x: plotLeft + plotWidth * CGFloat(tick.fraction))
+                    }
+                }
+            }
+        }
+        .frame(height: 14)
+    }
+
+    private func timeLabelAlignment(_ fraction: Double) -> Alignment {
+        if fraction < 0.02 { return .leading }
+        if fraction > 0.98 { return .trailing }
+        return .center
     }
 
     private var rootBanner: some View {
@@ -559,6 +580,13 @@ struct HistoryGraph: View {
                 context.stroke(line, with: .color(.primary.opacity(0.12)), lineWidth: 1)
                 let label = Text("\(Int(mark * 100))").font(.system(size: 9)).foregroundStyle(.secondary)
                 context.draw(label, at: CGPoint(x: 0, y: y), anchor: .leading)
+            }
+            for tick in TimeScale.ticks {
+                let x = plot.minX + plot.width * CGFloat(tick.fraction)
+                var line = Path()
+                line.move(to: CGPoint(x: x, y: plot.minY))
+                line.addLine(to: CGPoint(x: x, y: plot.maxY))
+                context.stroke(line, with: .color(.primary.opacity(0.16)), lineWidth: 1)
             }
             guard !bins.isEmpty else { return }
             let series: [(KeyPath<SeriesBin, Double>, Color)] = [

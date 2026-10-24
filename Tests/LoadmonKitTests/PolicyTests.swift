@@ -13,6 +13,30 @@ import Testing
     #expect(TimeScale.logSpan / log(10) > 5)
 }
 
+@Test func timeGridUsesFiveSecondStepsThenWidensSoLabelsFit() {
+    let ticks = TimeScale.ticks
+    #expect(ticks.first?.age == TimeScale.distantAge)
+    #expect(ticks.last?.age == TimeScale.recentAge)
+    #expect(ticks.allSatisfy { $0.age.truncatingRemainder(dividingBy: 5) == 0 })
+    let ages = ticks.map(\.age)
+    #expect(ages.contains(10))
+    #expect(ages.contains(15))
+    #expect(!ages.contains(20))
+    let fractions = ticks.map(\.fraction)
+    #expect(fractions == fractions.sorted())
+    for pair in zip(fractions, fractions.dropFirst()) {
+        #expect(pair.1 - pair.0 >= 0.03)
+    }
+    let labels = ticks.compactMap(\.label)
+    #expect(labels.count >= 7)
+    #expect(labels == ["7d", "3d", "1d", "6h", "1h", "15m", "5m", "1m", "15s", "5s"])
+    #expect(labels.allSatisfy { $0.range(of: #"^\d+[smhd]$"#, options: .regularExpression) != nil })
+    let labeled = ticks.filter { $0.label != nil }.map(\.fraction)
+    for pair in zip(labeled, labeled.dropFirst()) {
+        #expect(pair.1 - pair.0 >= 0.07)
+    }
+}
+
 @Test func graphBinsKeepRecentOnTheRightAndDropTheIncompleteEdge() {
     let now = 1_000_000.0
     let samples = [

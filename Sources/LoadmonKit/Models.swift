@@ -179,10 +179,11 @@ public struct LatestReading: Equatable, Sendable {
 
 public struct AxisTick: Equatable, Sendable {
     public var age: Double
-    public var label: String
+    /// Nil marks a grid line with no caption. Labels use one letter and no space, as in `5s` or `4h`.
+    public var label: String?
     public var fraction: Double
 
-    public init(age: Double, label: String, fraction: Double) {
+    public init(age: Double, label: String?, fraction: Double) {
         self.age = age
         self.label = label
         self.fraction = fraction
