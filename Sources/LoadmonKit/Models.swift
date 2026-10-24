@@ -220,3 +220,41 @@ public struct AxisTick: Equatable, Sendable {
         self.fraction = fraction
     }
 }
+
+/// A page of stored five-second samples. `truncated` means the query stopped at the limit
+/// and older-to-newer rows remain after the last sample.
+public struct SamplePage: Equatable, Sendable {
+    public var samples: [SamplePoint]
+    public var truncated: Bool
+
+    public init(samples: [SamplePoint], truncated: Bool) {
+        self.samples = samples
+        self.truncated = truncated
+    }
+}
+
+public struct ProcessLife: Equatable, Sendable {
+    public var id: Data
+    public var pid: Int32
+    public var name: String
+    public var started: Double
+    public var ended: Double?
+
+    public init(id: Data, pid: Int32, name: String, started: Double, ended: Double?) {
+        self.id = id
+        self.pid = pid
+        self.name = name
+        self.started = started
+        self.ended = ended
+    }
+}
+
+public struct ProcessRecord: Equatable, Sendable {
+    public var life: ProcessLife?
+    public var current: ProcessDemand?
+
+    public init(life: ProcessLife?, current: ProcessDemand?) {
+        self.life = life
+        self.current = current
+    }
+}

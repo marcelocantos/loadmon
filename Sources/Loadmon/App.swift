@@ -203,6 +203,7 @@ final class DashboardModel: ObservableObject {
     var onChange: (() -> Void)?
     private var store: Store?
     private var collector: Collector?
+    private let writerLock = WriterLock()
     private var binning = false
     private var historyTick = 0
     private var detail = false
@@ -219,13 +220,22 @@ final class DashboardModel: ObservableObject {
         let now = Date().timeIntervalSince1970
         let helper = RootHelper.isRunning()
         rootHelperRunning = helper
-        if helper || store.rootWriterIsLive(at: now) {
-            collector?.stop()
-            collector = nil
+        // The supervised API and the root helper each hold the writer lock while
+        // they collect. This app writes only when neither of them is doing it.
+        let yieldToRoot = helper || store.rootWriterIsLive(at: now)
+        if yieldToRoot {
+            if collector != nil {
+                collector?.stop()
+                collector = nil
+            }
+            writerLock.release()
         } else if collector == nil {
-            let collector = Collector(store: store)
-            collector.start()
-            self.collector = collector
+            let lockPath = LoadmonPaths.writerLock(database: store.path)
+            if writerLock.tryAcquire(path: lockPath) {
+                let collector = Collector(store: store)
+                collector.start()
+                self.collector = collector
+            }
         }
         // The timer stays at 1s so the detail flag and the helper check do not
         // go stale. The numbers and the graph publish once per sample interval.

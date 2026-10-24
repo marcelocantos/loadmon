@@ -243,6 +243,12 @@ public final class Collector {
     public func stop() {
         stopped = true
         setDetail(false)
+        let running = thread
+        thread = nil
+        let deadline = Date().addingTimeInterval(3)
+        while let running, running.isExecuting, Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.02)
+        }
     }
 
     /// Per-process network (and, as root, directory I/O) is expensive. Callers turn it

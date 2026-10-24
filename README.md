@@ -27,7 +27,7 @@ Per-process CPU for other users, and per-directory disk I/O, require the root he
 
 Every process the collector can see gets an identity from its pid and its kernel start time, shown as a UUID. A reused pid starts a new series. Selecting a row replaces the top graph with that process and labels it as one process; **System** returns to the machine. The small graph on the row is the same three series.
 
-Samples live in the same SQLite file. Each stored value is one five-second reading. Hours are only a compression container: a run of identical readings packs down, and dropping an old hour is how the eight-day retention works. A process that never leaves zero stores a lifecycle and no samples. Idle time after it has been active is kept, so those five-second slots are explicit zeros. The log graph averages whatever slots fall in a column when it draws. That average is computed when the graph is drawn. If a coarsened copy is stored later so the graph does not rescan the slots, it is a cache: the five-second samples stay the source of truth, and the cache can be thrown away and rebuilt from them. There is no separate database server.
+Samples live in the same SQLite file. Each stored value is one five-second reading. Hours are only a compression container: a run of identical readings packs down, and dropping an old hour is how the eight-day retention works. A process that never leaves zero stores a lifecycle and no samples. Idle time after it has been active is kept, so those five-second slots are explicit zeros. The log graph averages whatever slots fall in a column when it draws. That average is computed when the graph is drawn. If a coarsened copy is stored later so the graph does not rescan the slots, it is a cache: the five-second samples stay the source of truth, and the cache can be thrown away and rebuilt from them. There is no separate database. The localhost API reads this same file.
 
 ## Directory granularity
 
@@ -39,6 +39,32 @@ File I/O is charged to the parent directory. The list then walks the tree:
 - A file is named on the row only when it is at least half of that row's bytes.
 
 The window for this list is the last 30 seconds. The root helper reads `fs_usage -f diskio`.
+
+## Local API
+
+`loadmon-api` serves that SQLite file on `127.0.0.1:18746`. Supervisor keeps the process up. It is not the menu bar app, and it is not `loadmond`. While `loadmond` is running, this process only reads. Otherwise it is the user-space collector, and the menu bar app leaves the writing to it. A lock file next to the database (`writer.lock`) is how those writers stay singular.
+
+Every value the API returns is one stored five-second reading. It does not return the log graph's column averages.
+
+| Method | Path | Body |
+| --- | --- | --- |
+| GET | `/health` | One plain-text line: `ok`, `stale`, `empty`, or `busy`, then the latest CPU, GPU, network, and disk percentages. |
+| GET | `/v1` | The route list. |
+| GET | `/v1/latest` | Latest system sample, process ranking, and directory ranking. |
+| GET | `/v1/samples?from=&to=&limit=` | System samples with `from < ts <= to`, in Unix seconds. The default window is the last hour. `limit` defaults to 720 and stops at 4096. Rows are oldest first. `next_from` is set when more rows remain; pass it back as `from`. |
+| GET | `/v1/processes` | Current process ranking. Each id is the UUID-shaped identity. |
+| GET | `/v1/processes/{id}` | That process's life, and its current demand if it is still ranked. |
+| GET | `/v1/processes/{id}/samples` | That process's five-second CPU, GPU, and network slots. The window and limit match the system samples. Disk is not a per-process series. |
+| GET | `/v1/lives?limit=` | Known process lives, newest start first. `limit` defaults to 100 and stops at 1000. |
+| GET | `/v1/directories` | Current directory ranking. |
+
+```
+make supervise
+```
+
+builds the release binary, writes the program into Homebrew's `supervisor.d`, and starts it. Quit the menu bar app from the popover, or control-click the meters. The API keeps running.
+
+Sentinel probes `GET /health` for ports listed in `~/.local/share/sen/health-ports.txt`, one port per line, and keeps 512 bytes of the body. `18746` is that line.
 
 ## Build
 

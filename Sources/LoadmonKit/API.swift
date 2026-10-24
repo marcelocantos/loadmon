@@ -1,0 +1,539 @@
+// Copyright 2026 Marcelo Cantos
+// SPDX-License-Identifier: Apache-2.0
+
+import Darwin
+import Foundation
+
+public struct APIReply: Equatable, Sendable {
+    public var status: Int
+    public var contentType: String
+    public var body: Data
+
+    public init(status: Int, contentType: String, body: Data) {
+        self.status = status
+        self.contentType = contentType
+        self.body = body
+    }
+}
+
+public enum ServeError: Error, Equatable {
+    case refusedHost(String)
+    case socket(String)
+    case alreadyStarted
+}
+
+/// Read API over the five-second samples. The log graph's column averages are not served.
+public enum LoadmonAPI {
+    public static let defaultHost = "127.0.0.1"
+    public static let defaultPort: UInt16 = 18746
+    public static let defaultWindow: Double = 3600
+    public static let defaultSampleLimit = 720
+    public static let maxSampleLimit = 4096
+    public static let defaultLifeLimit = 100
+    public static let maxLifeLimit = 1000
+
+    public static func reply(method: String, target: String, store: Store?, now: Double) -> APIReply {
+        guard method == "GET" else {
+            return APIReply(status: 405, contentType: jsonType, body: json(["error": "method not allowed"]))
+        }
+        guard target.count <= 512, target.unicodeScalars.allSatisfy({ allowedTarget.contains($0) }) else {
+            return bad("bad request")
+        }
+        let path = pathOnly(target)
+        guard path.hasPrefix("/"), !path.contains("//") else { return bad("bad request") }
+        guard let query = queryItems(target) else { return bad("bad query") }
+
+        switch path {
+        case "/health":
+            return health(store: store, now: now)
+        case "/v1":
+            return APIReply(status: 200, contentType: jsonType, body: json(catalog()))
+        case "/v1/latest":
+            return latest(store: store)
+        case "/v1/samples":
+            return systemSamples(store: store, query: query, now: now)
+        case "/v1/processes":
+            return processes(store: store)
+        case "/v1/lives":
+            return lives(store: store, query: query)
+        case "/v1/directories":
+            return directories(store: store)
+        default:
+            return processRoute(path: path, store: store, query: query, now: now)
+        }
+    }
+
+    public static func bytes(_ reply: APIReply) -> Data {
+        var head = "HTTP/1.1 \(reply.status) \(reason(reply.status))\r\n"
+        head += "Content-Type: \(reply.contentType)\r\n"
+        head += "Content-Length: \(reply.body.count)\r\n"
+        head += "Connection: close\r\n"
+        head += "Cache-Control: no-store\r\n"
+        if reply.status == 405 { head += "Allow: GET\r\n" }
+        head += "\r\n"
+        var data = Data(head.utf8)
+        data.append(reply.body)
+        return data
+    }
+
+    private static let jsonType = "application/json; charset=utf-8"
+    private static let textType = "text/plain; charset=utf-8"
+    private static let allowedTarget = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._/?=&")
+
+    private static func catalog() -> [String: Any] {
+        [
+            "service": "loadmon",
+            "interval_seconds": TimeScale.interval,
+            "source": "five-second samples",
+            "routes": [
+                "/health",
+                "/v1/latest",
+                "/v1/samples",
+                "/v1/processes",
+                "/v1/processes/{id}",
+                "/v1/processes/{id}/samples",
+                "/v1/lives",
+                "/v1/directories",
+            ],
+        ]
+    }
+
+    private static func health(store: Store?, now: Double) -> APIReply {
+        guard let store else {
+            return APIReply(status: 200, contentType: textType, body: Data("empty loadmon no database\n".utf8))
+        }
+        let probe = store.latestReading()
+        guard let latest = probe.reading else {
+            let line = probe.busy ? "busy loadmon database locked\n" : "empty loadmon no samples\n"
+            return APIReply(status: 200, contentType: textType, body: Data(line.utf8))
+        }
+        let age = max(0, Int((now - latest.updatedAt).rounded(.down)))
+        let state = now - latest.updatedAt <= Store.writerStaleAfter ? "ok" : "stale"
+        let writer = latest.tick.root ? "root" : "user"
+        let line = String(
+            format: "%@ cpu=%.1f gpu=%.1f net=%.1f disk=%.1f age=%ds writer=%@\n",
+            state,
+            finite(latest.tick.cpu),
+            finite(latest.tick.gpu),
+            finite(latest.tick.net),
+            finite(latest.tick.disk),
+            age,
+            writer
+        )
+        return APIReply(status: 200, contentType: textType, body: Data(line.utf8))
+    }
+
+    private static func latest(store: Store?) -> APIReply {
+        guard let store else { return unavailable() }
+        guard let latest = store.latest() else { return jsonReply(["sample": NSNull()]) }
+        return jsonReply(tickJSON(latest.tick))
+    }
+
+    private static func systemSamples(store: Store?, query: [String: String], now: Double) -> APIReply {
+        guard let store else { return unavailable() }
+        guard let window = sampleWindow(query: query, now: now) else { return bad("bad query") }
+        let page = store.systemSamples(from: window.from, to: window.to, limit: window.limit)
+        return jsonReply(samplePageJSON(page, from: window.from, to: window.to, limit: window.limit, disk: true))
+    }
+
+    private static func processes(store: Store?) -> APIReply {
+        guard let store else { return unavailable() }
+        let rows = store.latest()?.tick.processes ?? []
+        return jsonReply(["processes": rows.map(processJSON)])
+    }
+
+    private static func directories(store: Store?) -> APIReply {
+        guard let store else { return unavailable() }
+        let rows = store.latest()?.tick.directories ?? []
+        return jsonReply(["directories": rows.map(directoryJSON)])
+    }
+
+    private static func lives(store: Store?, query: [String: String]) -> APIReply {
+        guard let store else { return unavailable() }
+        let limit: Int
+        if let raw = query["limit"] {
+            guard let value = Int(raw), value >= 1 else { return bad("bad query") }
+            limit = min(value, maxLifeLimit)
+        } else {
+            limit = defaultLifeLimit
+        }
+        let page = store.processLives(limit: limit)
+        return jsonReply([
+            "limit": limit,
+            "truncated": page.truncated,
+            "lives": page.lives.map(lifeJSON),
+        ])
+    }
+
+    private static func processRoute(path: String, store: Store?, query: [String: String], now: Double) -> APIReply {
+        let prefix = "/v1/processes/"
+        guard path.hasPrefix(prefix) else { return missing() }
+        let rest = String(path.dropFirst(prefix.count))
+        let pieces = rest.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard pieces.count == 1 || (pieces.count == 2 && pieces[1] == "samples") else { return missing() }
+        guard let id = ProcessKey.parse(pieces[0])?.bytes else { return bad("bad process id") }
+        guard let store else { return unavailable() }
+        if pieces.count == 1 {
+            let record = store.processRecord(id: id)
+            guard record.life != nil || record.current != nil else { return missing() }
+            var body: [String: Any] = ["id": ProcessKey(bytes: id).text]
+            if let life = record.life {
+                body["pid"] = Int(life.pid)
+                body["name"] = life.name
+                body["started"] = life.started
+                body["ended"] = life.ended ?? NSNull()
+            }
+            if let current = record.current {
+                body["present"] = true
+                body["cpu"] = current.cpu
+                body["gpu"] = current.gpu
+                body["net"] = current.net
+                body["score"] = current.score
+                if body["name"] == nil { body["name"] = current.name }
+                if body["pid"] == nil { body["pid"] = Int(current.pid) }
+            } else {
+                body["present"] = false
+            }
+            return jsonReply(body)
+        }
+        guard let window = sampleWindow(query: query, now: now) else { return bad("bad query") }
+        let record = store.processRecord(id: id)
+        let page = store.processSamples(id: id, from: window.from, to: window.to, limit: window.limit)
+        guard record.life != nil || record.current != nil || !page.samples.isEmpty else { return missing() }
+        var body = samplePageJSON(page, from: window.from, to: window.to, limit: window.limit, disk: false)
+        body["id"] = ProcessKey(bytes: id).text
+        return jsonReply(body)
+    }
+
+    private struct Window {
+        var from: Double
+        var to: Double
+        var limit: Int
+    }
+
+    private static func sampleWindow(query: [String: String], now: Double) -> Window? {
+        let to: Double
+        if let raw = query["to"] {
+            guard let value = Double(raw), value.isFinite else { return nil }
+            to = value
+        } else {
+            to = now
+        }
+        let from: Double
+        if let raw = query["from"] {
+            guard let value = Double(raw), value.isFinite else { return nil }
+            from = value
+        } else {
+            from = to - defaultWindow
+        }
+        guard from < to else { return nil }
+        let appliedFrom = to - from > Store.retention ? to - Store.retention : from
+        let limit: Int
+        if let raw = query["limit"] {
+            guard let value = Int(raw), value >= 1 else { return nil }
+            limit = min(value, maxSampleLimit)
+        } else {
+            limit = defaultSampleLimit
+        }
+        return Window(from: appliedFrom, to: to, limit: limit)
+    }
+
+    private static func samplePageJSON(_ page: SamplePage, from: Double, to: Double, limit: Int, disk: Bool) -> [String: Any] {
+        var body: [String: Any] = [
+            "interval_seconds": TimeScale.interval,
+            "from": from,
+            "to": to,
+            "limit": limit,
+            "truncated": page.truncated,
+            "samples": page.samples.map { sampleJSON($0, disk: disk) },
+        ]
+        if page.truncated, let last = page.samples.last {
+            body["next_from"] = last.ts
+        }
+        return body
+    }
+
+    private static func sampleJSON(_ sample: SamplePoint, disk: Bool) -> [String: Any] {
+        var item: [String: Any] = [
+            "ts": sample.ts,
+            "cpu": sample.cpu,
+            "gpu": sample.gpu,
+            "net": sample.net,
+        ]
+        if disk { item["disk"] = sample.disk }
+        return item
+    }
+
+    private static func processJSON(_ row: ProcessDemand) -> [String: Any] {
+        [
+            "id": row.id.count == 16 ? ProcessKey(bytes: row.id).text : NSNull(),
+            "pid": Int(row.pid),
+            "name": row.name,
+            "cpu": row.cpu,
+            "gpu": row.gpu,
+            "net": row.net,
+            "score": row.score,
+        ]
+    }
+
+    private static func lifeJSON(_ life: ProcessLife) -> [String: Any] {
+        [
+            "id": ProcessKey(bytes: life.id).text,
+            "pid": Int(life.pid),
+            "name": life.name,
+            "started": life.started,
+            "ended": life.ended ?? NSNull(),
+        ]
+    }
+
+    private static func directoryJSON(_ row: DirectoryDemand) -> [String: Any] {
+        [
+            "path": row.path,
+            "bytes_per_sec": row.bytesPerSec,
+            "share": row.share,
+            "scattered": row.scattered,
+            "hottest_file": row.hottestFile ?? NSNull(),
+        ]
+    }
+
+    private static func tickJSON(_ tick: Tick) -> [String: Any] {
+        [
+            "ts": tick.ts,
+            "cpu": tick.cpu,
+            "gpu": tick.gpu,
+            "net": tick.net,
+            "disk": tick.disk,
+            "net_bytes_per_sec": tick.netBytesPerSec,
+            "disk_bytes_per_sec": tick.diskBytesPerSec,
+            "link_mbps": tick.linkMbps,
+            "interface": tick.interfaceName,
+            "disk_device": tick.diskDevice,
+            "root": tick.root,
+            "processes": tick.processes.map(processJSON),
+            "directories": tick.directories.map(directoryJSON),
+        ]
+    }
+
+    private static func pathOnly(_ target: String) -> String {
+        guard let query = target.firstIndex(of: "?") else { return target }
+        return String(target[..<query])
+    }
+
+    private static func queryItems(_ target: String) -> [String: String]? {
+        guard let mark = target.firstIndex(of: "?") else { return [:] }
+        let raw = target[target.index(after: mark)...]
+        var out: [String: String] = [:]
+        if raw.isEmpty { return out }
+        for part in raw.split(separator: "&", omittingEmptySubsequences: false) {
+            let pair = part.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            let key = String(pair[0])
+            guard !key.isEmpty, out[key] == nil else { return nil }
+            out[key] = pair.count > 1 ? String(pair[1]) : ""
+        }
+        return out
+    }
+
+    private static func finite(_ value: Double) -> Double {
+        value.isFinite ? value : 0
+    }
+
+    private static func json(_ value: Any) -> Data {
+        let raw = (try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys])) ?? Data("{}".utf8)
+        return raw + Data([0x0A])
+    }
+
+    private static func jsonReply(_ value: [String: Any]) -> APIReply {
+        APIReply(status: 200, contentType: jsonType, body: json(value))
+    }
+
+    private static func bad(_ message: String) -> APIReply {
+        APIReply(status: 400, contentType: jsonType, body: json(["error": message]))
+    }
+
+    private static func missing() -> APIReply {
+        APIReply(status: 404, contentType: jsonType, body: json(["error": "not found"]))
+    }
+
+    private static func unavailable() -> APIReply {
+        APIReply(status: 503, contentType: jsonType, body: json(["error": "no database"]))
+    }
+
+    private static func reason(_ status: Int) -> String {
+        switch status {
+        case 200: return "OK"
+        case 400: return "Bad Request"
+        case 404: return "Not Found"
+        case 405: return "Method Not Allowed"
+        case 503: return "Service Unavailable"
+        default: return "Error"
+        }
+    }
+}
+
+/// One loopback HTTP listener. Connections are answered one at a time.
+public final class LoadmonServer: @unchecked Sendable {
+    private let store: () -> Store?
+    private let state = NSLock()
+    private var stopFlag = false
+    private var listenFD: Int32 = -1
+    private var thread: Thread?
+
+    public init(store: @escaping () -> Store?) {
+        self.store = store
+    }
+
+    deinit { stop() }
+
+    /// Binds `host` and returns the port the kernel chose. `host` must be the loopback address.
+    public func start(host: String = LoadmonAPI.defaultHost, port: UInt16 = LoadmonAPI.defaultPort) throws -> UInt16 {
+        guard host == LoadmonAPI.defaultHost else { throw ServeError.refusedHost(host) }
+        state.lock()
+        if listenFD >= 0 {
+            state.unlock()
+            throw ServeError.alreadyStarted
+        }
+        state.unlock()
+
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw ServeError.socket(String(cString: strerror(errno))) }
+        var one: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = in_port_t(port).bigEndian
+        addr.sin_addr.s_addr = inet_addr(LoadmonAPI.defaultHost)
+        let bound = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bound == 0 else {
+            let message = String(cString: strerror(errno))
+            close(fd)
+            throw ServeError.socket(message)
+        }
+        guard listen(fd, 16) == 0 else {
+            let message = String(cString: strerror(errno))
+            close(fd)
+            throw ServeError.socket(message)
+        }
+        var actual = sockaddr_in()
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let named = withUnsafeMutablePointer(to: &actual) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getsockname(fd, $0, &length)
+            }
+        }
+        guard named == 0, actual.sin_addr.s_addr == inet_addr(LoadmonAPI.defaultHost) else {
+            close(fd)
+            throw ServeError.socket("bound address is not loopback")
+        }
+        let chosen = UInt16(bigEndian: actual.sin_port)
+        state.lock()
+        stopFlag = false
+        listenFD = fd
+        state.unlock()
+        let thread = Thread { [weak self] in self?.serve(fd) }
+        thread.name = "loadmon-api"
+        thread.start()
+        self.thread = thread
+        return chosen
+    }
+
+    public func stop() {
+        state.lock()
+        stopFlag = true
+        let fd = listenFD
+        listenFD = -1
+        state.unlock()
+        if fd >= 0 {
+            shutdown(fd, SHUT_RDWR)
+            close(fd)
+        }
+        let deadline = Date().addingTimeInterval(2)
+        while let thread, thread.isExecuting, Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        thread = nil
+    }
+
+    private func stopped() -> Bool {
+        state.lock()
+        defer { state.unlock() }
+        return stopFlag
+    }
+
+    private func serve(_ fd: Int32) {
+        while !stopped() {
+            var clientAddr = sockaddr_in()
+            var clientLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let client = withUnsafeMutablePointer(to: &clientAddr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    accept(fd, $0, &clientLen)
+                }
+            }
+            if client < 0 {
+                if stopped() || errno == EBADF || errno == EINVAL { break }
+                continue
+            }
+            var one: Int32 = 1
+            setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+            var timeout = timeval(tv_sec: 2, tv_usec: 0)
+            setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+            setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+            if clientAddr.sin_addr.s_addr == inet_addr(LoadmonAPI.defaultHost) {
+                answer(client)
+            }
+            close(client)
+        }
+    }
+
+    private func answer(_ fd: Int32) {
+        let reply: APIReply
+        if let request = readRequest(fd) {
+            reply = LoadmonAPI.reply(
+                method: request.method,
+                target: request.target,
+                store: store(),
+                now: Date().timeIntervalSince1970
+            )
+        } else {
+            reply = APIReply(status: 400, contentType: "application/json; charset=utf-8", body: Data("{\"error\":\"bad request\"}\n".utf8))
+        }
+        let bytes = LoadmonAPI.bytes(reply)
+        bytes.withUnsafeBytes { raw in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+            var sent = 0
+            while sent < bytes.count {
+                let n = write(fd, base + sent, bytes.count - sent)
+                if n <= 0 { return }
+                sent += n
+            }
+        }
+    }
+
+    private func readRequest(_ fd: Int32) -> (method: String, target: String)? {
+        var buffer = Data()
+        var chunk = [UInt8](repeating: 0, count: 1024)
+        let marker = Data("\r\n\r\n".utf8)
+        while buffer.count < 8192 {
+            let n = chunk.withUnsafeMutableBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return read(fd, base, raw.count)
+            }
+            if n <= 0 { break }
+            buffer.append(contentsOf: chunk.prefix(n))
+            if buffer.range(of: marker) != nil { break }
+        }
+        guard let headerEnd = buffer.range(of: marker) else { return nil }
+        let header = buffer.subdata(in: 0..<headerEnd.lowerBound)
+        guard let text = String(data: header, encoding: .utf8),
+              let line = text.split(separator: "\r\n", omittingEmptySubsequences: false).first
+        else { return nil }
+        let parts = line.split(separator: " ", omittingEmptySubsequences: true)
+        guard parts.count >= 2 else { return nil }
+        return (String(parts[0]), String(parts[1]))
+    }
+}

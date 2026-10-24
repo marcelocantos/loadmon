@@ -1,4 +1,4 @@
-.PHONY: build test app run
+.PHONY: build test app run supervise
 
 build:
 	swift build -c release
@@ -18,3 +18,6 @@ app: build
 run: app
 	-pkill -x Loadmon
 	open .build/Loadmon.app
+
+supervise:
+	supervisor/install.sh

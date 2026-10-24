@@ -7,6 +7,7 @@ let package = Package(
     products: [
         .executable(name: "Loadmon", targets: ["Loadmon"]),
         .executable(name: "loadmond", targets: ["loadmond"]),
+        .executable(name: "loadmon-api", targets: ["loadmon-api"]),
     ],
     targets: [
         .target(
@@ -31,6 +32,11 @@ let package = Package(
         ),
         .executableTarget(
             name: "loadmond",
+            dependencies: ["LoadmonKit"],
+            swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
+        .executableTarget(
+            name: "loadmon-api",
             dependencies: ["LoadmonKit"],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),

@@ -24,7 +24,8 @@ if CommandLine.arguments.contains("--help") || CommandLine.arguments.contains("-
 
         --help-agent:
         Run from launchd as a system daemon, not from a shell. The menu bar app
-        reads the same SQLite file. Do not start a second writer against that file.
+        reads the same SQLite file. Holds the writer lock beside that file so the
+        menu bar app and loadmon-api do not write at the same time.
         """
     )
     exit(0)
@@ -70,18 +71,17 @@ if CommandLine.arguments.contains("--once") {
     exit(0)
 }
 
+let lock = WriterLock()
+do {
+    try lock.acquire(path: LoadmonPaths.writerLock(database: store.path))
+} catch {
+    fputs("loadmond: writer lock: \(error)\n", stderr)
+    exit(1)
+}
 collector.start()
 let home = LoadmonPaths.homeDirectory()
 while true {
-    var detail = false
-    if let home {
-        let flag = LoadmonPaths.detailFlag(home: home)
-        if let attrs = try? FileManager.default.attributesOfItem(atPath: flag),
-           let modified = attrs[.modificationDate] as? Date,
-           Date().timeIntervalSince(modified) < 3 {
-            detail = true
-        }
-    }
+    let detail = home.map { LoadmonPaths.detailIsFresh(home: $0) } ?? false
     collector.setDetail(detail)
     Thread.sleep(forTimeInterval: 1)
 }

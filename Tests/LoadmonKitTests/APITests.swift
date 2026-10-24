@@ -1,0 +1,198 @@
+// Copyright 2026 Marcelo Cantos
+// SPDX-License-Identifier: Apache-2.0
+
+import Foundation
+import LoadmonKit
+import Testing
+
+@Test func processKeyTextParsesBackToTheSameBytes() {
+    let key = ProcessKey.make(pid: 42, startSeconds: 1_700_000_000, startMicroseconds: 25)
+    let parsed = ProcessKey.parse(key.text)
+    #expect(parsed == key)
+    let compact = key.text.replacingOccurrences(of: "-", with: "")
+    #expect(ProcessKey.parse(compact) == key)
+    #expect(ProcessKey.parse("not-an-id") == nil)
+    #expect(ProcessKey.parse(String(repeating: "zz", count: 16)) == nil)
+}
+
+@Test func writerLockIsExclusiveUntilReleased() throws {
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("loadmon-lock-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let path = root.appendingPathComponent("writer.lock").path
+    let first = WriterLock()
+    let second = WriterLock()
+    #expect(first.tryAcquire(path: path))
+    #expect(!second.tryAcquire(path: path))
+    #expect(first.isHeld)
+    first.release()
+    #expect(second.tryAcquire(path: path))
+    second.release()
+}
+
+@Test func serverRefusesAPublicAddress() {
+    let server = LoadmonServer { nil }
+    var refused = false
+    do {
+        _ = try server.start(host: "0.0.0.0", port: 9)
+    } catch ServeError.refusedHost {
+        refused = true
+    } catch {
+        refused = false
+    }
+    #expect(refused)
+}
+
+@Test func healthLineQuotesTheLatestFiveSecondSample() throws {
+    let store = try tempStore()
+    let now = Date().timeIntervalSince1970
+    try store.record(tick(ts: now, cpu: 42), retaining: Store.retention)
+    let fresh = LoadmonAPI.reply(method: "GET", target: "/health", store: store, now: now)
+    let text = String(decoding: fresh.body, as: UTF8.self)
+    #expect(fresh.status == 200)
+    #expect(text.hasPrefix("ok "))
+    #expect(text.contains("cpu=42.0"))
+    #expect(text.contains("gpu=2.0"))
+    #expect(text.contains("disk=4.0"))
+    #expect(text.contains("writer=user"))
+    #expect(!text.contains("interval="))
+    #expect(text.utf8.count < 512)
+
+    let stale = LoadmonAPI.reply(method: "GET", target: "/health", store: store, now: now + 60)
+    #expect(String(decoding: stale.body, as: UTF8.self).hasPrefix("stale "))
+
+    let empty = LoadmonAPI.reply(method: "GET", target: "/health", store: nil, now: now)
+    #expect(String(decoding: empty.body, as: UTF8.self) == "empty loadmon no database\n")
+}
+
+@Test func samplesStayOnTheFiveSecondGrid() throws {
+    let store = try tempStore()
+    let now = 1_800_000_000.0
+    try store.record(tick(ts: now - 7200, cpu: 1), retaining: Store.retention)
+    try store.record(tick(ts: now - 5, cpu: 10), retaining: Store.retention)
+    try store.record(tick(ts: now, cpu: 90, name: "a\"b"), retaining: Store.retention)
+
+    let page = LoadmonAPI.reply(
+        method: "GET",
+        target: "/v1/samples?from=\(now - 30)&to=\(now)&limit=10",
+        store: store,
+        now: now
+    )
+    let object = try jsonObject(page.body)
+    let samples = object["samples"] as? [[String: Any]]
+    #expect(page.status == 200)
+    #expect(samples?.count == 2)
+    #expect(samples?[0]["cpu"] as? Double == 10)
+    #expect(samples?[1]["cpu"] as? Double == 90)
+    #expect(samples?[0]["disk"] as? Double == 4)
+    #expect(object["truncated"] as? Bool == false)
+    #expect(object["interval_seconds"] as? Double == 5)
+
+    let catalog = try jsonObject(LoadmonAPI.reply(method: "GET", target: "/v1", store: store, now: now).body)
+    let routes = catalog["routes"] as? [String]
+    #expect(routes?.contains("/v1/samples") == true)
+    #expect(routes?.contains(where: { $0.contains("bin") }) == false)
+
+    let latest = try jsonObject(LoadmonAPI.reply(method: "GET", target: "/v1/latest", store: store, now: now).body)
+    let processes = latest["processes"] as? [[String: Any]]
+    #expect(processes?.first?["name"] as? String == "a\"b")
+
+    let refused = LoadmonAPI.reply(method: "POST", target: "/v1/samples", store: store, now: now)
+    #expect(refused.status == 405)
+    let bad = LoadmonAPI.reply(method: "GET", target: "/v1/samples?from=later", store: store, now: now)
+    #expect(bad.status == 400)
+    let missing = LoadmonAPI.reply(method: "GET", target: "/v1/nope", store: store, now: now)
+    #expect(missing.status == 404)
+}
+
+@Test func processSamplesAreTheStoredSlots() throws {
+    let store = try tempStore()
+    var archive = ProcessArchive()
+    let key = ProcessKey.make(pid: 9, startSeconds: 10, startMicroseconds: 0)
+    let when = 1_800_000_000.0
+    let row = ProcessObservation(key: key.bytes, pid: 9, started: 10, name: "worker", cpu: 80, gpu: 10, net: 1)
+    let flushed = archive.ingest([row], at: when, load: { _, _ in nil })
+    try store.record(tick(ts: when, cpu: 12, name: "worker", id: key.bytes), series: flushed, retaining: Store.retention)
+
+    let one = LoadmonAPI.reply(method: "GET", target: "/v1/processes/\(key.text)", store: store, now: when)
+    let record = try jsonObject(one.body)
+    #expect(one.status == 200)
+    #expect(record["present"] as? Bool == true)
+    #expect(record["name"] as? String == "worker")
+    #expect(record["cpu"] as? Double == 12)
+
+    let series = LoadmonAPI.reply(
+        method: "GET",
+        target: "/v1/processes/\(key.text)/samples?from=\(when - 60)&to=\(when + 5)",
+        store: store,
+        now: when
+    )
+    let page = try jsonObject(series.body)
+    let samples = page["samples"] as? [[String: Any]]
+    #expect(series.status == 200)
+    #expect(samples?.contains { ($0["cpu"] as? Double) == 80 } == true)
+    #expect(samples?.allSatisfy { $0["disk"] == nil } == true)
+
+    let lives = try jsonObject(LoadmonAPI.reply(method: "GET", target: "/v1/lives?limit=10", store: store, now: when).body)
+    let listed = lives["lives"] as? [[String: Any]]
+    #expect(listed?.first?["id"] as? String == key.text)
+
+    let unknown = LoadmonAPI.reply(
+        method: "GET",
+        target: "/v1/processes/00000000-0000-0000-0000-000000000099",
+        store: store,
+        now: when
+    )
+    #expect(unknown.status == 404)
+}
+
+@Test func serverAnswersHealthOnLoopback() async throws {
+    let store = try tempStore()
+    let now = Date().timeIntervalSince1970
+    try store.record(tick(ts: now, cpu: 7), retaining: Store.retention)
+    let server = LoadmonServer { store }
+    let port = try server.start(host: "127.0.0.1", port: 0)
+    defer { server.stop() }
+    let config = URLSessionConfiguration.ephemeral
+    config.timeoutIntervalForRequest = 2
+    let session = URLSession(configuration: config)
+    let url = URL(string: "http://127.0.0.1:\(port)/health")!
+    let (data, response) = try await session.data(from: url)
+    let http = response as? HTTPURLResponse
+    #expect(http?.statusCode == 200)
+    #expect(String(decoding: data, as: UTF8.self).contains("cpu=7.0"))
+    let probe = try await session.data(from: URL(string: "http://127.0.0.1:\(port)/v1/samples?from=\(now - 30)&to=\(now + 1)")!)
+    let page = try jsonObject(probe.0)
+    #expect((page["samples"] as? [[String: Any]])?.count == 1)
+}
+
+private func tempStore() throws -> Store {
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("loadmon-api-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    return try Store(path: root.appendingPathComponent("metrics.sqlite").path)
+}
+
+private func tick(ts: Double, cpu: Double, name: String = "worker", id: Data = Data()) -> Tick {
+    Tick(
+        ts: ts,
+        cpu: cpu,
+        gpu: 2,
+        net: 3,
+        disk: 4,
+        netBytesPerSec: 1000,
+        diskBytesPerSec: 2000,
+        linkMbps: 2401,
+        interfaceName: "en0",
+        diskDevice: "disk0s2",
+        root: false,
+        processes: [ProcessDemand(pid: 9, name: name, cpu: cpu, gpu: 0, net: 0, score: 10, id: id)],
+        directories: [DirectoryDemand(path: "/Users/marcelo/proj", bytesPerSec: 50, share: 100, scattered: false, hottestFile: nil)]
+    )
+}
+
+private func jsonObject(_ data: Data) throws -> [String: Any] {
+    let object = try JSONSerialization.jsonObject(with: data)
+    return object as? [String: Any] ?? [:]
+}

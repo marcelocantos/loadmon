@@ -38,6 +38,24 @@ public struct ProcessKey: Hashable, Sendable {
         return out
     }
 
+    /// Accepts the UUID-shaped text or the 32 hex digits without hyphens.
+    public static func parse(_ text: String) -> ProcessKey? {
+        let hex = text.replacingOccurrences(of: "-", with: "")
+        guard hex.count == 32, hex.utf8.allSatisfy({ ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102) || ($0 >= 65 && $0 <= 70) }) else {
+            return nil
+        }
+        var raw = Data()
+        raw.reserveCapacity(16)
+        var index = hex.startIndex
+        while index < hex.endIndex {
+            let next = hex.index(index, offsetBy: 2)
+            guard let byte = UInt8(hex[index..<next], radix: 16) else { return nil }
+            raw.append(byte)
+            index = next
+        }
+        return ProcessKey(bytes: raw)
+    }
+
     private static func write64(_ value: UInt64, into data: inout Data, at offset: Int) {
         for index in 0..<8 {
             let shift = (7 - index) * 8

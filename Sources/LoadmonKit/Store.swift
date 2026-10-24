@@ -21,6 +21,20 @@ public enum LoadmonPaths {
         (home as NSString).appendingPathComponent("Library/Application Support/Loadmon/detail")
     }
 
+    /// Exclusive writer lock beside the database. The holder is the only collector.
+    public static func writerLock(database path: String) -> String {
+        ((path as NSString).deletingLastPathComponent as NSString).appendingPathComponent("writer.lock")
+    }
+
+    /// True while the popover has touched the detail flag recently.
+    public static func detailIsFresh(home: String, now: Date = Date(), within: TimeInterval = 3) -> Bool {
+        let flag = detailFlag(home: home)
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: flag),
+              let modified = attrs[.modificationDate] as? Date
+        else { return false }
+        return now.timeIntervalSince(modified) < within
+    }
+
     /// Home directory the collector should write into. Root uses the console user,
     /// because a menu-bar app in that session has to be able to read the file.
     public static func homeDirectory() -> String? {
@@ -46,7 +60,7 @@ public final class Store {
     private let queue = DispatchQueue(label: "com.marcelocantos.loadmon.store")
     public let path: String
 
-    public init(path: String) throws {
+    public init(path: String, busyTimeoutMS: Int32 = 2000) throws {
         self.path = path
         let directory = (path as NSString).deletingLastPathComponent
         try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
@@ -58,7 +72,7 @@ public final class Store {
             throw StoreError.open(message)
         }
         db = handle
-        sqlite3_busy_timeout(handle, 2000)
+        sqlite3_busy_timeout(handle, busyTimeoutMS)
         // Rollback journal, not WAL. A root writer and a user reader share this file,
         // and WAL needs a writable shared-memory file that fights mixed credentials.
         try exec("PRAGMA journal_mode=DELETE")
@@ -197,13 +211,21 @@ public final class Store {
     }
 
     public func latest() -> LatestReading? {
+        latestReading().reading
+    }
+
+    /// The newest sample, plus whether the read lost the lock to the other writer.
+    public func latestReading() -> (reading: LatestReading?, busy: Bool) {
         queue.sync {
-            guard let db else { return nil }
+            guard let db else { return (nil, false) }
             var stmt: OpaquePointer?
             defer { sqlite3_finalize(stmt) }
             guard sqlite3_prepare_v2(db, "SELECT ts, cpu, gpu, net, disk FROM sample ORDER BY ts DESC LIMIT 1", -1, &stmt, nil) == SQLITE_OK,
                   sqlite3_step(stmt) == SQLITE_ROW
-            else { return nil }
+            else {
+                let code = sqlite3_errcode(db)
+                return (nil, code == SQLITE_BUSY || code == SQLITE_LOCKED)
+            }
             let ts = Double(sqlite3_column_int64(stmt, 0)) / 1000
             let meta = readMeta()
             let tick = Tick(
@@ -222,7 +244,157 @@ public final class Store {
                 directories: readDirectories()
             )
             let writer = Int32(meta["pid"] ?? "") ?? 0
-            return LatestReading(tick: tick, updatedAt: ts, writerPID: writer)
+            return (LatestReading(tick: tick, updatedAt: ts, writerPID: writer), false)
+        }
+    }
+
+    /// System samples with `from < ts <= to`, oldest first, at most `limit` rows.
+    /// One extra row is read so `truncated` means another sample follows the page.
+    public func systemSamples(from: Double, to: Double, limit: Int) -> SamplePage {
+        queue.sync {
+            guard let db, limit > 0, to > from else { return SamplePage(samples: [], truncated: false) }
+            var stmt: OpaquePointer?
+            defer { sqlite3_finalize(stmt) }
+            let sql = """
+                SELECT ts, cpu, gpu, net, disk FROM sample
+                WHERE ts > ? AND ts <= ?
+                ORDER BY ts
+                LIMIT ?
+                """
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                return SamplePage(samples: [], truncated: false)
+            }
+            sqlite3_bind_int64(stmt, 1, Int64(from * 1000))
+            sqlite3_bind_int64(stmt, 2, Int64(to * 1000))
+            sqlite3_bind_int(stmt, 3, Int32(limit + 1))
+            var rows: [SamplePoint] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                rows.append(
+                    SamplePoint(
+                        ts: Double(sqlite3_column_int64(stmt, 0)) / 1000,
+                        cpu: sqlite3_column_double(stmt, 1),
+                        gpu: sqlite3_column_double(stmt, 2),
+                        net: sqlite3_column_double(stmt, 3),
+                        disk: sqlite3_column_double(stmt, 4)
+                    )
+                )
+            }
+            let truncated = rows.count > limit
+            if truncated { rows.removeLast() }
+            return SamplePage(samples: rows, truncated: truncated)
+        }
+    }
+
+    public func processRecord(id: Data) -> ProcessRecord {
+        queue.sync {
+            guard let db, id.count == 16 else { return ProcessRecord(life: nil, current: nil) }
+            var lifeStmt: OpaquePointer?
+            defer { sqlite3_finalize(lifeStmt) }
+            var life: ProcessLife?
+            if sqlite3_prepare_v2(db, "SELECT pid, name, started, ended FROM proc_life WHERE id = ?", -1, &lifeStmt, nil) == SQLITE_OK {
+                bindBlob(lifeStmt, 1, id)
+                if sqlite3_step(lifeStmt) == SQLITE_ROW {
+                    let name = sqlite3_column_text(lifeStmt, 1).map { String(cString: $0) } ?? ""
+                    let ended: Double? = sqlite3_column_type(lifeStmt, 3) == SQLITE_NULL ? nil : sqlite3_column_double(lifeStmt, 3)
+                    life = ProcessLife(
+                        id: id,
+                        pid: sqlite3_column_int(lifeStmt, 0),
+                        name: name,
+                        started: sqlite3_column_double(lifeStmt, 2),
+                        ended: ended
+                    )
+                }
+            }
+            var nowStmt: OpaquePointer?
+            defer { sqlite3_finalize(nowStmt) }
+            var current: ProcessDemand?
+            let nowSQL = "SELECT pid, name, cpu, gpu, net, score FROM proc_now WHERE id = ?"
+            if sqlite3_prepare_v2(db, nowSQL, -1, &nowStmt, nil) == SQLITE_OK {
+                bindBlob(nowStmt, 1, id)
+                if sqlite3_step(nowStmt) == SQLITE_ROW {
+                    let name = sqlite3_column_text(nowStmt, 1).map { String(cString: $0) } ?? ""
+                    current = ProcessDemand(
+                        pid: sqlite3_column_int(nowStmt, 0),
+                        name: name,
+                        cpu: sqlite3_column_double(nowStmt, 2),
+                        gpu: sqlite3_column_double(nowStmt, 3),
+                        net: sqlite3_column_double(nowStmt, 4),
+                        score: sqlite3_column_double(nowStmt, 5),
+                        id: id
+                    )
+                }
+            }
+            return ProcessRecord(life: life, current: current)
+        }
+    }
+
+    /// Five-second slots for one process. The hour chunk is only the container.
+    public func processSamples(id: Data, from: Double, to: Double, limit: Int) -> SamplePage {
+        queue.sync {
+            guard let db, id.count == 16, limit > 0, to > from else {
+                return SamplePage(samples: [], truncated: false)
+            }
+            let startBucket = max(0, ProcessSeries.bucket(of: from) - 1)
+            let endBucket = ProcessSeries.bucket(of: to)
+            var stmt: OpaquePointer?
+            defer { sqlite3_finalize(stmt) }
+            let sql = """
+                SELECT bucket, payload FROM proc_chunk
+                WHERE id = ? AND bucket >= ? AND bucket <= ?
+                ORDER BY bucket
+                """
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                return SamplePage(samples: [], truncated: false)
+            }
+            bindBlob(stmt, 1, id)
+            sqlite3_bind_int(stmt, 2, Int32(startBucket))
+            sqlite3_bind_int(stmt, 3, Int32(endBucket))
+            var rows: [SamplePoint] = []
+            var truncated = false
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                let bucket = Int(sqlite3_column_int(stmt, 0))
+                guard let payload = columnBlob(stmt, 1) else { continue }
+                for sample in ProcessSeries.samples(in: payload, bucket: bucket) {
+                    guard sample.ts > from, sample.ts <= to else { continue }
+                    if rows.count == limit {
+                        truncated = true
+                        break
+                    }
+                    rows.append(sample)
+                }
+                if truncated { break }
+            }
+            return SamplePage(samples: rows, truncated: truncated)
+        }
+    }
+
+    /// Recent process lives, newest start first.
+    public func processLives(limit: Int) -> (lives: [ProcessLife], truncated: Bool) {
+        queue.sync {
+            guard let db, limit > 0 else { return ([], false) }
+            var stmt: OpaquePointer?
+            defer { sqlite3_finalize(stmt) }
+            let sql = "SELECT id, pid, name, started, ended FROM proc_life ORDER BY started DESC LIMIT ?"
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return ([], false) }
+            sqlite3_bind_int(stmt, 1, Int32(limit + 1))
+            var rows: [ProcessLife] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                guard let id = columnBlob(stmt, 0), id.count == 16 else { continue }
+                let name = sqlite3_column_text(stmt, 2).map { String(cString: $0) } ?? ""
+                let ended: Double? = sqlite3_column_type(stmt, 4) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, 4)
+                rows.append(
+                    ProcessLife(
+                        id: id,
+                        pid: sqlite3_column_int(stmt, 1),
+                        name: name,
+                        started: sqlite3_column_double(stmt, 3),
+                        ended: ended
+                    )
+                )
+            }
+            let truncated = rows.count > limit
+            if truncated { rows.removeLast() }
+            return (rows, truncated)
         }
     }
 
@@ -551,6 +723,78 @@ public final class Store {
 public enum StoreError: Error, Equatable {
     case open(String)
     case exec(String)
+}
+
+public enum WriterLockError: Error, Equatable {
+    case open(String)
+}
+
+/// Exclusive advisory lock. The process that holds it is the only collector.
+/// The lock dies with the process, including when Supervisor kills it.
+public final class WriterLock: @unchecked Sendable {
+    private let gate = NSLock()
+    private var fd: Int32 = -1
+
+    public init() {}
+
+    deinit { release() }
+
+    public var isHeld: Bool {
+        gate.lock()
+        defer { gate.unlock() }
+        return fd >= 0
+    }
+
+    public func tryAcquire(path: String) -> Bool {
+        gate.lock()
+        defer { gate.unlock() }
+        if fd >= 0 { return true }
+        guard let opened = openLock(path) else { return false }
+        if flock(opened, LOCK_EX | LOCK_NB) == 0 {
+            fd = opened
+            return true
+        }
+        close(opened)
+        return false
+    }
+
+    public func acquire(path: String) throws {
+        gate.lock()
+        defer { gate.unlock() }
+        if fd >= 0 { return }
+        guard let opened = openLock(path) else {
+            throw WriterLockError.open(String(cString: strerror(errno)))
+        }
+        while flock(opened, LOCK_EX) != 0 {
+            if errno != EINTR {
+                let message = String(cString: strerror(errno))
+                close(opened)
+                throw WriterLockError.open(message)
+            }
+        }
+        fd = opened
+    }
+
+    public func release() {
+        gate.lock()
+        defer { gate.unlock() }
+        guard fd >= 0 else { return }
+        flock(fd, LOCK_UN)
+        close(fd)
+        fd = -1
+    }
+
+    private func openLock(_ path: String) -> Int32? {
+        var opened = open(path, O_RDWR | O_CLOEXEC)
+        if opened < 0 {
+            opened = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0o644)
+        }
+        if opened < 0 {
+            opened = open(path, O_RDONLY | O_CLOEXEC)
+        }
+        guard opened >= 0 else { return nil }
+        return opened
+    }
 }
 
 /// `proc_listallpids(nil, 0)` returns a pid count. The filled call returns how many
