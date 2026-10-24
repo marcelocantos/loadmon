@@ -31,7 +31,13 @@ public enum TimeScale {
     }
 
     /// Recent to old. Each band draws every multiple of its step, then the next band
-    /// takes over at `until`. Labels sit only on those handoffs, plus the 5s edge.
+    /// takes over at `until`. Labels sit on those handoffs, the 5s edge, and the
+    /// midpoints of the two widest recent bands.
+    private static let extraLabels: [Int: String] = [
+        30: "30s",
+        5 * 60: "5m",
+    ]
+
     private static let bands: [GridBand] = [
         GridBand(step: 5, until: 60, label: "1m"),
         GridBand(step: 60, until: 10 * 60, label: "10m"),
@@ -48,7 +54,7 @@ public enum TimeScale {
         for band in bands {
             var age = cursor + band.step
             while age < band.until {
-                marks.append((age, nil))
+                marks.append((age, extraLabels[age]))
                 age += band.step
             }
             marks.append((band.until, band.label))
