@@ -58,6 +58,8 @@ public enum LoadmonAPI {
             return lives(store: store, query: query)
         case "/v1/directories":
             return directories(store: store)
+        case "/v1/directories/problems":
+            return directoryProblems(store: store, query: query)
         default:
             return processRoute(path: path, store: store, query: query, now: now)
         }
@@ -94,6 +96,7 @@ public enum LoadmonAPI {
                 "/v1/processes/{id}/samples",
                 "/v1/lives",
                 "/v1/directories",
+                "/v1/directories/problems",
             ],
         ]
     }
@@ -146,6 +149,30 @@ public enum LoadmonAPI {
         guard let store else { return unavailable() }
         let rows = store.latest()?.tick.directories ?? []
         return jsonReply(["directories": rows.map(directoryJSON)])
+    }
+
+    /// Sibling directories whose subtree I/O covers the cutoff, expanded the same way.
+    /// This is file I/O over the ranking window, not bytes stored on disk.
+    private static func directoryProblems(store: Store?, query: [String: String]) -> APIReply {
+        guard let store else { return unavailable() }
+        let cutoff: Double
+        if let raw = query["cutoff"] {
+            guard let value = Double(raw), value > 0, value <= 1 else { return bad("bad query") }
+            cutoff = value
+        } else {
+            cutoff = DirectoryRanker.problemCutoff
+        }
+        let stored = store.directoryObservations()
+        let tree = DirectoryRanker.problems(stored.observations, cutoff: cutoff)
+        let window = stored.windowSeconds
+        return jsonReply([
+            "measure": "directory_io_bytes",
+            "window_seconds": window,
+            "cutoff": cutoff,
+            "bytes": NSNumber(value: tree.bytes),
+            "bytes_per_sec": window > 0 ? Double(tree.bytes) / window : 0,
+            "tree": problemJSON(tree, window: window),
+        ])
     }
 
     private static func lives(store: Store?, query: [String: String]) -> APIReply {
@@ -283,6 +310,16 @@ public enum LoadmonAPI {
             "name": life.name,
             "started": life.started,
             "ended": life.ended ?? NSNull(),
+        ]
+    }
+
+    private static func problemJSON(_ node: DirectoryProblem, window: Double) -> [String: Any] {
+        [
+            "path": node.path,
+            "bytes": NSNumber(value: node.bytes),
+            "bytes_per_sec": window > 0 ? Double(node.bytes) / window : 0,
+            "share": node.share,
+            "children": node.children.map { problemJSON($0, window: window) },
         ]
     }
 

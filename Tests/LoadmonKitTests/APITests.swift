@@ -113,7 +113,14 @@ import Testing
     let when = 1_800_000_000.0
     let row = ProcessObservation(key: key.bytes, pid: 9, started: 10, name: "worker", cpu: 80, gpu: 10, net: 1)
     let flushed = archive.ingest([row], at: when, load: { _, _ in nil })
-    try store.record(tick(ts: when, cpu: 12, name: "worker", id: key.bytes), series: flushed, retaining: Store.retention)
+    var sample = tick(ts: when, cpu: 12, name: "worker", id: key.bytes)
+    sample.directoryObservations = [
+        DirectoryObservation(directory: "/vol/keep/big", bytes: 700),
+        DirectoryObservation(directory: "/vol/keep/small", bytes: 200),
+        DirectoryObservation(directory: "/vol/drop", bytes: 100),
+    ]
+    sample.directoryWindowSeconds = 30
+    try store.record(sample, series: flushed, retaining: Store.retention)
 
     let one = LoadmonAPI.reply(method: "GET", target: "/v1/processes/\(key.text)", store: store, now: when)
     let record = try jsonObject(one.body)
@@ -137,6 +144,29 @@ import Testing
     let lives = try jsonObject(LoadmonAPI.reply(method: "GET", target: "/v1/lives?limit=10", store: store, now: when).body)
     let listed = lives["lives"] as? [[String: Any]]
     #expect(listed?.first?["id"] as? String == key.text)
+
+    let problems = LoadmonAPI.reply(
+        method: "GET",
+        target: "/v1/directories/problems?cutoff=0.6",
+        store: store,
+        now: when
+    )
+    let problem = try jsonObject(problems.body)
+    #expect(problems.status == 200)
+    #expect(problem["measure"] as? String == "directory_io_bytes")
+    #expect((problem["cutoff"] as? NSNumber)?.doubleValue == 0.6)
+    #expect((problem["window_seconds"] as? NSNumber)?.doubleValue == 30)
+    let tree = problem["tree"] as? [String: Any]
+    let top = tree?["children"] as? [[String: Any]]
+    #expect(top?.map { $0["path"] as? String } == ["/vol"])
+    let keep = top?.first?["children"] as? [[String: Any]]
+    #expect(keep?.map { $0["path"] as? String } == ["/vol/keep"])
+    let big = keep?.first?["children"] as? [[String: Any]]
+    #expect(big?.map { $0["path"] as? String } == ["/vol/keep/big"])
+    #expect(routesContainProblems(store: store, now: when))
+
+    let badCutoff = LoadmonAPI.reply(method: "GET", target: "/v1/directories/problems?cutoff=2", store: store, now: when)
+    #expect(badCutoff.status == 400)
 
     let unknown = LoadmonAPI.reply(
         method: "GET",
@@ -190,6 +220,12 @@ private func tick(ts: Double, cpu: Double, name: String = "worker", id: Data = D
         processes: [ProcessDemand(pid: 9, name: name, cpu: cpu, gpu: 0, net: 0, score: 10, id: id)],
         directories: [DirectoryDemand(path: "/Users/marcelo/proj", bytesPerSec: 50, share: 100, scattered: false, hottestFile: nil)]
     )
+}
+
+private func routesContainProblems(store: Store, now: Double) -> Bool {
+    let catalog = (try? jsonObject(LoadmonAPI.reply(method: "GET", target: "/v1", store: store, now: now).body)) ?? [:]
+    let routes = catalog["routes"] as? [String]
+    return routes?.contains("/v1/directories/problems") == true
 }
 
 private func jsonObject(_ data: Data) throws -> [String: Any] {

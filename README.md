@@ -56,7 +56,8 @@ Every value the API returns is one stored five-second reading. It does not retur
 | GET | `/v1/processes/{id}` | That process's life, and its current demand if it is still ranked. |
 | GET | `/v1/processes/{id}/samples` | That process's five-second CPU, GPU, and network slots. The window and limit match the system samples. Disk is not a per-process series. |
 | GET | `/v1/lives?limit=` | Known process lives, newest start first. `limit` defaults to 100 and stops at 1000. |
-| GET | `/v1/directories` | Current directory ranking. |
+| GET | `/v1/directories` | Current directory ranking, the same dominance cut as the popover. |
+| GET | `/v1/directories/problems?cutoff=` | Directory I/O tree for other agents. At each directory, children are ordered by subtree bytes and kept until they cover `cutoff` of that level. `cutoff` defaults to `0.6` and must be greater than 0 and at most 1. `measure` is `directory_io_bytes`: file I/O over the ranking window, not bytes stored on disk. |
 
 ```
 make supervise

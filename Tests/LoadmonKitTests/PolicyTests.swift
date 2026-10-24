@@ -90,6 +90,32 @@ import Testing
     #expect(abs(second[0].cpu - 50) < 1e-6)
 }
 
+@Test func problemTreeStopsOnceTheLevelCoversTheCutoff() {
+    let tree = DirectoryRanker.problems([
+        DirectoryObservation(directory: "/Users/marcelo/proj/hot", bytes: 700),
+        DirectoryObservation(directory: "/Users/marcelo/proj/warm", bytes: 200),
+        DirectoryObservation(directory: "/Users/marcelo/other", bytes: 100),
+    ], cutoff: 0.6)
+    #expect(tree.bytes == 1000)
+    #expect(tree.children.map(\.path) == ["/Users"])
+    let proj = tree.children[0].children[0].children[0]
+    #expect(proj.path == "/Users/marcelo/proj")
+    #expect(proj.children.map(\.path) == ["/Users/marcelo/proj/hot"])
+    #expect(proj.children[0].bytes == 700)
+}
+
+@Test func problemTreeIncludesTheChildThatCrossesTheCutoff() {
+    let tree = DirectoryRanker.problems([
+        DirectoryObservation(directory: "/a", bytes: 40),
+        DirectoryObservation(directory: "/b", bytes: 30),
+        DirectoryObservation(directory: "/c", bytes: 20),
+        DirectoryObservation(directory: "/d", bytes: 10),
+    ], cutoff: 0.6)
+    #expect(tree.children.map(\.path) == ["/a", "/b"])
+    #expect(abs(tree.children[0].share - 0.4) < 1e-9)
+    #expect(abs(tree.children[1].share - 0.3) < 1e-9)
+}
+
 @Test func wideForestCollapsesToTheParentDirectory() {
     let observations = (0..<10).map { index in
         DirectoryObservation(directory: "/Users/marcelo/Library/Caches/app/bucket\(index)", bytes: 100)

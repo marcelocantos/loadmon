@@ -273,6 +273,8 @@ public enum FsUsageLine {
 }
 
 public enum DirectoryRanker {
+    /// Agent-facing trees keep children until they cover this share of the level.
+    public static let problemCutoff = 0.6
     /// Hottest child must hold at least this share of its parent before we drill in.
     /// Below it, the parent is the demand: a wide forest of small leaves.
     public static let dominance = 0.25
@@ -312,6 +314,43 @@ public enum DirectoryRanker {
         }
         .prefix(maxRows)
         .map { $0 }
+    }
+
+    /// Children that cover `cutoff` of the sibling bytes, then the same cut downward.
+    /// A child is kept when adding it reaches the cutoff. The largest child is always kept.
+    public static func problems(_ observations: [DirectoryObservation], cutoff: Double) -> DirectoryProblem {
+        let root = Node()
+        for observation in observations where observation.bytes > 0 {
+            insert(observation, into: root)
+        }
+        bubble(root)
+        return prune(path: "/", node: root, cutoff: cutoff, share: 1)
+    }
+
+    private static func prune(path: String, node: Node, cutoff: Double, share: Double) -> DirectoryProblem {
+        let kids = node.children
+            .map { (name: $0.key, node: $0.value) }
+            .filter { $0.node.subtree > 0 }
+            .sorted { lhs, rhs in
+                if lhs.node.subtree == rhs.node.subtree { return lhs.name < rhs.name }
+                return lhs.node.subtree > rhs.node.subtree
+            }
+        let level = kids.reduce(UInt64(0)) { $0 + $1.node.subtree }
+        var chosen: [(name: String, node: Node)] = []
+        var covered: UInt64 = 0
+        for kid in kids {
+            chosen.append(kid)
+            covered += kid.node.subtree
+            if level == 0 || Double(covered) >= cutoff * Double(level) {
+                break
+            }
+        }
+        let children = chosen.map { kid in
+            let childPath = path == "/" ? "/" + kid.name : path + "/" + kid.name
+            let childShare = level > 0 ? Double(kid.node.subtree) / Double(level) : 0
+            return prune(path: childPath, node: kid.node, cutoff: cutoff, share: childShare)
+        }
+        return DirectoryProblem(path: path, bytes: node.subtree, share: share, children: children)
     }
 
     private final class Node {

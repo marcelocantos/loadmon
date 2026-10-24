@@ -27,7 +27,9 @@ if CommandLine.arguments.contains("--help") || CommandLine.arguments.contains("-
         Other agents should use this API instead of opening metrics.sqlite.
         Sentinel probes GET http://127.0.0.1:\(LoadmonAPI.defaultPort)/health and keeps 512 bytes.
         Explore with /v1/latest, /v1/samples, /v1/processes, /v1/processes/{id}/samples,
-        /v1/lives, and /v1/directories. Do not start a second writer.
+        /v1/lives, /v1/directories, and /v1/directories/problems. The problems
+        route is a tree of recent directory I/O. It is not disk occupancy, and
+        it is not the popover's dominance list. Do not start a second writer.
         """
     )
     exit(0)

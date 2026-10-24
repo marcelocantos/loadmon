@@ -129,6 +129,22 @@ public struct DirectoryHit: Equatable, Sendable {
     }
 }
 
+/// One directory in the agent-facing I/O tree. `bytes` includes every descendant.
+/// `share` is this directory's fraction of its parent's child bytes, or 1 at the root.
+public struct DirectoryProblem: Equatable, Sendable {
+    public var path: String
+    public var bytes: UInt64
+    public var share: Double
+    public var children: [DirectoryProblem]
+
+    public init(path: String, bytes: UInt64, share: Double, children: [DirectoryProblem]) {
+        self.path = path
+        self.bytes = bytes
+        self.share = share
+        self.children = children
+    }
+}
+
 public struct DirectoryDemand: Equatable, Sendable {
     public var path: String
     public var bytesPerSec: Double
@@ -162,6 +178,10 @@ public struct Tick: Equatable, Sendable {
     public var directories: [DirectoryDemand]
     /// Every process we could identify this tick, including idle ones. Not the ranked list.
     public var series: [ProcessObservation]
+    /// Directory I/O over the ranking window, before the popover's dominance cut.
+    public var directoryObservations: [DirectoryObservation]
+    /// Seconds `directoryObservations` covers. Zero when this tick has none.
+    public var directoryWindowSeconds: Double
 
     public init(
         ts: Double,
@@ -177,7 +197,9 @@ public struct Tick: Equatable, Sendable {
         root: Bool,
         processes: [ProcessDemand],
         directories: [DirectoryDemand],
-        series: [ProcessObservation] = []
+        series: [ProcessObservation] = [],
+        directoryObservations: [DirectoryObservation] = [],
+        directoryWindowSeconds: Double = 0
     ) {
         self.ts = ts
         self.cpu = cpu
@@ -193,6 +215,8 @@ public struct Tick: Equatable, Sendable {
         self.processes = processes
         self.directories = directories
         self.series = series
+        self.directoryObservations = directoryObservations
+        self.directoryWindowSeconds = directoryWindowSeconds
     }
 }
 

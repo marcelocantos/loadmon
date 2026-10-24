@@ -160,7 +160,9 @@ final class Sampler {
             root: geteuid() == 0,
             processes: ranked,
             directories: directories,
-            series: observations
+            series: observations,
+            directoryObservations: directoryWindow.observations,
+            directoryWindowSeconds: windowSeconds
         )
     }
 

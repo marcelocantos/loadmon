@@ -138,6 +138,16 @@ public final class Store {
         )
         try exec(
             """
+            CREATE TABLE IF NOT EXISTS dir_obs (
+              path TEXT PRIMARY KEY,
+              bytes INTEGER NOT NULL,
+              hottest_file TEXT,
+              hottest_file_bytes INTEGER NOT NULL
+            )
+            """
+        )
+        try exec(
+            """
             CREATE TABLE IF NOT EXISTS meta (
               key TEXT PRIMARY KEY,
               value TEXT NOT NULL
@@ -160,6 +170,7 @@ public final class Store {
                 try insertSample(tick)
                 try replaceProcesses(tick.processes)
                 try replaceDirectories(tick.directories)
+                try replaceDirectoryObservations(tick.directoryObservations)
                 try putMeta(tick)
                 try writeSeries(series)
                 let cutoff = Int64((tick.ts - seconds) * 1000)
@@ -554,6 +565,60 @@ public final class Store {
         }
     }
 
+    /// Directory I/O over the ranking window, before the popover collapses it.
+    public func directoryObservations() -> (observations: [DirectoryObservation], windowSeconds: Double) {
+        queue.sync {
+            let meta = readMeta()
+            let window = Double(meta["dir_window_seconds"] ?? "") ?? 0
+            return (readDirectoryObservations(), window)
+        }
+    }
+
+    private func replaceDirectoryObservations(_ rows: [DirectoryObservation]) throws {
+        try exec("DELETE FROM dir_obs")
+        let sql = "INSERT INTO dir_obs (path, bytes, hottest_file, hottest_file_bytes) VALUES (?, ?, ?, ?)"
+        for row in rows where row.bytes > 0 {
+            var stmt: OpaquePointer?
+            defer { sqlite3_finalize(stmt) }
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                throw StoreError.exec(lastError)
+            }
+            bindText(stmt, 1, row.directory)
+            sqlite3_bind_int64(stmt, 2, Int64(row.bytes))
+            if let file = row.hottestFile {
+                bindText(stmt, 3, file)
+            } else {
+                sqlite3_bind_null(stmt, 3)
+            }
+            sqlite3_bind_int64(stmt, 4, Int64(row.hottestFileBytes))
+            guard sqlite3_step(stmt) == SQLITE_DONE else { throw StoreError.exec(lastError) }
+        }
+    }
+
+    private func readDirectoryObservations() -> [DirectoryObservation] {
+        guard let db else { return [] }
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        let sql = "SELECT path, bytes, hottest_file, hottest_file_bytes FROM dir_obs"
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+        var rows: [DirectoryObservation] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let path = sqlite3_column_text(stmt, 0).map { String(cString: $0) } ?? ""
+            let file = sqlite3_column_type(stmt, 2) == SQLITE_NULL
+                ? nil
+                : sqlite3_column_text(stmt, 2).map { String(cString: $0) }
+            rows.append(
+                DirectoryObservation(
+                    directory: path,
+                    bytes: UInt64(sqlite3_column_int64(stmt, 1)),
+                    hottestFile: file,
+                    hottestFileBytes: UInt64(sqlite3_column_int64(stmt, 3))
+                )
+            )
+        }
+        return rows
+    }
+
     private func replaceDirectories(_ rows: [DirectoryDemand]) throws {
         try exec("DELETE FROM dir_now")
         let sql = "INSERT INTO dir_now (path, bytes_per_sec, share, scattered, hottest_file) VALUES (?, ?, ?, ?, ?)"
@@ -585,6 +650,7 @@ public final class Store {
             ("disk", tick.diskDevice),
             ("root", tick.root ? "1" : "0"),
             ("pid", String(getpid())),
+            ("dir_window_seconds", String(tick.directoryWindowSeconds)),
         ]
         for (key, value) in pairs {
             var stmt: OpaquePointer?
