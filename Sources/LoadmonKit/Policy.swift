@@ -70,9 +70,9 @@ public enum TimeScale {
 }
 
 public enum GraphSeries {
-    /// Mean of the samples in each `TimeScale.interval` window, painted across every
-    /// column that window overlaps. A one-second spike cannot occupy its own column,
-    /// and a narrow column still has a value so the stroke stays connected.
+    /// Display only. Stored samples stay on `TimeScale.interval`. This averages the
+    /// samples that overlap each log column so the stroke can be drawn. A column
+    /// narrower than one interval repeats that interval's value.
     ///
     /// A sample timestamp is the end of the interval it measured. The window is
     /// `(ts - interval, ts]`. A timestamp that lands on a boundary belongs to the
@@ -206,7 +206,8 @@ public struct ProcessSmoother {
                     cpu: sample.cpu,
                     gpu: sample.gpu,
                     net: sample.net,
-                    score: DemandScore.process(cpu: sample.cpu, gpu: sample.gpu, net: sample.net)
+                    score: DemandScore.process(cpu: sample.cpu, gpu: sample.gpu, net: sample.net),
+                    id: sample.key
                 )
             }
             .filter { $0.score >= 0.2 }

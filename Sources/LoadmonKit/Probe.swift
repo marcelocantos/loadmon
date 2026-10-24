@@ -26,6 +26,8 @@ struct RawReading {
     var wifi: Bool
     var procCPU: [Int32: UInt64]
     var procName: [Int32: String]
+    var procKey: [Int32: Data]
+    var procStarted: [Int32: Double]
 }
 
 final class SystemProbe {
@@ -71,8 +73,21 @@ final class SystemProbe {
             linkMbps: net.linkMbps,
             wifi: net.wifi,
             procCPU: procs.cpu,
-            procName: procs.names
+            procName: procs.names,
+            procKey: procs.keys,
+            procStarted: procs.started
         )
+    }
+
+    /// Pid plus kernel start time. The same call after this pid has been reused returns a new key.
+    func processIdentity(_ pid: Int32) -> (key: Data, started: Double)? {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size, info.pbi_start_tvsec > 0 else {
+            return nil
+        }
+        let started = Double(info.pbi_start_tvsec) + Double(info.pbi_start_tvusec) / 1_000_000
+        return (ProcessKey.make(pid: pid, startSeconds: info.pbi_start_tvsec, startMicroseconds: info.pbi_start_tvusec).bytes, started)
     }
 
     private func readCPU() -> (busy: UInt32, total: UInt32) {
@@ -325,12 +340,18 @@ final class SystemProbe {
         return name
     }
 
-    private func readProcesses() -> (cpu: [Int32: UInt64], names: [Int32: String]) {
+    private func readProcesses() -> (cpu: [Int32: UInt64], names: [Int32: String], keys: [Int32: Data], started: [Int32: Double]) {
         let pids = listAllPids()
         var cpu: [Int32: UInt64] = [:]
         var names: [Int32: String] = [:]
+        var keys: [Int32: Data] = [:]
+        var started: [Int32: Double] = [:]
         cpu.reserveCapacity(pids.count)
         for pid in pids where pid > 0 {
+            if let identity = processIdentity(pid) {
+                keys[pid] = identity.key
+                started[pid] = identity.started
+            }
             var info = proc_taskinfo()
             let got = proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &info, Int32(MemoryLayout<proc_taskinfo>.size))
             guard got == Int32(MemoryLayout<proc_taskinfo>.size) else { continue }
@@ -339,7 +360,7 @@ final class SystemProbe {
                 names[pid] = name
             }
         }
-        return (cpu, names)
+        return (cpu, names, keys, started)
     }
 
     private func processName(_ pid: Int32) -> String? {

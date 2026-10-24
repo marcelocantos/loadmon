@@ -68,7 +68,9 @@ final class Sampler {
         )
 
         var samples: [ProcessSample] = []
+        var observations: [ProcessObservation] = []
         var pids = Set(reading.procCPU.keys)
+        pids.formUnion(reading.procKey.keys)
         pids.formUnion(reading.gpuTimeByPid.keys)
         pids.formUnion(processNet.keys)
         for pid in pids {
@@ -90,10 +92,43 @@ final class Sampler {
                 ?? reading.gpuNameByPid[pid]
                 ?? netSnap.rows[pid]?.name
                 ?? "pid \(pid)"
+            let identity = reading.procKey[pid].map { (key: $0, started: reading.procStarted[pid] ?? 0) }
+                ?? probe.processIdentity(pid)
+            let key = identity?.key
+            let started = identity?.started ?? 0
+            if let key {
+                observations.append(
+                    ProcessObservation(
+                        key: key,
+                        pid: pid,
+                        started: started,
+                        name: name,
+                        cpu: cpuPct,
+                        gpu: gpuPct,
+                        net: processNet[pid] ?? 0
+                    )
+                )
+            }
             if cpuPct == 0, gpuPct == 0, (processNet[pid] ?? 0) == 0 { continue }
-            samples.append(ProcessSample(pid: pid, name: name, cpu: cpuPct, gpu: gpuPct, net: processNet[pid] ?? 0))
+            samples.append(
+                ProcessSample(
+                    pid: pid,
+                    name: name,
+                    cpu: cpuPct,
+                    gpu: gpuPct,
+                    net: processNet[pid] ?? 0,
+                    key: key ?? Data(),
+                    started: started
+                )
+            )
         }
         let scaled = scaleGPU(samples, device: gpu)
+        let scaledGPU = Dictionary(uniqueKeysWithValues: scaled.map { ($0.pid, $0.gpu) })
+        for index in observations.indices {
+            if let gpu = scaledGPU[observations[index].pid] {
+                observations[index].gpu = gpu
+            }
+        }
         let ranked = smoother.push(scaled)
 
         let dirHits = DirectoryRanker.rank(directoryWindow.observations)
@@ -124,7 +159,8 @@ final class Sampler {
             diskDevice: reading.diskDevice,
             root: geteuid() == 0,
             processes: ranked,
-            directories: directories
+            directories: directories,
+            series: observations
         )
     }
 
@@ -170,7 +206,9 @@ final class Sampler {
                 name: sample.name,
                 cpu: sample.cpu,
                 gpu: sample.gpu * scale,
-                net: sample.net
+                net: sample.net,
+                key: sample.key,
+                started: sample.started
             )
         }
     }
@@ -183,6 +221,7 @@ private func clamp(_ value: Double) -> Double {
 public final class Collector {
     public let store: Store
     private let sampler = Sampler()
+    private var archive = ProcessArchive()
     private let net = NettopCounters()
     private let dirs = DirectoryFeed()
     private var netPump: LinePump?
@@ -259,8 +298,11 @@ public final class Collector {
         while !stopped {
             let started = clock_gettime_nsec_np(CLOCK_MONOTONIC)
             if let tick = sampler.poll(net: net, dirs: dirs, gpuGauges: gauges) {
+                let series = archive.ingest(tick.series, at: tick.ts) { id, bucket in
+                    store.chunk(id: id, bucket: bucket)
+                }
                 do {
-                    try store.record(tick)
+                    try store.record(tick, series: series)
                 } catch {
                     fputs("loadmon: \(error)\n", stderr)
                 }

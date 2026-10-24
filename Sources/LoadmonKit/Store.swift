@@ -82,7 +82,32 @@ public final class Store {
               cpu REAL NOT NULL,
               gpu REAL NOT NULL,
               net REAL NOT NULL,
-              score REAL NOT NULL
+              score REAL NOT NULL,
+              id BLOB NOT NULL DEFAULT X''
+            )
+            """
+        )
+        if !columnNames("proc_now").contains("id") {
+            try exec("ALTER TABLE proc_now ADD COLUMN id BLOB NOT NULL DEFAULT X''")
+        }
+        try exec(
+            """
+            CREATE TABLE IF NOT EXISTS proc_life (
+              id BLOB PRIMARY KEY,
+              pid INTEGER NOT NULL,
+              started REAL NOT NULL,
+              ended REAL,
+              name TEXT NOT NULL
+            )
+            """
+        )
+        try exec(
+            """
+            CREATE TABLE IF NOT EXISTS proc_chunk (
+              id BLOB NOT NULL,
+              bucket INTEGER NOT NULL,
+              payload BLOB NOT NULL,
+              PRIMARY KEY (id, bucket)
             )
             """
         )
@@ -114,7 +139,7 @@ public final class Store {
         if let db { sqlite3_close(db) }
     }
 
-    public func record(_ tick: Tick, retaining seconds: Double = Store.retention) throws {
+    public func record(_ tick: Tick, series: [ProcessFlush] = [], retaining seconds: Double = Store.retention) throws {
         try queue.sync {
             try exec("BEGIN IMMEDIATE")
             do {
@@ -122,13 +147,52 @@ public final class Store {
                 try replaceProcesses(tick.processes)
                 try replaceDirectories(tick.directories)
                 try putMeta(tick)
+                try writeSeries(series)
                 let cutoff = Int64((tick.ts - seconds) * 1000)
                 try exec("DELETE FROM sample WHERE ts < \(cutoff)")
+                let oldestBucket = Int((tick.ts - seconds) / ProcessSeries.bucketSeconds)
+                try exec("DELETE FROM proc_chunk WHERE bucket < \(oldestBucket)")
+                try exec("DELETE FROM proc_life WHERE ended IS NOT NULL AND ended < \(tick.ts - seconds) AND id NOT IN (SELECT id FROM proc_chunk)")
                 try exec("COMMIT")
             } catch {
                 sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
                 throw error
             }
+        }
+    }
+
+    public func chunk(id: Data, bucket: Int) -> Data? {
+        queue.sync {
+            guard let db, id.count == 16 else { return nil }
+            var stmt: OpaquePointer?
+            defer { sqlite3_finalize(stmt) }
+            guard sqlite3_prepare_v2(db, "SELECT payload FROM proc_chunk WHERE id = ? AND bucket = ?", -1, &stmt, nil) == SQLITE_OK else {
+                return nil
+            }
+            bindBlob(stmt, 1, id)
+            sqlite3_bind_int(stmt, 2, Int32(bucket))
+            guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+            return columnBlob(stmt, 0)
+        }
+    }
+
+    /// Log-binned CPU, GPU, and network for one process. Disk stays empty.
+    public func seriesBins(id: Data, now: Double, columns: Int) -> [SeriesBin] {
+        queue.sync {
+            guard let db, columns > 0, id.count == 16 else { return [] }
+            var stmt: OpaquePointer?
+            defer { sqlite3_finalize(stmt) }
+            guard sqlite3_prepare_v2(db, "SELECT bucket, payload FROM proc_chunk WHERE id = ? ORDER BY bucket", -1, &stmt, nil) == SQLITE_OK else {
+                return []
+            }
+            bindBlob(stmt, 1, id)
+            var samples: [SamplePoint] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                let bucket = Int(sqlite3_column_int(stmt, 0))
+                guard let payload = columnBlob(stmt, 1) else { continue }
+                samples.append(contentsOf: ProcessSeries.samples(in: payload, bucket: bucket))
+            }
+            return GraphSeries.bins(samples: samples, now: now, columns: columns)
         }
     }
 
@@ -261,7 +325,7 @@ public final class Store {
 
     private func replaceProcesses(_ rows: [ProcessDemand]) throws {
         try exec("DELETE FROM proc_now")
-        let sql = "INSERT INTO proc_now (pid, name, cpu, gpu, net, score) VALUES (?, ?, ?, ?, ?, ?)"
+        let sql = "INSERT INTO proc_now (pid, name, cpu, gpu, net, score, id) VALUES (?, ?, ?, ?, ?, ?, ?)"
         for row in rows {
             var stmt: OpaquePointer?
             defer { sqlite3_finalize(stmt) }
@@ -274,7 +338,47 @@ public final class Store {
             sqlite3_bind_double(stmt, 4, row.gpu)
             sqlite3_bind_double(stmt, 5, row.net)
             sqlite3_bind_double(stmt, 6, row.score)
+            bindBlob(stmt, 7, row.id)
             guard sqlite3_step(stmt) == SQLITE_DONE else { throw StoreError.exec(lastError) }
+        }
+    }
+
+    private func writeSeries(_ rows: [ProcessFlush]) throws {
+        for row in rows where row.key.count == 16 {
+            var life: OpaquePointer?
+            defer { sqlite3_finalize(life) }
+            let lifeSQL = """
+                INSERT INTO proc_life (id, pid, started, ended, name) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                  pid = excluded.pid,
+                  started = excluded.started,
+                  ended = excluded.ended,
+                  name = excluded.name
+                """
+            guard sqlite3_prepare_v2(db, lifeSQL, -1, &life, nil) == SQLITE_OK else {
+                throw StoreError.exec(lastError)
+            }
+            bindBlob(life, 1, row.key)
+            sqlite3_bind_int(life, 2, row.pid)
+            sqlite3_bind_double(life, 3, row.started)
+            if let ended = row.ended {
+                sqlite3_bind_double(life, 4, ended)
+            } else {
+                sqlite3_bind_null(life, 4)
+            }
+            bindText(life, 5, row.name)
+            guard sqlite3_step(life) == SQLITE_DONE else { throw StoreError.exec(lastError) }
+            for chunk in row.chunks {
+                var stmt: OpaquePointer?
+                defer { sqlite3_finalize(stmt) }
+                guard sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO proc_chunk (id, bucket, payload) VALUES (?, ?, ?)", -1, &stmt, nil) == SQLITE_OK else {
+                    throw StoreError.exec(lastError)
+                }
+                bindBlob(stmt, 1, row.key)
+                sqlite3_bind_int(stmt, 2, Int32(chunk.bucket))
+                bindBlob(stmt, 3, chunk.payload)
+                guard sqlite3_step(stmt) == SQLITE_DONE else { throw StoreError.exec(lastError) }
+            }
         }
     }
 
@@ -339,7 +443,7 @@ public final class Store {
         guard let db else { return [] }
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
-        guard sqlite3_prepare_v2(db, "SELECT pid, name, cpu, gpu, net, score FROM proc_now ORDER BY score DESC", -1, &stmt, nil) == SQLITE_OK else {
+        guard sqlite3_prepare_v2(db, "SELECT pid, name, cpu, gpu, net, score, id FROM proc_now ORDER BY score DESC", -1, &stmt, nil) == SQLITE_OK else {
             return []
         }
         var rows: [ProcessDemand] = []
@@ -352,7 +456,8 @@ public final class Store {
                     cpu: sqlite3_column_double(stmt, 2),
                     gpu: sqlite3_column_double(stmt, 3),
                     net: sqlite3_column_double(stmt, 4),
-                    score: sqlite3_column_double(stmt, 5)
+                    score: sqlite3_column_double(stmt, 5),
+                    id: columnBlob(stmt, 6) ?? Data()
                 )
             )
         }
@@ -393,6 +498,34 @@ public final class Store {
     private var lastError: String {
         guard let db else { return "closed" }
         return String(cString: sqlite3_errmsg(db))
+    }
+
+    private func columnNames(_ table: String) -> Set<String> {
+        guard let db else { return [] }
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, "PRAGMA table_info(\(table))", -1, &stmt, nil) == SQLITE_OK else { return [] }
+        var names: Set<String> = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let text = sqlite3_column_text(stmt, 1) {
+                names.insert(String(cString: text))
+            }
+        }
+        return names
+    }
+
+    private func bindBlob(_ stmt: OpaquePointer?, _ index: Int32, _ value: Data) {
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        _ = value.withUnsafeBytes { raw in
+            sqlite3_bind_blob(stmt, index, raw.baseAddress, Int32(value.count), transient)
+        }
+    }
+
+    private func columnBlob(_ stmt: OpaquePointer?, _ index: Int32) -> Data? {
+        guard let bytes = sqlite3_column_blob(stmt, index) else { return nil }
+        let count = Int(sqlite3_column_bytes(stmt, index))
+        guard count > 0 else { return Data() }
+        return Data(bytes: bytes, count: count)
     }
 
     private func bindText(_ stmt: OpaquePointer?, _ index: Int32, _ value: String) {

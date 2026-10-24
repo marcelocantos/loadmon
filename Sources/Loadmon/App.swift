@@ -196,6 +196,9 @@ final class DashboardModel: ObservableObject {
     /// The installed LaunchDaemon, not the latest sample's root bit. That bit flips
     /// while the menu-bar app and loadmond both write, which flickered the banner.
     @Published var rootHelperRunning = false
+    /// Set when a process row is selected. The top graph then shows that process.
+    @Published var focus: ProcessFocus?
+    @Published var sparklines: [Data: [SeriesBin]] = [:]
 
     var onChange: (() -> Void)?
     private var store: Store?
@@ -238,6 +241,13 @@ final class DashboardModel: ObservableObject {
                 reading = latest
                 values = [latest.tick.cpu, latest.tick.gpu, latest.tick.net, latest.tick.disk]
                 status = ""
+                if let focus, let row = latest.tick.processes.first(where: { $0.id == focus.id }) {
+                    self.focus?.name = row.name
+                    self.focus?.pid = row.pid
+                    self.focus?.cpu = row.cpu
+                    self.focus?.gpu = row.gpu
+                    self.focus?.net = row.net
+                }
             }
             refreshHistory()
         }
@@ -248,14 +258,44 @@ final class DashboardModel: ObservableObject {
         onChange?()
     }
 
+    func selectProcess(_ row: ProcessDemand) {
+        guard row.id.count == 16 else { return }
+        focus = ProcessFocus(
+            id: row.id,
+            name: row.name,
+            pid: row.pid,
+            cpu: row.cpu,
+            gpu: row.gpu,
+            net: row.net
+        )
+        refreshHistory()
+    }
+
+    func showSystem() {
+        focus = nil
+        refreshHistory()
+    }
+
     func refreshHistory() {
         guard let store, !binning else { return }
         binning = true
         let now = Date().timeIntervalSince1970
+        let focusID = focus?.id
+        let sparkIDs = (reading?.tick.processes ?? []).map(\.id).filter { $0.count == 16 }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let bins = store.bins(now: now, columns: TimeScale.columns)
+            let bins: [SeriesBin]
+            if let focusID {
+                bins = store.seriesBins(id: focusID, now: now, columns: TimeScale.columns)
+            } else {
+                bins = store.bins(now: now, columns: TimeScale.columns)
+            }
+            var sparks: [Data: [SeriesBin]] = [:]
+            for id in sparkIDs {
+                sparks[id] = store.seriesBins(id: id, now: now, columns: 48)
+            }
             DispatchQueue.main.async {
                 self?.bins = bins
+                self?.sparklines = sparks
                 self?.binning = false
             }
         }
@@ -400,25 +440,65 @@ struct Dashboard: View {
 
     private var graph: some View {
         VStack(alignment: .leading, spacing: 4) {
+            if let focus = model.focus {
+                HStack(spacing: 8) {
+                    Text("Process")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(Color.accentColor.opacity(0.22)))
+                    Text(focus.name).lineLimit(1)
+                    Text("pid \(focus.pid)").font(.caption).foregroundStyle(.secondary)
+                    Spacer(minLength: 8)
+                    Button("System") { model.showSystem() }
+                        .buttonStyle(.borderless)
+                        .font(.caption)
+                }
+                Text(ProcessKey(bytes: focus.id).text)
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Text("This graph is \(focus.name), not the whole machine.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
             HStack(spacing: 14) {
-                ForEach(Array(Palette.channels.enumerated()), id: \.offset) { index, channel in
+                let channels = model.focus == nil ? Array(Palette.channels.enumerated()) : Array(Palette.channels.prefix(3).enumerated())
+                ForEach(channels, id: \.offset) { index, channel in
                     HStack(spacing: 4) {
                         Circle().fill(Palette.colors[index]).frame(width: 8, height: 8)
                         Text(channel.name).font(.caption)
-                        Text(model.reading.map { RateFormat.percent(value($0.tick, index)) } ?? "—")
+                        Text(legendPercent(index))
                             .font(.caption.monospacedDigit())
                     }
                 }
             }
-            HistoryGraph(bins: model.bins)
+            HistoryGraph(bins: model.bins, showsDisk: model.focus == nil, focused: model.focus != nil)
                 .frame(height: 200)
             timeAxis
-            if let tick = model.reading?.tick {
+            if model.focus == nil, let tick = model.reading?.tick {
                 Text("Net \(RateFormat.bytesPerSecond(tick.netBytesPerSec)) of the link · Disk \(RateFormat.bytesPerSecond(tick.diskBytesPerSec)) on \(tick.diskDevice)")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            } else if model.focus != nil {
+                Text("CPU, GPU, and network for this process. Disk stays on the system graph.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
         }
+    }
+
+    private func legendPercent(_ index: Int) -> String {
+        if let focus = model.focus {
+            let value: Double
+            switch index {
+            case 0: value = focus.cpu
+            case 1: value = focus.gpu
+            default: value = focus.net
+            }
+            return RateFormat.percent(value)
+        }
+        return model.reading.map { RateFormat.percent(value($0.tick, index)) } ?? "—"
     }
 
     /// Captions share the plot inset of `HistoryGraph` so they sit on the grid lines.
@@ -471,26 +551,40 @@ struct Dashboard: View {
     private var processSection: some View {
         VStack(alignment: .leading, spacing: 4) {
             Text("Processes").font(.subheadline.weight(.semibold))
-            Text("Ranked by the size of CPU, GPU, and network together. Pegging one of them outranks a mild spread across all three.")
+            Text("Ranked by the size of CPU, GPU, and network together. Select a row to graph that process.")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
             if let rows = model.reading?.tick.processes, !rows.isEmpty {
-                ForEach(rows, id: \.pid) { row in
-                    HStack(spacing: 8) {
-                        VStack(alignment: .leading, spacing: 0) {
-                            Text(row.name).lineLimit(1)
-                            Text("pid \(row.pid)").font(.caption2).foregroundStyle(.secondary)
+                ForEach(rows, id: \.rowID) { row in
+                    Button {
+                        model.selectProcess(row)
+                    } label: {
+                        HStack(spacing: 8) {
+                            VStack(alignment: .leading, spacing: 0) {
+                                Text(row.name).lineLimit(1)
+                                Text("pid \(row.pid)").font(.caption2).foregroundStyle(.secondary)
+                            }
+                            Sparkline(bins: model.sparklines[row.id] ?? [])
+                                .frame(width: 72, height: 16)
+                            Spacer(minLength: 4)
+                            HStack(spacing: 2) {
+                                MiniBar(value: row.cpu, color: Palette.colors[0])
+                                MiniBar(value: row.gpu, color: Palette.colors[1])
+                                MiniBar(value: row.net, color: Palette.colors[2])
+                            }
+                            Text(String(format: "%.0f", row.score))
+                                .font(.body.monospacedDigit())
+                                .frame(width: 32, alignment: .trailing)
                         }
-                        Spacer(minLength: 8)
-                        HStack(spacing: 2) {
-                            MiniBar(value: row.cpu, color: Palette.colors[0])
-                            MiniBar(value: row.gpu, color: Palette.colors[1])
-                            MiniBar(value: row.net, color: Palette.colors[2])
-                        }
-                        Text(String(format: "%.0f", row.score))
-                            .font(.body.monospacedDigit())
-                            .frame(width: 32, alignment: .trailing)
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    .padding(.vertical, 2)
+                    .padding(.horizontal, 4)
+                    .background(
+                        RoundedRectangle(cornerRadius: 4)
+                            .fill(model.focus?.id == row.id ? Color.accentColor.opacity(0.16) : Color.clear)
+                    )
                 }
             } else {
                 Text("No measurable process load yet.").font(.caption).foregroundStyle(.secondary)
@@ -575,9 +669,57 @@ struct MiniBar: View {
     }
 }
 
+struct ProcessFocus: Equatable {
+    var id: Data
+    var name: String
+    var pid: Int32
+    var cpu: Double
+    var gpu: Double
+    var net: Double
+}
+
+struct Sparkline: View {
+    var bins: [SeriesBin]
+
+    var body: some View {
+        Canvas { context, size in
+            var baseline = Path()
+            baseline.move(to: CGPoint(x: 0, y: size.height - 1))
+            baseline.addLine(to: CGPoint(x: size.width, y: size.height - 1))
+            context.stroke(baseline, with: .color(.primary.opacity(0.15)), lineWidth: 1)
+            let series: [(KeyPath<SeriesBin, Double>, Color)] = [
+                (\.net, Palette.colors[2]),
+                (\.gpu, Palette.colors[1]),
+                (\.cpu, Palette.colors[0]),
+            ]
+            for (key, color) in series {
+                var path = Path()
+                var drawing = false
+                for index in bins.indices {
+                    let bin = bins[index]
+                    let x = size.width * (CGFloat(index) + 0.5) / CGFloat(max(bins.count, 1))
+                    if bin.isEmpty {
+                        drawing = false
+                        continue
+                    }
+                    let y = size.height - size.height * CGFloat(min(100, max(0, bin[keyPath: key]))) / 100
+                    if drawing {
+                        path.addLine(to: CGPoint(x: x, y: y))
+                    } else {
+                        path.move(to: CGPoint(x: x, y: y))
+                        drawing = true
+                    }
+                }
+                context.stroke(path, with: .color(color), lineWidth: 1)
+            }
+        }
+    }
+}
+
 struct HistoryGraph: View {
     var bins: [SeriesBin]
-    @State private var hover: Int?
+    var showsDisk = true
+    var focused = false
 
     var body: some View {
         Canvas { context, size in
@@ -600,12 +742,14 @@ struct HistoryGraph: View {
                 context.stroke(line, with: .color(.primary.opacity(0.16)), lineWidth: 1)
             }
             guard !bins.isEmpty else { return }
-            let series: [(KeyPath<SeriesBin, Double>, Color)] = [
-                (\.disk, Palette.colors[3]),
+            var series: [(KeyPath<SeriesBin, Double>, Color)] = [
                 (\.net, Palette.colors[2]),
                 (\.gpu, Palette.colors[1]),
                 (\.cpu, Palette.colors[0]),
             ]
+            if showsDisk {
+                series.insert((\.disk, Palette.colors[3]), at: 0)
+            }
             for (key, color) in series {
                 var path = Path()
                 var drawing = false
@@ -628,11 +772,13 @@ struct HistoryGraph: View {
                 context.stroke(path, with: .color(color), lineWidth: 1.5)
             }
             if bins.allSatisfy(\.isEmpty) {
-                let note = Text("Collecting history").font(.caption).foregroundStyle(.secondary)
+                let note = Text(focused ? "No history for this process yet" : "Collecting history")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 context.draw(note, at: CGPoint(x: plot.midX, y: plot.midY), anchor: .center)
             }
         }
-        .background(Color.primary.opacity(0.03))
+        .background(focused ? Color.accentColor.opacity(0.08) : Color.primary.opacity(0.03))
         .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 }

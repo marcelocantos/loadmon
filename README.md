@@ -23,6 +23,12 @@ with each term already a percent of machine capacity. A process saturated on all
 
 Per-process CPU for other users, and per-directory disk I/O, require the root helper. GPU client time is readable without it. Per-process network uses `nettop`, which is started only while the popover is open. The popover's **Enable full monitoring** button installs `loadmond` as a LaunchDaemon. The helper records the four system series continuously and turns on directory tracing only while the popover is open.
 
+## Process history
+
+Every process the collector can see gets an identity from its pid and its kernel start time, shown as a UUID. A reused pid starts a new series. Selecting a row replaces the top graph with that process and labels it as one process; **System** returns to the machine. The small graph on the row is the same three series.
+
+Samples live in the same SQLite file. Each stored value is one five-second reading. Hours are only a compression container: a run of identical readings packs down, and dropping an old hour is how the eight-day retention works. A process that never leaves zero stores a lifecycle and no samples. Idle time after it has been active is kept, so those five-second slots are explicit zeros. The log graph averages whatever slots fall in a column when it draws. That average is computed when the graph is drawn. If a coarsened copy is stored later so the graph does not rescan the slots, it is a cache: the five-second samples stay the source of truth, and the cache can be thrown away and rebuilt from them. There is no separate database server.
+
 ## Directory granularity
 
 File I/O is charged to the parent directory. The list then walks the tree:

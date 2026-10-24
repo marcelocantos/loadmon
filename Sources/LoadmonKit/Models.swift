@@ -44,13 +44,25 @@ public struct ProcessSample: Equatable, Sendable {
     public var cpu: Double
     public var gpu: Double
     public var net: Double
+    public var key: Data
+    public var started: Double
 
-    public init(pid: Int32, name: String, cpu: Double, gpu: Double, net: Double) {
+    public init(
+        pid: Int32,
+        name: String,
+        cpu: Double,
+        gpu: Double,
+        net: Double,
+        key: Data = Data(),
+        started: Double = 0
+    ) {
         self.pid = pid
         self.name = name
         self.cpu = cpu
         self.gpu = gpu
         self.net = net
+        self.key = key
+        self.started = started
     }
 }
 
@@ -61,14 +73,29 @@ public struct ProcessDemand: Equatable, Sendable {
     public var gpu: Double
     public var net: Double
     public var score: Double
+    /// Durable process identity. Empty when the kernel start time could not be read.
+    public var id: Data
 
-    public init(pid: Int32, name: String, cpu: Double, gpu: Double, net: Double, score: Double) {
+    public init(
+        pid: Int32,
+        name: String,
+        cpu: Double,
+        gpu: Double,
+        net: Double,
+        score: Double,
+        id: Data = Data()
+    ) {
         self.pid = pid
         self.name = name
         self.cpu = cpu
         self.gpu = gpu
         self.net = net
         self.score = score
+        self.id = id
+    }
+
+    public var rowID: String {
+        id.isEmpty ? "pid:\(pid)" : id.base64EncodedString()
     }
 }
 
@@ -133,6 +160,8 @@ public struct Tick: Equatable, Sendable {
     public var root: Bool
     public var processes: [ProcessDemand]
     public var directories: [DirectoryDemand]
+    /// Every process we could identify this tick, including idle ones. Not the ranked list.
+    public var series: [ProcessObservation]
 
     public init(
         ts: Double,
@@ -147,7 +176,8 @@ public struct Tick: Equatable, Sendable {
         diskDevice: String,
         root: Bool,
         processes: [ProcessDemand],
-        directories: [DirectoryDemand]
+        directories: [DirectoryDemand],
+        series: [ProcessObservation] = []
     ) {
         self.ts = ts
         self.cpu = cpu
@@ -162,6 +192,7 @@ public struct Tick: Equatable, Sendable {
         self.root = root
         self.processes = processes
         self.directories = directories
+        self.series = series
     }
 }
 
