@@ -22,30 +22,42 @@ public enum TimeScale {
         return recentAge * exp((1 - f) * logSpan)
     }
 
-    /// Vertical grid, old to recent. Every age is a multiple of 5 seconds.
-    /// The step stays 5s while neighbors are at least ~3.5% of the axis apart
-    /// (5s, 10s, 15s). Past that, 5s lines would stack, so the step grows
-    /// through 30s, minutes, hours, and days. A label is omitted when the
-    /// caption would collide with its neighbors.
+    /// One grid step, used from the previous boundary up to `until`.
+    /// `label` is the caption at that boundary. Interior lines of the step are unlabeled.
+    private struct GridBand {
+        var step: Int
+        var until: Int
+        var label: String
+    }
+
+    /// Recent to old. Each band draws every multiple of its step, then the next band
+    /// takes over at `until`. Labels sit only on those handoffs, plus the 5s edge.
+    private static let bands: [GridBand] = [
+        GridBand(step: 5, until: 60, label: "1m"),
+        GridBand(step: 60, until: 5 * 60, label: "5m"),
+        GridBand(step: 5 * 60, until: 15 * 60, label: "15m"),
+        GridBand(step: 15 * 60, until: 60 * 60, label: "1h"),
+        GridBand(step: 60 * 60, until: 6 * 60 * 60, label: "6h"),
+        GridBand(step: 6 * 60 * 60, until: 24 * 60 * 60, label: "1d"),
+        GridBand(step: 24 * 60 * 60, until: 7 * 24 * 60 * 60, label: "7d"),
+    ]
+
+    /// Vertical grid, old to recent.
     public static let ticks: [AxisTick] = {
-        let marks: [(Double, String?)] = [
-            (7 * 24 * 60 * 60, "7d"),
-            (3 * 24 * 60 * 60, "3d"),
-            (24 * 60 * 60, "1d"),
-            (6 * 60 * 60, "6h"),
-            (3 * 60 * 60, nil),
-            (60 * 60, "1h"),
-            (30 * 60, nil),
-            (15 * 60, "15m"),
-            (5 * 60, "5m"),
-            (2 * 60, nil),
-            (60, "1m"),
-            (30, nil),
-            (15, "15s"),
-            (10, nil),
-            (5, "5s"),
-        ]
-        return marks.map { AxisTick(age: $0.0, label: $0.1, fraction: fraction(age: $0.0)) }
+        var marks: [(Int, String?)] = [(Int(recentAge), "5s")]
+        var cursor = Int(recentAge)
+        for band in bands {
+            var age = cursor + band.step
+            while age < band.until {
+                marks.append((age, nil))
+                age += band.step
+            }
+            marks.append((band.until, band.label))
+            cursor = band.until
+        }
+        return marks.reversed().map {
+            AxisTick(age: Double($0.0), label: $0.1, fraction: fraction(age: Double($0.0)))
+        }
     }()
 }
 

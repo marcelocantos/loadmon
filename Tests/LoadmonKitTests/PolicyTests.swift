@@ -13,23 +13,31 @@ import Testing
     #expect(TimeScale.logSpan / log(10) > 5)
 }
 
-@Test func timeGridUsesFiveSecondStepsThenWidensSoLabelsFit() {
+@Test func timeGridFillsEachStepUntilTheNextUnitChange() {
     let ticks = TimeScale.ticks
     #expect(ticks.first?.age == TimeScale.distantAge)
     #expect(ticks.last?.age == TimeScale.recentAge)
-    #expect(ticks.allSatisfy { $0.age.truncatingRemainder(dividingBy: 5) == 0 })
     let ages = ticks.map(\.age)
-    #expect(ages.contains(10))
-    #expect(ages.contains(15))
-    #expect(!ages.contains(20))
-    let fractions = ticks.map(\.fraction)
-    #expect(fractions == fractions.sorted())
-    for pair in zip(fractions, fractions.dropFirst()) {
-        #expect(pair.1 - pair.0 >= 0.03)
-    }
+    #expect(ages == ages.sorted(by: >))
+    #expect(ticks.map(\.fraction) == ticks.map(\.fraction).sorted())
+
+    #expect(covers(ages, from: 5, through: 60, by: 5))
+    #expect(covers(ages, from: 60, through: 5 * 60, by: 60))
+    #expect(covers(ages, from: 5 * 60, through: 15 * 60, by: 5 * 60))
+    #expect(covers(ages, from: 15 * 60, through: 60 * 60, by: 15 * 60))
+    #expect(covers(ages, from: 60 * 60, through: 6 * 60 * 60, by: 60 * 60))
+    #expect(covers(ages, from: 6 * 60 * 60, through: 24 * 60 * 60, by: 6 * 60 * 60))
+    #expect(covers(ages, from: 24 * 60 * 60, through: 7 * 24 * 60 * 60, by: 24 * 60 * 60))
+
+    // The minute band owns 1m–5m, so 2m, 3m, and 4m are present and 6m is not (that band is 5m).
+    #expect(ages.contains(2 * 60))
+    #expect(ages.contains(3 * 60))
+    #expect(ages.contains(4 * 60))
+    #expect(!ages.contains(6 * 60))
+    #expect(!ages.contains(20 * 60))
+
     let labels = ticks.compactMap(\.label)
-    #expect(labels.count >= 7)
-    #expect(labels == ["7d", "3d", "1d", "6h", "1h", "15m", "5m", "1m", "15s", "5s"])
+    #expect(labels == ["7d", "1d", "6h", "1h", "15m", "5m", "1m", "5s"])
     #expect(labels.allSatisfy { $0.range(of: #"^\d+[smhd]$"#, options: .regularExpression) != nil })
     let labeled = ticks.filter { $0.label != nil }.map(\.fraction)
     for pair in zip(labeled, labeled.dropFirst()) {
@@ -193,6 +201,10 @@ import Testing
     if !already {
         #expect(!RootHelper.isRunning(binary: binary))
     }
+}
+
+private func covers(_ ages: [Double], from start: Int, through end: Int, by step: Int) -> Bool {
+    stride(from: start, through: end, by: step).allSatisfy { ages.contains(Double($0)) }
 }
 
 private func sample(ts: Double, cpu: Double, root: Bool = false) -> Tick {
