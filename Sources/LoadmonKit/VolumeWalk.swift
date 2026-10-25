@@ -176,8 +176,211 @@ struct OSVolumeFS: VolumeFS {
     }
 }
 
-/// Root helper only. A full pass is rare: once at start, then once a day.
-/// The menu bar app does not walk the disk.
+/// One directory in the occupancy tree the server keeps. `bytes` includes
+/// descendants. `bytesPerSec` is recent I/O under this directory, already summed.
+public struct OccupancyNode: Equatable, Sendable {
+    public var path: String
+    public var bytes: UInt64
+    public var share: Double
+    public var bytesPerSec: Double
+    public var children: [OccupancyNode]
+
+    public init(path: String, bytes: UInt64, share: Double, bytesPerSec: Double, children: [OccupancyNode]) {
+        self.path = path
+        self.bytes = bytes
+        self.share = share
+        self.bytesPerSec = bytesPerSec
+        self.children = children
+    }
+}
+
+public struct OccupancyView: Equatable, Sendable {
+    public var scanning: Bool
+    public var measuredAt: Double?
+    public var partial: Bool
+    public var blockedCount: Int
+    public var blocked: [String]
+    public var windowSeconds: Double
+    public var tree: OccupancyNode?
+
+    public init(
+        scanning: Bool,
+        measuredAt: Double?,
+        partial: Bool,
+        blockedCount: Int,
+        blocked: [String],
+        windowSeconds: Double,
+        tree: OccupancyNode?
+    ) {
+        self.scanning = scanning
+        self.measuredAt = measuredAt
+        self.partial = partial
+        self.blockedCount = blockedCount
+        self.blocked = blocked
+        self.windowSeconds = windowSeconds
+        self.tree = tree
+    }
+}
+
+/// Census and I/O rates for the directory tree. The walk and the rate stamp
+/// both happen on the server, away from whoever is drawing the tree.
+public final class OccupancyTree: @unchecked Sendable {
+    private let lock = NSLock()
+    private var observations: [DirectoryObservation] = []
+    private var growth: [DirectoryObservation] = []
+    private var window: Double = 0
+    private var measuredAt: Double?
+    private var partial = false
+    private var blocked: [String] = []
+    private var blockedCount = 0
+    private var scanning = false
+    private var published = OccupancyView(
+        scanning: false,
+        measuredAt: nil,
+        partial: false,
+        blockedCount: 0,
+        blocked: [],
+        windowSeconds: 0,
+        tree: nil
+    )
+
+    public init() {}
+
+    public func view() -> OccupancyView {
+        lock.lock()
+        defer { lock.unlock() }
+        return published
+    }
+
+    public func setScanning(_ on: Bool) {
+        lock.lock()
+        scanning = on
+        republish()
+        lock.unlock()
+    }
+
+    /// A finished pass replaces the tree. A cancelled pass must not call this.
+    public func replace(census: VolumeCensus, at: Double) {
+        lock.lock()
+        observations = census.observations
+        measuredAt = at
+        partial = census.blockedCount > 0
+        blocked = census.blocked
+        blockedCount = census.blockedCount
+        scanning = false
+        republish()
+        lock.unlock()
+    }
+
+    /// Recent file I/O under the directories already in the tree.
+    public func attach(growth rows: [DirectoryObservation], windowSeconds: Double) {
+        lock.lock()
+        growth = rows
+        window = windowSeconds
+        if measuredAt != nil {
+            republish()
+        }
+        lock.unlock()
+    }
+
+    private func republish() {
+        let tree = measuredAt == nil
+            ? nil
+            : stamp(DirectoryRanker.problems(observations, cutoff: DirectoryRanker.problemCutoff))
+        published = OccupancyView(
+            scanning: scanning,
+            measuredAt: measuredAt,
+            partial: partial,
+            blockedCount: blockedCount,
+            blocked: blocked,
+            windowSeconds: window,
+            tree: tree
+        )
+    }
+
+    private func stamp(_ node: DirectoryProblem) -> OccupancyNode {
+        let io = growth.reduce(UInt64(0)) { sum, row in
+            let inside = node.path == "/" || row.directory == node.path || row.directory.hasPrefix(node.path + "/")
+            return inside ? sum + row.bytes : sum
+        }
+        let rate = window > 0 ? Double(io) / window : 0
+        return OccupancyNode(
+            path: node.path,
+            bytes: node.bytes,
+            share: node.share,
+            bytesPerSec: rate,
+            children: node.children.map { stamp($0) }
+        )
+    }
+}
+
+/// Walks the home volume on a background thread and publishes into `OccupancyTree`.
+/// Once at start, then once a day. The menu bar does not walk.
+public final class OccupancyWalker {
+    public static let interval: TimeInterval = 24 * 60 * 60
+
+    private let tree: OccupancyTree
+    private let root: String
+    private let volumeID: VolumeID
+    private let fs: VolumeFS
+    private var stopped = false
+
+    public init(tree: OccupancyTree, root: String, volumeID: VolumeID) {
+        self.tree = tree
+        self.root = root
+        self.volumeID = volumeID
+        self.fs = OSVolumeFS()
+    }
+
+    public func start() {
+        let thread = Thread { [weak self] in self?.loop() }
+        thread.name = "loadmon-volume"
+        thread.start()
+    }
+
+    public func stop() {
+        stopped = true
+    }
+
+    private func loop() {
+        while !stopped {
+            pass()
+            let deadline = Date().addingTimeInterval(Self.interval)
+            while !stopped, Date() < deadline {
+                Thread.sleep(forTimeInterval: 1)
+            }
+        }
+    }
+
+    private func pass() {
+        tree.setScanning(true)
+        let started = Date()
+        let census = VolumeWalk.list(root: root, volumeID: volumeID, fs: fs)
+        if stopped {
+            tree.setScanning(false)
+            return
+        }
+        tree.replace(census: census, at: Date().timeIntervalSince1970)
+        let bytes = census.observations.reduce(UInt64(0)) { $0 + $1.bytes }
+        let duration = Date().timeIntervalSince(started)
+        fputs(
+            String(
+                format: "loadmon: volume census root=%@ bytes=%llu dirs=%d files=%d blocked=%d mounts=%d duration=%.1fs\n",
+                root,
+                bytes,
+                census.directories,
+                census.files,
+                census.blockedCount,
+                census.mounts.count,
+                duration
+            ),
+            stderr
+        )
+    }
+}
+
+/// Writes a census into SQLite. The running server keeps its own in-memory tree
+/// and does not need this write.
 public final class VolumeWalker {
     public static let interval: TimeInterval = 24 * 60 * 60
 

@@ -21,7 +21,8 @@ if CommandLine.arguments.contains("--help") || CommandLine.arguments.contains("-
         GET /health is one plain-text line. GET /v1 lists the JSON routes.
         Samples are the stored five-second readings. This process writes them
         when loadmond is not running, and only reads while that root helper is
-        alive. The process tree is kept in memory either way.
+        alive. The process tree and the disk-use tree are kept in memory
+        either way. The disk walk runs here, not in the menu bar.
 
         --help-agent:
         Other agents should use this API instead of opening metrics.sqlite.
@@ -34,7 +35,8 @@ if CommandLine.arguments.contains("--help") || CommandLine.arguments.contains("-
         /v1/processes/{id} is that process alone. problems is stored size, the
         same cutoff on directory bytes. growth is recent file I/O, and the same
         bytes-per-second figure is on each problem node.
-        The root helper fills the size census. Do not start a second writer.
+        The disk-use tree is this process's in-memory census of the home volume.
+        Do not start a second writer.
         """
     )
     exit(0)
@@ -77,9 +79,25 @@ do {
 }
 
 let collector = Collector(store: store)
+let occupancy = OccupancyTree()
+collector.trackOccupancy(occupancy)
 collector.setRecording(false)
 collector.start()
-let server = LoadmonServer(store: { store }, tree: { collector.processTree() })
+let walker: OccupancyWalker?
+if let volume = VolumeMount.containing(home) {
+    let started = OccupancyWalker(tree: occupancy, root: volume.mount, volumeID: volume.id)
+    started.start()
+    walker = started
+} else {
+    walker = nil
+    fputs("loadmon-api: no volume for \(home)\n", stderr)
+}
+_ = walker
+let server = LoadmonServer(
+    store: { store },
+    tree: { collector.processTree() },
+    disk: { occupancy.view() }
+)
 let port: UInt16
 do {
     port = try server.start(host: address.host, port: address.port)

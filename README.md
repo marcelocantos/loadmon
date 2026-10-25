@@ -21,7 +21,7 @@ sqrt(cpu² + gpu² + net²) / sqrt(3)
 
 with each term already a percent of machine capacity. A process saturated on all three scores 100. A process saturated on one scores about 57.7, which still ranks above a process at 40 on all three. In the process tree, that score is cumulative: the process plus every process it started.
 
-Per-process CPU for other users requires the root helper. GPU client time is readable without it. Per-process network uses `nettop`, which is started only while the popover is open. The popover's **Enable full monitoring** button installs `loadmond` as a LaunchDaemon. The helper records the four system series continuously. It also walks the home volume about once a day for the disk-use tab, and it turns on directory I/O tracing only while the popover is open.
+Per-process CPU for other users requires the root helper. GPU client time is readable without it. Per-process network uses `nettop`, which is started only while the popover is open. The popover's **Enable full monitoring** button installs `loadmond` as a LaunchDaemon. The helper records the four system series continuously. It turns on directory I/O tracing only while the popover is open. The disk-use census is a separate walk inside the local server, about once a day, kept in that process's memory.
 
 ## Process history
 
@@ -35,7 +35,7 @@ Under the graph, **Processes** and **Disk use** are separate trees.
 
 Processes is the parent-child tree. The number on a row is that process plus the processes it started, and the heaviest row is first among its siblings. Selecting a row graphs that process alone. The small graph on the row is that process's own history.
 
-Disk use is stored space on the home volume. A folder's number includes everything inside it, and the largest folder is first among its siblings. A level stops once the listed folders cover 60% of that folder. The root collector writes this census about once a day; until the first census finishes, the tab is empty.
+Disk use is stored space on the home volume. A folder's number includes everything inside it, and the largest folder is first among its siblings. A level stops once the listed folders cover 60% of that folder. The local server walks the home volume about once a day and keeps the tree in memory. The menu bar only reads that tree. Until the first walk finishes, the tab says the census is still running.
 
 The Disk meter and the graph series stay disk I/O, the service time described above. Recent directory I/O is still collected for the API. `GET /v1/directories` is that I/O list: generic roots stay open, and any other directory opens while its hottest child holds at least 25% of its bytes.
 
@@ -57,7 +57,7 @@ Every value the API returns is one stored five-second reading. It does not retur
 | GET | `/v1/processes/{id}/samples` | That process's five-second CPU, GPU, and network slots. The window and limit match the system samples. Disk is not a per-process series. |
 | GET | `/v1/lives?limit=` | Known process lives, newest start first. `limit` defaults to 100 and stops at 1000. |
 | GET | `/v1/directories` | Current directory ranking, the same dominance cut as the popover. This is recent I/O. |
-| GET | `/v1/directories/problems?cutoff=` | Trees that hold the bytes on disk. At each directory, children are ordered by stored subtree bytes and kept until they cover `cutoff` of that level. `cutoff` defaults to `0.6`. `measure` is `directory_bytes` (allocated file bytes). `bytes_per_sec` on a node is recent I/O under that tree. `measured` is false until the root helper has finished a census. `partial` means some directories could not be read. |
+| GET | `/v1/directories/problems?cutoff=` | Trees that hold the bytes on disk. At each directory, children are ordered by stored subtree bytes and kept until they cover `cutoff` of that level. `cutoff` defaults to `0.6`. `measure` is `directory_bytes` (allocated file bytes). `bytes_per_sec` on a node is recent I/O under that tree. `measured` is false until the server has finished a census. `scanning` is true while a walk is in progress. `partial` means some directories could not be read. |
 | GET | `/v1/directories/growth?cutoff=` | The same cut applied to recent file I/O, for a tree that is growing quickly even when it is not yet large. |
 
 ```

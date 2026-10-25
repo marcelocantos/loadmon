@@ -37,6 +37,7 @@ public enum LoadmonAPI {
         target: String,
         store: Store?,
         tree: [ProcessNode]? = nil,
+        disk: OccupancyView? = nil,
         now: Double
     ) -> APIReply {
         guard method == "GET" else {
@@ -69,7 +70,7 @@ public enum LoadmonAPI {
         case "/v1/directories/growth":
             return directoryGrowth(store: store, query: query)
         case "/v1/directories/problems":
-            return directoryProblems(store: store, query: query)
+            return directoryProblems(store: store, disk: disk, query: query)
         default:
             return processRoute(path: path, store: store, query: query, now: now)
         }
@@ -208,10 +209,13 @@ public enum LoadmonAPI {
     }
 
     /// Directories whose stored bytes cover the cutoff at each level.
-    /// `bytes_per_sec` on a node is recent I/O under that directory, when the collector has any.
-    private static func directoryProblems(store: Store?, query: [String: String]) -> APIReply {
-        guard let store else { return unavailable() }
+    /// `bytes_per_sec` on a node is recent I/O under that directory, stamped by the sweep.
+    private static func directoryProblems(store: Store?, disk: OccupancyView?, query: [String: String]) -> APIReply {
         guard let cutoff = cutoff(from: query) else { return bad("bad query") }
+        if let disk {
+            return occupancyReply(disk, cutoff: cutoff)
+        }
+        guard let store else { return unavailable() }
         let volume = store.volumeSnapshot()
         let growth = store.directoryObservations()
         let tree = DirectoryRanker.problems(volume.observations, cutoff: cutoff)
@@ -232,6 +236,39 @@ public enum LoadmonAPI {
             body["measured_at"] = NSNull()
         }
         return jsonReply(body)
+    }
+
+    /// The server already cut and stamped this tree. `cutoff` was checked so a bad query still fails.
+    private static func occupancyReply(_ disk: OccupancyView, cutoff: Double) -> APIReply {
+        _ = cutoff
+        var body: [String: Any] = [
+            "measure": "directory_bytes",
+            "cutoff": DirectoryRanker.problemCutoff,
+            "measured": disk.measuredAt != nil,
+            "scanning": disk.scanning,
+            "partial": disk.partial,
+            "blocked_count": disk.blockedCount,
+            "blocked": disk.blocked,
+            "bytes": NSNumber(value: disk.tree?.bytes ?? 0),
+            "window_seconds": disk.windowSeconds,
+            "tree": disk.tree.map(occupancyJSON) ?? NSNull(),
+        ]
+        if let measuredAt = disk.measuredAt {
+            body["measured_at"] = measuredAt
+        } else {
+            body["measured_at"] = NSNull()
+        }
+        return jsonReply(body)
+    }
+
+    private static func occupancyJSON(_ node: OccupancyNode) -> [String: Any] {
+        [
+            "path": node.path,
+            "bytes": NSNumber(value: node.bytes),
+            "share": node.share,
+            "bytes_per_sec": node.bytesPerSec,
+            "children": node.children.map(occupancyJSON),
+        ]
     }
 
     private static func lives(store: Store?, query: [String: String]) -> APIReply {
@@ -512,14 +549,20 @@ public enum LoadmonAPI {
 public final class LoadmonServer: @unchecked Sendable {
     private let store: () -> Store?
     private let tree: () -> [ProcessNode]?
+    private let disk: () -> OccupancyView?
     private let state = NSLock()
     private var stopFlag = false
     private var listenFD: Int32 = -1
     private var thread: Thread?
 
-    public init(store: @escaping () -> Store?, tree: @escaping () -> [ProcessNode]? = { nil }) {
+    public init(
+        store: @escaping () -> Store?,
+        tree: @escaping () -> [ProcessNode]? = { nil },
+        disk: @escaping () -> OccupancyView? = { nil }
+    ) {
         self.store = store
         self.tree = tree
+        self.disk = disk
     }
 
     deinit { stop() }
@@ -638,6 +681,7 @@ public final class LoadmonServer: @unchecked Sendable {
                 target: request.target,
                 store: store(),
                 tree: tree(),
+                disk: disk(),
                 now: Date().timeIntervalSince1970
             )
         } else {

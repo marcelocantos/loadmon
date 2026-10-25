@@ -21,6 +21,42 @@ private struct MemVolume: VolumeFS {
     }
 }
 
+@Test func occupancyTreePublishesTheCensusAndStampsIoLater() {
+    let tree = OccupancyTree()
+    #expect(tree.view().tree == nil)
+    tree.setScanning(true)
+    #expect(tree.view().scanning == true)
+    #expect(tree.view().tree == nil)
+    tree.replace(
+        census: VolumeCensus(
+            observations: [
+                DirectoryObservation(directory: "/disk/big", bytes: 800),
+                DirectoryObservation(directory: "/disk/small", bytes: 200),
+            ],
+            blocked: ["/disk/secret"],
+            blockedCount: 1,
+            mounts: [],
+            directories: 3,
+            files: 2
+        ),
+        at: 10
+    )
+    let published = tree.view()
+    #expect(published.scanning == false)
+    #expect(published.partial == true)
+    #expect(published.tree?.bytes == 1000)
+    #expect(published.tree?.children.map(\.path) == ["/disk"])
+    #expect(published.tree?.children.first?.children.map(\.path) == ["/disk/big"])
+    tree.attach(
+        growth: [DirectoryObservation(directory: "/disk/big/hot", bytes: 500)],
+        windowSeconds: 10
+    )
+    let rated = tree.view().tree
+    #expect(rated?.bytesPerSec == 50)
+    #expect(rated?.children.first?.bytesPerSec == 50)
+    #expect(rated?.children.first?.children.first?.bytesPerSec == 50)
+}
+
 @Test func volumeWalkStaysOnTheVolumeAndSumsFilesInPlace() {
     let here = VolumeID(a: 1, b: 1)
     let other = VolumeID(a: 2, b: 2)

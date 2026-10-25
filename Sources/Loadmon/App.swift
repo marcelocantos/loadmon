@@ -213,8 +213,7 @@ final class DashboardModel: ObservableObject {
     private var binning = false
     private var historyTick = 0
     private var detail = false
-    private var diskStamp: Double = -1
-    private var diskRanking = false
+    private var diskFetch = false
     private var treeFetch = false
 
     func open() throws {
@@ -354,33 +353,56 @@ final class DashboardModel: ObservableObject {
         )
     }
 
-    /// The census changes about once a day. Ranking it walks every stored directory, so skip it when the stamp is unchanged.
+    /// Copies the occupancy tree the server already built. No walk and no ranking here.
     private func refreshDiskTree() {
-        guard let store, !diskRanking else { return }
-        let stamp = store.volumeMeasuredAt() ?? 0
-        guard stamp != diskStamp else { return }
-        diskStamp = stamp
-        diskRanking = true
-        diskLoading = stamp != 0
+        guard !diskFetch else { return }
+        diskFetch = true
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let tree: DirectoryProblem?
-            let partial: Bool
-            if stamp == 0 {
-                tree = nil
-                partial = false
-            } else {
-                let volume = store.volumeSnapshot()
-                tree = DirectoryRanker.problems(volume.observations, cutoff: DirectoryRanker.problemCutoff)
-                partial = volume.partial
-            }
+            let fetched = Self.fetchDiskTree()
             DispatchQueue.main.async {
                 guard let self else { return }
-                self.diskTree = tree
-                self.diskPartial = partial
-                self.diskRanking = false
-                self.diskLoading = false
+                self.diskFetch = false
+                guard let fetched else { return }
+                self.diskTree = fetched.tree
+                self.diskPartial = fetched.partial
+                self.diskLoading = fetched.tree == nil && fetched.scanning
             }
         }
+    }
+
+    private struct DiskFetch {
+        var tree: DirectoryProblem?
+        var partial: Bool
+        var scanning: Bool
+    }
+
+    private static func fetchDiskTree() -> DiskFetch? {
+        guard let url = URL(string: "http://127.0.0.1:18746/v1/directories/problems") else { return nil }
+        var request = URLRequest(url: url, timeoutInterval: 2)
+        request.httpMethod = "GET"
+        let done = DispatchSemaphore(value: 0)
+        var body: Data?
+        URLSession.shared.dataTask(with: request) { data, _, _ in
+            body = data
+            done.signal()
+        }.resume()
+        guard done.wait(timeout: .now() + 2) == .success, let body,
+              let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
+        else { return nil }
+        let tree = (object["tree"] as? [String: Any]).flatMap(decodeDirectory)
+        return DiskFetch(
+            tree: tree,
+            partial: (object["partial"] as? NSNumber)?.boolValue ?? false,
+            scanning: (object["scanning"] as? NSNumber)?.boolValue ?? false
+        )
+    }
+
+    private static func decodeDirectory(_ item: [String: Any]) -> DirectoryProblem? {
+        guard let path = item["path"] as? String else { return nil }
+        let children = (item["children"] as? [[String: Any]])?.compactMap(decodeDirectory) ?? []
+        let bytes = (item["bytes"] as? NSNumber)?.uint64Value ?? 0
+        let share = (item["share"] as? NSNumber)?.doubleValue ?? 0
+        return DirectoryProblem(path: path, bytes: bytes, share: share, children: children)
     }
 
     func showSystem() {
@@ -713,7 +735,7 @@ struct Dashboard: View {
             } else if model.diskLoading {
                 Text("Reading the disk census…").font(.caption).foregroundStyle(.secondary)
             } else {
-                Text("Total disk use appears after the root collector finishes a census of the home volume.")
+                Text("Total disk use appears when the server finishes its census of the home volume.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

@@ -302,6 +302,7 @@ public final class Collector {
     private let recordGate = NSLock()
     private var recording = true
     private var archive = ProcessArchive()
+    private var occupancy: OccupancyTree?
     private let net = NettopCounters()
     private let dirs = DirectoryFeed()
     private var netPump: LinePump?
@@ -315,6 +316,11 @@ public final class Collector {
 
     public func processTree() -> [ProcessNode] {
         sampler.processTree()
+    }
+
+    /// Directory totals are published here. The sample thread stamps I/O onto them.
+    public func trackOccupancy(_ tree: OccupancyTree) {
+        occupancy = tree
     }
 
     /// When false, the sweep still updates the in-memory tree and skips the database.
@@ -400,14 +406,17 @@ public final class Collector {
         var gauges: [Double] = []
         while !stopped {
             let started = clock_gettime_nsec_np(CLOCK_MONOTONIC)
-            if let tick = sampler.poll(net: net, dirs: dirs, gpuGauges: gauges), isRecording() {
-                let series = archive.ingest(tick.series, at: tick.ts) { id, bucket in
-                    store.chunk(id: id, bucket: bucket)
-                }
-                do {
-                    try store.record(tick, series: series)
-                } catch {
-                    fputs("loadmon: \(error)\n", stderr)
+            if let tick = sampler.poll(net: net, dirs: dirs, gpuGauges: gauges) {
+                occupancy?.attach(growth: tick.directoryObservations, windowSeconds: tick.directoryWindowSeconds)
+                if isRecording() {
+                    let series = archive.ingest(tick.series, at: tick.ts) { id, bucket in
+                        store.chunk(id: id, bucket: bucket)
+                    }
+                    do {
+                        try store.record(tick, series: series)
+                    } catch {
+                        fputs("loadmon: \(error)\n", stderr)
+                    }
                 }
             }
             gauges = []
