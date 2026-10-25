@@ -199,6 +199,12 @@ final class DashboardModel: ObservableObject {
     /// Set when a process row is selected. The top graph then shows that process.
     @Published var focus: ProcessFocus?
     @Published var sparklines: [Data: [SeriesBin]] = [:]
+    /// Full parent-child tree. Siblings are already ordered by cumulative load.
+    @Published var processTree: [ProcessNode] = []
+    /// Occupancy tree for the home volume. Nil until a census exists.
+    @Published var diskTree: DirectoryProblem?
+    @Published var diskPartial = false
+    @Published var diskLoading = false
 
     var onChange: (() -> Void)?
     private var store: Store?
@@ -207,6 +213,8 @@ final class DashboardModel: ObservableObject {
     private var binning = false
     private var historyTick = 0
     private var detail = false
+    private var diskStamp: Double = -1
+    private var diskRanking = false
 
     func open() throws {
         guard let home = LoadmonPaths.homeDirectory() else {
@@ -251,13 +259,15 @@ final class DashboardModel: ObservableObject {
                 reading = latest
                 values = [latest.tick.cpu, latest.tick.gpu, latest.tick.net, latest.tick.disk]
                 status = ""
-                if let focus, let row = latest.tick.processes.first(where: { $0.id == focus.id }) {
-                    self.focus?.name = row.name
-                    self.focus?.pid = row.pid
-                    self.focus?.cpu = row.ownCPU
-                    self.focus?.gpu = row.ownGPU
-                    self.focus?.net = row.ownNet
+                processTree = ProcessRanker.tree(store.processLoads(), cutoff: 1)
+                if let focus, let node = processNode(id: focus.id, in: processTree) {
+                    self.focus?.name = node.name
+                    self.focus?.pid = node.pid
+                    self.focus?.cpu = node.ownCPU
+                    self.focus?.gpu = node.ownGPU
+                    self.focus?.net = node.ownNet
                 }
+                refreshDiskTree()
             }
             refreshHistory()
         }
@@ -268,17 +278,54 @@ final class DashboardModel: ObservableObject {
         onChange?()
     }
 
-    func selectProcess(_ row: ProcessDemand) {
-        guard row.id.count == 16 else { return }
+    func selectProcess(_ node: ProcessNode) {
+        guard node.id.count == 16 else { return }
         focus = ProcessFocus(
-            id: row.id,
-            name: row.name,
-            pid: row.pid,
-            cpu: row.ownCPU,
-            gpu: row.ownGPU,
-            net: row.ownNet
+            id: node.id,
+            name: node.name,
+            pid: node.pid,
+            cpu: node.ownCPU,
+            gpu: node.ownGPU,
+            net: node.ownNet
         )
         refreshHistory()
+    }
+
+    private func processNode(id: Data, in nodes: [ProcessNode]) -> ProcessNode? {
+        for node in nodes {
+            if node.id == id { return node }
+            if let found = processNode(id: id, in: node.children) { return found }
+        }
+        return nil
+    }
+
+    /// The census changes about once a day. Ranking it walks every stored directory, so skip it when the stamp is unchanged.
+    private func refreshDiskTree() {
+        guard let store, !diskRanking else { return }
+        let stamp = store.volumeMeasuredAt() ?? 0
+        guard stamp != diskStamp else { return }
+        diskStamp = stamp
+        diskRanking = true
+        diskLoading = stamp != 0
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let tree: DirectoryProblem?
+            let partial: Bool
+            if stamp == 0 {
+                tree = nil
+                partial = false
+            } else {
+                let volume = store.volumeSnapshot()
+                tree = DirectoryRanker.problems(volume.observations, cutoff: DirectoryRanker.problemCutoff)
+                partial = volume.partial
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.diskTree = tree
+                self.diskPartial = partial
+                self.diskRanking = false
+                self.diskLoading = false
+            }
+        }
     }
 
     func showSystem() {
@@ -291,7 +338,7 @@ final class DashboardModel: ObservableObject {
         binning = true
         let now = Date().timeIntervalSince1970
         let focusID = focus?.id
-        let sparkIDs = (reading?.tick.processes ?? []).map(\.id).filter { $0.count == 16 }
+        let sparkIDs = processIdentifiers(in: processTree)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let bins: [SeriesBin]
             if let focusID {
@@ -339,6 +386,15 @@ final class DashboardModel: ObservableObject {
     }
 
     var home: String { NSHomeDirectory() }
+
+    private func processIdentifiers(in nodes: [ProcessNode]) -> [Data] {
+        var ids: [Data] = []
+        for node in nodes {
+            if node.id.count == 16 { ids.append(node.id) }
+            ids.append(contentsOf: processIdentifiers(in: node.children))
+        }
+        return ids
+    }
 
     private func detailFlagPath() -> String? {
         guard let home = LoadmonPaths.homeDirectory() else { return nil }
@@ -412,8 +468,14 @@ enum RootInstaller {
     }
 }
 
+private enum BoardTab: Hashable {
+    case processes
+    case disk
+}
+
 struct Dashboard: View {
     @ObservedObject var model: DashboardModel
+    @State private var tab = BoardTab.processes
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -422,11 +484,21 @@ struct Dashboard: View {
             if !model.rootHelperRunning {
                 rootBanner
             }
+            Picker("Section", selection: $tab) {
+                Text("Processes").tag(BoardTab.processes)
+                Text("Disk use").tag(BoardTab.disk)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
             ScrollView {
-                VStack(alignment: .leading, spacing: 8) {
-                    processSection
-                    directorySection
+                Group {
+                    if tab == .processes {
+                        processSection
+                    } else {
+                        diskSection
+                    }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
             footer
         }
@@ -540,7 +612,7 @@ struct Dashboard: View {
 
     private var rootBanner: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Other users' processes and directory I/O need the root collector.")
+            Text("Other users' processes, and the disk census, need the root collector.")
                 .font(.caption)
             HStack {
                 Button(model.installing ? "Waiting for approval…" : "Enable full monitoring") {
@@ -560,83 +632,33 @@ struct Dashboard: View {
 
     private var processSection: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("Processes").font(.subheadline.weight(.semibold))
-            Text("A row is that process plus the ones it started. The largest children stay listed until they cover 60% of the level. Select a row to graph that process alone.")
+            Text("A row is that process plus the ones it started. Heaviest first at each level. Select a row to graph that process alone.")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
-            if let rows = model.reading?.tick.processes, !rows.isEmpty {
-                ForEach(rows, id: \.rowID) { row in
-                    Button {
-                        model.selectProcess(row)
-                    } label: {
-                        HStack(spacing: 8) {
-                            Color.clear.frame(width: CGFloat(min(row.depth, 8)) * 12)
-                            VStack(alignment: .leading, spacing: 0) {
-                                Text(row.name).lineLimit(1)
-                                HStack(spacing: 4) {
-                                    Text("pid \(row.pid)").font(.caption2).foregroundStyle(.secondary)
-                                    if includesChildren(row) {
-                                        Text("includes children").font(.caption2).foregroundStyle(.secondary)
-                                    }
-                                }
-                            }
-                            Sparkline(bins: model.sparklines[row.id] ?? [])
-                                .frame(width: 72, height: 16)
-                            Spacer(minLength: 4)
-                            HStack(spacing: 2) {
-                                MiniBar(value: row.cpu, color: Palette.colors[0])
-                                MiniBar(value: row.gpu, color: Palette.colors[1])
-                                MiniBar(value: row.net, color: Palette.colors[2])
-                            }
-                            Text(String(format: "%.0f", row.score))
-                                .font(.body.monospacedDigit())
-                                .frame(width: 32, alignment: .trailing)
-                        }
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .padding(.vertical, 2)
-                    .padding(.horizontal, 4)
-                    .background(
-                        RoundedRectangle(cornerRadius: 4)
-                            .fill(model.focus?.id == row.id ? Color.accentColor.opacity(0.16) : Color.clear)
-                    )
-                }
-            } else {
+            if model.processTree.isEmpty {
                 Text("No measurable process load yet.").font(.caption).foregroundStyle(.secondary)
+            } else {
+                ProcessOutline(model: model, nodes: model.processTree)
             }
         }
     }
 
-    private var directorySection: some View {
+    private var diskSection: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("Directories").font(.subheadline.weight(.semibold))
-                .padding(.top, 8)
-            Text("Main volume, last 30 seconds. A folder stays collapsed while its I/O is spread out, and opens while one child holds at least a quarter of it.")
+            Text("Space used, including everything inside the folder. Largest first at each level. A level lists folders until they cover 60% of that folder.")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
-            if !model.rootHelperRunning {
-                Text("Directory attribution starts once the root collector is running.")
-                    .font(.caption)
+            if model.diskPartial {
+                Text("Some directories could not be read, so this total is short.")
+                    .font(.caption2)
                     .foregroundStyle(.secondary)
-            } else if let rows = model.reading?.tick.directories, !rows.isEmpty {
-                ForEach(rows, id: \.path) { row in
-                    HStack(spacing: 8) {
-                        VStack(alignment: .leading, spacing: 0) {
-                            Text(directoryTitle(row))
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            if let file = row.hottestFile {
-                                Text(file).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-                            }
-                        }
-                        Spacer(minLength: 8)
-                        Text(RateFormat.bytesPerSecond(row.bytesPerSec))
-                            .font(.body.monospacedDigit())
-                    }
-                }
+            }
+            if let tree = model.diskTree {
+                DiskOutline(home: model.home, nodes: [tree])
+            } else if model.diskLoading {
+                Text("Reading the disk census…").font(.caption).foregroundStyle(.secondary)
             } else {
-                Text("No attributed disk I/O in the last 30 seconds.")
+                Text("Total disk use appears after the root collector finishes a census of the home volume.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -661,16 +683,138 @@ struct Dashboard: View {
         default: return tick.disk
         }
     }
+}
 
-    private func includesChildren(_ row: ProcessDemand) -> Bool {
-        let own = DemandScore.process(cpu: row.ownCPU, gpu: row.ownGPU, net: row.ownNet)
-        return row.score > own + 0.5
+private struct ProcessOutline: View {
+    @ObservedObject var model: DashboardModel
+    var nodes: [ProcessNode]
+    @State private var collapsed: Set<Int32> = []
+
+    var body: some View {
+        ForEach(nodes, id: \.pid) { node in
+            if node.children.isEmpty {
+                row(node)
+            } else {
+                DisclosureGroup(isExpanded: expanded(node.pid)) {
+                    ProcessOutline(model: model, nodes: node.children)
+                } label: {
+                    row(node)
+                }
+            }
+        }
     }
 
-    private func directoryTitle(_ row: DirectoryDemand) -> String {
-        let path = RateFormat.displayPath(row.path, home: model.home)
-        if row.scattered { return "other in \(path)" }
-        return path
+    private func expanded(_ pid: Int32) -> Binding<Bool> {
+        Binding(
+            get: { !collapsed.contains(pid) },
+            set: { open in
+                if open {
+                    collapsed.remove(pid)
+                } else {
+                    collapsed.insert(pid)
+                }
+            }
+        )
+    }
+
+    private func row(_ node: ProcessNode) -> some View {
+        Button {
+            model.selectProcess(node)
+        } label: {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(node.name).lineLimit(1)
+                    HStack(spacing: 4) {
+                        Text("pid \(node.pid)").font(.caption2).foregroundStyle(.secondary)
+                        if includesChildren(node) {
+                            Text("includes children").font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                Sparkline(bins: model.sparklines[node.id] ?? [])
+                    .frame(width: 72, height: 16)
+                Spacer(minLength: 4)
+                HStack(spacing: 2) {
+                    MiniBar(value: node.cpu, color: Palette.colors[0])
+                    MiniBar(value: node.gpu, color: Palette.colors[1])
+                    MiniBar(value: node.net, color: Palette.colors[2])
+                }
+                Text(String(format: "%.0f", node.score))
+                    .font(.body.monospacedDigit())
+                    .frame(width: 32, alignment: .trailing)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.vertical, 2)
+        .padding(.horizontal, 4)
+        .background(
+            RoundedRectangle(cornerRadius: 4)
+                .fill(model.focus?.id == node.id ? Color.accentColor.opacity(0.16) : Color.clear)
+        )
+    }
+
+    private func includesChildren(_ node: ProcessNode) -> Bool {
+        let own = DemandScore.process(cpu: node.ownCPU, gpu: node.ownGPU, net: node.ownNet)
+        return node.score > own + 0.5
+    }
+}
+
+private struct DiskOutline: View {
+    var home: String
+    var nodes: [DirectoryProblem]
+    @State private var collapsed: Set<String> = []
+
+    var body: some View {
+        ForEach(nodes, id: \.path) { node in
+            if node.children.isEmpty {
+                row(node)
+            } else {
+                DisclosureGroup(isExpanded: expanded(node.path)) {
+                    DiskOutline(home: home, nodes: node.children)
+                } label: {
+                    row(node)
+                }
+            }
+        }
+    }
+
+    private func expanded(_ path: String) -> Binding<Bool> {
+        Binding(
+            get: { !collapsed.contains(path) },
+            set: { open in
+                if open {
+                    collapsed.remove(path)
+                } else {
+                    collapsed.insert(path)
+                }
+            }
+        )
+    }
+
+    private func row(_ node: DirectoryProblem) -> some View {
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 0) {
+                Text(title(node.path)).lineLimit(1)
+                Text(RateFormat.displayPath(node.path, home: home))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            Spacer(minLength: 8)
+            Text(RateFormat.bytes(node.bytes))
+                .font(.body.monospacedDigit())
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func title(_ path: String) -> String {
+        if path == "/" { return "Volume" }
+        let shown = RateFormat.displayPath(path, home: home)
+        if shown == "~" { return "Home" }
+        let name = URL(fileURLWithPath: path).lastPathComponent
+        return name.isEmpty ? shown : name
     }
 }
 

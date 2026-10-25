@@ -716,6 +716,23 @@ public enum RateFormat {
         return String(format: "%.0f%%", value)
     }
 
+    public static func bytes(_ value: UInt64) -> String {
+        let v = Double(value)
+        if v < 1024 {
+            return String(format: "%.0f B", v)
+        }
+        if v < 1024 * 1024 {
+            return String(format: "%.1f KB", v / 1024)
+        }
+        if v < 1024 * 1024 * 1024 {
+            return String(format: "%.1f MB", v / (1024 * 1024))
+        }
+        if v < 1024 * 1024 * 1024 * 1024 {
+            return String(format: "%.1f GB", v / (1024 * 1024 * 1024))
+        }
+        return String(format: "%.2f TB", v / (1024 * 1024 * 1024 * 1024))
+    }
+
     public static func bytesPerSecond(_ value: Double) -> String {
         let sign = value < 0 ? -1.0 : 1.0
         let v = abs(value)

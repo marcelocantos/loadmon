@@ -593,6 +593,11 @@ public final class Store {
         public var partial: Bool
     }
 
+    /// Unix time of the last finished census, without reading the directory rows.
+    public func volumeMeasuredAt() -> Double? {
+        queue.sync { Double(readMeta()["volume_measured_at"] ?? "") }
+    }
+
     /// Stored sizes of files sitting directly in each directory. Nil `measuredAt` means no census yet.
     public func volumeSnapshot() -> VolumeSnapshot {
         queue.sync {

@@ -19,9 +19,9 @@ Processes are sorted by
 sqrt(cpu² + gpu² + net²) / sqrt(3)
 ```
 
-with each term already a percent of machine capacity. A process saturated on all three scores 100. A process saturated on one scores about 57.7, which still ranks above a process at 40 on all three. Disk is not part of this score; it is ranked by directory.
+with each term already a percent of machine capacity. A process saturated on all three scores 100. A process saturated on one scores about 57.7, which still ranks above a process at 40 on all three. In the process tree, that score is cumulative: the process plus every process it started.
 
-Per-process CPU for other users, and per-directory disk I/O, require the root helper. GPU client time is readable without it. Per-process network uses `nettop`, which is started only while the popover is open. The popover's **Enable full monitoring** button installs `loadmond` as a LaunchDaemon. The helper records the four system series continuously and turns on directory tracing only while the popover is open.
+Per-process CPU for other users requires the root helper. GPU client time is readable without it. Per-process network uses `nettop`, which is started only while the popover is open. The popover's **Enable full monitoring** button installs `loadmond` as a LaunchDaemon. The helper records the four system series continuously. It also walks the home volume about once a day for the disk-use tab, and it turns on directory I/O tracing only while the popover is open.
 
 ## Process history
 
@@ -29,16 +29,15 @@ Every process the collector can see gets an identity from its pid and its kernel
 
 Samples live in the same SQLite file. Each stored value is one five-second reading. Hours are only a compression container: a run of identical readings packs down, and dropping an old hour is how the eight-day retention works. A process that never leaves zero stores a lifecycle and no samples. Idle time after it has been active is kept, so those five-second slots are explicit zeros. The log graph averages whatever slots fall in a column when it draws. That average is computed when the graph is drawn. If a coarsened copy is stored later so the graph does not rescan the slots, it is a cache: the five-second samples stay the source of truth, and the cache can be thrown away and rebuilt from them. There is no separate database. The localhost API reads this same file.
 
-## Directory granularity
+## Popover lists
 
-File I/O is charged to the parent directory. The list then walks the tree:
+Under the graph, **Processes** and **Disk use** are separate trees.
 
-- Generic roots (`/`, `/Users`, `/Library`, `/Applications`, `/System`, `/var`, `/tmp`, `/usr`, `/opt`) are always opened.
-- Any other directory whose hottest child holds at least 25% of its bytes is opened, and children under 8% are folded into an "other in …" row.
-- Otherwise the directory itself is the row. A wide forest of small leaves shows up as that folder instead of disappearing, and a single hot child keeps opening until the hot directory is the one on screen.
-- A file is named on the row only when it is at least half of that row's bytes.
+Processes is the parent-child tree. The number on a row is that process plus the processes it started, and the heaviest row is first among its siblings. Selecting a row graphs that process alone. The small graph on the row is that process's own history.
 
-The window for this list is the last 30 seconds. The root helper reads `fs_usage -f diskio`.
+Disk use is stored space on the home volume. A folder's number includes everything inside it, and the largest folder is first among its siblings. A level stops once the listed folders cover 60% of that folder. The root collector writes this census about once a day; until the first census finishes, the tab is empty.
+
+The Disk meter and the graph series stay disk I/O, the service time described above. Recent directory I/O is still collected for the API. `GET /v1/directories` is that I/O list: generic roots stay open, and any other directory opens while its hottest child holds at least 25% of its bytes.
 
 ## Local API
 

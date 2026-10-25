@@ -104,6 +104,24 @@ import Testing
     #expect(proj.children[0].bytes == 700)
 }
 
+@Test func processTreeSortsEachLevelByCumulativeLoad() {
+    let tree = ProcessRanker.tree([
+        ProcessDemand(pid: 1, name: "parent", cpu: 0, gpu: 0, net: 0, score: 0),
+        ProcessDemand(pid: 2, name: "light", cpu: 10, gpu: 0, net: 0, score: 1, ppid: 1),
+        ProcessDemand(pid: 3, name: "heavy", cpu: 5, gpu: 0, net: 0, score: 1, ppid: 1),
+        ProcessDemand(pid: 4, name: "child", cpu: 40, gpu: 0, net: 0, score: 1, ppid: 3),
+    ], cutoff: 1)
+    #expect(tree[0].children.map(\.name) == ["heavy", "light"])
+    #expect(tree[0].children[0].cpu == 45)
+    #expect(tree[0].children[0].children.map(\.name) == ["child"])
+}
+
+@Test func byteSizesUseDiskUnits() {
+    #expect(RateFormat.bytes(500) == "500 B")
+    #expect(RateFormat.bytes(1536) == "1.5 KB")
+    #expect(RateFormat.bytes(1024 * 1024 * 1024) == "1.0 GB")
+}
+
 @Test func processTreeRollsChildrenIntoTheParentAndStopsAtTheCutoff() {
     let tree = ProcessRanker.tree([
         ProcessDemand(pid: 1, name: "launchd", cpu: 0, gpu: 0, net: 0, score: 0),
