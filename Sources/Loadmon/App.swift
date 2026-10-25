@@ -215,6 +215,7 @@ final class DashboardModel: ObservableObject {
     private var detail = false
     private var diskStamp: Double = -1
     private var diskRanking = false
+    private var treeFetch = false
 
     func open() throws {
         guard let home = LoadmonPaths.homeDirectory() else {
@@ -259,14 +260,7 @@ final class DashboardModel: ObservableObject {
                 reading = latest
                 values = [latest.tick.cpu, latest.tick.gpu, latest.tick.net, latest.tick.disk]
                 status = ""
-                processTree = ProcessRanker.tree(store.processLoads(), cutoff: 1)
-                if let focus, let node = processNode(id: focus.id, in: processTree) {
-                    self.focus?.name = node.name
-                    self.focus?.pid = node.pid
-                    self.focus?.cpu = node.ownCPU
-                    self.focus?.gpu = node.ownGPU
-                    self.focus?.net = node.ownNet
-                }
+                refreshProcessTree()
                 refreshDiskTree()
             }
             refreshHistory()
@@ -297,6 +291,67 @@ final class DashboardModel: ObservableObject {
             if let found = processNode(id: id, in: node.children) { return found }
         }
         return nil
+    }
+
+    /// The sweep already rolled the totals up. This only copies that tree.
+    private func refreshProcessTree() {
+        guard !treeFetch else { return }
+        treeFetch = true
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let nodes = Self.fetchProcessTree()
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.treeFetch = false
+                guard let nodes else { return }
+                self.processTree = nodes
+                if let focus = self.focus, let node = self.processNode(id: focus.id, in: nodes) {
+                    self.focus?.name = node.name
+                    self.focus?.pid = node.pid
+                    self.focus?.cpu = node.ownCPU
+                    self.focus?.gpu = node.ownGPU
+                    self.focus?.net = node.ownNet
+                }
+            }
+        }
+    }
+
+    private static func fetchProcessTree() -> [ProcessNode]? {
+        guard let url = URL(string: "http://127.0.0.1:18746/v1/processes/tree?cutoff=1") else { return nil }
+        var request = URLRequest(url: url, timeoutInterval: 2)
+        request.httpMethod = "GET"
+        let done = DispatchSemaphore(value: 0)
+        var body: Data?
+        URLSession.shared.dataTask(with: request) { data, _, _ in
+            body = data
+            done.signal()
+        }.resume()
+        guard done.wait(timeout: .now() + 2) == .success, let body,
+              let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+              let rows = object["processes"] as? [[String: Any]]
+        else { return nil }
+        return rows.compactMap(decodeNode)
+    }
+
+    private static func decodeNode(_ item: [String: Any]) -> ProcessNode? {
+        guard let pid = (item["pid"] as? NSNumber)?.int32Value, let name = item["name"] as? String else { return nil }
+        let children = (item["children"] as? [[String: Any]])?.compactMap(decodeNode) ?? []
+        let id = (item["id"] as? String).flatMap { ProcessKey.parse($0)?.bytes } ?? Data()
+        func num(_ key: String) -> Double { (item[key] as? NSNumber)?.doubleValue ?? 0 }
+        return ProcessNode(
+            pid: pid,
+            ppid: (item["ppid"] as? NSNumber)?.int32Value ?? 0,
+            name: name,
+            id: id,
+            cpu: num("cpu"),
+            gpu: num("gpu"),
+            net: num("net"),
+            score: num("score"),
+            ownCPU: num("own_cpu"),
+            ownGPU: num("own_gpu"),
+            ownNet: num("own_net"),
+            share: num("share"),
+            children: children
+        )
     }
 
     /// The census changes about once a day. Ranking it walks every stored directory, so skip it when the stamp is unchanged.
@@ -638,7 +693,7 @@ struct Dashboard: View {
             if model.processTree.isEmpty {
                 Text("No measurable process load yet.").font(.caption).foregroundStyle(.secondary)
             } else {
-                ProcessOutline(model: model, nodes: model.processTree)
+                ProcessOutline(model: model, nodes: model.processTree, openRoots: true)
             }
         }
     }
@@ -688,7 +743,9 @@ struct Dashboard: View {
 private struct ProcessOutline: View {
     @ObservedObject var model: DashboardModel
     var nodes: [ProcessNode]
-    @State private var collapsed: Set<Int32> = []
+    var openRoots = false
+    @State private var opened: Set<Int32> = []
+    @State private var closed: Set<Int32> = []
 
     var body: some View {
         ForEach(nodes, id: \.pid) { node in
@@ -706,12 +763,14 @@ private struct ProcessOutline: View {
 
     private func expanded(_ pid: Int32) -> Binding<Bool> {
         Binding(
-            get: { !collapsed.contains(pid) },
+            get: { opened.contains(pid) || (openRoots && !closed.contains(pid)) },
             set: { open in
                 if open {
-                    collapsed.remove(pid)
+                    opened.insert(pid)
+                    closed.remove(pid)
                 } else {
-                    collapsed.insert(pid)
+                    opened.remove(pid)
+                    closed.insert(pid)
                 }
             }
         )

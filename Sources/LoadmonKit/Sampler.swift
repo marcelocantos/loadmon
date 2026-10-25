@@ -13,6 +13,11 @@ final class Sampler {
     /// same wall-clock memory is `0.6^interval`. A 5s counter delta is already smoothed;
     /// this only stops a process that just exited from sitting on the list.
     private var smoother = ProcessSmoother(decay: pow(0.6, TimeScale.interval))
+    private let running = RunningTree()
+
+    func processTree() -> [ProcessNode] {
+        running.snapshot()
+    }
 
     func deviceUtilization() -> Double {
         probe.deviceUtilization()
@@ -28,6 +33,7 @@ final class Sampler {
             let snap = net.snapshot()
             previousNetAt = snap.at
             previousNet = snap.rows.mapValues { ($0.rx, $0.tx) }
+            publishTree(reading: reading, smoothed: [])
             return nil
         }
         let wall = reading.mono > prior.mono ? reading.mono &- prior.mono : 0
@@ -132,6 +138,7 @@ final class Sampler {
             }
         }
         let loads = withAncestors(smoother.push(scaled), reading: reading)
+        publishTree(reading: reading, smoothed: loads)
         let ranked = ProcessRanker.rows(loads)
 
         let dirHits = DirectoryRanker.rank(directoryWindow.observations)
@@ -168,6 +175,41 @@ final class Sampler {
             directoryWindowSeconds: windowSeconds,
             processLoads: loads
         )
+    }
+
+    /// Own load from this sweep, including processes that measured zero. Parents
+    /// were discovered with the same read. The totals are rolled up once, here.
+    private func publishTree(reading: RawReading, smoothed: [ProcessDemand]) {
+        var byPid: [Int32: ProcessDemand] = [:]
+        let pids = Set(reading.procPPID.keys).union(reading.procName.keys)
+        for pid in pids where pid > 0 {
+            let parent = reading.procPPID[pid] ?? 0
+            byPid[pid] = ProcessDemand(
+                pid: pid,
+                name: reading.procName[pid] ?? "pid \(pid)",
+                cpu: 0,
+                gpu: 0,
+                net: 0,
+                score: 0,
+                id: reading.procKey[pid] ?? Data(),
+                ppid: parent > 0 && parent != pid ? parent : 0
+            )
+        }
+        for row in smoothed where row.pid > 0 {
+            var base = byPid[row.pid] ?? row
+            base.cpu = row.cpu
+            base.gpu = row.gpu
+            base.net = row.net
+            base.score = row.score
+            base.ownCPU = row.cpu
+            base.ownGPU = row.gpu
+            base.ownNet = row.net
+            if !row.id.isEmpty { base.id = row.id }
+            if !row.name.isEmpty { base.name = row.name }
+            if row.ppid > 0 { base.ppid = row.ppid }
+            byPid[row.pid] = base
+        }
+        running.update(Array(byPid.values))
     }
 
     /// Idle parents stay in the stored set so a hot child still rolls up to the process that started it.
@@ -257,6 +299,8 @@ private func clamp(_ value: Double) -> Double {
 public final class Collector {
     public let store: Store
     private let sampler = Sampler()
+    private let recordGate = NSLock()
+    private var recording = true
     private var archive = ProcessArchive()
     private let net = NettopCounters()
     private let dirs = DirectoryFeed()
@@ -267,6 +311,23 @@ public final class Collector {
 
     public init(store: Store) {
         self.store = store
+    }
+
+    public func processTree() -> [ProcessNode] {
+        sampler.processTree()
+    }
+
+    /// When false, the sweep still updates the in-memory tree and skips the database.
+    public func setRecording(_ enabled: Bool) {
+        recordGate.lock()
+        recording = enabled
+        recordGate.unlock()
+    }
+
+    private func isRecording() -> Bool {
+        recordGate.lock()
+        defer { recordGate.unlock() }
+        return recording
     }
 
     public func start() {
@@ -339,7 +400,7 @@ public final class Collector {
         var gauges: [Double] = []
         while !stopped {
             let started = clock_gettime_nsec_np(CLOCK_MONOTONIC)
-            if let tick = sampler.poll(net: net, dirs: dirs, gpuGauges: gauges) {
+            if let tick = sampler.poll(net: net, dirs: dirs, gpuGauges: gauges), isRecording() {
                 let series = archive.ingest(tick.series, at: tick.ts) { id, bucket in
                     store.chunk(id: id, bucket: bucket)
                 }

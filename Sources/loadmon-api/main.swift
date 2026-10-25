@@ -19,9 +19,9 @@ if CommandLine.arguments.contains("--help") || CommandLine.arguments.contains("-
 
         Local read API for the Loadmon database. Binds loopback only.
         GET /health is one plain-text line. GET /v1 lists the JSON routes.
-        Samples are the stored five-second readings. This process is also the
-        user-space collector when loadmond is not running, and it stands down
-        while that root helper is alive.
+        Samples are the stored five-second readings. This process writes them
+        when loadmond is not running, and only reads while that root helper is
+        alive. The process tree is kept in memory either way.
 
         --help-agent:
         Other agents should use this API instead of opening metrics.sqlite.
@@ -29,8 +29,8 @@ if CommandLine.arguments.contains("--help") || CommandLine.arguments.contains("-
         Explore with /v1/latest, /v1/samples, /v1/processes, /v1/processes/tree,
         /v1/processes/{id}/samples, /v1/lives, /v1/directories,
         /v1/directories/problems, and /v1/directories/growth.
-        /v1/processes/tree rolls each process up with the processes it started
-        and keeps the largest children until they cover the cutoff (default 0.6).
+        /v1/processes/tree is the sweep's tree. Totals are already rolled up
+        from the leaves. cutoff (default 0.6) only hides lighter siblings.
         /v1/processes/{id} is that process alone. problems is stored size, the
         same cutoff on directory bytes. growth is recent file I/O, and the same
         bytes-per-second figure is on each problem node.
@@ -76,7 +76,10 @@ do {
     exit(1)
 }
 
-let server = LoadmonServer { store }
+let collector = Collector(store: store)
+collector.setRecording(false)
+collector.start()
+let server = LoadmonServer(store: { store }, tree: { collector.processTree() })
 let port: UInt16
 do {
     port = try server.start(host: address.host, port: address.port)
@@ -88,31 +91,25 @@ fputs("loadmon-api listening on \(address.host):\(port)\n", stderr)
 
 let lock = WriterLock()
 let lockPath = LoadmonPaths.writerLock(database: store.path)
-var collector: Collector?
 var collecting = false
 var reportedYield = false
 while true {
     let now = Date().timeIntervalSince1970
     let yield = RootHelper.isRunning() || store.rootWriterIsLive(at: now)
     if yield {
-        if collector != nil {
-            collector?.stop()
-            collector = nil
-        }
         if collecting || !reportedYield {
+            collector.setRecording(false)
             fputs("loadmon-api reading only; root collector is live\n", stderr)
             collecting = false
             reportedYield = true
         }
         lock.release()
-    } else if collector == nil, lock.tryAcquire(path: lockPath) {
-        let started = Collector(store: store)
-        started.start()
-        collector = started
+    } else if !collecting, lock.tryAcquire(path: lockPath) {
+        collector.setRecording(true)
         collecting = true
         reportedYield = false
         fputs("loadmon-api collecting\n", stderr)
     }
-    collector?.setDetail(LoadmonPaths.detailIsFresh(home: home))
+    collector.setDetail(LoadmonPaths.detailIsFresh(home: home))
     Thread.sleep(forTimeInterval: 1)
 }

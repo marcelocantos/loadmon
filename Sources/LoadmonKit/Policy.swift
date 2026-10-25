@@ -271,12 +271,185 @@ public struct ProcessNode: Equatable, Sendable {
     }
 }
 
+/// Every process the last sweep saw. The sweep updates own metrics, then each
+/// node adds its total (itself plus its children) into its parent, leaves first.
+/// Readers take `snapshot()` and do not walk the kernel or add the totals again.
+public final class RunningTree: @unchecked Sendable {
+    private struct Slot {
+        var pid: Int32
+        var ppid: Int32
+        var name: String
+        var id: Data
+        var ownCPU: Double
+        var ownGPU: Double
+        var ownNet: Double
+        var cpu: Double
+        var gpu: Double
+        var net: Double
+        var score: Double
+        var children: [Int32]
+    }
+
+    private var slots: [Int32: Slot] = [:]
+    private var published: [ProcessNode] = []
+    private let lock = NSLock()
+
+    public init() {}
+
+    public func update(_ loads: [ProcessDemand]) {
+        var seen = Set<Int32>()
+        for load in loads where load.pid > 0 {
+            seen.insert(load.pid)
+            let ppid = load.ppid > 0 && load.ppid != load.pid ? load.ppid : 0
+            var slot = slots[load.pid] ?? Slot(
+                pid: load.pid,
+                ppid: ppid,
+                name: load.name,
+                id: load.id,
+                ownCPU: 0,
+                ownGPU: 0,
+                ownNet: 0,
+                cpu: 0,
+                gpu: 0,
+                net: 0,
+                score: 0,
+                children: []
+            )
+            slot.ppid = ppid
+            slot.name = load.name
+            if !load.id.isEmpty { slot.id = load.id }
+            slot.ownCPU = load.cpu
+            slot.ownGPU = load.gpu
+            slot.ownNet = load.net
+            slots[load.pid] = slot
+        }
+        for pid in slots.keys where !seen.contains(pid) {
+            slots.removeValue(forKey: pid)
+        }
+        relink()
+        aggregate()
+        let forest = freeze()
+        lock.lock()
+        published = forest
+        lock.unlock()
+    }
+
+    public func snapshot() -> [ProcessNode] {
+        lock.lock()
+        defer { lock.unlock() }
+        return published
+    }
+
+    private func relink() {
+        for pid in slots.keys {
+            slots[pid]!.children = []
+        }
+        for pid in slots.keys {
+            let parent = slots[pid]!.ppid
+            guard parent > 0, slots[parent] != nil else { continue }
+            slots[parent]!.children.append(pid)
+        }
+        var reachable = Set<Int32>()
+        func mark(_ pid: Int32) {
+            guard reachable.insert(pid).inserted else { return }
+            for child in slots[pid]?.children ?? [] { mark(child) }
+        }
+        for pid in slots.keys where slots[pid]!.ppid == 0 || slots[slots[pid]!.ppid] == nil {
+            mark(pid)
+        }
+        for pid in slots.keys.sorted() where !reachable.contains(pid) {
+            let parent = slots[pid]!.ppid
+            if slots[parent] != nil {
+                slots[parent]!.children.removeAll { $0 == pid }
+            }
+            slots[pid]!.ppid = 0
+            mark(pid)
+        }
+    }
+
+    /// Children finish first. A parent total is its own load plus each child's total.
+    private func aggregate() {
+        var done = Set<Int32>()
+        func visit(_ pid: Int32) {
+            guard done.insert(pid).inserted else { return }
+            var cpu = max(0, slots[pid]!.ownCPU)
+            var gpu = max(0, slots[pid]!.ownGPU)
+            var net = max(0, slots[pid]!.ownNet)
+            for child in slots[pid]!.children {
+                visit(child)
+                cpu += slots[child]!.cpu
+                gpu += slots[child]!.gpu
+                net += slots[child]!.net
+            }
+            slots[pid]!.cpu = cpu
+            slots[pid]!.gpu = gpu
+            slots[pid]!.net = net
+            slots[pid]!.score = DemandScore.process(cpu: cpu, gpu: gpu, net: net)
+        }
+        for pid in slots.keys { visit(pid) }
+    }
+
+    private func freeze() -> [ProcessNode] {
+        func heavier(_ lhs: Int32, _ rhs: Int32) -> Bool {
+            let left = slots[lhs]!.score
+            let right = slots[rhs]!.score
+            if left == right { return lhs < rhs }
+            return left > right
+        }
+        func node(_ pid: Int32, level: Double) -> ProcessNode {
+            let slot = slots[pid]!
+            let ordered = slot.children.sorted(by: heavier)
+            let childLevel = ordered.reduce(0) { $0 + slots[$1]!.score }
+            return ProcessNode(
+                pid: slot.pid,
+                ppid: slot.ppid,
+                name: slot.name,
+                id: slot.id,
+                cpu: slot.cpu,
+                gpu: slot.gpu,
+                net: slot.net,
+                score: slot.score,
+                ownCPU: max(0, slot.ownCPU),
+                ownGPU: max(0, slot.ownGPU),
+                ownNet: max(0, slot.ownNet),
+                share: level > 0 ? slot.score / level : 0,
+                children: ordered.map { node($0, level: childLevel) }
+            )
+        }
+        let roots = slots.keys.filter { slots[$0]!.ppid == 0 || slots[slots[$0]!.ppid] == nil }
+        let level = roots.reduce(0) { $0 + slots[$1]!.score }
+        return roots.sorted(by: heavier).map { node($0, level: level) }
+    }
+}
+
 public enum ProcessRanker {
     /// Same sibling cut as the directory trees.
     public static let cutoff = DirectoryRanker.problemCutoff
     public static let maxRows = DirectoryRanker.maxRows
     /// Parent walks stop here. A longer chain is treated as a cycle.
     static let maxChain = 64
+
+    /// The sweep already stored each total. This only hides the lighter siblings.
+    public static func clip(_ nodes: [ProcessNode], cutoff: Double) -> [ProcessNode] {
+        let ordered = nodes.sorted { lhs, rhs in
+            if lhs.score == rhs.score { return lhs.pid < rhs.pid }
+            return lhs.score > rhs.score
+        }
+        let pool = cutoff >= 1 ? ordered : ordered.filter { $0.score > 0 }
+        let level = pool.reduce(0) { $0 + $1.score }
+        var chosen: [ProcessNode] = []
+        var covered = 0.0
+        for node in pool {
+            chosen.append(node)
+            covered += node.score
+            if cutoff < 1, level > 0, covered >= cutoff * level { break }
+        }
+        return chosen.map { node in
+            var copy = node
+            copy.children = clip(node.children, cutoff: cutoff)
+            return copy
+        }
+    }
 
     /// Own-load rows become a forest. `cpu` on each input is that process alone.
     /// Children are ordered by cumulative score and kept until they cover `cutoff`.

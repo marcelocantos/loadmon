@@ -83,16 +83,8 @@ final class SystemProbe {
 
     /// Pid plus kernel start time. The same call after this pid has been reused returns a new key.
     func processIdentity(_ pid: Int32) -> (key: Data, started: Double, ppid: Int32)? {
-        var info = proc_bsdinfo()
-        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
-        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size, info.pbi_start_tvsec > 0 else {
-            return nil
-        }
-        let started = Double(info.pbi_start_tvsec) + Double(info.pbi_start_tvusec) / 1_000_000
-        let key = ProcessKey.make(pid: pid, startSeconds: info.pbi_start_tvsec, startMicroseconds: info.pbi_start_tvusec).bytes
-        let parent = Int32(truncatingIfNeeded: info.pbi_ppid)
-        let ppid: Int32 = parent > 0 && parent != pid ? parent : 0
-        return (key, started, ppid)
+        guard let row = kernelProcess(pid) else { return nil }
+        return (row.key, row.started, row.ppid)
     }
 
     private func readCPU() -> (busy: UInt32, total: UInt32) {
@@ -384,6 +376,24 @@ final class SystemProbe {
         let base = URL(fileURLWithPath: full).lastPathComponent
         return base.isEmpty ? nil : base
     }
+}
+
+private func kernelProcess(_ pid: Int32) -> (key: Data, started: Double, name: String, ppid: Int32)? {
+    guard pid > 0 else { return nil }
+    var info = proc_bsdinfo()
+    let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+    guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size, info.pbi_start_tvsec > 0 else {
+        return nil
+    }
+    let started = Double(info.pbi_start_tvsec) + Double(info.pbi_start_tvusec) / 1_000_000
+    let key = ProcessKey.make(pid: pid, startSeconds: info.pbi_start_tvsec, startMicroseconds: info.pbi_start_tvusec).bytes
+    let parent = Int32(truncatingIfNeeded: info.pbi_ppid)
+    let ppid: Int32 = parent > 0 && parent != pid ? parent : 0
+    let raw = withUnsafePointer(to: info.pbi_comm) { ptr in
+        ptr.withMemoryRebound(to: CChar.self, capacity: MemoryLayout.size(ofValue: info.pbi_comm)) { String(cString: $0) }
+    }
+    let name = raw.isEmpty ? "pid \(pid)" : raw
+    return (key, started, name, ppid)
 }
 
 private func registryProperties(_ entry: io_registry_entry_t) -> NSDictionary? {

@@ -104,6 +104,26 @@ import Testing
     #expect(proj.children[0].bytes == 700)
 }
 
+@Test func runningTreeRollsTotalsUpFromTheLeaves() {
+    let tree = RunningTree()
+    tree.update([
+        ProcessDemand(pid: 1, name: "parent", cpu: 5, gpu: 0, net: 0, score: 0),
+        ProcessDemand(pid: 3, name: "child", cpu: 40, gpu: 0, net: 0, score: 0, ppid: 1),
+        ProcessDemand(pid: 4, name: "quiet", cpu: 0, gpu: 0, net: 0, score: 0, ppid: 1),
+    ])
+    let forest = tree.snapshot()
+    #expect(forest.map(\.name) == ["parent"])
+    #expect(forest[0].cpu == 45)
+    #expect(forest[0].ownCPU == 5)
+    #expect(forest[0].children.map(\.name) == ["child", "quiet"])
+    #expect(forest[0].children[0].cpu == 40)
+    tree.update([
+        ProcessDemand(pid: 1, name: "parent", cpu: 5, gpu: 0, net: 0, score: 0),
+    ])
+    #expect(tree.snapshot()[0].children.isEmpty)
+    #expect(tree.snapshot()[0].cpu == 5)
+}
+
 @Test func processTreeSortsEachLevelByCumulativeLoad() {
     let tree = ProcessRanker.tree([
         ProcessDemand(pid: 1, name: "parent", cpu: 0, gpu: 0, net: 0, score: 0),

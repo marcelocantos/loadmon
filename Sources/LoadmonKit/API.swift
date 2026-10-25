@@ -32,7 +32,13 @@ public enum LoadmonAPI {
     public static let defaultLifeLimit = 100
     public static let maxLifeLimit = 1000
 
-    public static func reply(method: String, target: String, store: Store?, now: Double) -> APIReply {
+    public static func reply(
+        method: String,
+        target: String,
+        store: Store?,
+        tree: [ProcessNode]? = nil,
+        now: Double
+    ) -> APIReply {
         guard method == "GET" else {
             return APIReply(status: 405, contentType: jsonType, body: json(["error": "method not allowed"]))
         }
@@ -55,7 +61,7 @@ public enum LoadmonAPI {
         case "/v1/processes":
             return processes(store: store)
         case "/v1/processes/tree":
-            return processTree(store: store, query: query)
+            return processTree(store: store, tree: tree, query: query)
         case "/v1/lives":
             return lives(store: store, query: query)
         case "/v1/directories":
@@ -152,10 +158,17 @@ public enum LoadmonAPI {
     }
 
     /// Cumulative load. Children stay, largest first, until they cover the cutoff of that level.
-    private static func processTree(store: Store?, query: [String: String]) -> APIReply {
-        guard let store else { return unavailable() }
+    /// A live sweep tree is already aggregated. The store path is only the fallback.
+    private static func processTree(store: Store?, tree: [ProcessNode]?, query: [String: String]) -> APIReply {
         guard let cutoff = cutoff(from: query) else { return bad("bad query") }
-        let nodes = ProcessRanker.tree(store.processLoads(), cutoff: cutoff)
+        let nodes: [ProcessNode]
+        if let tree {
+            nodes = ProcessRanker.clip(tree, cutoff: cutoff)
+        } else if let store {
+            nodes = ProcessRanker.tree(store.processLoads(), cutoff: cutoff)
+        } else {
+            return unavailable()
+        }
         return jsonReply([
             "measure": "process_subtree",
             "cutoff": cutoff,
@@ -498,13 +511,15 @@ public enum LoadmonAPI {
 /// One loopback HTTP listener. Connections are answered one at a time.
 public final class LoadmonServer: @unchecked Sendable {
     private let store: () -> Store?
+    private let tree: () -> [ProcessNode]?
     private let state = NSLock()
     private var stopFlag = false
     private var listenFD: Int32 = -1
     private var thread: Thread?
 
-    public init(store: @escaping () -> Store?) {
+    public init(store: @escaping () -> Store?, tree: @escaping () -> [ProcessNode]? = { nil }) {
         self.store = store
+        self.tree = tree
     }
 
     deinit { stop() }
@@ -622,6 +637,7 @@ public final class LoadmonServer: @unchecked Sendable {
                 method: request.method,
                 target: request.target,
                 store: store(),
+                tree: tree(),
                 now: Date().timeIntervalSince1970
             )
         } else {
