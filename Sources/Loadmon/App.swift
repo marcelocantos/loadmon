@@ -77,7 +77,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let popover = NSPopover()
         popover.behavior = .transient
         popover.animates = true
-        popover.contentSize = NSSize(width: 560, height: 660)
+        popover.contentSize = NSSize(width: Panel.width, height: Panel.base)
         popover.contentViewController = NSHostingController(rootView: Dashboard(model: model))
         popover.delegate = self
         self.popover = popover
@@ -124,6 +124,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private func redraw() {
         let values = model.values
+        popover?.contentSize = NSSize(width: Panel.width, height: Panel.height(focused: model.focus != nil))
         statusItem?.button?.image = MeterImage.make(values: values)
         let text = zip(Palette.channels, values)
             .map { "\($0.0.name) \(RateFormat.percent($0.1))" }
@@ -190,13 +191,15 @@ final class DashboardModel: ObservableObject {
     @Published var values: [Double] = [0, 0, 0, 0]
     @Published var reading: LatestReading?
     @Published var bins: [SeriesBin] = []
+    /// History of the selected process. Empty when the system graph is the only one.
+    @Published var focusBins: [SeriesBin] = []
     @Published var status = "Measuring…"
     @Published var installError: String?
     @Published var installing = false
     /// The installed LaunchDaemon, not the latest sample's root bit. That bit flips
     /// while the menu-bar app and loadmond both write, which flickered the banner.
     @Published var rootHelperRunning = false
-    /// Set when a process row is selected. The top graph then shows that process.
+    /// Set when a process row is selected. Its graph is drawn under the system graph.
     @Published var focus: ProcessFocus?
     @Published var sparklines: [Data: [SeriesBin]] = [:]
     /// Full parent-child tree. Siblings are already ordered by cumulative load.
@@ -212,7 +215,7 @@ final class DashboardModel: ObservableObject {
     private var store: Store?
     private var collector: Collector?
     private let writerLock = WriterLock()
-    private var binning = false
+    private var historyGeneration = 0
     private var historyTick = 0
     private var detail = false
     private var diskFetch = false
@@ -290,6 +293,10 @@ final class DashboardModel: ObservableObject {
 
     func selectProcess(_ node: ProcessNode) {
         guard node.id.count == 16 else { return }
+        if focus?.id == node.id {
+            showSystem()
+            return
+        }
         focus = ProcessFocus(
             id: node.id,
             name: node.name,
@@ -299,6 +306,7 @@ final class DashboardModel: ObservableObject {
             net: node.ownNet
         )
         refreshHistory()
+        onChange?()
     }
 
     private func processNode(id: Data, in nodes: [ProcessNode]) -> ProcessNode? {
@@ -494,30 +502,30 @@ final class DashboardModel: ObservableObject {
 
     func showSystem() {
         focus = nil
+        focusBins = []
         refreshHistory()
+        onChange?()
     }
 
     func refreshHistory() {
-        guard let store, !binning else { return }
-        binning = true
+        guard let store else { return }
+        historyGeneration += 1
+        let generation = historyGeneration
         let now = Date().timeIntervalSince1970
         let focusID = focus?.id
         let sparkIDs = detail ? processIdentifiers(in: processTree, limit: 24) : []
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let bins: [SeriesBin]
-            if let focusID {
-                bins = store.seriesBins(id: focusID, now: now, columns: TimeScale.columns)
-            } else {
-                bins = store.bins(now: now, columns: TimeScale.columns)
-            }
+            let bins = store.bins(now: now, columns: TimeScale.columns)
+            let focused = focusID.map { store.seriesBins(id: $0, now: now, columns: TimeScale.columns) } ?? []
             var sparks: [Data: [SeriesBin]] = [:]
             for id in sparkIDs {
                 sparks[id] = store.seriesBins(id: id, now: now, columns: 48)
             }
             DispatchQueue.main.async {
-                self?.bins = bins
-                self?.sparklines = sparks
-                self?.binning = false
+                guard let self, self.historyGeneration == generation else { return }
+                self.bins = bins
+                self.focusBins = focused
+                self.sparklines = sparks
             }
         }
     }
@@ -677,7 +685,7 @@ struct Dashboard: View {
             footer
         }
         .padding(16)
-        .frame(width: 560, height: 660, alignment: .topLeading)
+        .frame(width: Panel.width, height: Panel.height(focused: model.focus != nil), alignment: .topLeading)
     }
 
     private var header: some View {
@@ -696,31 +704,8 @@ struct Dashboard: View {
 
     private var graph: some View {
         VStack(alignment: .leading, spacing: 4) {
-            if let focus = model.focus {
-                HStack(spacing: 8) {
-                    Text("Process")
-                        .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Capsule().fill(Color.accentColor.opacity(0.22)))
-                    Text(focus.name).lineLimit(1)
-                    Text("pid \(focus.pid)").font(.caption).foregroundStyle(.secondary)
-                    Spacer(minLength: 8)
-                    Button("System") { model.showSystem() }
-                        .buttonStyle(.borderless)
-                        .font(.caption)
-                }
-                Text(ProcessKey(bytes: focus.id).text)
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                Text("This graph is \(focus.name), not the whole machine.")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
             HStack(spacing: 14) {
-                let channels = model.focus == nil ? Array(Palette.channels.enumerated()) : Array(Palette.channels.prefix(3).enumerated())
-                ForEach(channels, id: \.offset) { index, channel in
+                ForEach(Array(Palette.channels.enumerated()), id: \.offset) { index, channel in
                     HStack(spacing: 4) {
                         Circle().fill(Palette.colors[index]).frame(width: 8, height: 8)
                         Text(channel.name).font(.caption)
@@ -729,32 +714,67 @@ struct Dashboard: View {
                     }
                 }
             }
-            HistoryGraph(bins: model.bins, showsDisk: model.focus == nil, focused: model.focus != nil)
+            HistoryGraph(bins: model.bins, showsDisk: true)
                 .frame(height: 200)
             timeAxis
-            if model.focus == nil, let tick = model.reading?.tick {
+            if let tick = model.reading?.tick {
                 Text("Net \(RateFormat.bytesPerSecond(tick.netBytesPerSec)) of the link · Disk \(RateFormat.bytesPerSecond(tick.diskBytesPerSec)) on \(tick.diskDevice)")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
-            } else if model.focus != nil {
-                Text("CPU, GPU, and network for this process. Disk stays on the system graph.")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+            }
+            if let focus = model.focus {
+                processGraph(focus)
             }
         }
     }
 
-    private func legendPercent(_ index: Int) -> String {
-        if let focus = model.focus {
-            let value: Double
-            switch index {
-            case 0: value = focus.cpu
-            case 1: value = focus.gpu
-            default: value = focus.net
+    private func processGraph(_ focus: ProcessFocus) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Text("Process")
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(Color.accentColor.opacity(0.22)))
+                Text(focus.name).lineLimit(1)
+                Text("pid \(focus.pid)").font(.caption).foregroundStyle(.secondary)
             }
-            return RateFormat.percent(value)
+            Text(ProcessKey(bytes: focus.id).text)
+                .font(.caption2.monospaced())
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            HStack(spacing: 14) {
+                ForEach(Array(Palette.channels.prefix(3).enumerated()), id: \.offset) { index, channel in
+                    HStack(spacing: 4) {
+                        Circle().fill(Palette.colors[index]).frame(width: 8, height: 8)
+                        Text(channel.name).font(.caption)
+                        Text(focusPercent(focus, index))
+                            .font(.caption.monospacedDigit())
+                    }
+                }
+            }
+            HistoryGraph(bins: model.focusBins, showsDisk: false, focused: true)
+                .frame(height: 150)
+            timeAxis
+            Text("CPU, GPU, and network for this process. Select the row again to close this graph.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
         }
-        return model.reading.map { RateFormat.percent(value($0.tick, index)) } ?? "—"
+        .padding(.top, 8)
+    }
+
+    private func legendPercent(_ index: Int) -> String {
+        model.reading.map { RateFormat.percent(value($0.tick, index)) } ?? "—"
+    }
+
+    private func focusPercent(_ focus: ProcessFocus, _ index: Int) -> String {
+        let value: Double
+        switch index {
+        case 0: value = focus.cpu
+        case 1: value = focus.gpu
+        default: value = focus.net
+        }
+        return RateFormat.percent(value)
     }
 
     /// Captions share the plot inset of `HistoryGraph` so they sit on the grid lines.
@@ -806,13 +826,13 @@ struct Dashboard: View {
 
     private var processSection: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("A row is that process plus the ones it started. Heaviest first at each level. Select a row to graph that process alone.")
+            Text("A row is that process plus the ones it started. Heaviest first at each level. Select a row to add its graph. Select it again to remove it.")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
             if model.processTree.isEmpty {
                 Text("No measurable process load yet.").font(.caption).foregroundStyle(.secondary)
             } else {
-                ProcessOutline(model: model, nodes: model.processTree, openRoots: true)
+                ProcessOutline(model: model, lines: ProcessRanker.visible(model.processTree), openRoots: true)
                 if model.processOmitted > 0 {
                     Button("\(model.processOmitted) more") { model.widenProcessTree() }
                         .buttonStyle(.borderless)
@@ -869,29 +889,60 @@ private enum TreeIndent {
     static let step: CGFloat = 16
 }
 
+private enum Panel {
+    static let width: CGFloat = 560
+    static let base: CGFloat = 660
+    /// The process graph added under the system graph: title, legend, plot, axis, caption.
+    static let focusExtra: CGFloat = 250
+    static func height(focused: Bool) -> CGFloat {
+        focused ? base + focusExtra : base
+    }
+}
+
 private struct ProcessOutline: View {
     @ObservedObject var model: DashboardModel
-    var nodes: [ProcessNode]
+    var lines: [ProcessLine]
     var depth = 0
     var openRoots = false
     @State private var opened: Set<Int32> = []
     @State private var closed: Set<Int32> = []
 
     var body: some View {
-        ForEach(nodes, id: \.pid) { node in
-            row(node)
-                .padding(.leading, CGFloat(depth) * TreeIndent.step)
-            if isOpen(node) {
-                ProcessOutline(model: model, nodes: node.children, depth: depth + 1)
-                if node.omitted > 0 {
-                    Button("\(node.omitted) more") { model.widenProcessTree() }
-                        .buttonStyle(.borderless)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .padding(.leading, CGFloat(depth + 1) * TreeIndent.step + TreeIndent.step)
+        ForEach(lines, id: \.id) { line in
+            switch line {
+            case .node(let node, let children):
+                row(node)
+                    .padding(.leading, CGFloat(depth) * TreeIndent.step)
+                if isOpen(node) {
+                    ProcessOutline(model: model, lines: children, depth: depth + 1)
+                    if node.omitted > 0 {
+                        Button("\(node.omitted) more") { model.widenProcessTree() }
+                            .buttonStyle(.borderless)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .padding(.leading, CGFloat(depth + 1) * TreeIndent.step + TreeIndent.step)
+                    }
                 }
+            case .other(let count):
+                otherRow(count)
+                    .padding(.leading, CGFloat(depth) * TreeIndent.step)
             }
         }
+    }
+
+    private func otherRow(_ count: Int) -> some View {
+        HStack(spacing: 4) {
+            Color.clear.frame(width: TreeIndent.step, height: TreeIndent.step)
+            VStack(alignment: .leading, spacing: 0) {
+                Text("other…")
+                Text(count == 1 ? "1 process" : "\(count) processes")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 4)
+        }
+        .padding(.vertical, 2)
+        .padding(.horizontal, 4)
     }
 
     private func isOpen(_ node: ProcessNode) -> Bool {

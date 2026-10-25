@@ -126,6 +126,51 @@ import Testing
     #expect(opened[0].omitted == 1)
 }
 
+@Test func quieterNodesAboveAHeavierOneCollapseToOther() {
+    func node(_ pid: Int32, _ score: Double, _ children: [ProcessNode] = []) -> ProcessNode {
+        ProcessNode(
+            pid: pid, ppid: 0, name: "p\(pid)", id: Data(),
+            cpu: score, gpu: 0, net: 0, score: score,
+            ownCPU: score, ownGPU: 0, ownNet: 0, share: 0, children: children
+        )
+    }
+    let lines = ProcessRanker.visible([
+        node(1, 9, [node(2, 8), node(3, 0), node(4, 0)]),
+        node(5, 6),
+        node(6, 0),
+    ])
+    guard case .node(let launchd, let kids) = lines[0] else {
+        Issue.record("missing launchd")
+        return
+    }
+    #expect(launchd.pid == 1)
+    guard case .node(let python, let pythonKids) = kids[0] else {
+        Issue.record("missing python")
+        return
+    }
+    #expect(python.pid == 2)
+    #expect(pythonKids.isEmpty)
+    guard case .other(let hiddenChildren) = kids[1] else {
+        Issue.record("missing other")
+        return
+    }
+    #expect(hiddenChildren == 2)
+    guard case .node(let window, _) = lines[1], case .node(let idle, _) = lines[2] else {
+        Issue.record("roots changed")
+        return
+    }
+    #expect(window.pid == 5)
+    #expect(idle.pid == 6)
+
+    let swapped = ProcessRanker.visible([node(1, 1), node(2, 9)])
+    guard case .node(let heavy, _) = swapped[0], case .other(let above) = swapped[1] else {
+        Issue.record("heavier later node did not sink the quieter one")
+        return
+    }
+    #expect(heavy.pid == 2)
+    #expect(above == 1)
+}
+
 @Test func runningTreeRollsTotalsUpFromTheLeaves() {
     let tree = RunningTree()
     tree.update([

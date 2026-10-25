@@ -224,6 +224,22 @@ public struct ProcessSmoother {
     }
 }
 
+/// One row of the popover forest. `other` stands in for siblings that were drawn
+/// above something heavier and so were left out as a group.
+public enum ProcessLine: Equatable, Sendable {
+    case node(ProcessNode, children: [ProcessLine])
+    case other(Int)
+
+    public var id: String {
+        switch self {
+        case .node(let node, _):
+            return "pid-\(node.pid)"
+        case .other(let count):
+            return "other-\(count)"
+        }
+    }
+}
+
 /// One process in the ranked tree. `cpu`, `gpu`, `net`, and `score` include descendants.
 public struct ProcessNode: Equatable, Sendable {
     public var pid: Int32
@@ -474,6 +490,37 @@ public enum ProcessRanker {
             copy.omitted = node.children.count - copy.children.count
             return copy
         }
+    }
+
+    /// Drops any node that would sit above a node with a higher score, in preorder
+    /// across the whole forest. Hidden siblings become one `other` at the end of
+    /// the ones that remain. A node's own descendants cannot outscore it, so a
+    /// parent stays and the quieter children are the ones that fold away.
+    public static func visible(_ nodes: [ProcessNode]) -> [ProcessLine] {
+        fold(nodes, maxAfter: 0).rows
+    }
+
+    private static func fold(_ nodes: [ProcessNode], maxAfter: Double) -> (rows: [ProcessLine], peak: Double) {
+        var maxBelow = maxAfter
+        var peak = 0.0
+        var hidden = 0
+        var stack: [ProcessLine] = []
+        for node in nodes.reversed() {
+            let nested = fold(node.children, maxAfter: maxBelow)
+            let below = max(maxBelow, nested.peak)
+            if below > node.score {
+                hidden += 1
+            } else {
+                stack.append(.node(node, children: nested.rows))
+            }
+            peak = max(peak, node.score, nested.peak)
+            maxBelow = max(below, node.score)
+        }
+        var rows = Array(stack.reversed())
+        if hidden > 0 {
+            rows.append(.other(hidden))
+        }
+        return (rows, peak)
     }
 
     /// Own-load rows become a forest. `cpu` on each input is that process alone.

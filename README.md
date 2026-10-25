@@ -25,7 +25,7 @@ Per-process CPU for other users requires the root helper. GPU client time is rea
 
 ## Process history
 
-Every process the collector can see gets an identity from its pid and its kernel start time, shown as a UUID. A reused pid starts a new series. Selecting a row replaces the top graph with that process and labels it as one process; **System** returns to the machine. The small graph on the row is the same three series.
+Every process the collector can see gets an identity from its pid and its kernel start time, shown as a UUID. A reused pid starts a new series. Selecting a row adds that process's graph under the system graph. Select the same row again to remove it. The small graph on the row is the same three series.
 
 Samples live in the same SQLite file. Each stored value is one five-second reading. Hours are only a compression container: a run of identical readings packs down, and dropping an old hour is how the eight-day retention works. A process that never leaves zero stores a lifecycle and no samples. Idle time after it has been active is kept, so those five-second slots are explicit zeros. The log graph averages whatever slots fall in a column when it draws. That average is computed when the graph is drawn. If a coarsened copy is stored later so the graph does not rescan the slots, it is a cache: the five-second samples stay the source of truth, and the cache can be thrown away and rebuilt from them. There is no separate database. The localhost API reads this same file.
 
@@ -33,7 +33,7 @@ Samples live in the same SQLite file. Each stored value is one five-second readi
 
 Under the graph, **Processes** and **Disk use** are separate trees.
 
-Processes is the parent-child tree. The number on a row is that process plus the processes it started, and the heaviest row is first among its siblings. Selecting a row graphs that process alone. The small graph on the row is that process's own history.
+Processes is the parent-child tree. The number on a row is that process plus the processes it started, and the heaviest row is first among its siblings. A row that would sit above a heavier score, anywhere later in the tree, is left out. Each group of siblings left out that way is one `other…` row. Selecting a row adds its graph under the system graph, and selecting it again removes that graph. The small graph on the row is that process's own history.
 
 Disk use is stored space on the home volume. A folder's number includes everything inside it, and the largest folder is first among its siblings. A level stops once the listed folders cover 60% of that folder. The local server walks the home volume about once a day and keeps the tree in memory. The menu bar only reads that tree. Until the first walk finishes, the tab says the census is still running.
 
