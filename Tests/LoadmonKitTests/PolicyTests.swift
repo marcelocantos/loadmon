@@ -104,6 +104,28 @@ import Testing
     #expect(proj.children[0].bytes == 700)
 }
 
+@Test func processWindowKeepsTheHeaviestChildrenAndCountsTheRest() {
+    func leaf(_ pid: Int32, _ score: Double) -> ProcessNode {
+        ProcessNode(
+            pid: pid, ppid: 1, name: "p\(pid)", id: Data(),
+            cpu: score, gpu: 0, net: 0, score: score,
+            ownCPU: score, ownGPU: 0, ownNet: 0, share: 0, children: []
+        )
+    }
+    let parent = ProcessNode(
+        pid: 1, ppid: 0, name: "parent", id: Data(),
+        cpu: 30, gpu: 0, net: 0, score: 30,
+        ownCPU: 0, ownGPU: 0, ownNet: 0, share: 1,
+        children: [leaf(2, 20), leaf(3, 8), leaf(4, 2)]
+    )
+    let top = ProcessRanker.window([parent], depth: 1, childLimit: 8)
+    #expect(top[0].children.isEmpty)
+    #expect(top[0].omitted == 3)
+    let opened = ProcessRanker.window([parent], depth: 2, childLimit: 2)
+    #expect(opened[0].children.map(\.pid) == [2, 3])
+    #expect(opened[0].omitted == 1)
+}
+
 @Test func runningTreeRollsTotalsUpFromTheLeaves() {
     let tree = RunningTree()
     tree.update([

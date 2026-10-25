@@ -52,7 +52,7 @@ Every value the API returns is one stored five-second reading. It does not retur
 | GET | `/v1/latest` | Latest system sample, process ranking, and directory ranking. |
 | GET | `/v1/samples?from=&to=&limit=` | System samples with `from < ts <= to`, in Unix seconds. The default window is the last hour. `limit` defaults to 720 and stops at 4096. Rows are oldest first. `next_from` is set when more rows remain; pass it back as `from`. |
 | GET | `/v1/processes` | Current process tree, flattened. `cpu`, `gpu`, `net`, and `score` include descendants. `own_cpu`, `own_gpu`, and `own_net` are that process alone. Children are indented by `depth` and kept, largest first, until they cover 60% of the level. |
-| GET | `/v1/processes/tree?cutoff=` | The same tree, nested. `cutoff` defaults to `0.6`. `measure` is `process_subtree`. |
+| GET | `/v1/processes/tree?cutoff=&depth=&limit=` | The same tree, nested. `cutoff` defaults to `0.6`. `depth` (1–8) and `limit` (1–80) keep the heaviest branches; a node's `omitted` is how many of its children were left out, and the top-level `omitted` is how many roots were left out. Absent `depth` and `limit` return the full cutoff tree. `measure` is `process_subtree`. |
 | GET | `/v1/processes/{id}` | That process's life, and its own current demand if it is stored. This is the process alone, not its children. |
 | GET | `/v1/processes/{id}/samples` | That process's five-second CPU, GPU, and network slots. The window and limit match the system samples. Disk is not a per-process series. |
 | GET | `/v1/lives?limit=` | Known process lives, newest start first. `limit` defaults to 100 and stops at 1000. |

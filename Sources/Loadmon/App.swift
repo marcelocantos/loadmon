@@ -201,6 +201,8 @@ final class DashboardModel: ObservableObject {
     @Published var sparklines: [Data: [SeriesBin]] = [:]
     /// Full parent-child tree. Siblings are already ordered by cumulative load.
     @Published var processTree: [ProcessNode] = []
+    /// Roots the last fetch left out. Widening the sibling limit brings them in.
+    @Published var processOmitted = 0
     /// Occupancy tree for the home volume. Nil until a census exists.
     @Published var diskTree: DirectoryProblem?
     @Published var diskPartial = false
@@ -215,6 +217,17 @@ final class DashboardModel: ObservableObject {
     private var detail = false
     private var diskFetch = false
     private var treeFetch = false
+    /// How many levels and siblings the next process fetch asks for. The sibling
+    /// limit shrinks when a response is slow or large. Both grow when the user opens more.
+    private var processDepth = 2
+    private var processLimit = 12
+    /// Set when the user asks for more of the tree, so the next reply does not shrink it.
+    private var processHold = false
+    private var treeEvery = 5
+    private var diskEvery = 5
+    private var nextTreeAt = 0.0
+    private var nextDiskAt = 0.0
+    private var diskMeasuredAt = -1.0
 
     func open() throws {
         guard let home = LoadmonPaths.homeDirectory() else {
@@ -259,10 +272,14 @@ final class DashboardModel: ObservableObject {
                 reading = latest
                 values = [latest.tick.cpu, latest.tick.gpu, latest.tick.net, latest.tick.disk]
                 status = ""
-                refreshProcessTree()
-                refreshDiskTree()
             }
             refreshHistory()
+        }
+        if detail, now >= nextTreeAt {
+            refreshProcessTree()
+        }
+        if detail, now >= nextDiskAt {
+            refreshDiskTree()
         }
         if detail {
             collector?.setDetail(true)
@@ -292,18 +309,48 @@ final class DashboardModel: ObservableObject {
         return nil
     }
 
+    func widenProcessTree() {
+        processHold = true
+        processLimit = min(48, processLimit + 8)
+        treeEvery = 5
+        nextTreeAt = 0
+        refreshProcessTree()
+    }
+
+    func deepenProcessTree() {
+        processHold = true
+        processDepth = min(6, processDepth + 1)
+        treeEvery = 5
+        nextTreeAt = 0
+        refreshProcessTree()
+    }
+
     /// The sweep already rolled the totals up. This only copies that tree.
     private func refreshProcessTree() {
         guard !treeFetch else { return }
         treeFetch = true
+        let hold = processHold
+        processHold = false
+        nextTreeAt = Date().timeIntervalSince1970 + Double(treeEvery)
+        let depth = processDepth
+        let limit = processLimit
+        let started = Date()
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let nodes = Self.fetchProcessTree()
+            let fetched = Self.fetchProcessTree(depth: depth, limit: limit)
+            let seconds = Date().timeIntervalSince(started)
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.treeFetch = false
-                guard let nodes else { return }
-                self.processTree = nodes
-                if let focus = self.focus, let node = self.processNode(id: focus.id, in: nodes) {
+                if self.processHold {
+                    self.refreshProcessTree()
+                    return
+                }
+                guard let fetched else { return }
+                self.adaptProcessFetch(seconds: seconds, count: Self.nodeCount(fetched.nodes), hold: hold)
+                self.nextTreeAt = Date().timeIntervalSince1970 + Double(self.treeEvery)
+                self.processTree = fetched.nodes
+                self.processOmitted = fetched.omitted
+                if let focus = self.focus, let node = self.processNode(id: focus.id, in: fetched.nodes) {
                     self.focus?.name = node.name
                     self.focus?.pid = node.pid
                     self.focus?.cpu = node.ownCPU
@@ -314,8 +361,30 @@ final class DashboardModel: ObservableObject {
         }
     }
 
-    private static func fetchProcessTree() -> [ProcessNode]? {
-        guard let url = URL(string: "http://127.0.0.1:18746/v1/processes/tree?cutoff=1") else { return nil }
+    /// A slow or large tree waits longer and asks for fewer siblings next time.
+    /// A tree the user just opened stays at the size they asked for.
+    private func adaptProcessFetch(seconds: Double, count: Int, hold: Bool) {
+        if seconds > 0.3 || count > 80 {
+            treeEvery = min(30, max(treeEvery * 2, 10))
+            if !hold {
+                processLimit = max(8, processLimit - 4)
+            }
+        } else if seconds < 0.1, count < 40, treeEvery > 5 {
+            treeEvery = max(5, treeEvery / 2)
+        }
+    }
+
+    private static func nodeCount(_ nodes: [ProcessNode]) -> Int {
+        nodes.reduce(0) { $0 + 1 + nodeCount($1.children) }
+    }
+
+    private struct ProcessFetch {
+        var nodes: [ProcessNode]
+        var omitted: Int
+    }
+
+    private static func fetchProcessTree(depth: Int, limit: Int) -> ProcessFetch? {
+        guard let url = URL(string: "http://127.0.0.1:18746/v1/processes/tree?cutoff=1&depth=\(depth)&limit=\(limit)") else { return nil }
         var request = URLRequest(url: url, timeoutInterval: 2)
         request.httpMethod = "GET"
         let done = DispatchSemaphore(value: 0)
@@ -328,7 +397,10 @@ final class DashboardModel: ObservableObject {
               let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
               let rows = object["processes"] as? [[String: Any]]
         else { return nil }
-        return rows.compactMap(decodeNode)
+        return ProcessFetch(
+            nodes: rows.compactMap(decodeNode),
+            omitted: (object["omitted"] as? NSNumber)?.intValue ?? 0
+        )
     }
 
     private static func decodeNode(_ item: [String: Any]) -> ProcessNode? {
@@ -349,7 +421,8 @@ final class DashboardModel: ObservableObject {
             ownGPU: num("own_gpu"),
             ownNet: num("own_net"),
             share: num("share"),
-            children: children
+            children: children,
+            omitted: (item["omitted"] as? NSNumber)?.intValue ?? 0
         )
     }
 
@@ -357,12 +430,24 @@ final class DashboardModel: ObservableObject {
     private func refreshDiskTree() {
         guard !diskFetch else { return }
         diskFetch = true
+        nextDiskAt = Date().timeIntervalSince1970 + Double(diskEvery)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let fetched = Self.fetchDiskTree()
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.diskFetch = false
                 guard let fetched else { return }
+                if fetched.scanning {
+                    self.diskEvery = 5
+                } else if fetched.measuredAt == self.diskMeasuredAt, self.diskTree != nil {
+                    self.diskEvery = 30
+                    self.nextDiskAt = Date().timeIntervalSince1970 + Double(self.diskEvery)
+                    return
+                } else {
+                    self.diskEvery = 30
+                }
+                self.nextDiskAt = Date().timeIntervalSince1970 + Double(self.diskEvery)
+                self.diskMeasuredAt = fetched.measuredAt
                 self.diskTree = fetched.tree
                 self.diskPartial = fetched.partial
                 self.diskLoading = fetched.tree == nil && fetched.scanning
@@ -374,6 +459,7 @@ final class DashboardModel: ObservableObject {
         var tree: DirectoryProblem?
         var partial: Bool
         var scanning: Bool
+        var measuredAt: Double
     }
 
     private static func fetchDiskTree() -> DiskFetch? {
@@ -393,7 +479,8 @@ final class DashboardModel: ObservableObject {
         return DiskFetch(
             tree: tree,
             partial: (object["partial"] as? NSNumber)?.boolValue ?? false,
-            scanning: (object["scanning"] as? NSNumber)?.boolValue ?? false
+            scanning: (object["scanning"] as? NSNumber)?.boolValue ?? false,
+            measuredAt: (object["measured_at"] as? NSNumber)?.doubleValue ?? 0
         )
     }
 
@@ -415,7 +502,7 @@ final class DashboardModel: ObservableObject {
         binning = true
         let now = Date().timeIntervalSince1970
         let focusID = focus?.id
-        let sparkIDs = processIdentifiers(in: processTree)
+        let sparkIDs = detail ? processIdentifiers(in: processTree, limit: 24) : []
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let bins: [SeriesBin]
             if let focusID {
@@ -439,6 +526,12 @@ final class DashboardModel: ObservableObject {
         detail = enabled
         collector?.setDetail(enabled)
         touchDetailFlag()
+        if enabled {
+            nextTreeAt = 0
+            nextDiskAt = 0
+            refreshProcessTree()
+            refreshDiskTree()
+        }
     }
 
     private func touchDetailFlag() {
@@ -464,13 +557,17 @@ final class DashboardModel: ObservableObject {
 
     var home: String { NSHomeDirectory() }
 
-    private func processIdentifiers(in nodes: [ProcessNode]) -> [Data] {
-        var ids: [Data] = []
-        for node in nodes {
-            if node.id.count == 16 { ids.append(node.id) }
-            ids.append(contentsOf: processIdentifiers(in: node.children))
+    private func processIdentifiers(in nodes: [ProcessNode], limit: Int) -> [Data] {
+        var ranked: [(Data, Double)] = []
+        func walk(_ nodes: [ProcessNode]) {
+            for node in nodes {
+                if node.id.count == 16 { ranked.append((node.id, node.score)) }
+                walk(node.children)
+            }
         }
-        return ids
+        walk(nodes)
+        ranked.sort { $0.1 > $1.1 }
+        return ranked.prefix(limit).map(\.0)
     }
 
     private func detailFlagPath() -> String? {
@@ -716,6 +813,12 @@ struct Dashboard: View {
                 Text("No measurable process load yet.").font(.caption).foregroundStyle(.secondary)
             } else {
                 ProcessOutline(model: model, nodes: model.processTree, openRoots: true)
+                if model.processOmitted > 0 {
+                    Button("\(model.processOmitted) more") { model.widenProcessTree() }
+                        .buttonStyle(.borderless)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
             }
         }
     }
@@ -762,77 +865,110 @@ struct Dashboard: View {
     }
 }
 
+private enum TreeIndent {
+    static let step: CGFloat = 16
+}
+
 private struct ProcessOutline: View {
     @ObservedObject var model: DashboardModel
     var nodes: [ProcessNode]
+    var depth = 0
     var openRoots = false
     @State private var opened: Set<Int32> = []
     @State private var closed: Set<Int32> = []
 
     var body: some View {
         ForEach(nodes, id: \.pid) { node in
-            if node.children.isEmpty {
-                row(node)
-            } else {
-                DisclosureGroup(isExpanded: expanded(node.pid)) {
-                    ProcessOutline(model: model, nodes: node.children)
-                } label: {
-                    row(node)
+            row(node)
+                .padding(.leading, CGFloat(depth) * TreeIndent.step)
+            if isOpen(node) {
+                ProcessOutline(model: model, nodes: node.children, depth: depth + 1)
+                if node.omitted > 0 {
+                    Button("\(node.omitted) more") { model.widenProcessTree() }
+                        .buttonStyle(.borderless)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .padding(.leading, CGFloat(depth + 1) * TreeIndent.step + TreeIndent.step)
                 }
             }
         }
     }
 
-    private func expanded(_ pid: Int32) -> Binding<Bool> {
-        Binding(
-            get: { opened.contains(pid) || (openRoots && !closed.contains(pid)) },
-            set: { open in
-                if open {
-                    opened.insert(pid)
-                    closed.remove(pid)
-                } else {
-                    opened.remove(pid)
-                    closed.insert(pid)
-                }
-            }
-        )
+    private func isOpen(_ node: ProcessNode) -> Bool {
+        if node.children.isEmpty && node.omitted == 0 { return false }
+        if opened.contains(node.pid) { return true }
+        if closed.contains(node.pid) { return false }
+        return openRoots
+    }
+
+    private func toggle(_ node: ProcessNode) {
+        if isOpen(node) {
+            opened.remove(node.pid)
+            closed.insert(node.pid)
+            return
+        }
+        closed.remove(node.pid)
+        opened.insert(node.pid)
+        if node.children.isEmpty, node.omitted > 0 {
+            model.deepenProcessTree()
+        }
     }
 
     private func row(_ node: ProcessNode) -> some View {
-        Button {
-            model.selectProcess(node)
-        } label: {
-            HStack(spacing: 8) {
-                VStack(alignment: .leading, spacing: 0) {
-                    Text(node.name).lineLimit(1)
-                    HStack(spacing: 4) {
-                        Text("pid \(node.pid)").font(.caption2).foregroundStyle(.secondary)
-                        if includesChildren(node) {
-                            Text("includes children").font(.caption2).foregroundStyle(.secondary)
+        HStack(spacing: 4) {
+            disclosure(node)
+            Button {
+                model.selectProcess(node)
+            } label: {
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(node.name).lineLimit(1)
+                        HStack(spacing: 4) {
+                            Text("pid \(node.pid)").font(.caption2).foregroundStyle(.secondary)
+                            if includesChildren(node) {
+                                Text("includes children").font(.caption2).foregroundStyle(.secondary)
+                            }
                         }
                     }
+                    Sparkline(bins: model.sparklines[node.id] ?? [])
+                        .frame(width: 72, height: 16)
+                    Spacer(minLength: 4)
+                    HStack(spacing: 2) {
+                        MiniBar(value: node.cpu, color: Palette.colors[0])
+                        MiniBar(value: node.gpu, color: Palette.colors[1])
+                        MiniBar(value: node.net, color: Palette.colors[2])
+                    }
+                    Text(String(format: "%.0f", node.score))
+                        .font(.body.monospacedDigit())
+                        .frame(width: 32, alignment: .trailing)
                 }
-                Sparkline(bins: model.sparklines[node.id] ?? [])
-                    .frame(width: 72, height: 16)
-                Spacer(minLength: 4)
-                HStack(spacing: 2) {
-                    MiniBar(value: node.cpu, color: Palette.colors[0])
-                    MiniBar(value: node.gpu, color: Palette.colors[1])
-                    MiniBar(value: node.net, color: Palette.colors[2])
-                }
-                Text(String(format: "%.0f", node.score))
-                    .font(.body.monospacedDigit())
-                    .frame(width: 32, alignment: .trailing)
+                .contentShape(Rectangle())
             }
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
         }
-        .buttonStyle(.plain)
         .padding(.vertical, 2)
         .padding(.horizontal, 4)
         .background(
             RoundedRectangle(cornerRadius: 4)
                 .fill(model.focus?.id == node.id ? Color.accentColor.opacity(0.16) : Color.clear)
         )
+    }
+
+    @ViewBuilder
+    private func disclosure(_ node: ProcessNode) -> some View {
+        if node.children.isEmpty && node.omitted == 0 {
+            Color.clear.frame(width: TreeIndent.step, height: TreeIndent.step)
+        } else {
+            Button {
+                toggle(node)
+            } label: {
+                Image(systemName: isOpen(node) ? "chevron.down" : "chevron.right")
+                    .font(.caption2)
+                    .frame(width: TreeIndent.step, height: TreeIndent.step)
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel(isOpen(node) ? "Collapse" : "Expand")
+        }
     }
 
     private func includesChildren(_ node: ProcessNode) -> Bool {
@@ -844,37 +980,38 @@ private struct ProcessOutline: View {
 private struct DiskOutline: View {
     var home: String
     var nodes: [DirectoryProblem]
+    var depth = 0
     @State private var collapsed: Set<String> = []
 
     var body: some View {
         ForEach(nodes, id: \.path) { node in
-            if node.children.isEmpty {
-                row(node)
-            } else {
-                DisclosureGroup(isExpanded: expanded(node.path)) {
-                    DiskOutline(home: home, nodes: node.children)
-                } label: {
-                    row(node)
-                }
+            row(node)
+                .padding(.leading, CGFloat(depth) * TreeIndent.step)
+            if !node.children.isEmpty && !collapsed.contains(node.path) {
+                DiskOutline(home: home, nodes: node.children, depth: depth + 1)
             }
         }
     }
 
-    private func expanded(_ path: String) -> Binding<Bool> {
-        Binding(
-            get: { !collapsed.contains(path) },
-            set: { open in
-                if open {
-                    collapsed.remove(path)
-                } else {
-                    collapsed.insert(path)
-                }
-            }
-        )
-    }
-
     private func row(_ node: DirectoryProblem) -> some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 4) {
+            if node.children.isEmpty {
+                Color.clear.frame(width: TreeIndent.step, height: TreeIndent.step)
+            } else {
+                Button {
+                    if collapsed.contains(node.path) {
+                        collapsed.remove(node.path)
+                    } else {
+                        collapsed.insert(node.path)
+                    }
+                } label: {
+                    Image(systemName: collapsed.contains(node.path) ? "chevron.right" : "chevron.down")
+                        .font(.caption2)
+                        .frame(width: TreeIndent.step, height: TreeIndent.step)
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel(collapsed.contains(node.path) ? "Expand" : "Collapse")
+            }
             VStack(alignment: .leading, spacing: 0) {
                 Text(title(node.path)).lineLimit(1)
                 Text(RateFormat.displayPath(node.path, home: home))
@@ -888,6 +1025,7 @@ private struct DiskOutline: View {
                 .font(.body.monospacedDigit())
         }
         .padding(.vertical, 2)
+        .padding(.horizontal, 4)
     }
 
     private func title(_ path: String) -> String {

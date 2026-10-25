@@ -281,6 +281,18 @@ private func routesContainTrees(store: Store, now: Double) -> Bool {
     #expect(helper?["name"] as? String == "helper")
     let badCutoff = LoadmonAPI.reply(method: "GET", target: "/v1/processes/tree?cutoff=2", store: store, now: when)
     #expect(badCutoff.status == 400)
+
+    let windowed = LoadmonAPI.reply(method: "GET", target: "/v1/processes/tree?cutoff=1&depth=3&limit=1", store: store, now: when)
+    let window = try jsonObject(windowed.body)
+    #expect(windowed.status == 200)
+    #expect((window["omitted"] as? NSNumber)?.intValue == 0)
+    let root = (window["processes"] as? [[String: Any]])?.first
+    let child = (root?["children"] as? [[String: Any]])?.first
+    #expect(child?["name"] as? String == "chrome")
+    #expect((child?["omitted"] as? NSNumber)?.intValue == 1)
+    #expect((child?["children"] as? [[String: Any]])?.first?["name"] as? String == "helper")
+    let badDepth = LoadmonAPI.reply(method: "GET", target: "/v1/processes/tree?depth=9", store: store, now: when)
+    #expect(badDepth.status == 400)
 }
 
 private func jsonObject(_ data: Data) throws -> [String: Any] {

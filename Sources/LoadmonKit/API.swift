@@ -162,7 +162,9 @@ public enum LoadmonAPI {
     /// A live sweep tree is already aggregated. The store path is only the fallback.
     private static func processTree(store: Store?, tree: [ProcessNode]?, query: [String: String]) -> APIReply {
         guard let cutoff = cutoff(from: query) else { return bad("bad query") }
-        let nodes: [ProcessNode]
+        guard let depth = queryBound(query, "depth", min: 1, max: 8) else { return bad("bad query") }
+        guard let limit = queryBound(query, "limit", min: 1, max: 80) else { return bad("bad query") }
+        var nodes: [ProcessNode]
         if let tree {
             nodes = ProcessRanker.clip(tree, cutoff: cutoff)
         } else if let store {
@@ -170,9 +172,15 @@ public enum LoadmonAPI {
         } else {
             return unavailable()
         }
+        let childLimit = limit ?? 80
+        let omittedRoots = (depth != nil || limit != nil) ? max(0, nodes.count - childLimit) : 0
+        if depth != nil || limit != nil {
+            nodes = ProcessRanker.window(nodes, depth: depth ?? 8, childLimit: childLimit)
+        }
         return jsonReply([
             "measure": "process_subtree",
             "cutoff": cutoff,
+            "omitted": omittedRoots,
             "processes": nodes.map(processNodeJSON),
         ])
     }
@@ -181,6 +189,13 @@ public enum LoadmonAPI {
         guard let store else { return unavailable() }
         let rows = store.latest()?.tick.directories ?? []
         return jsonReply(["directories": rows.map(directoryJSON)])
+    }
+
+    /// Nil means the key was absent. A present key that is not an integer in range fails the caller's guard.
+    private static func queryBound(_ query: [String: String], _ key: String, min: Int, max: Int) -> Int?? {
+        guard let raw = query[key] else { return .some(nil) }
+        guard let value = Int(raw), value >= min, value <= max else { return nil }
+        return value
     }
 
     private static func cutoff(from query: [String: String]) -> Double? {
@@ -419,6 +434,7 @@ public enum LoadmonAPI {
             "own_gpu": node.ownGPU,
             "own_net": node.ownNet,
             "share": node.share,
+            "omitted": node.omitted,
             "children": node.children.map(processNodeJSON),
         ]
     }

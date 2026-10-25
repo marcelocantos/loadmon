@@ -239,6 +239,8 @@ public struct ProcessNode: Equatable, Sendable {
     public var ownNet: Double
     public var share: Double
     public var children: [ProcessNode]
+    /// Children that exist but were not included in this view of the tree.
+    public var omitted: Int
 
     public init(
         pid: Int32,
@@ -253,7 +255,8 @@ public struct ProcessNode: Equatable, Sendable {
         ownGPU: Double,
         ownNet: Double,
         share: Double,
-        children: [ProcessNode]
+        children: [ProcessNode],
+        omitted: Int = 0
     ) {
         self.pid = pid
         self.ppid = ppid
@@ -268,6 +271,7 @@ public struct ProcessNode: Equatable, Sendable {
         self.ownNet = ownNet
         self.share = share
         self.children = children
+        self.omitted = omitted
     }
 }
 
@@ -447,6 +451,27 @@ public enum ProcessRanker {
         return chosen.map { node in
             var copy = node
             copy.children = clip(node.children, cutoff: cutoff)
+            return copy
+        }
+    }
+
+    /// Keeps the heaviest `childLimit` nodes at this level and stops after `depth` levels.
+    /// `omitted` on a node is how many of its own children were not included. Depth 1 keeps
+    /// the nodes and none of their children.
+    public static func window(_ nodes: [ProcessNode], depth: Int, childLimit: Int) -> [ProcessNode] {
+        let kept = Array(nodes.prefix(max(0, childLimit)))
+        if depth <= 1 {
+            return kept.map { node in
+                var copy = node
+                copy.omitted = node.children.count
+                copy.children = []
+                return copy
+            }
+        }
+        return kept.map { node in
+            var copy = node
+            copy.children = window(node.children, depth: depth - 1, childLimit: childLimit)
+            copy.omitted = node.children.count - copy.children.count
             return copy
         }
     }
