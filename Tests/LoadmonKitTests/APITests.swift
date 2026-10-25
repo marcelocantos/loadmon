@@ -293,6 +293,140 @@ private func routesContainTrees(store: Store, now: Double) -> Bool {
     #expect((child?["children"] as? [[String: Any]])?.first?["name"] as? String == "helper")
     let badDepth = LoadmonAPI.reply(method: "GET", target: "/v1/processes/tree?depth=9", store: store, now: when)
     #expect(badDepth.status == 400)
+
+    let shallow = LoadmonAPI.reply(
+        method: "GET",
+        target: "/v1/processes/tree?cutoff=1&depth=1",
+        store: nil,
+        tree: levelForest(),
+        now: when
+    )
+    let shallowBody = try jsonObject(shallow.body)
+    #expect(shallow.status == 200)
+    let shallowRoots = shallowBody["processes"] as? [[String: Any]]
+    #expect(shallowRoots?.map { ($0["pid"] as? NSNumber)?.intValue } == [1, 5])
+    #expect((shallowRoots?.first?["children"] as? [[String: Any]])?.isEmpty == true)
+    #expect((shallowRoots?.first?["omitted"] as? NSNumber)?.intValue == 3)
+
+    let opened = LoadmonAPI.reply(
+        method: "GET",
+        target: "/v1/processes/tree?cutoff=1&depth=1&pid=1",
+        store: nil,
+        tree: levelForest(),
+        now: when
+    )
+    let openedBody = try jsonObject(opened.body)
+    let openedRows = openedBody["processes"] as? [[String: Any]]
+    #expect(openedRows?.map { ($0["pid"] as? NSNumber)?.intValue } == [2])
+    #expect((openedBody["omitted"] as? NSNumber)?.intValue == 2)
+    #expect((openedRows?.first?["children"] as? [[String: Any]])?.isEmpty == true)
+
+    let hiddenRows = LoadmonAPI.reply(
+        method: "GET",
+        target: "/v1/processes/tree?cutoff=1&pid=1&hidden=1",
+        store: nil,
+        tree: levelForest(),
+        now: when
+    )
+    let hiddenBody = try jsonObject(hiddenRows.body)
+    #expect((hiddenBody["processes"] as? [[String: Any]])?.map { ($0["pid"] as? NSNumber)?.intValue } == [3, 4])
+    let badHidden = LoadmonAPI.reply(
+        method: "GET",
+        target: "/v1/processes/tree?hidden=2",
+        store: nil,
+        tree: levelForest(),
+        now: when
+    )
+    #expect(badHidden.status == 400)
+}
+
+private func levelNode(_ pid: Int32, _ score: Double, _ children: [ProcessNode] = []) -> ProcessNode {
+    ProcessNode(
+        pid: pid, ppid: 0, name: "p\(pid)", id: Data(),
+        cpu: score, gpu: 0, net: 0, score: score,
+        ownCPU: score, ownGPU: 0, ownNet: 0, share: 0, children: children
+    )
+}
+
+private func levelForest() -> [ProcessNode] {
+    [
+        levelNode(1, 9, [levelNode(2, 8), levelNode(3, 0), levelNode(4, 0)]),
+        levelNode(5, 6),
+    ]
+}
+
+@Test func directoryLevelFetchesOneLevelAtATime() throws {
+    func dir(_ path: String, _ bytes: UInt64, _ children: [OccupancyNode] = []) -> OccupancyNode {
+        OccupancyNode(path: path, bytes: bytes, share: 0, bytesPerSec: 0, children: children)
+    }
+    let view = OccupancyView(
+        scanning: false,
+        measuredAt: 10,
+        partial: false,
+        blockedCount: 0,
+        blocked: [],
+        windowSeconds: 30,
+        tree: dir("/", 1100, [
+            dir("/vol", 900, [dir("/vol/tiny", 10), dir("/vol/big", 800)]),
+            dir("/other", 200),
+        ])
+    )
+    let top = LoadmonAPI.reply(method: "GET", target: "/v1/directories/problems?depth=1", store: nil, disk: view, now: 10)
+    let topBody = try jsonObject(top.body)
+    let topTree = topBody["tree"] as? [String: Any]
+    #expect(top.status == 200)
+    #expect((topTree?["children"] as? [[String: Any]])?.isEmpty == true)
+    #expect((topTree?["child_count"] as? NSNumber)?.intValue == 2)
+
+    let opened = LoadmonAPI.reply(
+        method: "GET",
+        target: "/v1/directories/problems?depth=2&path=/vol",
+        store: nil,
+        disk: view,
+        now: 10
+    )
+    let openedTree = try jsonObject(opened.body)["tree"] as? [String: Any]
+    let children = openedTree?["children"] as? [[String: Any]]
+    #expect(children?.map { $0["path"] as? String } == ["/vol/big"])
+    #expect((openedTree?["omitted"] as? NSNumber)?.intValue == 1)
+    #expect((openedTree?["child_count"] as? NSNumber)?.intValue == 2)
+    #expect((children?.first?["children"] as? [[String: Any]])?.isEmpty == true)
+    #expect((children?.first?["child_count"] as? NSNumber)?.intValue == 0)
+
+    let hidden = LoadmonAPI.reply(
+        method: "GET",
+        target: "/v1/directories/problems?path=/vol&hidden=1",
+        store: nil,
+        disk: view,
+        now: 10
+    )
+    let hiddenTree = try jsonObject(hidden.body)["tree"] as? [String: Any]
+    #expect((hiddenTree?["children"] as? [[String: Any]])?.map { $0["path"] as? String } == ["/vol/tiny"])
+
+    let missing = LoadmonAPI.reply(
+        method: "GET",
+        target: "/v1/directories/problems?path=/missing",
+        store: nil,
+        disk: view,
+        now: 10
+    )
+    #expect(try jsonObject(missing.body)["tree"] is NSNull)
+
+    let store = try tempStore()
+    let when = 1_800_000_000.0
+    try store.replaceVolume(
+        observations: [
+            DirectoryObservation(directory: "/disk/big", bytes: 800),
+            DirectoryObservation(directory: "/disk/small", bytes: 200),
+        ],
+        blocked: [],
+        blockedCount: 0,
+        measuredAt: when
+    )
+    let stored = LoadmonAPI.reply(method: "GET", target: "/v1/directories/problems?cutoff=0.6&depth=1", store: store, now: when)
+    let storedTree = try jsonObject(stored.body)["tree"] as? [String: Any]
+    #expect((storedTree?["children"] as? [[String: Any]])?.isEmpty == true)
+    #expect((storedTree?["child_count"] as? NSNumber)?.intValue == 1)
 }
 
 private func jsonObject(_ data: Data) throws -> [String: Any] {

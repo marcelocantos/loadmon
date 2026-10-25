@@ -161,12 +161,25 @@ public struct DirectoryProblem: Equatable, Sendable {
     public var bytes: UInt64
     public var share: Double
     public var children: [DirectoryProblem]
+    /// Direct children, including ones left out of `children`.
+    public var childCount: Int
+    /// Children that were not included because a heavier directory sits below them.
+    public var omitted: Int
 
-    public init(path: String, bytes: UInt64, share: Double, children: [DirectoryProblem]) {
+    public init(
+        path: String,
+        bytes: UInt64,
+        share: Double,
+        children: [DirectoryProblem],
+        childCount: Int = 0,
+        omitted: Int = 0
+    ) {
         self.path = path
         self.bytes = bytes
         self.share = share
         self.children = children
+        self.childCount = childCount
+        self.omitted = omitted
     }
 }
 

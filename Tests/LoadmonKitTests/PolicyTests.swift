@@ -171,6 +171,56 @@ import Testing
     #expect(above.map(\.pid) == [1])
 }
 
+@Test func oneLevelReturnsTheRowsThatClearTheNextScore() {
+    func node(_ pid: Int32, _ score: Double, _ children: [ProcessNode] = []) -> ProcessNode {
+        ProcessNode(
+            pid: pid, ppid: 0, name: "p\(pid)", id: Data(),
+            cpu: score, gpu: 0, net: 0, score: score,
+            ownCPU: score, ownGPU: 0, ownNet: 0, share: 0, children: children
+        )
+    }
+    let forest = [
+        node(1, 9, [node(2, 8), node(3, 0), node(4, 0)]),
+        node(5, 6),
+    ]
+    let roots = ProcessRanker.oneLevel(forest, maxAfter: 0, hiddenOnly: false)
+    #expect(roots.shown.map(\.pid) == [1, 5])
+    #expect(roots.shown[0].children.isEmpty)
+    #expect(roots.shown[0].omitted == 3)
+    #expect(roots.omitted == 0)
+
+    let kids = ProcessRanker.children(of: 1, in: forest, hiddenOnly: false)
+    #expect(kids?.shown.map(\.pid) == [2])
+    #expect(kids?.omitted == 2)
+    #expect(kids?.shown.first?.children.isEmpty == true)
+    #expect(kids?.shown.first?.omitted == 0)
+    let hidden = ProcessRanker.children(of: 1, in: forest, hiddenOnly: true)
+    #expect(hidden?.shown.map(\.pid) == [3, 4])
+    #expect(ProcessRanker.children(of: 9, in: forest, hiddenOnly: false) == nil)
+
+    let sunk = ProcessRanker.oneLevel([node(1, 1), node(2, 9)], maxAfter: 0, hiddenOnly: false)
+    #expect(sunk.shown.map(\.pid) == [2])
+    #expect(sunk.omitted == 1)
+}
+
+@Test func oneLevelDropsADirectoryThatSitsAboveAHeavierOne() {
+    func dir(_ path: String, _ bytes: UInt64, _ children: [DirectoryProblem] = []) -> DirectoryProblem {
+        DirectoryProblem(path: path, bytes: bytes, share: 0, children: children)
+    }
+    let root = dir("/", 1100, [
+        dir("/vol", 900, [dir("/vol/tiny", 10), dir("/vol/big", 800)]),
+        dir("/other", 200),
+    ])
+    let kids = DirectoryRanker.children(of: "/vol", in: root, hiddenOnly: false)
+    #expect(kids?.shown.map(\.path) == ["/vol/big"])
+    #expect(kids?.omitted == 1)
+    #expect(kids?.shown.first?.children.isEmpty == true)
+    #expect(kids?.shown.first?.childCount == 0)
+    let hidden = DirectoryRanker.children(of: "/vol", in: root, hiddenOnly: true)
+    #expect(hidden?.shown.map(\.path) == ["/vol/tiny"])
+    #expect(DirectoryRanker.children(of: "/missing", in: root, hiddenOnly: false) == nil)
+}
+
 @Test func runningTreeRollsTotalsUpFromTheLeaves() {
     let tree = RunningTree()
     tree.update([

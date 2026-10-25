@@ -220,12 +220,19 @@ final class DashboardModel: ObservableObject {
     private var detail = false
     private var diskFetch = false
     private var treeFetch = false
-    /// How many levels and siblings the next process fetch asks for. The sibling
-    /// limit shrinks when a response is slow or large. Both grow when the user opens more.
-    private var processDepth = 2
-    private var processLimit = 12
-    /// Set when the user asks for more of the tree, so the next reply does not shrink it.
+    /// How many root rows the next fetch asks for.
+    private var processLimit = 80
+    /// Set when the user asks for more roots, so the next reply is fetched immediately.
     private var processHold = false
+    /// Pids whose children have already been fetched. A refresh must not wipe those.
+    private var loadedProcess: Set<Int32> = []
+    private var hiddenProcess: [Int32: [ProcessNode]] = [:]
+    private var childFetches: Set<Int32> = []
+    /// The disk tab has been opened, so its top level is worth fetching.
+    private var diskWanted = false
+    private var loadedDisk: Set<String> = []
+    private var hiddenDisk: [String: [DirectoryProblem]] = [:]
+    private var diskChildFetches: Set<String> = []
     private var treeEvery = 5
     private var diskEvery = 5
     private var nextTreeAt = 0.0
@@ -281,7 +288,7 @@ final class DashboardModel: ObservableObject {
         if detail, now >= nextTreeAt {
             refreshProcessTree()
         }
-        if detail, now >= nextDiskAt {
+        if diskWanted, detail, now >= nextDiskAt {
             refreshDiskTree()
         }
         if detail {
@@ -310,41 +317,76 @@ final class DashboardModel: ObservableObject {
     }
 
     private func processNode(id: Data, in nodes: [ProcessNode]) -> ProcessNode? {
+        if let found = findProcess(id: id, in: nodes) { return found }
+        for hidden in hiddenProcess.values {
+            if let found = findProcess(id: id, in: hidden) { return found }
+        }
+        return nil
+    }
+
+    private func findProcess(id: Data, in nodes: [ProcessNode]) -> ProcessNode? {
         for node in nodes {
             if node.id == id { return node }
-            if let found = processNode(id: id, in: node.children) { return found }
+            if let found = findProcess(id: id, in: node.children) { return found }
         }
         return nil
     }
 
     func widenProcessTree() {
         processHold = true
-        processLimit = min(48, processLimit + 8)
+        processLimit = min(80, processLimit + 8)
         treeEvery = 5
         nextTreeAt = 0
         refreshProcessTree()
     }
 
-    func deepenProcessTree() {
-        processHold = true
-        processDepth = min(6, processDepth + 1)
-        treeEvery = 5
-        nextTreeAt = 0
-        refreshProcessTree()
+    func processLoaded(_ pid: Int32) -> Bool { loadedProcess.contains(pid) }
+
+    func hiddenProcesses(_ pid: Int32) -> [ProcessNode] { hiddenProcess[pid] ?? [] }
+
+    /// Children of one process, one level, without their own children.
+    func loadProcessChildren(_ pid: Int32) {
+        loadProcess(pid, hidden: false)
     }
 
-    /// The sweep already rolled the totals up. This only copies that tree.
+    /// The siblings that were left out because a heavier row sits below them.
+    func loadHiddenProcesses(_ pid: Int32) {
+        guard hiddenProcess[pid] == nil else { return }
+        loadProcess(pid, hidden: true)
+    }
+
+    func diskLoaded(_ path: String) -> Bool { loadedDisk.contains(path) }
+
+    func hiddenDirectories(_ path: String) -> [DirectoryProblem] { hiddenDisk[path] ?? [] }
+
+    /// The disk tab is open. Fetch its top directory, not the whole census.
+    func watchDisk() {
+        diskWanted = true
+        nextDiskAt = 0
+        refreshDiskTree()
+    }
+
+    func loadDiskChildren(_ path: String) {
+        loadDisk(path, hidden: false)
+    }
+
+    func loadHiddenDirectories(_ path: String) {
+        guard hiddenDisk[path] == nil else { return }
+        loadDisk(path, hidden: true)
+    }
+
+    /// Roots only. Children stay empty until that row is opened.
     private func refreshProcessTree() {
         guard !treeFetch else { return }
         treeFetch = true
         let hold = processHold
         processHold = false
         nextTreeAt = Date().timeIntervalSince1970 + Double(treeEvery)
-        let depth = processDepth
         let limit = processLimit
         let started = Date()
+        let open = loadedProcess
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let fetched = Self.fetchProcessTree(depth: depth, limit: limit)
+            let fetched = Self.fetchProcessTree(pid: nil, hidden: false, limit: limit)
             let seconds = Date().timeIntervalSince(started)
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -354,36 +396,100 @@ final class DashboardModel: ObservableObject {
                     return
                 }
                 guard let fetched else { return }
-                self.adaptProcessFetch(seconds: seconds, count: Self.nodeCount(fetched.nodes), hold: hold)
+                self.adaptProcessFetch(seconds: seconds, count: fetched.nodes.count, hold: hold)
                 self.nextTreeAt = Date().timeIntervalSince1970 + Double(self.treeEvery)
-                self.processTree = fetched.nodes
-                self.processOmitted = fetched.omitted
-                if let focus = self.focus, let node = self.processNode(id: focus.id, in: fetched.nodes) {
-                    self.focus?.name = node.name
-                    self.focus?.pid = node.pid
-                    self.focus?.cpu = node.ownCPU
-                    self.focus?.gpu = node.ownGPU
-                    self.focus?.net = node.ownNet
+                self.applyProcessRoots(fetched.nodes, omitted: fetched.omitted)
+                for pid in open where self.loadedProcess.contains(pid) {
+                    self.loadProcess(pid, hidden: false)
                 }
             }
         }
     }
 
-    /// A slow or large tree waits longer and asks for fewer siblings next time.
-    /// A tree the user just opened stays at the size they asked for.
-    private func adaptProcessFetch(seconds: Double, count: Int, hold: Bool) {
-        if seconds > 0.3 || count > 80 {
-            treeEvery = min(30, max(treeEvery * 2, 10))
-            if !hold {
-                processLimit = max(8, processLimit - 4)
+    private func loadProcess(_ pid: Int32, hidden: Bool) {
+        let key = hidden ? -pid : pid
+        guard !childFetches.contains(key) else { return }
+        childFetches.insert(key)
+        let limit = processLimit
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let fetched = Self.fetchProcessTree(pid: pid, hidden: hidden, limit: limit)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.childFetches.remove(key)
+                guard let fetched else { return }
+                if hidden {
+                    self.hiddenProcess[pid] = fetched.nodes
+                } else {
+                    self.installProcessChildren(fetched.nodes, omitted: fetched.omitted, pid: pid)
+                }
             }
-        } else if seconds < 0.1, count < 40, treeEvery > 5 {
+        }
+    }
+
+    /// A slow root list waits longer before the next refresh. The row count stays put.
+    private func adaptProcessFetch(seconds: Double, count: Int, hold: Bool) {
+        _ = count
+        _ = hold
+        if seconds > 0.3 {
+            treeEvery = min(30, max(treeEvery * 2, 10))
+        } else if seconds < 0.1, treeEvery > 5 {
             treeEvery = max(5, treeEvery / 2)
         }
     }
 
-    private static func nodeCount(_ nodes: [ProcessNode]) -> Int {
-        nodes.reduce(0) { $0 + 1 + nodeCount($1.children) }
+    private func applyProcessRoots(_ fresh: [ProcessNode], omitted: Int) {
+        let previous = Dictionary(uniqueKeysWithValues: processTree.map { ($0.pid, $0) })
+        processTree = fresh.map { node in
+            guard loadedProcess.contains(node.pid), let old = previous[node.pid] else { return node }
+            var copy = node
+            copy.children = old.children
+            copy.omitted = old.omitted
+            return copy
+        }
+        processOmitted = omitted
+        if let focus, let node = processNode(id: focus.id, in: processTree) {
+            self.focus?.name = node.name
+            self.focus?.pid = node.pid
+            self.focus?.cpu = node.ownCPU
+            self.focus?.gpu = node.ownGPU
+            self.focus?.net = node.ownNet
+        }
+    }
+
+    private func installProcessChildren(_ kids: [ProcessNode], omitted: Int, pid: Int32) {
+        func merge(_ nodes: inout [ProcessNode]) -> Bool {
+            for index in nodes.indices {
+                if nodes[index].pid == pid {
+                    var merged = kids
+                    let old = Dictionary(uniqueKeysWithValues: nodes[index].children.map { ($0.pid, $0) })
+                    for kid in merged.indices {
+                        if loadedProcess.contains(merged[kid].pid), let previous = old[merged[kid].pid] {
+                            merged[kid].children = previous.children
+                            merged[kid].omitted = previous.omitted
+                        }
+                    }
+                    nodes[index].children = merged
+                    nodes[index].omitted = omitted
+                    return true
+                }
+                if merge(&nodes[index].children) { return true }
+            }
+            return false
+        }
+        var tree = processTree
+        if merge(&tree) {
+            processTree = tree
+            loadedProcess.insert(pid)
+            return
+        }
+        for key in Array(hiddenProcess.keys) {
+            var nodes = hiddenProcess[key] ?? []
+            if merge(&nodes) {
+                hiddenProcess[key] = nodes
+                loadedProcess.insert(pid)
+                return
+            }
+        }
     }
 
     private struct ProcessFetch {
@@ -391,8 +497,11 @@ final class DashboardModel: ObservableObject {
         var omitted: Int
     }
 
-    private static func fetchProcessTree(depth: Int, limit: Int) -> ProcessFetch? {
-        guard let url = URL(string: "http://127.0.0.1:18746/v1/processes/tree?cutoff=1&depth=\(depth)&limit=\(limit)") else { return nil }
+    private static func fetchProcessTree(pid: Int32?, hidden: Bool, limit: Int) -> ProcessFetch? {
+        var address = "http://127.0.0.1:18746/v1/processes/tree?cutoff=1&depth=1&limit=\(limit)"
+        if let pid { address += "&pid=\(pid)" }
+        if hidden { address += "&hidden=1" }
+        guard let url = URL(string: address) else { return nil }
         var request = URLRequest(url: url, timeoutInterval: 2)
         request.httpMethod = "GET"
         let done = DispatchSemaphore(value: 0)
@@ -434,31 +543,110 @@ final class DashboardModel: ObservableObject {
         )
     }
 
-    /// Copies the occupancy tree the server already built. No walk and no ranking here.
+    private func loadDisk(_ path: String, hidden: Bool) {
+        let key = hidden ? "hidden:" + path : path
+        guard !diskChildFetches.contains(key) else { return }
+        diskChildFetches.insert(key)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let fetched = Self.fetchDiskTree(path: path, depth: hidden ? 1 : 2, hidden: hidden)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.diskChildFetches.remove(key)
+                guard let node = fetched?.tree else { return }
+                if hidden {
+                    self.hiddenDisk[path] = node.children
+                } else {
+                    self.installDiskChildren(node.children, omitted: node.omitted, childCount: node.childCount, path: path)
+                }
+            }
+        }
+    }
+
+    /// The top directory only. Its children arrive when that row is opened.
     private func refreshDiskTree() {
-        guard !diskFetch else { return }
+        guard diskWanted, !diskFetch else { return }
         diskFetch = true
         nextDiskAt = Date().timeIntervalSince1970 + Double(diskEvery)
+        let open = loadedDisk
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let fetched = Self.fetchDiskTree()
+            let fetched = Self.fetchDiskTree(path: nil, depth: 1, hidden: false)
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.diskFetch = false
                 guard let fetched else { return }
                 if fetched.scanning {
                     self.diskEvery = 5
+                    self.nextDiskAt = Date().timeIntervalSince1970 + Double(self.diskEvery)
                 } else if fetched.measuredAt == self.diskMeasuredAt, self.diskTree != nil {
                     self.diskEvery = 30
                     self.nextDiskAt = Date().timeIntervalSince1970 + Double(self.diskEvery)
-                    return
                 } else {
                     self.diskEvery = 30
+                    self.nextDiskAt = Date().timeIntervalSince1970 + Double(self.diskEvery)
                 }
-                self.nextDiskAt = Date().timeIntervalSince1970 + Double(self.diskEvery)
-                self.diskMeasuredAt = fetched.measuredAt
-                self.diskTree = fetched.tree
-                self.diskPartial = fetched.partial
-                self.diskLoading = fetched.tree == nil && fetched.scanning
+                if !fetched.scanning || fetched.tree != nil {
+                    self.diskMeasuredAt = fetched.measuredAt
+                    self.applyDiskRoot(fetched.tree)
+                    self.diskPartial = fetched.partial
+                    self.diskLoading = fetched.tree == nil && fetched.scanning
+                }
+                for path in open where self.loadedDisk.contains(path) {
+                    self.loadDisk(path, hidden: false)
+                }
+            }
+        }
+    }
+
+    private func applyDiskRoot(_ fresh: DirectoryProblem?) {
+        guard let fresh else {
+            if !loadedDisk.isEmpty { return }
+            diskTree = nil
+            return
+        }
+        guard loadedDisk.contains(fresh.path), var existing = diskTree, existing.path == fresh.path else {
+            diskTree = fresh
+            return
+        }
+        existing.bytes = fresh.bytes
+        existing.share = fresh.share
+        existing.childCount = max(existing.childCount, fresh.childCount)
+        diskTree = existing
+    }
+
+    private func installDiskChildren(_ kids: [DirectoryProblem], omitted: Int, childCount: Int, path: String) {
+        func merge(_ node: inout DirectoryProblem) -> Bool {
+            if node.path == path {
+                var merged = kids
+                let old = Dictionary(uniqueKeysWithValues: node.children.map { ($0.path, $0) })
+                for index in merged.indices {
+                    if loadedDisk.contains(merged[index].path), let previous = old[merged[index].path] {
+                        merged[index].children = previous.children
+                        merged[index].omitted = previous.omitted
+                        merged[index].childCount = previous.childCount
+                    }
+                }
+                node.children = merged
+                node.omitted = omitted
+                node.childCount = childCount > 0 ? childCount : merged.count + omitted
+                return true
+            }
+            for index in node.children.indices where merge(&node.children[index]) {
+                return true
+            }
+            return false
+        }
+        guard var root = diskTree else { return }
+        if merge(&root) {
+            diskTree = root
+            loadedDisk.insert(path)
+            return
+        }
+        for key in Array(hiddenDisk.keys) {
+            var nodes = hiddenDisk[key] ?? []
+            for index in nodes.indices where merge(&nodes[index]) {
+                hiddenDisk[key] = nodes
+                loadedDisk.insert(path)
+                return
             }
         }
     }
@@ -470,8 +658,15 @@ final class DashboardModel: ObservableObject {
         var measuredAt: Double
     }
 
-    private static func fetchDiskTree() -> DiskFetch? {
-        guard let url = URL(string: "http://127.0.0.1:18746/v1/directories/problems") else { return nil }
+    private static func fetchDiskTree(path: String?, depth: Int, hidden: Bool) -> DiskFetch? {
+        var items = [
+            URLQueryItem(name: "depth", value: String(depth)),
+        ]
+        if hidden { items.append(URLQueryItem(name: "hidden", value: "1")) }
+        if let path { items.append(URLQueryItem(name: "path", value: path)) }
+        var components = URLComponents(string: "http://127.0.0.1:18746/v1/directories/problems")
+        components?.queryItems = items
+        guard let url = components?.url else { return nil }
         var request = URLRequest(url: url, timeoutInterval: 2)
         request.httpMethod = "GET"
         let done = DispatchSemaphore(value: 0)
@@ -497,7 +692,16 @@ final class DashboardModel: ObservableObject {
         let children = (item["children"] as? [[String: Any]])?.compactMap(decodeDirectory) ?? []
         let bytes = (item["bytes"] as? NSNumber)?.uint64Value ?? 0
         let share = (item["share"] as? NSNumber)?.doubleValue ?? 0
-        return DirectoryProblem(path: path, bytes: bytes, share: share, children: children)
+        let childCount = (item["child_count"] as? NSNumber)?.intValue ?? children.count
+        let omitted = (item["omitted"] as? NSNumber)?.intValue ?? 0
+        return DirectoryProblem(
+            path: path,
+            bytes: bytes,
+            share: share,
+            children: children,
+            childCount: childCount,
+            omitted: omitted
+        )
     }
 
     func showSystem() {
@@ -538,7 +742,7 @@ final class DashboardModel: ObservableObject {
             nextTreeAt = 0
             nextDiskAt = 0
             refreshProcessTree()
-            refreshDiskTree()
+            if diskWanted { refreshDiskTree() }
         }
     }
 
@@ -672,6 +876,9 @@ struct Dashboard: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
+            .onChange(of: tab) { _, next in
+                if next == .disk { model.watchDisk() }
+            }
             ScrollView {
                 Group {
                     if tab == .processes {
@@ -826,13 +1033,13 @@ struct Dashboard: View {
 
     private var processSection: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("A row is that process plus the ones it started. Heaviest first at each level. Select a row to add its graph. Select it again to remove it.")
+            Text("A row is that process plus the ones it started. Heaviest first at each level. Open a row to load the next level. Select a row to add its graph, and select it again to remove it.")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
             if model.processTree.isEmpty {
                 Text("No measurable process load yet.").font(.caption).foregroundStyle(.secondary)
             } else {
-                ProcessOutline(model: model, lines: ProcessRanker.visible(model.processTree), openRoots: true)
+                ProcessOutline(model: model, nodes: model.processTree)
                 if model.processOmitted > 0 {
                     Button("\(model.processOmitted) more") { model.widenProcessTree() }
                         .buttonStyle(.borderless)
@@ -845,7 +1052,7 @@ struct Dashboard: View {
 
     private var diskSection: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("Space used, including everything inside the folder. Largest first at each level. A level lists folders until they cover 60% of that folder.")
+            Text("Space used, including everything inside the folder. Largest first at each level. Open a folder to load the next level.")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
             if model.diskPartial {
@@ -854,7 +1061,7 @@ struct Dashboard: View {
                     .foregroundStyle(.secondary)
             }
             if let tree = model.diskTree {
-                DiskOutline(home: model.home, nodes: [tree])
+                DiskOutline(model: model, home: model.home, nodes: [tree])
             } else if model.diskLoading {
                 Text("Reading the disk census…").font(.caption).foregroundStyle(.secondary)
             } else {
@@ -901,50 +1108,47 @@ private enum Panel {
 
 private struct ProcessOutline: View {
     @ObservedObject var model: DashboardModel
-    var lines: [ProcessLine]
+    var nodes: [ProcessNode]
     var depth = 0
-    var openRoots = false
     @State private var opened: Set<Int32> = []
     @State private var closed: Set<Int32> = []
-    @State private var otherOpen = false
+    @State private var otherOpen: Set<Int32> = []
 
     var body: some View {
-        ForEach(lines, id: \.id) { line in
-            switch line {
-            case .node(let node, let children):
-                row(node)
-                    .padding(.leading, CGFloat(depth) * TreeIndent.step)
-                if isOpen(node) {
-                    ProcessOutline(model: model, lines: children, depth: depth + 1)
-                    if node.omitted > 0 {
-                        Button("\(node.omitted) more") { model.widenProcessTree() }
-                            .buttonStyle(.borderless)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .padding(.leading, CGFloat(depth + 1) * TreeIndent.step + TreeIndent.step)
+        ForEach(nodes, id: \.pid) { node in
+            row(node)
+                .padding(.leading, CGFloat(depth) * TreeIndent.step)
+            if isOpen(node) {
+                ProcessOutline(model: model, nodes: node.children, depth: depth + 1)
+                if model.processLoaded(node.pid), node.omitted > 0 {
+                    otherRow(node)
+                        .padding(.leading, CGFloat(depth + 1) * TreeIndent.step)
+                    if otherOpen.contains(node.pid) {
+                        ProcessOutline(model: model, nodes: model.hiddenProcesses(node.pid), depth: depth + 1)
                     }
-                }
-            case .other(let nodes):
-                otherRow(nodes)
-                    .padding(.leading, CGFloat(depth) * TreeIndent.step)
-                if otherOpen {
-                    ProcessOutline(model: model, lines: ProcessRanker.visible(nodes), depth: depth + 1)
                 }
             }
         }
     }
 
-    private func otherRow(_ nodes: [ProcessNode]) -> some View {
-        Button {
-            otherOpen.toggle()
+    private func otherRow(_ node: ProcessNode) -> some View {
+        let open = otherOpen.contains(node.pid)
+        let count = node.omitted
+        return Button {
+            if open {
+                otherOpen.remove(node.pid)
+            } else {
+                otherOpen.insert(node.pid)
+                model.loadHiddenProcesses(node.pid)
+            }
         } label: {
             HStack(spacing: 4) {
-                Image(systemName: otherOpen ? "chevron.down" : "chevron.right")
+                Image(systemName: open ? "chevron.down" : "chevron.right")
                     .font(.caption2)
                     .frame(width: TreeIndent.step, height: TreeIndent.step)
                 VStack(alignment: .leading, spacing: 0) {
                     Text("other…")
-                    Text(nodes.count == 1 ? "1 process" : "\(nodes.count) processes")
+                    Text(count == 1 ? "1 process" : "\(count) processes")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -955,14 +1159,14 @@ private struct ProcessOutline: View {
         .buttonStyle(.plain)
         .padding(.vertical, 2)
         .padding(.horizontal, 4)
-        .accessibilityLabel(otherOpen ? "Collapse other" : "Expand other")
+        .accessibilityLabel(open ? "Collapse other" : "Expand other")
     }
 
     private func isOpen(_ node: ProcessNode) -> Bool {
         if node.children.isEmpty && node.omitted == 0 { return false }
         if opened.contains(node.pid) { return true }
         if closed.contains(node.pid) { return false }
-        return openRoots
+        return false
     }
 
     private func toggle(_ node: ProcessNode) {
@@ -973,8 +1177,8 @@ private struct ProcessOutline: View {
         }
         closed.remove(node.pid)
         opened.insert(node.pid)
-        if node.children.isEmpty, node.omitted > 0 {
-            model.deepenProcessTree()
+        if !model.processLoaded(node.pid), node.omitted > 0 {
+            model.loadProcessChildren(node.pid)
         }
     }
 
@@ -1042,39 +1246,88 @@ private struct ProcessOutline: View {
 }
 
 private struct DiskOutline: View {
+    @ObservedObject var model: DashboardModel
     var home: String
     var nodes: [DirectoryProblem]
     var depth = 0
-    @State private var collapsed: Set<String> = []
+    @State private var expanded: Set<String> = []
+    @State private var otherOpen: Set<String> = []
 
     var body: some View {
         ForEach(nodes, id: \.path) { node in
             row(node)
                 .padding(.leading, CGFloat(depth) * TreeIndent.step)
-            if !node.children.isEmpty && !collapsed.contains(node.path) {
-                DiskOutline(home: home, nodes: node.children, depth: depth + 1)
+            if expanded.contains(node.path) {
+                DiskOutline(model: model, home: home, nodes: node.children, depth: depth + 1)
+                if model.diskLoaded(node.path), node.omitted > 0 {
+                    diskOther(node)
+                        .padding(.leading, CGFloat(depth + 1) * TreeIndent.step)
+                    if otherOpen.contains(node.path) {
+                        DiskOutline(model: model, home: home, nodes: model.hiddenDirectories(node.path), depth: depth + 1)
+                    }
+                }
             }
         }
     }
 
+    private func diskOther(_ node: DirectoryProblem) -> some View {
+        let open = otherOpen.contains(node.path)
+        let count = node.omitted
+        return Button {
+            if open {
+                otherOpen.remove(node.path)
+            } else {
+                otherOpen.insert(node.path)
+                model.loadHiddenDirectories(node.path)
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: open ? "chevron.down" : "chevron.right")
+                    .font(.caption2)
+                    .frame(width: TreeIndent.step, height: TreeIndent.step)
+                VStack(alignment: .leading, spacing: 0) {
+                    Text("other…")
+                    Text(count == 1 ? "1 directory" : "\(count) directories")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 4)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.vertical, 2)
+        .padding(.horizontal, 4)
+    }
+
+    private func hasChildren(_ node: DirectoryProblem) -> Bool {
+        if model.diskLoaded(node.path) {
+            return !node.children.isEmpty || node.omitted > 0
+        }
+        return node.childCount > 0 || !node.children.isEmpty
+    }
+
     private func row(_ node: DirectoryProblem) -> some View {
         HStack(spacing: 4) {
-            if node.children.isEmpty {
+            if !hasChildren(node) {
                 Color.clear.frame(width: TreeIndent.step, height: TreeIndent.step)
             } else {
                 Button {
-                    if collapsed.contains(node.path) {
-                        collapsed.remove(node.path)
+                    if expanded.contains(node.path) {
+                        expanded.remove(node.path)
                     } else {
-                        collapsed.insert(node.path)
+                        expanded.insert(node.path)
+                        if !model.diskLoaded(node.path) {
+                            model.loadDiskChildren(node.path)
+                        }
                     }
                 } label: {
-                    Image(systemName: collapsed.contains(node.path) ? "chevron.right" : "chevron.down")
+                    Image(systemName: expanded.contains(node.path) ? "chevron.down" : "chevron.right")
                         .font(.caption2)
                         .frame(width: TreeIndent.step, height: TreeIndent.step)
                 }
                 .buttonStyle(.borderless)
-                .accessibilityLabel(collapsed.contains(node.path) ? "Expand" : "Collapse")
+                .accessibilityLabel(expanded.contains(node.path) ? "Collapse" : "Expand")
             }
             VStack(alignment: .leading, spacing: 0) {
                 Text(title(node.path)).lineLimit(1)

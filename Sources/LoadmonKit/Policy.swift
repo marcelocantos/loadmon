@@ -524,6 +524,64 @@ public enum ProcessRanker {
         return (rows, peak)
     }
 
+    /// One level of `nodes`. Each returned node has an empty `children` and `omitted`
+    /// set to how many children it has. A node is left out when a later row, anywhere
+    /// below it, has a higher score. `hiddenOnly` returns those left-out nodes instead.
+    public static func oneLevel(
+        _ nodes: [ProcessNode],
+        maxAfter: Double,
+        hiddenOnly: Bool
+    ) -> (shown: [ProcessNode], omitted: Int) {
+        var maxBelow = maxAfter
+        var hidden: [ProcessNode] = []
+        var shown: [ProcessNode] = []
+        for node in nodes.reversed() {
+            let below = max(maxBelow, scorePeak(node.children))
+            var copy = node
+            copy.omitted = node.children.count
+            copy.children = []
+            if below > node.score {
+                hidden.append(copy)
+            } else {
+                shown.append(copy)
+            }
+            maxBelow = max(below, node.score)
+        }
+        if hiddenOnly {
+            return (Array(hidden.reversed()), 0)
+        }
+        return (Array(shown.reversed()), hidden.count)
+    }
+
+    /// Direct children of `pid`, one level deep. Nil when that pid is not in the forest.
+    public static func children(of pid: Int32, in nodes: [ProcessNode], hiddenOnly: Bool) -> (shown: [ProcessNode], omitted: Int)? {
+        guard let located = locate(pid, in: nodes, maxAfter: 0) else { return nil }
+        return oneLevel(located.node.children, maxAfter: located.after, hiddenOnly: hiddenOnly)
+    }
+
+    private static func locate(_ pid: Int32, in nodes: [ProcessNode], maxAfter: Double) -> (node: ProcessNode, after: Double)? {
+        var maxBelow = maxAfter
+        var hit: (node: ProcessNode, after: Double)?
+        for node in nodes.reversed() {
+            if node.pid == pid {
+                hit = (node, maxBelow)
+            }
+            if let nested = locate(pid, in: node.children, maxAfter: maxBelow) {
+                hit = nested
+            }
+            maxBelow = max(maxBelow, node.score, scorePeak(node.children))
+        }
+        return hit
+    }
+
+    private static func scorePeak(_ nodes: [ProcessNode]) -> Double {
+        var best = 0.0
+        for node in nodes {
+            best = max(best, node.score, scorePeak(node.children))
+        }
+        return best
+    }
+
     /// Own-load rows become a forest. `cpu` on each input is that process alone.
     /// Children are ordered by cumulative score and kept until they cover `cutoff`.
     public static func tree(_ loads: [ProcessDemand], cutoff: Double = cutoff) -> [ProcessNode] {
@@ -863,7 +921,64 @@ public enum DirectoryRanker {
             let childShare = level > 0 ? Double(kid.node.subtree) / Double(level) : 0
             return prune(path: childPath, node: kid.node, cutoff: cutoff, share: childShare)
         }
-        return DirectoryProblem(path: path, bytes: node.subtree, share: share, children: children)
+        return DirectoryProblem(path: path, bytes: node.subtree, share: share, children: children, childCount: children.count)
+    }
+
+    /// One level of directories. Same rule as `ProcessRanker.oneLevel`, using stored bytes.
+    public static func oneLevel(
+        _ nodes: [DirectoryProblem],
+        maxAfter: UInt64,
+        hiddenOnly: Bool
+    ) -> (shown: [DirectoryProblem], omitted: Int) {
+        var maxBelow = maxAfter
+        var hidden: [DirectoryProblem] = []
+        var shown: [DirectoryProblem] = []
+        for node in nodes.reversed() {
+            let below = max(maxBelow, bytePeak(node.children))
+            var copy = node
+            copy.childCount = node.children.count
+            copy.omitted = 0
+            copy.children = []
+            if below > node.bytes {
+                hidden.append(copy)
+            } else {
+                shown.append(copy)
+            }
+            maxBelow = max(below, node.bytes)
+        }
+        if hiddenOnly {
+            return (Array(hidden.reversed()), 0)
+        }
+        return (Array(shown.reversed()), hidden.count)
+    }
+
+    /// Direct children of `path`, one level deep. Nil when that directory is not in the tree.
+    public static func children(of path: String, in root: DirectoryProblem, hiddenOnly: Bool) -> (shown: [DirectoryProblem], omitted: Int)? {
+        guard let located = locate(path, in: [root], maxAfter: 0) else { return nil }
+        return oneLevel(located.node.children, maxAfter: located.after, hiddenOnly: hiddenOnly)
+    }
+
+    private static func locate(_ path: String, in nodes: [DirectoryProblem], maxAfter: UInt64) -> (node: DirectoryProblem, after: UInt64)? {
+        var maxBelow = maxAfter
+        var hit: (node: DirectoryProblem, after: UInt64)?
+        for node in nodes.reversed() {
+            if node.path == path {
+                hit = (node, maxBelow)
+            }
+            if let nested = locate(path, in: node.children, maxAfter: maxBelow) {
+                hit = nested
+            }
+            maxBelow = max(maxBelow, node.bytes, bytePeak(node.children))
+        }
+        return hit
+    }
+
+    private static func bytePeak(_ nodes: [DirectoryProblem]) -> UInt64 {
+        var best: UInt64 = 0
+        for node in nodes {
+            best = max(best, node.bytes, bytePeak(node.children))
+        }
+        return best
     }
 
     private final class Node {

@@ -91,7 +91,7 @@ public enum LoadmonAPI {
 
     private static let jsonType = "application/json; charset=utf-8"
     private static let textType = "text/plain; charset=utf-8"
-    private static let allowedTarget = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._/?=&")
+    private static let allowedTarget = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._/?=&%")
 
     private static func catalog() -> [String: Any] {
         [
@@ -164,14 +164,41 @@ public enum LoadmonAPI {
         guard let cutoff = cutoff(from: query) else { return bad("bad query") }
         guard let depth = queryBound(query, "depth", min: 1, max: 8) else { return bad("bad query") }
         guard let limit = queryBound(query, "limit", min: 1, max: 80) else { return bad("bad query") }
-        var nodes: [ProcessNode]
-        if let tree {
-            nodes = ProcessRanker.clip(tree, cutoff: cutoff)
+        guard let pid = queryPid(query) else { return bad("bad query") }
+        guard let hidden = queryFlag(query, "hidden") else { return bad("bad query") }
+        let hiddenOnly = hidden == true
+        let forest: [ProcessNode]
+        if cutoff >= 1, let tree {
+            forest = tree
+        } else if let tree {
+            forest = ProcessRanker.clip(tree, cutoff: cutoff)
         } else if let store {
-            nodes = ProcessRanker.tree(store.processLoads(), cutoff: cutoff)
+            forest = ProcessRanker.tree(store.processLoads(), cutoff: cutoff)
         } else {
             return unavailable()
         }
+        // One level: the nodes themselves, and how many children each has. No grandchildren.
+        if pid != nil || depth == .some(1) || hiddenOnly {
+            let level: (shown: [ProcessNode], omitted: Int)
+            if let pid {
+                guard let found = ProcessRanker.children(of: pid, in: forest, hiddenOnly: hiddenOnly) else {
+                    return jsonReply(["measure": "process_subtree", "cutoff": cutoff, "omitted": 0, "processes": []])
+                }
+                level = found
+            } else {
+                level = ProcessRanker.oneLevel(forest, maxAfter: 0, hiddenOnly: hiddenOnly)
+            }
+            let childLimit = limit ?? 80
+            let shown = Array(level.shown.prefix(childLimit))
+            let omitted = level.omitted + max(0, level.shown.count - shown.count)
+            return jsonReply([
+                "measure": "process_subtree",
+                "cutoff": cutoff,
+                "omitted": omitted,
+                "processes": shown.map(processNodeJSON),
+            ])
+        }
+        var nodes = forest
         let childLimit = limit ?? 80
         let omittedRoots = (depth != nil || limit != nil) ? max(0, nodes.count - childLimit) : 0
         if depth != nil || limit != nil {
@@ -183,6 +210,21 @@ public enum LoadmonAPI {
             "omitted": omittedRoots,
             "processes": nodes.map(processNodeJSON),
         ])
+    }
+
+    /// Nil is an absent pid. A present pid that is not an integer fails the caller's guard.
+    private static func queryPid(_ query: [String: String]) -> Int32?? {
+        guard let raw = query["pid"] else { return .some(nil) }
+        guard let value = Int32(raw), value > 0 else { return nil }
+        return value
+    }
+
+    /// Nil is an absent flag. "1" is true and "0" is false. Anything else fails.
+    private static func queryFlag(_ query: [String: String], _ key: String) -> Bool?? {
+        guard let raw = query[key] else { return .some(nil) }
+        if raw == "1" { return true }
+        if raw == "0" { return false }
+        return nil
     }
 
     private static func directories(store: Store?) -> APIReply {
@@ -227,13 +269,23 @@ public enum LoadmonAPI {
     /// `bytes_per_sec` on a node is recent I/O under that directory, stamped by the sweep.
     private static func directoryProblems(store: Store?, disk: OccupancyView?, query: [String: String]) -> APIReply {
         guard let cutoff = cutoff(from: query) else { return bad("bad query") }
+        guard let depth = queryBound(query, "depth", min: 1, max: 8) else { return bad("bad query") }
+        guard let hidden = queryFlag(query, "hidden") else { return bad("bad query") }
+        let hiddenOnly = hidden == true
+        let wanted = query["path"]?.removingPercentEncoding
+        if query["path"] != nil && wanted == nil { return bad("bad query") }
         if let disk {
-            return occupancyReply(disk, cutoff: cutoff)
+            return occupancyReply(disk, cutoff: cutoff, depth: depth, path: wanted, hiddenOnly: hiddenOnly)
         }
         guard let store else { return unavailable() }
         let volume = store.volumeSnapshot()
         let growth = store.directoryObservations()
         let tree = DirectoryRanker.problems(volume.observations, cutoff: cutoff)
+        let sliced = (hiddenOnly || depth != nil || wanted != nil)
+            ? slicedDirectory(tree, depth: depth, path: wanted, hiddenOnly: hiddenOnly)
+            : tree
+        // A hidden reply is the left-out children, so it always includes that one level.
+        let levels = hiddenOnly ? max(depth ?? 2, 2) : depth
         var body: [String: Any] = [
             "measure": "directory_bytes",
             "cutoff": cutoff,
@@ -241,9 +293,9 @@ public enum LoadmonAPI {
             "partial": volume.partial,
             "blocked_count": volume.blockedCount,
             "blocked": volume.blocked,
-            "bytes": NSNumber(value: tree.bytes),
+            "bytes": NSNumber(value: sliced?.bytes ?? 0),
             "window_seconds": growth.windowSeconds,
-            "tree": volumeJSON(tree, growth: growth.observations, window: growth.windowSeconds),
+            "tree": sliced.map { volumeJSON($0, growth: growth.observations, window: growth.windowSeconds, levels: levels) } ?? NSNull(),
         ]
         if let measuredAt = volume.measuredAt {
             body["measured_at"] = measuredAt
@@ -254,8 +306,21 @@ public enum LoadmonAPI {
     }
 
     /// The server already cut and stamped this tree. `cutoff` was checked so a bad query still fails.
-    private static func occupancyReply(_ disk: OccupancyView, cutoff: Double) -> APIReply {
+    /// `depth` of 1 is the node alone. `depth` of 2 adds its children and not their children.
+    private static func occupancyReply(
+        _ disk: OccupancyView,
+        cutoff: Double,
+        depth: Int?,
+        path: String?,
+        hiddenOnly: Bool
+    ) -> APIReply {
         _ = cutoff
+        let tree: Any
+        if let root = disk.tree {
+            tree = occupancyJSON(root, levels: depth, path: path, hiddenOnly: hiddenOnly) ?? NSNull()
+        } else {
+            tree = NSNull()
+        }
         var body: [String: Any] = [
             "measure": "directory_bytes",
             "cutoff": DirectoryRanker.problemCutoff,
@@ -266,7 +331,7 @@ public enum LoadmonAPI {
             "blocked": disk.blocked,
             "bytes": NSNumber(value: disk.tree?.bytes ?? 0),
             "window_seconds": disk.windowSeconds,
-            "tree": disk.tree.map(occupancyJSON) ?? NSNull(),
+            "tree": tree,
         ]
         if let measuredAt = disk.measuredAt {
             body["measured_at"] = measuredAt
@@ -276,14 +341,142 @@ public enum LoadmonAPI {
         return jsonReply(body)
     }
 
-    private static func occupancyJSON(_ node: OccupancyNode) -> [String: Any] {
-        [
+    /// `levels` counts the node itself. Nil walks the whole tree. A path selects that
+    /// directory first. `hiddenOnly` returns the children that sit above a heavier row.
+    private static func occupancyJSON(
+        _ root: OccupancyNode,
+        levels: Int?,
+        path: String?,
+        hiddenOnly: Bool
+    ) -> [String: Any]? {
+        if hiddenOnly || path != nil {
+            guard let located = locateDirectory(path ?? root.path, in: [root], maxAfter: 0) else { return nil }
+            if hiddenOnly {
+                let hidden = directoryLevel(located.node.children, maxAfter: located.after, hiddenOnly: true)
+                var node = located.node
+                node.children = hidden.shown
+                return occupancyNodeJSON(node, levels: 2)
+            }
+            if levels == 1 {
+                return occupancyNodeJSON(located.node, levels: 1)
+            }
+            let kept = directoryLevel(located.node.children, maxAfter: located.after, hiddenOnly: false)
+            var node = located.node
+            node.children = kept.shown
+            node = OccupancyNode(
+                path: node.path,
+                bytes: node.bytes,
+                share: node.share,
+                bytesPerSec: node.bytesPerSec,
+                children: kept.shown
+            )
+            var json = occupancyNodeJSON(node, levels: 2)
+            json["omitted"] = kept.omitted
+            json["child_count"] = located.node.children.count
+            return json
+        }
+        return occupancyNodeJSON(root, levels: levels)
+    }
+
+    private static func occupancyNodeJSON(_ node: OccupancyNode, levels: Int?) -> [String: Any] {
+        let includeChildren = levels == nil || (levels ?? 0) > 1
+        let children: [[String: Any]]
+        if includeChildren {
+            let next = levels.map { $0 - 1 }
+            children = node.children.map { occupancyNodeJSON($0, levels: next) }
+        } else {
+            children = []
+        }
+        return [
             "path": node.path,
             "bytes": NSNumber(value: node.bytes),
             "share": node.share,
             "bytes_per_sec": node.bytesPerSec,
-            "children": node.children.map(occupancyJSON),
+            "child_count": node.children.count,
+            "omitted": 0,
+            "children": children,
         ]
+    }
+
+    private static func directoryLevel(
+        _ nodes: [OccupancyNode],
+        maxAfter: UInt64,
+        hiddenOnly: Bool
+    ) -> (shown: [OccupancyNode], omitted: Int) {
+        var maxBelow = maxAfter
+        var hidden: [OccupancyNode] = []
+        var shown: [OccupancyNode] = []
+        for node in nodes.reversed() {
+            let below = max(maxBelow, directoryPeak(node.children))
+            let shallow = OccupancyNode(
+                path: node.path,
+                bytes: node.bytes,
+                share: node.share,
+                bytesPerSec: node.bytesPerSec,
+                children: node.children
+            )
+            if below > node.bytes {
+                hidden.append(shallow)
+            } else {
+                shown.append(shallow)
+            }
+            maxBelow = max(below, node.bytes)
+        }
+        if hiddenOnly {
+            return (Array(hidden.reversed()), 0)
+        }
+        return (Array(shown.reversed()), hidden.count)
+    }
+
+    private static func locateDirectory(_ path: String, in nodes: [OccupancyNode], maxAfter: UInt64) -> (node: OccupancyNode, after: UInt64)? {
+        var maxBelow = maxAfter
+        var hit: (node: OccupancyNode, after: UInt64)?
+        for node in nodes.reversed() {
+            if node.path == path {
+                hit = (node, maxBelow)
+            }
+            if let nested = locateDirectory(path, in: node.children, maxAfter: maxBelow) {
+                hit = nested
+            }
+            maxBelow = max(maxBelow, node.bytes, directoryPeak(node.children))
+        }
+        return hit
+    }
+
+    private static func directoryPeak(_ nodes: [OccupancyNode]) -> UInt64 {
+        var best: UInt64 = 0
+        for node in nodes {
+            best = max(best, node.bytes, directoryPeak(node.children))
+        }
+        return best
+    }
+
+    private static func slicedDirectory(
+        _ root: DirectoryProblem,
+        depth: Int?,
+        path: String?,
+        hiddenOnly: Bool
+    ) -> DirectoryProblem? {
+        if hiddenOnly || path != nil {
+            guard let located = DirectoryRanker.children(of: path ?? root.path, in: root, hiddenOnly: hiddenOnly) else {
+                return nil
+            }
+            return DirectoryProblem(
+                path: path ?? root.path,
+                bytes: root.bytes,
+                share: root.share,
+                children: located.shown,
+                childCount: located.shown.count + located.omitted,
+                omitted: located.omitted
+            )
+        }
+        if depth == 1 {
+            var copy = root
+            copy.childCount = root.children.count
+            copy.children = []
+            return copy
+        }
+        return root
     }
 
     private static func lives(store: Store?, query: [String: String]) -> APIReply {
@@ -456,14 +649,26 @@ public enum LoadmonAPI {
         }
     }
 
-    private static func volumeJSON(_ node: DirectoryProblem, growth: [DirectoryObservation], window: Double) -> [String: Any] {
+    private static func volumeJSON(
+        _ node: DirectoryProblem,
+        growth: [DirectoryObservation],
+        window: Double,
+        levels: Int? = nil
+    ) -> [String: Any] {
         let io = growthBytes(under: node.path, observations: growth)
+        let includeChildren = levels == nil || (levels ?? 0) > 1
+        let next = levels.map { $0 - 1 }
+        let children: [[String: Any]] = includeChildren
+            ? node.children.map { volumeJSON($0, growth: growth, window: window, levels: next) }
+            : []
         return [
             "path": node.path,
             "bytes": NSNumber(value: node.bytes),
             "share": node.share,
             "bytes_per_sec": window > 0 ? Double(io) / window : 0,
-            "children": node.children.map { volumeJSON($0, growth: growth, window: window) },
+            "child_count": node.childCount > 0 ? node.childCount : node.children.count,
+            "omitted": node.omitted,
+            "children": children,
         ]
     }
 
