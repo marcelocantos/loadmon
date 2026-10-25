@@ -906,6 +906,7 @@ private struct ProcessOutline: View {
     var openRoots = false
     @State private var opened: Set<Int32> = []
     @State private var closed: Set<Int32> = []
+    @State private var otherOpen = false
 
     var body: some View {
         ForEach(lines, id: \.id) { line in
@@ -923,26 +924,38 @@ private struct ProcessOutline: View {
                             .padding(.leading, CGFloat(depth + 1) * TreeIndent.step + TreeIndent.step)
                     }
                 }
-            case .other(let count):
-                otherRow(count)
+            case .other(let nodes):
+                otherRow(nodes)
                     .padding(.leading, CGFloat(depth) * TreeIndent.step)
+                if otherOpen {
+                    ProcessOutline(model: model, lines: ProcessRanker.visible(nodes), depth: depth + 1)
+                }
             }
         }
     }
 
-    private func otherRow(_ count: Int) -> some View {
-        HStack(spacing: 4) {
-            Color.clear.frame(width: TreeIndent.step, height: TreeIndent.step)
-            VStack(alignment: .leading, spacing: 0) {
-                Text("other…")
-                Text(count == 1 ? "1 process" : "\(count) processes")
+    private func otherRow(_ nodes: [ProcessNode]) -> some View {
+        Button {
+            otherOpen.toggle()
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: otherOpen ? "chevron.down" : "chevron.right")
                     .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .frame(width: TreeIndent.step, height: TreeIndent.step)
+                VStack(alignment: .leading, spacing: 0) {
+                    Text("other…")
+                    Text(nodes.count == 1 ? "1 process" : "\(nodes.count) processes")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 4)
             }
-            Spacer(minLength: 4)
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
         .padding(.vertical, 2)
         .padding(.horizontal, 4)
+        .accessibilityLabel(otherOpen ? "Collapse other" : "Expand other")
     }
 
     private func isOpen(_ node: ProcessNode) -> Bool {

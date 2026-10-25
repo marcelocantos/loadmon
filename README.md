@@ -33,7 +33,7 @@ Samples live in the same SQLite file. Each stored value is one five-second readi
 
 Under the graph, **Processes** and **Disk use** are separate trees.
 
-Processes is the parent-child tree. The number on a row is that process plus the processes it started, and the heaviest row is first among its siblings. A row that would sit above a heavier score, anywhere later in the tree, is left out. Each group of siblings left out that way is one `other…` row. Selecting a row adds its graph under the system graph, and selecting it again removes that graph. The small graph on the row is that process's own history.
+Processes is the parent-child tree. The number on a row is that process plus the processes it started, and the heaviest row is first among its siblings. A row that would sit above a heavier score, anywhere later in the tree, is left out. Each group of siblings left out that way is one `other…` row, and clicking it shows those processes. Selecting a row adds its graph under the system graph, and selecting it again removes that graph. The small graph on the row is that process's own history.
 
 Disk use is stored space on the home volume. A folder's number includes everything inside it, and the largest folder is first among its siblings. A level stops once the listed folders cover 60% of that folder. The local server walks the home volume about once a day and keeps the tree in memory. The menu bar only reads that tree. Until the first walk finishes, the tab says the census is still running.
 

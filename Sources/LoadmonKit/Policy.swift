@@ -228,14 +228,15 @@ public struct ProcessSmoother {
 /// above something heavier and so were left out as a group.
 public enum ProcessLine: Equatable, Sendable {
     case node(ProcessNode, children: [ProcessLine])
-    case other(Int)
+    /// Siblings left out because a heavier row sits below them, in their original order.
+    case other([ProcessNode])
 
     public var id: String {
         switch self {
         case .node(let node, _):
             return "pid-\(node.pid)"
-        case .other(let count):
-            return "other-\(count)"
+        case .other(let nodes):
+            return "other-\(nodes.map { String($0.pid) }.joined(separator: ","))"
         }
     }
 }
@@ -503,13 +504,13 @@ public enum ProcessRanker {
     private static func fold(_ nodes: [ProcessNode], maxAfter: Double) -> (rows: [ProcessLine], peak: Double) {
         var maxBelow = maxAfter
         var peak = 0.0
-        var hidden = 0
+        var hidden: [ProcessNode] = []
         var stack: [ProcessLine] = []
         for node in nodes.reversed() {
             let nested = fold(node.children, maxAfter: maxBelow)
             let below = max(maxBelow, nested.peak)
             if below > node.score {
-                hidden += 1
+                hidden.append(node)
             } else {
                 stack.append(.node(node, children: nested.rows))
             }
@@ -517,8 +518,8 @@ public enum ProcessRanker {
             maxBelow = max(below, node.score)
         }
         var rows = Array(stack.reversed())
-        if hidden > 0 {
-            rows.append(.other(hidden))
+        if !hidden.isEmpty {
+            rows.append(.other(Array(hidden.reversed())))
         }
         return (rows, peak)
     }

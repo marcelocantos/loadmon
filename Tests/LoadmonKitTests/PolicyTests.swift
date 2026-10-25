@@ -154,7 +154,7 @@ import Testing
         Issue.record("missing other")
         return
     }
-    #expect(hiddenChildren == 2)
+    #expect(hiddenChildren.map(\.pid) == [3, 4])
     guard case .node(let window, _) = lines[1], case .node(let idle, _) = lines[2] else {
         Issue.record("roots changed")
         return
@@ -168,7 +168,7 @@ import Testing
         return
     }
     #expect(heavy.pid == 2)
-    #expect(above == 1)
+    #expect(above.map(\.pid) == [1])
 }
 
 @Test func runningTreeRollsTotalsUpFromTheLeaves() {
