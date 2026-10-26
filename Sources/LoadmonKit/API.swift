@@ -118,7 +118,7 @@ public enum LoadmonAPI {
         guard let store else {
             return APIReply(status: 200, contentType: textType, body: Data("empty loadmon no database\n".utf8))
         }
-        let probe = store.latestReading()
+        let probe = store.systemPulse()
         guard let latest = probe.reading else {
             let line = probe.busy ? "busy loadmon database locked\n" : "empty loadmon no samples\n"
             return APIReply(status: 200, contentType: textType, body: Data(line.utf8))
@@ -888,21 +888,27 @@ public final class LoadmonServer: @unchecked Sendable {
             setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
             setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
             if clientAddr.sin_addr.s_addr == inet_addr(LoadmonAPI.defaultHost) {
-                answer(client)
+                // One slow route must not hold the next one. The process list is a memory read.
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    self?.answer(client)
+                    close(client)
+                }
+            } else {
+                close(client)
             }
-            close(client)
         }
     }
 
     private func answer(_ fd: Int32) {
         let reply: APIReply
         if let request = readRequest(fd) {
+            let needsDisk = request.target.contains("/directories")
             reply = LoadmonAPI.reply(
                 method: request.method,
                 target: request.target,
                 store: store(),
                 tree: tree(),
-                disk: disk(),
+                disk: needsDisk ? disk() : nil,
                 now: Date().timeIntervalSince1970
             )
         } else {

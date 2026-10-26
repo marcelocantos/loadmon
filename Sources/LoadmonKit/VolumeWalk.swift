@@ -226,14 +226,12 @@ public struct OccupancyView: Equatable, Sendable {
 /// both happen on the server, away from whoever is drawing the tree.
 public final class OccupancyTree: @unchecked Sendable {
     private let lock = NSLock()
-    private var observations: [DirectoryObservation] = []
     private var growth: [DirectoryObservation] = []
     private var window: Double = 0
     private var measuredAt: Double?
     private var partial = false
     private var blocked: [String] = []
     private var blockedCount = 0
-    private var scanning = false
     private var published = OccupancyView(
         scanning: false,
         measuredAt: nil,
@@ -254,51 +252,66 @@ public final class OccupancyTree: @unchecked Sendable {
 
     public func setScanning(_ on: Bool) {
         lock.lock()
-        scanning = on
-        republish()
+        published.scanning = on
         lock.unlock()
     }
 
-    /// A finished pass replaces the tree. A cancelled pass must not call this.
+    /// A finished pass replaces the tree. Ranking happens before the lock, so a reader
+    /// keeps the previous tree instead of waiting. A cancelled pass must not call this.
     public func replace(census: VolumeCensus, at: Double) {
         lock.lock()
-        observations = census.observations
+        let growth = self.growth
+        let window = self.window
+        lock.unlock()
+        let ranked = stamp(
+            DirectoryRanker.problems(census.observations, cutoff: DirectoryRanker.problemCutoff),
+            growth: growth,
+            window: window
+        )
+        lock.lock()
         measuredAt = at
         partial = census.blockedCount > 0
         blocked = census.blocked
         blockedCount = census.blockedCount
-        scanning = false
-        republish()
-        lock.unlock()
-    }
-
-    /// Recent file I/O under the directories already in the tree.
-    public func attach(growth rows: [DirectoryObservation], windowSeconds: Double) {
-        lock.lock()
-        growth = rows
-        window = windowSeconds
-        if measuredAt != nil {
-            republish()
-        }
-        lock.unlock()
-    }
-
-    private func republish() {
-        let tree = measuredAt == nil
-            ? nil
-            : stamp(DirectoryRanker.problems(observations, cutoff: DirectoryRanker.problemCutoff))
         published = OccupancyView(
-            scanning: scanning,
-            measuredAt: measuredAt,
+            scanning: false,
+            measuredAt: at,
             partial: partial,
             blockedCount: blockedCount,
             blocked: blocked,
             windowSeconds: window,
-            tree: tree
+            tree: ranked
         )
+        lock.unlock()
     }
 
-    private func stamp(_ node: DirectoryProblem) -> OccupancyNode {
+    /// Recent file I/O under the directories already published. Does not rebuild the census.
+    public func attach(growth rows: [DirectoryObservation], windowSeconds: Double) {
+        lock.lock()
+        growth = rows
+        window = windowSeconds
+        let base = published
+        lock.unlock()
+        guard base.measuredAt != nil, let existing = base.tree else { return }
+        let stamped = rate(existing, growth: rows, window: windowSeconds)
+        lock.lock()
+        guard published.measuredAt == base.measuredAt else {
+            lock.unlock()
+            return
+        }
+        published = OccupancyView(
+            scanning: published.scanning,
+            measuredAt: published.measuredAt,
+            partial: published.partial,
+            blockedCount: published.blockedCount,
+            blocked: published.blocked,
+            windowSeconds: windowSeconds,
+            tree: stamped
+        )
+        lock.unlock()
+    }
+
+    private func stamp(_ node: DirectoryProblem, growth: [DirectoryObservation], window: Double) -> OccupancyNode {
         let io = growth.reduce(UInt64(0)) { sum, row in
             let inside = node.path == "/" || row.directory == node.path || row.directory.hasPrefix(node.path + "/")
             return inside ? sum + row.bytes : sum
@@ -309,7 +322,23 @@ public final class OccupancyTree: @unchecked Sendable {
             bytes: node.bytes,
             share: node.share,
             bytesPerSec: rate,
-            children: node.children.map { stamp($0) }
+            children: node.children.map { stamp($0, growth: growth, window: window) }
+        )
+    }
+
+    /// Same prefix sum as `stamp`, on the tree that is already published.
+    private func rate(_ node: OccupancyNode, growth: [DirectoryObservation], window: Double) -> OccupancyNode {
+        let io = growth.reduce(UInt64(0)) { sum, row in
+            let inside = node.path == "/" || row.directory == node.path || row.directory.hasPrefix(node.path + "/")
+            return inside ? sum + row.bytes : sum
+        }
+        let perSec = window > 0 ? Double(io) / window : 0
+        return OccupancyNode(
+            path: node.path,
+            bytes: node.bytes,
+            share: node.share,
+            bytesPerSec: perSec,
+            children: node.children.map { rate($0, growth: growth, window: window) }
         )
     }
 }
@@ -335,6 +364,7 @@ public final class OccupancyWalker {
     public func start() {
         let thread = Thread { [weak self] in self?.loop() }
         thread.name = "loadmon-volume"
+        thread.qualityOfService = .utility
         thread.start()
     }
 
@@ -343,6 +373,8 @@ public final class OccupancyWalker {
     }
 
     private func loop() {
+        // A full-volume walk is large. Keep it behind interactive reads and the menu.
+        _ = setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, IOPOL_THROTTLE)
         while !stopped {
             pass()
             let deadline = Date().addingTimeInterval(Self.interval)

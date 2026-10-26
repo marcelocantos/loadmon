@@ -244,6 +244,37 @@ public final class Store {
         latestReading().reading
     }
 
+    private func readSystemPulse() -> (reading: LatestReading?, busy: Bool) {
+        guard let db else { return (nil, false) }
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, "SELECT ts, cpu, gpu, net, disk FROM sample ORDER BY ts DESC LIMIT 1", -1, &stmt, nil) == SQLITE_OK,
+              sqlite3_step(stmt) == SQLITE_ROW
+        else {
+            let code = sqlite3_errcode(db)
+            return (nil, code == SQLITE_BUSY || code == SQLITE_LOCKED)
+        }
+        let ts = Double(sqlite3_column_int64(stmt, 0)) / 1000
+        let meta = readMeta()
+        let tick = Tick(
+            ts: ts,
+            cpu: sqlite3_column_double(stmt, 1),
+            gpu: sqlite3_column_double(stmt, 2),
+            net: sqlite3_column_double(stmt, 3),
+            disk: sqlite3_column_double(stmt, 4),
+            netBytesPerSec: Double(meta["net_bps"] ?? "") ?? 0,
+            diskBytesPerSec: Double(meta["disk_bps"] ?? "") ?? 0,
+            linkMbps: Double(meta["link_mbps"] ?? "") ?? 0,
+            interfaceName: meta["iface"] ?? "",
+            diskDevice: meta["disk"] ?? "",
+            root: meta["root"] == "1",
+            processes: [],
+            directories: []
+        )
+        let writer = Int32(meta["pid"] ?? "") ?? 0
+        return (LatestReading(tick: tick, updatedAt: ts, writerPID: writer), false)
+    }
+
     /// The newest sample, plus whether the read lost the lock to the other writer.
     public func latestReading() -> (reading: LatestReading?, busy: Bool) {
         queue.sync {
@@ -457,10 +488,16 @@ public final class Store {
     /// One skipped period must not start a second writer.
     public static let writerStaleAfter: Double = TimeScale.interval * 2 + 2
 
+    /// The newest system sample, without the process or directory ranking.
+    /// Health and the menu bar call this every second. The ranking stays on `/v1/latest`.
+    public func systemPulse() -> (reading: LatestReading?, busy: Bool) {
+        queue.sync { readSystemPulse() }
+    }
+
     /// True when a root collector has published a sample recently and is still alive.
     /// A root pid fails `kill(pid, 0)` with EPERM for this user, which still means the process exists.
     public func rootWriterIsLive(at now: Double, within: Double = Store.writerStaleAfter) -> Bool {
-        guard let latest = latest(), latest.tick.root, now - latest.updatedAt <= within else {
+        guard let latest = systemPulse().reading, latest.tick.root, now - latest.updatedAt <= within else {
             return false
         }
         return ProcessPresence.isAlive(latest.writerPID)

@@ -238,6 +238,8 @@ final class DashboardModel: ObservableObject {
     private var nextTreeAt = 0.0
     private var nextDiskAt = 0.0
     private var diskMeasuredAt = -1.0
+    /// A database read is in flight. The main thread does not wait for it.
+    private var probeInFlight = false
 
     func open() throws {
         guard let home = LoadmonPaths.homeDirectory() else {
@@ -247,44 +249,8 @@ final class DashboardModel: ObservableObject {
     }
 
     func refresh() {
-        guard let store else { return }
         let now = Date().timeIntervalSince1970
-        let helper = RootHelper.isRunning()
-        rootHelperRunning = helper
-        // The supervised API and the root helper each hold the writer lock while
-        // they collect. This app writes only when neither of them is doing it.
-        let yieldToRoot = helper || store.rootWriterIsLive(at: now)
-        if yieldToRoot {
-            if collector != nil {
-                collector?.stop()
-                collector = nil
-            }
-            writerLock.release()
-        } else if collector == nil {
-            let lockPath = LoadmonPaths.writerLock(database: store.path)
-            if writerLock.tryAcquire(path: lockPath) {
-                let collector = Collector(store: store)
-                collector.start()
-                self.collector = collector
-            }
-        }
-        // The timer stays at 1s so the detail flag and the helper check do not
-        // go stale. The numbers and the graph publish once per sample interval.
-        historyTick += 1
-        if historyTick % max(1, Int(TimeScale.interval.rounded())) == 1 || reading == nil {
-            if var latest = store.latest() {
-                if let mean = store.average(from: latest.tick.ts - TimeScale.interval, to: latest.tick.ts) {
-                    latest.tick.cpu = mean.cpu
-                    latest.tick.gpu = mean.gpu
-                    latest.tick.net = mean.net
-                    latest.tick.disk = mean.disk
-                }
-                reading = latest
-                values = [latest.tick.cpu, latest.tick.gpu, latest.tick.net, latest.tick.disk]
-                status = ""
-            }
-            refreshHistory()
-        }
+        // The tree does not wait on the database. A click schedules it before any sample read.
         if detail, now >= nextTreeAt {
             refreshProcessTree()
         }
@@ -294,6 +260,56 @@ final class DashboardModel: ObservableObject {
         if detail {
             collector?.setDetail(true)
             touchDetailFlag()
+        }
+        guard let store, !probeInFlight else { return }
+        probeInFlight = true
+        historyTick += 1
+        let wantSample = historyTick % max(1, Int(TimeScale.interval.rounded())) == 1 || reading == nil
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let helper = RootHelper.isRunning()
+            let writerLive = store.rootWriterIsLive(at: now)
+            var sample: LatestReading?
+            if wantSample, var latest = store.systemPulse().reading {
+                if let mean = store.average(from: latest.tick.ts - TimeScale.interval, to: latest.tick.ts) {
+                    latest.tick.cpu = mean.cpu
+                    latest.tick.gpu = mean.gpu
+                    latest.tick.net = mean.net
+                    latest.tick.disk = mean.disk
+                }
+                sample = latest
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.probeInFlight = false
+                self.applyProbe(helper: helper, writerLive: writerLive, sample: sample)
+            }
+        }
+    }
+
+    /// The supervised API and the root helper each hold the writer lock while
+    /// they collect. This app writes only when neither of them is doing it.
+    private func applyProbe(helper: Bool, writerLive: Bool, sample: LatestReading?) {
+        rootHelperRunning = helper
+        let yieldToRoot = helper || writerLive
+        if yieldToRoot {
+            if collector != nil {
+                collector?.stop()
+                collector = nil
+            }
+            writerLock.release()
+        } else if collector == nil, let store {
+            let lockPath = LoadmonPaths.writerLock(database: store.path)
+            if writerLock.tryAcquire(path: lockPath) {
+                let collector = Collector(store: store)
+                collector.start()
+                self.collector = collector
+            }
+        }
+        if let sample {
+            reading = sample
+            values = [sample.tick.cpu, sample.tick.gpu, sample.tick.net, sample.tick.disk]
+            status = ""
+            refreshHistory()
         }
         onChange?()
     }
@@ -395,7 +411,12 @@ final class DashboardModel: ObservableObject {
                     self.refreshProcessTree()
                     return
                 }
-                guard let fetched else { return }
+                guard let fetched else {
+                    // The roots are already in memory on the server. Try again on the next tick,
+                    // instead of waiting out the steady refresh interval.
+                    if self.detail { self.nextTreeAt = 0 }
+                    return
+                }
                 self.adaptProcessFetch(seconds: seconds, count: fetched.nodes.count, hold: hold)
                 self.nextTreeAt = Date().timeIntervalSince1970 + Double(self.treeEvery)
                 self.applyProcessRoots(fetched.nodes, omitted: fetched.omitted)
