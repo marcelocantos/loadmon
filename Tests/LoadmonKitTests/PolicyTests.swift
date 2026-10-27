@@ -203,6 +203,23 @@ import Testing
     #expect(sunk.omitted == 1)
 }
 
+@Test func singleChildWrappersCollapseToTheDirectoryThatHoldsTheBytes() {
+    func dir(_ path: String, _ bytes: UInt64, _ children: [DirectoryProblem] = []) -> DirectoryProblem {
+        DirectoryProblem(path: path, bytes: bytes, share: 0, children: children)
+    }
+    let users = dir("/System/Volumes/Data/Users", 1200, [dir("/System/Volumes/Data/Users/marcelo", 1100)])
+    let data = dir("/System/Volumes/Data", 1500, [users])
+    let root = dir("/", 1500, [
+        dir("/System", 1500, [
+            dir("/System/Volumes", 1500, [data]),
+        ]),
+    ])
+    let shown = DirectoryRanker.collapseChain(root)
+    #expect(shown.path == "/System/Volumes/Data")
+    #expect(shown.children.map(\.path) == ["/System/Volumes/Data/Users"])
+    #expect(DirectoryRanker.collapseChain(users).path == "/System/Volumes/Data/Users")
+}
+
 @Test func oneLevelDropsADirectoryThatSitsAboveAHeavierOne() {
     func dir(_ path: String, _ bytes: UInt64, _ children: [DirectoryProblem] = []) -> DirectoryProblem {
         DirectoryProblem(path: path, bytes: bytes, share: 0, children: children)

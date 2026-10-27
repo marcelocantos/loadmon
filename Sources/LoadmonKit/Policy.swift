@@ -924,6 +924,19 @@ public enum DirectoryRanker {
         return DirectoryProblem(path: path, bytes: node.subtree, share: share, children: children, childCount: children.count)
     }
 
+    /// The last directory in a run of single-child wrappers. A wrapper has one child,
+    /// nothing left out, and the same stored bytes as that child.
+    public static func collapseChain(_ node: DirectoryProblem) -> DirectoryProblem {
+        var current = node
+        while current.omitted == 0,
+              current.children.count == 1,
+              let only = current.children.first,
+              only.bytes == current.bytes {
+            current = only
+        }
+        return current
+    }
+
     /// One level of directories. Same rule as `ProcessRanker.oneLevel`, using stored bytes.
     public static func oneLevel(
         _ nodes: [DirectoryProblem],

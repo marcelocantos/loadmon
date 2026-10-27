@@ -626,6 +626,11 @@ final class DashboardModel: ObservableObject {
         }
         guard loadedDisk.contains(fresh.path), var existing = diskTree, existing.path == fresh.path else {
             diskTree = fresh
+            if fresh.children.isEmpty, fresh.childCount == 1, fresh.omitted == 0 {
+                loadDiskChildren(fresh.path)
+            } else {
+                followWrapper(fresh)
+            }
             return
         }
         existing.bytes = fresh.bytes
@@ -660,6 +665,9 @@ final class DashboardModel: ObservableObject {
         if merge(&root) {
             diskTree = root
             loadedDisk.insert(path)
+            if let node = directoryNode(path, in: [root]) {
+                followWrapper(node)
+            }
             return
         }
         for key in Array(hiddenDisk.keys) {
@@ -667,9 +675,28 @@ final class DashboardModel: ObservableObject {
             for index in nodes.indices where merge(&nodes[index]) {
                 hiddenDisk[key] = nodes
                 loadedDisk.insert(path)
+                if let node = directoryNode(path, in: nodes) {
+                    followWrapper(node)
+                }
                 return
             }
         }
+    }
+
+    /// A directory that only contains another directory with the same bytes is a wrapper.
+    /// Keep reading until the chain branches or the bytes change.
+    private func followWrapper(_ node: DirectoryProblem) {
+        guard node.omitted == 0, node.children.count == 1, let only = node.children.first else { return }
+        guard only.bytes == node.bytes, !loadedDisk.contains(only.path) else { return }
+        loadDiskChildren(only.path)
+    }
+
+    private func directoryNode(_ path: String, in nodes: [DirectoryProblem]) -> DirectoryProblem? {
+        for node in nodes {
+            if node.path == path { return node }
+            if let found = directoryNode(path, in: node.children) { return found }
+        }
+        return nil
     }
 
     private struct DiskFetch {
@@ -1276,15 +1303,16 @@ private struct DiskOutline: View {
 
     var body: some View {
         ForEach(nodes, id: \.path) { node in
-            row(node)
+            let shown = presented(node)
+            row(shown, expandKey: node.path)
                 .padding(.leading, CGFloat(depth) * TreeIndent.step)
-            if expanded.contains(node.path) {
-                DiskOutline(model: model, home: home, nodes: node.children, depth: depth + 1)
-                if model.diskLoaded(node.path), node.omitted > 0 {
-                    diskOther(node)
+            if expanded.contains(node.path), !chainPending(node) {
+                DiskOutline(model: model, home: home, nodes: shown.children, depth: depth + 1)
+                if model.diskLoaded(shown.path), shown.omitted > 0 {
+                    diskOther(shown)
                         .padding(.leading, CGFloat(depth + 1) * TreeIndent.step)
-                    if otherOpen.contains(node.path) {
-                        DiskOutline(model: model, home: home, nodes: model.hiddenDirectories(node.path), depth: depth + 1)
+                    if otherOpen.contains(shown.path) {
+                        DiskOutline(model: model, home: home, nodes: model.hiddenDirectories(shown.path), depth: depth + 1)
                     }
                 }
             }
@@ -1321,6 +1349,26 @@ private struct DiskOutline: View {
         .padding(.horizontal, 4)
     }
 
+    /// Walk wrappers whose children are already loaded. Until the chain is known, keep the first row.
+    private func presented(_ node: DirectoryProblem) -> DirectoryProblem {
+        var current = node
+        while current.omitted == 0,
+              current.children.count == 1,
+              let only = current.children.first,
+              only.bytes == current.bytes {
+            guard model.diskLoaded(only.path) else { return node }
+            current = only
+        }
+        return current
+    }
+
+    private func chainPending(_ node: DirectoryProblem) -> Bool {
+        guard node.omitted == 0, node.children.count == 1, let only = node.children.first, only.bytes == node.bytes else {
+            return false
+        }
+        return !model.diskLoaded(only.path) || chainPending(only)
+    }
+
     private func hasChildren(_ node: DirectoryProblem) -> Bool {
         if model.diskLoaded(node.path) {
             return !node.children.isEmpty || node.omitted > 0
@@ -1328,36 +1376,29 @@ private struct DiskOutline: View {
         return node.childCount > 0 || !node.children.isEmpty
     }
 
-    private func row(_ node: DirectoryProblem) -> some View {
+    private func row(_ node: DirectoryProblem, expandKey: String) -> some View {
         HStack(spacing: 4) {
             if !hasChildren(node) {
                 Color.clear.frame(width: TreeIndent.step, height: TreeIndent.step)
             } else {
                 Button {
-                    if expanded.contains(node.path) {
-                        expanded.remove(node.path)
+                    if expanded.contains(expandKey) {
+                        expanded.remove(expandKey)
                     } else {
-                        expanded.insert(node.path)
+                        expanded.insert(expandKey)
                         if !model.diskLoaded(node.path) {
                             model.loadDiskChildren(node.path)
                         }
                     }
                 } label: {
-                    Image(systemName: expanded.contains(node.path) ? "chevron.down" : "chevron.right")
+                    Image(systemName: expanded.contains(expandKey) ? "chevron.down" : "chevron.right")
                         .font(.caption2)
                         .frame(width: TreeIndent.step, height: TreeIndent.step)
                 }
                 .buttonStyle(.borderless)
-                .accessibilityLabel(expanded.contains(node.path) ? "Collapse" : "Expand")
+                .accessibilityLabel(expanded.contains(expandKey) ? "Collapse" : "Expand")
             }
-            VStack(alignment: .leading, spacing: 0) {
-                Text(title(node.path)).lineLimit(1)
-                Text(RateFormat.displayPath(node.path, home: home))
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
+            Text(title(node.path)).lineLimit(1)
             Spacer(minLength: 8)
             Text(RateFormat.bytes(node.bytes))
                 .font(.body.monospacedDigit())
