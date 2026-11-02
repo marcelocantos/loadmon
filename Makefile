@@ -1,4 +1,4 @@
-.PHONY: build test app run supervise
+.PHONY: build test app run supervise release-dist
 
 build:
 	swift build -c release
@@ -21,3 +21,6 @@ run: app
 
 supervise:
 	supervisor/install.sh
+
+release-dist:
+	scripts/release-package.sh "$(VERSION)"

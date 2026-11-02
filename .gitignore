@@ -4,3 +4,4 @@
 *.xcuserstate
 xcuserdata/
 DerivedData/
+dist/

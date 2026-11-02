@@ -20,3 +20,10 @@ This is local. It is not a push, a pull request, or a release.
 Do not replace the installed LaunchDaemon `loadmond`, and do not sudo, unless
 the user explicitly asks. If health says `writer=root`, the root helper is
 still the writer and the supervised process is only reading. Say so.
+
+## Gates
+
+profile: base
+
+override:
+  - pr-workflow: skip

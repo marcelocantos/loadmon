@@ -76,3 +76,9 @@ make run
 ```
 
 `make run` builds a release `.app` at `.build/Loadmon.app` and opens it. Quit from the popover, or control-click the meters.
+
+`Loadmon --help-agent`, `loadmond --help-agent`, and `loadmon-api --help-agent` print the usage text and the agent guide.
+
+## Licence
+
+Apache 2.0. See [LICENSE](LICENSE).
