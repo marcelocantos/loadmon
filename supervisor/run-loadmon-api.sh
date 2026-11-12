@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run this checkout's release API on the shared loopback port.
+# Run the installed release API on the shared loopback port.
 set -eu
 
 if [ -z "${HOME:-}" ]; then
@@ -9,10 +9,9 @@ fi
 export USER="${USER:-$(id -un)}"
 export PATH="/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:${HOME}/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
-REPO="$(CDPATH='' cd "$(dirname "$0")/.." && pwd)"
-BIN="$REPO/.build/release/loadmon-api"
+BIN="$HOME/.local/bin/loadmon-api"
 if [ ! -x "$BIN" ]; then
-  echo "loadmon-api: $BIN is not executable; run make build" >&2
+  echo "loadmon-api: $BIN is not executable; run make supervise" >&2
   exit 1
 fi
 

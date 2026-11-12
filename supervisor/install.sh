@@ -23,7 +23,18 @@ fi
 
 ( cd "$REPO" && swift build -c release )
 
-mkdir -p "$CONF_DIR" "$HOME/.local/var/log"
+BIN_DIR="$HOME/.local/bin"
+BIN="$BIN_DIR/loadmon-api"
+mkdir -p "$BIN_DIR" "$CONF_DIR" "$HOME/.local/var/log"
+new_bin="$(mktemp "$BIN_DIR/.loadmon-api.XXXXXX")"
+trap 'rm -f "$new_bin"' EXIT HUP INT TERM
+cp "$REPO/.build/release/loadmon-api" "$new_bin"
+chmod 755 "$new_bin"
+if [ -f "$BIN" ]; then
+  cp -p "$BIN" "$BIN.previous"
+fi
+mv "$new_bin" "$BIN"
+
 tmp="$(mktemp "$CONF_DIR/.loadmon.XXXXXX")"
 trap 'rm -f "$tmp"' EXIT HUP INT TERM
 sed "s|@REPO@|$REPO|g" "$REPO/supervisor/loadmon.ini" > "$tmp"
