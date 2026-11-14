@@ -116,18 +116,23 @@ public struct RunState: Equatable, Sendable {
 }
 
 /// Space a project kept after its runs. It stands until a measurement shows the space gone.
-public struct RetainedAlert: Equatable, Sendable {
-    public enum Kind: String, Sendable {
+public struct RetainedAlert: Equatable, Sendable, Codable {
+    public enum Kind: String, Sendable, Codable {
         /// One run kept more than the project's usual.
         case run
         /// Several runs in a row each kept some, adding up.
         case creep
+        /// A shared location outside any project grew (section 25.3).
+        case location
+        /// Simulators, emulators or runtimes spyder reports nothing owns or uses (section 25.4).
+        case spyder
     }
 
+    /// The project, or empty for a location alert.
     public var project: String
     public var kind: Kind
     public var since: Double
-    /// The size before the run (or before the first run of the creep).
+    /// The size before the run (or before the first run of the creep, or the location's low point).
     public var baselineBytes: UInt64
     public var sizeBytes: UInt64
     public var retainedBytes: Int64
@@ -135,8 +140,22 @@ public struct RetainedAlert: Equatable, Sendable {
     public var limitBytes: UInt64
     public var runs: Int
     public var finding: String
+    /// The incident's workload key: `project:<path>`, or `location:<name>`.
+    public var key: String
 
-    public var key: String { ProjectKey.key(project) }
+    public init(project: String, kind: Kind, since: Double, baselineBytes: UInt64, sizeBytes: UInt64,
+                retainedBytes: Int64, limitBytes: UInt64, runs: Int, finding: String, key: String? = nil) {
+        self.project = project
+        self.kind = kind
+        self.since = since
+        self.baselineBytes = baselineBytes
+        self.sizeBytes = sizeBytes
+        self.retainedBytes = retainedBytes
+        self.limitBytes = limitBytes
+        self.runs = runs
+        self.finding = finding
+        self.key = key ?? ProjectKey.key(project)
+    }
 }
 
 public enum ProjectKey {

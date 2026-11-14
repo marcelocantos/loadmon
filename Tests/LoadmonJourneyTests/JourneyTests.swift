@@ -101,6 +101,10 @@ private final class Journey {
             return String(cString: pointer)
         } ?? root.path
         full["scope"] = ["only": ["t3:\(thread)"] + scope.map { $0.replacingOccurrences(of: "{root}", with: real) }]
+        if var locations = full["locations"] as? [String: Any], let spec = locations["spec"] as? String {
+            locations["spec"] = spec.replacingOccurrences(of: "{root}", with: real)
+            full["locations"] = locations
+        }
         full["notify"] = ["t3_path": t3.path, "blurter_path": stub.path, "commands": ["test": [stub.path, "{id}"]]]
         let data = try JSONSerialization.data(withJSONObject: full, options: [.sortedKeys])
         try data.write(to: root.appendingPathComponent("config.json"))
@@ -580,4 +584,60 @@ func journeySpaceAProjectKeepsAfterARunGoesToTheOwner() throws {
     #expect(waitUntil(60) { journey.incidents(all: false).isEmpty }, "the incident did not resolve after the space was freed")
     #expect(waitUntil(30) { journey.calls("send --app loadmon --severity ok").contains { $0.contains("Resolved: disk_retained on repo") } },
             "the owner got no ok")
+}
+
+/// Journey 8: a run that leaves space in its project's own location outside the tree (its
+/// DerivedData folder, named in the curator's spec) is counted, and the owner is told.
+@Test(.enabled(if: enabled), .timeLimit(.minutes(5)))
+func journeySpaceKeptInAProjectsLocationOutsideItsTreeGoesToTheOwner() throws {
+    let thread = threadID(8)
+    let journey = try Journey(config: [
+        "mode": "notify",
+        "rules": ["clear_after_seconds": 3, "cpu_busy_seconds": 100_000],
+        "profiles": ["run_quiet_seconds": 8, "run_min_cores": 0.3, "run_min_written_mib": 100_000,
+                     "measure_reuse_seconds": 0, "retained_min_gib": 0.05, "remeasure_seconds": 3],
+        "locations": ["spec": "{root}/locations.json", "builtin": false, "watch": false, "spyder": ["enabled": false]],
+    ], thread: thread, scope: ["project:{root}/*"])
+    defer { journey.stop() }
+    let repo = try testRepository(journey)
+    let real = repo.deletingLastPathComponent()
+    let derived = real.appendingPathComponent("DerivedData/Repo-abcdef")
+    try FileManager.default.createDirectory(at: derived, withIntermediateDirectories: true)
+    let spec: [String: Any] = ["locations": [[
+        "name": "repo-derived-data", "tool": "xcode", "path": real.path + "/DerivedData/Repo-*",
+        "scope": "project", "project": repo.path, "clean": "delete it; Xcode rebuilds it", "clean_safe": true,
+    ]]]
+    try JSONSerialization.data(withJSONObject: spec).write(to: real.appendingPathComponent("locations.json"))
+    try journey.start()
+    let projectKey = "project:\(repo.path)"
+    #expect(waitUntil(30) {
+        let list = journey.object("/v1/locations")?["locations"] as? [[String: Any]] ?? []
+        return list.contains { ($0["paths"] as? [String]) == [derived.path] }
+    }, "the spec's location was not resolved: \(journey.get("/v1/locations") ?? "")")
+
+    let burner = try burn(["--cpu", "2", "--seconds", "12"], environment: ["T3CODE_THREAD_ID": thread], in: repo)
+    defer { if burner.isRunning { burner.terminate() } }
+    #expect(waitUntil(60) {
+        (project(journey, repo.path)?["running"] as? [String: Any])?["size_before_bytes"] is NSNumber
+    }, "the run never started or was never measured: \(journey.get("/v1/profiles") ?? "")")
+    // The run's output lands outside the repository, where only the spec says it belongs.
+    let output = derived.appendingPathComponent("Build/output.bin")
+    try FileManager.default.createDirectory(at: output.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try Data(repeating: 7, count: 160 << 20).write(to: output)
+    burner.waitUntilExit()
+
+    var incident: [String: Any]?
+    #expect(waitUntil(90) {
+        incident = journey.incidents(all: false).first { $0["workload"] as? String == projectKey }
+        return incident != nil
+    }, "no incident for the space kept: \(journey.get("/v1/profiles") ?? "")")
+    #expect(incident?["rule"] as? String == "disk_retained")
+    #expect(incident?["driver"] as? String == "owner")
+    #expect(waitUntil(30) { journey.calls("send --app loadmon --severity info").contains { $0.contains("disk_retained on repo") } },
+            "the owner was not told: \(journey.stubText)")
+    let told = journey.calls("send --app loadmon --severity info").first { $0.contains("disk_retained on repo") } ?? ""
+    #expect(told.contains("Project repo kept 160 MiB more on disk after its run ended"))
+
+    try FileManager.default.removeItem(at: output)
+    #expect(waitUntil(60) { journey.incidents(all: false).isEmpty }, "the incident did not resolve after the space was freed")
 }

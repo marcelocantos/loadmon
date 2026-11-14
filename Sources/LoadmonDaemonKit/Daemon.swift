@@ -91,6 +91,9 @@ public final class Daemon: @unchecked Sendable {
     public let database: Database
     public let configFile: ConfigFile
     public let detector: Detector
+    /// Space kept outside project trees (section 25).
+    public let locations: LocationMonitor
+    private let locationQueue = DispatchQueue(label: "com.marcelocantos.loadmon.locationfold", qos: .utility)
     /// From the config in a development run; the defaults otherwise. Read once at start.
     public let tickSeconds: Double
     public let foldSeconds: Int64
@@ -142,12 +145,26 @@ public final class Daemon: @unchecked Sendable {
             try database.insertRuns(Daemon.seedRuns(database, resolver: resolver, until: until, config: config))
             try database.setMeta(Daemon.seededKey, String(until))
         }
+        let locations = LocationMonitor(
+            configFile: configFile, home: options.home, dataDirectory: options.dataDirectory, resolver: resolver,
+            load: { key in database.meta(key) },
+            save: { key, value in
+                dbQueue.async {
+                    do {
+                        try database.setMeta(key, value)
+                    } catch {
+                        fputs("loadmon: locations: \(error)\n", stderr)
+                    }
+                }
+            }
+        )
+        self.locations = locations
         detector = Detector(
             configFile: configFile, development: options.development, home: options.home,
             dataDirectory: options.dataDirectory, ncpu: system.ncpu, ramBytes: ProcessInfo.processInfo.physicalMemory,
             tickSeconds: config.tickSeconds, stored: try database.loadIncidents(),
             runs: database.loadRuns(perProject: config.profiles.historyRuns), resolver: resolver,
-            measure: { project in ProjectSize.bytes(project, resolver: resolver) },
+            measure: { project in ProjectSize.bytes(project, resolver: resolver, extra: locations.projectRoots(project)) },
             persistRuns: { runs in
                 dbQueue.async {
                     do {
@@ -157,6 +174,7 @@ public final class Daemon: @unchecked Sendable {
                     }
                 }
             },
+            locationAlerts: { locations.alerts() },
             persist: { incidents, events in
                 guard !incidents.isEmpty || !events.isEmpty else { return }
                 dbQueue.async {
@@ -236,6 +254,7 @@ public final class Daemon: @unchecked Sendable {
         ledgerLock.unlock()
         let pending = unwritten
         unwritten = []
+        locations.saveState()
         dbQueue.sync {
             _ = try? database.writeMinutes(pending)
         }
@@ -630,6 +649,8 @@ public final class Daemon: @unchecked Sendable {
                 self?.heaviest(workload: key, by: dimension, window: window, now: now) ?? []
             }
         )
+        let context = detector.locationContext(now: now, batch: batch)
+        locationQueue.async { [locations] in locations.fold(now: now, context: context) }
         let config = configFile.config
         ledgerLock.lock()
         if ledger.config != config.attribution { ledger.config = config.attribution }

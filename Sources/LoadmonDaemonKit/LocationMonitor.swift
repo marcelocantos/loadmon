@@ -1,0 +1,487 @@
+// Copyright 2026 Marcelo Cantos
+// SPDX-License-Identifier: Apache-2.0
+
+import Darwin
+import Foundation
+
+/// What the detector knows about projects at a fold, for `LocationMonitor.fold`.
+public struct LocationContext: Sendable {
+    /// Projects in a run, with when the run started.
+    public var active: [String: Double] = [:]
+    /// Completed and running runs, for blaming a shared location's growth.
+    public var runs: [RunSpan] = []
+    /// Every project the detector knows.
+    public var projects: [String] = []
+    /// The processes of each project's live workloads: pid and executable name.
+    public var processes: [String: [(pid: Int32, name: String)]] = [:]
+
+    public init() {}
+}
+
+/// The IO side of section 25: loads the spec, resolves and walks locations, collects
+/// candidates, and polls spyder. Walks, commands and fetches run on one background queue,
+/// one at a time. The detector reads `alerts()` at each fold.
+public final class LocationMonitor: @unchecked Sendable {
+    public static let resolveSeconds = 3600.0
+    public static let saveSeconds = 3600.0
+    public static let commandTimeout = 15.0
+    public static let fetchTimeout = 15.0
+    static let stateKey = "locations_state"
+    static let candidatesKey = "location_candidates"
+
+    public struct Resolved: Sendable {
+        public var entry: LocationEntry
+        public var paths: [String]
+        public var error: String?
+    }
+
+    public struct SpyderStatus: Sendable {
+        public var inventory: SpyderInventory?
+        public var fetchedAt: Double?
+        public var error: String?
+    }
+
+    public struct FetchFailure: Error, Sendable {
+        public var text: String
+        public init(_ text: String) { self.text = text }
+    }
+
+    struct Saved: Codable {
+        var states: [String: LocationState]
+        var alerts: [String: RetainedAlert]
+        var spyderAlerts: [String: RetainedAlert]
+    }
+
+    private let configFile: ConfigFile
+    private let home: String
+    private let dataDirectory: String
+    private let resolver: ProjectResolver
+    private let walk: @Sendable (String) -> UInt64?
+    private let runCommand: @Sendable ([String]) -> String?
+    private let fetch: @Sendable (String) -> Result<Data, FetchFailure>
+    private let openFiles: @Sendable (Int32) -> [String]
+    private let load: (String) -> String?
+    private let save: @Sendable (String, String) -> Void
+    private let watchRoot: String
+    private let queue = DispatchQueue(label: "com.marcelocantos.loadmon.locations", qos: .background)
+    private let lock = NSLock()
+
+    private var spec = LocationSpec()
+    private var specKey: String?
+    private var specPresent = false
+    private var specError: String?
+    private var specPath = ""
+    private var resolved: [String: Resolved] = [:]
+    private var resolvedAt = -Double.infinity
+    private var resolving = false
+    private var book = LocationBook()
+    private var candidates = CandidateBook()
+    private var spyder = SpyderStatus()
+    private var spyderAlerts: [String: RetainedAlert] = [:]
+    private var inFlight = Set<String>()
+    private var watch: DirectoryWatch?
+    private var lastRuns: [RunSpan] = []
+    private var savedAt: Double
+    private var droppedEvents = 0
+
+    public init(configFile: ConfigFile, home: String, dataDirectory: String, resolver: ProjectResolver,
+                watchRoot: String? = nil,
+                walk: @escaping @Sendable (String) -> UInt64? = { ProjectSize.directory($0) },
+                runCommand: (@Sendable ([String]) -> String?)? = nil,
+                fetch: (@Sendable (String) -> Result<Data, FetchFailure>)? = nil,
+                openFiles: @escaping @Sendable (Int32) -> [String] = { OpenFiles.writing($0) },
+                load: @escaping (String) -> String? = { _ in nil },
+                save: @escaping @Sendable (String, String) -> Void = { _, _ in }) {
+        self.configFile = configFile
+        self.home = home
+        self.dataDirectory = dataDirectory
+        self.resolver = resolver
+        self.watchRoot = watchRoot ?? home
+        self.walk = walk
+        self.runCommand = runCommand ?? { argv in LocationMonitor.command(argv, home: home) }
+        self.fetch = fetch ?? { url in LocationMonitor.post(url) }
+        self.openFiles = openFiles
+        self.load = load
+        self.save = save
+        savedAt = Date().timeIntervalSince1970
+        let decoder = JSONDecoder()
+        if let text = load(LocationMonitor.stateKey), let saved = try? decoder.decode(Saved.self, from: Data(text.utf8)) {
+            book = LocationBook(states: saved.states)
+            book.restore(saved.alerts)
+            spyderAlerts = saved.spyderAlerts
+        }
+        if let text = load(LocationMonitor.candidatesKey),
+           let saved = try? decoder.decode(CandidateBook.self, from: Data(text.utf8)) {
+            candidates = saved
+        }
+    }
+
+    // MARK: Fold
+
+    public func fold(now: Double, context: LocationContext) {
+        let config = configFile.config
+        let lc = config.locations
+        guard lc.enabled else {
+            stopWatch()
+            return
+        }
+        reloadSpec(lc)
+        let scope = config.scope
+        if lc.watch { startWatch() } else { stopWatch() }
+
+        // Gather outside the lock: reading open files and resolving projects touch the kernel and the disk.
+        let drained: (paths: Set<String>, dropped: Int) = watch?.drain() ?? ([], 0)
+        var writes: [(project: String, path: String, writer: String)] = []
+        if lc.watch {
+            var budget = lc.sampleProcesses
+            for project in context.active.keys.sorted() {
+                for process in context.processes[project] ?? [] {
+                    guard budget > 0 else { break }
+                    budget -= 1
+                    for path in openFiles(process.pid) { writes.append((project, path, process.name)) }
+                }
+            }
+        }
+        let known = context.projects.sorted()
+        func excluded(_ dir: String) -> Bool {
+            if CandidateRoot.covers(dataDirectory, dir) { return true }
+            if known.contains(where: { CandidateRoot.covers($0, dir) }) { return true }
+            return resolver.project(dir) != nil
+        }
+        var memo: [String: String?] = [:]
+        func root(_ dir: String) -> String? {
+            if let hit = memo[dir] { return hit }
+            let found = excluded(dir) ? nil : CandidateRoot.root(dir, home: home)
+            memo[dir] = .some(found)
+            return found
+        }
+        var changed = Set<String>()
+        for dir in drained.paths { if let r = root(dir) { changed.insert(r) } }
+        var bookWrites: [CandidateBook.Write] = []
+        for write in writes {
+            let dir = (write.path as NSString).deletingLastPathComponent
+            if let r = root(dir) { bookWrites.append(CandidateBook.Write(project: write.project, root: r, writer: write.writer)) }
+        }
+
+        lock.lock()
+        droppedEvents += drained.dropped
+        lastRuns = context.runs
+        if lc.watch, !(changed.isEmpty && bookWrites.isEmpty) {
+            candidates.fold(now: now, changed: changed, writes: bookWrites, active: context.active)
+        }
+        var jobs: [() -> Void] = []
+        if !resolving, now - resolvedAt >= LocationMonitor.resolveSeconds {
+            resolving = true
+            // Scope covers locations too: a test daemon must not run the owner's tools or walk their caches.
+            let entries = spec.entries.filter { entry in
+                scope.includes(entry.key) || (entry.project.map { scope.includes(ProjectKey.key($0)) } ?? false)
+            }
+            jobs.append { [weak self] in self?.resolve(entries) }
+        }
+        for entry in spec.entries where entry.scope == .shared && scope.includes(entry.key) {
+            guard let target = resolved[entry.name], target.error == nil, !target.paths.isEmpty,
+                  book.due(entry.name, now: now, config: lc, remeasureSeconds: config.profiles.remeasureSeconds),
+                  inFlight.insert(entry.key).inserted else { continue }
+            jobs.append { [weak self] in self?.measureLocation(entry, paths: target.paths) }
+        }
+        let covered = coveredRoots()
+        for path in candidates.toMeasure(now: now, config: lc, excluding: covered) where inFlight.insert("candidate:" + path).inserted {
+            jobs.append { [weak self] in self?.measureCandidate(path) }
+        }
+        let spyderKeys = [LocationKey.spyderDevices, LocationKey.spyderRuntimes].map(LocationKey.key)
+        if lc.spyder.enabled, spyderKeys.contains(where: scope.includes),
+           now - (spyder.fetchedAt ?? -Double.infinity) >= lc.spyder.pollSeconds, inFlight.insert("spyder").inserted {
+            let url = lc.spyder.url
+            let spyderConfig = lc.spyder
+            jobs.append { [weak self] in self?.pollSpyder(url, config: spyderConfig) }
+        }
+        let persist = now - savedAt >= LocationMonitor.saveSeconds
+        if persist { savedAt = now }
+        lock.unlock()
+
+        for job in jobs { queue.async(execute: job) }
+        if persist { saveState() }
+    }
+
+    /// Standing alerts for the rules: shared locations that grew, and spyder's.
+    public func alerts() -> [RetainedAlert] {
+        lock.lock()
+        defer { lock.unlock() }
+        return (Array(book.alerts.values) + Array(spyderAlerts.values)).sorted { $0.key < $1.key }
+    }
+
+    /// A project's own locations outside its tree, for its size (section 25.2).
+    public func projectRoots(_ project: String) -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return spec.entries.filter { $0.scope == .project && $0.project == project }
+            .flatMap { resolved[$0.name]?.paths ?? [] }
+    }
+
+    /// Writes the books to the database now (also called at stop).
+    public func saveState() {
+        lock.lock()
+        let saved = Saved(states: book.states, alerts: book.alerts, spyderAlerts: spyderAlerts)
+        let candidateData = try? JSONEncoder().encode(candidates)
+        lock.unlock()
+        if let data = try? JSONEncoder().encode(saved) { save(LocationMonitor.stateKey, String(decoding: data, as: UTF8.self)) }
+        if let data = candidateData { save(LocationMonitor.candidatesKey, String(decoding: data, as: UTF8.self)) }
+    }
+
+    /// Waits for queued walks, commands and fetches. For tests.
+    public func settle() { queue.sync {} }
+
+    // MARK: Spec
+
+    private func reloadSpec(_ config: LocationConfig) {
+        let path = DaemonConfig.expandTilde(config.specPath, home: home)
+        let attributes = try? FileManager.default.attributesOfItem(atPath: path)
+        let modified = (attributes?[.modificationDate] as? Date)?.timeIntervalSince1970
+        let key = "\(path)|\(modified.map { String($0) } ?? "absent")|\(config.builtin)"
+        lock.lock()
+        defer { lock.unlock() }
+        guard key != specKey else { return }
+        specKey = key
+        specPath = path
+        specPresent = attributes != nil
+        let builtins = config.builtin ? LocationSpec.builtins : []
+        let ignores = config.builtin ? LocationSpec.builtinIgnores : []
+        guard attributes != nil else {
+            apply(LocationSpec(entries: builtins, ignores: ignores))
+            specError = nil
+            return
+        }
+        do {
+            let data = try Data(contentsOf: URL(fileURLWithPath: path))
+            apply(try LocationSpec.parse(data, builtins: builtins, builtinIgnores: ignores))
+            specError = nil
+        } catch {
+            // The last good spec stays in force.
+            specError = "\(error)"
+            fputs("loadmon: \(error)\n", stderr)
+        }
+    }
+
+    /// Called under `lock`.
+    private func apply(_ next: LocationSpec) {
+        guard next != spec else { return }
+        spec = next
+        book.keep(Set(next.entries.filter { $0.scope == .shared }.map(\.name)))
+        resolved = resolved.filter { name, have in next.entries.contains { $0 == have.entry && $0.name == name } }
+        resolvedAt = -Double.infinity
+    }
+
+    private func resolve(_ entries: [LocationEntry]) {
+        var out: [String: Resolved] = [:]
+        for entry in entries {
+            if let command = entry.command {
+                if let line = runCommand(command)?.split(whereSeparator: \.isNewline).first.map(String.init), line.hasPrefix("/") {
+                    out[entry.name] = Resolved(entry: entry, paths: LocationMonitor.expand(line, home: home), error: nil)
+                } else {
+                    out[entry.name] = Resolved(entry: entry, paths: [], error: "`\(command.joined(separator: " "))` gave no path")
+                }
+            } else if let path = entry.path {
+                let paths = LocationMonitor.expand(DaemonConfig.expandTilde(path, home: home), home: home)
+                out[entry.name] = Resolved(entry: entry, paths: paths, error: paths.isEmpty ? "nothing at \(path)" : nil)
+            }
+        }
+        lock.lock()
+        resolved = out.filter { name, have in spec.entries.contains { $0 == have.entry && $0.name == name } }
+        resolvedAt = Date().timeIntervalSince1970
+        resolving = false
+        lock.unlock()
+    }
+
+    /// Existing paths matching a path that may contain `*`.
+    static func expand(_ pattern: String, home: String) -> [String] {
+        guard pattern.contains("*") || pattern.contains("?") || pattern.contains("[") else {
+            return FileManager.default.fileExists(atPath: pattern) ? [pattern] : []
+        }
+        var result = glob_t()
+        defer { globfree(&result) }
+        guard glob(pattern, 0, nil, &result) == 0 else { return [] }
+        var out: [String] = []
+        for index in 0..<Int(result.gl_pathc) {
+            if let raw = result.gl_pathv[index] { out.append(String(cString: raw)) }
+        }
+        return out.sorted()
+    }
+
+    // MARK: Walks and fetches (on `queue`)
+
+    private func measureLocation(_ entry: LocationEntry, paths: [String]) {
+        let started = Date().timeIntervalSince1970
+        var total: UInt64 = 0
+        var failed = false
+        for path in paths {
+            guard let bytes = walk(path) else {
+                failed = true
+                break
+            }
+            total &+= bytes
+        }
+        let config = configFile.config.locations
+        fputs("loadmon: measured location \(entry.name): \(failed ? "failed" : Format.bytes(total)) in "
+              + "\(String(format: "%.1f", Date().timeIntervalSince1970 - started)) s\n", stderr)
+        lock.lock()
+        inFlight.remove(entry.key)
+        if !failed { book.measured(entry, paths: paths, bytes: total, at: started, runs: lastRuns, config: config, home: home) }
+        lock.unlock()
+    }
+
+    private func measureCandidate(_ root: String) {
+        let started = Date().timeIntervalSince1970
+        let bytes = walk(root)
+        lock.lock()
+        inFlight.remove("candidate:" + root)
+        if let bytes { candidates.measured(root, bytes: bytes, at: started) }
+        lock.unlock()
+    }
+
+    private func pollSpyder(_ url: String, config: SpyderConfig) {
+        let now = Date().timeIntervalSince1970
+        let result = fetch(url)
+        lock.lock()
+        defer { lock.unlock() }
+        inFlight.remove("spyder")
+        spyder.fetchedAt = now
+        switch result {
+        case let .success(data):
+            do {
+                let inventory = try SpyderInventory.parse(data)
+                spyder.inventory = inventory
+                spyder.error = nil
+                spyderAlerts = inventory.alerts(now: now, config: config, standing: spyderAlerts)
+            } catch {
+                // Unknown is not zero: the alerts that stand keep standing.
+                spyder.error = "\(error)"
+            }
+        case let .failure(failure):
+            spyder.error = failure.text
+        }
+    }
+
+    static func command(_ argv: [String], home: String) -> String? {
+        var argv = argv
+        // A bare name is looked up on the runner's PATH.
+        if let first = argv.first, !first.hasPrefix("/") { argv = ["/usr/bin/env"] + argv }
+        let result = CommandRunner.run(argv, stdin: nil, timeout: commandTimeout, home: home)
+        guard result.status == 0, !result.timedOut else { return nil }
+        return result.stdout
+    }
+
+    static func post(_ url: String) -> Result<Data, FetchFailure> {
+        guard let endpoint = URL(string: url) else { return .failure(FetchFailure("bad url \(url)")) }
+        var request = URLRequest(url: endpoint, timeoutInterval: fetchTimeout)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = Data("{}".utf8)
+        let done = DispatchSemaphore(value: 0)
+        var outcome: Result<Data, FetchFailure> = .failure(FetchFailure("no answer"))
+        let task = URLSession.shared.dataTask(with: request) { data, response, error in
+            defer { done.signal() }
+            if let error {
+                outcome = .failure(FetchFailure("\(error.localizedDescription)"))
+                return
+            }
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            guard status == 200, let data else {
+                outcome = .failure(FetchFailure("HTTP \(status)"))
+                return
+            }
+            outcome = .success(data)
+        }
+        task.resume()
+        if done.wait(timeout: .now() + fetchTimeout + 1) == .timedOut {
+            task.cancel()
+            return .failure(FetchFailure("timed out"))
+        }
+        return outcome
+    }
+
+    // MARK: Watch
+
+    private func startWatch() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard watch == nil else { return }
+        watch = DirectoryWatch(root: watchRoot)
+    }
+
+    private func stopWatch() {
+        lock.lock()
+        let old = watch
+        watch = nil
+        lock.unlock()
+        old?.stop()
+    }
+
+    // MARK: Reads
+
+    /// Called under `lock`. A root is covered when a resolved location or an ignore entry contains it or sits inside it.
+    private func coveredRoots() -> (String) -> Bool {
+        let paths = resolved.values.flatMap(\.paths)
+        let ignores = spec.ignores.map { DaemonConfig.expandTilde($0.path, home: home) }
+        return { root in
+            paths.contains { CandidateRoot.covers($0, root) || CandidateRoot.covers(root, $0) }
+                || ignores.contains { CandidateRoot.covers($0, root) || Glob.matches($0, root) }
+        }
+    }
+
+    public struct CandidateView: Sendable {
+        public var candidate: Candidate
+        public var listed: Bool
+        public var covered: String?
+    }
+
+    public struct Snapshot: Sendable {
+        public var config: LocationConfig
+        public var specPath: String
+        public var specPresent: Bool
+        public var specError: String?
+        public var entries: [(entry: LocationEntry, resolved: Resolved?, state: LocationState?, alert: RetainedAlert?)]
+        public var ignores: [IgnoreEntry]
+        public var spyder: SpyderStatus
+        public var spyderAlerts: [RetainedAlert]
+        public var droppedEvents: Int
+    }
+
+    public func snapshot() -> Snapshot {
+        let config = configFile.config.locations
+        lock.lock()
+        defer { lock.unlock() }
+        let entries = spec.entries.map { entry in
+            (entry, resolved[entry.name], book.states[entry.name], book.alerts[entry.name])
+        }
+        return Snapshot(config: config, specPath: specPath, specPresent: specPresent, specError: specError, entries: entries,
+                        ignores: spec.ignores, spyder: spyder, spyderAlerts: spyderAlerts.values.sorted { $0.key < $1.key },
+                        droppedEvents: droppedEvents)
+    }
+
+    /// Candidates, with which location or ignore entry covers each. `all` includes those that do not qualify.
+    public func candidateViews(all: Bool) -> [CandidateView] {
+        let config = configFile.config.locations
+        lock.lock()
+        defer { lock.unlock() }
+        let paths = resolved.values.flatMap { have in have.paths.map { ($0, have.entry.name) } }
+        let ignores = spec.ignores.map { (DaemonConfig.expandTilde($0.path, home: home), $0.reason) }
+        return candidates.roots.values.sorted { $0.root < $1.root }.compactMap { candidate in
+            let listed = CandidateBook.qualifies(candidate, config: config)
+            guard all || listed else { return nil }
+            var covered: String?
+            if let hit = paths.first(where: { CandidateRoot.covers($0.0, candidate.root) || CandidateRoot.covers(candidate.root, $0.0) }) {
+                covered = "location " + hit.1
+            } else if let hit = ignores.first(where: { CandidateRoot.covers($0.0, candidate.root) || Glob.matches($0.0, candidate.root) }) {
+                covered = "ignore: " + hit.1
+            }
+            return CandidateView(candidate: candidate, listed: listed, covered: covered)
+        }
+    }
+}
+
+extension LocationBook {
+    /// Alerts saved before a restart stand again until the next walk.
+    mutating func restore(_ saved: [String: RetainedAlert]) {
+        for (name, alert) in saved where states[name] != nil { setAlert(name, alert) }
+    }
+}

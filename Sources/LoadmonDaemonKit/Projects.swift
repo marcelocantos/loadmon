@@ -133,18 +133,28 @@ public struct OSProjectFS: ProjectFS {
 /// since the free-space floor is about the volume the project is on. `fts` with `lstat`, not
 /// the URL resource API: that took 20 s for 849 MiB of small files.
 public enum ProjectSize {
-    public static func bytes(_ project: String, resolver: ProjectResolver) -> UInt64? {
+    /// `extra`: the project's own locations outside its tree, from the spec (section 25.2).
+    public static func bytes(_ project: String, resolver: ProjectResolver, extra: [String] = []) -> UInt64? {
         var info = stat()
         guard lstat(project, &info) == 0 else { return nil }
         let device = info.st_dev
         var total: UInt64 = 0
-        for root in resolver.roots(project) {
+        let roots = resolver.roots(project)
+        let outside = extra.filter { path in !roots.contains { CandidateRoot.covers($0, path) } }
+        for root in roots + Array(Set(outside)).sorted() {
             var rootInfo = stat()
             guard lstat(root, &rootInfo) == 0, rootInfo.st_dev == device else { continue }
             guard let bytes = walk(root, device: device) else { return nil }
             total &+= bytes
         }
         return total
+    }
+
+    /// A directory's allocated bytes on its own device; nil when it is missing or unreadable.
+    public static func directory(_ path: String) -> UInt64? {
+        var info = stat()
+        guard lstat(path, &info) == 0 else { return nil }
+        return walk(path, device: info.st_dev)
     }
 
     /// Allocated bytes of every file under `root`, not crossing onto another device.

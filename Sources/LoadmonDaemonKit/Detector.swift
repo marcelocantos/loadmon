@@ -44,6 +44,8 @@ public final class Detector: @unchecked Sendable {
     private let resolver: ProjectResolver
     private let measure: @Sendable (String) -> UInt64?
     private let persistRuns: ([ProjectRun]) -> Void
+    /// Shared locations and spyder's devices (section 25), read at each fold.
+    private let locationAlerts: @Sendable () -> [RetainedAlert]
     /// Walks run here, one at a time: a large project takes seconds.
     private let measureQueue = DispatchQueue(label: "com.marcelocantos.loadmon.measure", qos: .background)
     private var profiles: ProfileBook
@@ -60,6 +62,7 @@ public final class Detector: @unchecked Sendable {
                 runs: [ProjectRun] = [], resolver: ProjectResolver? = nil,
                 measure: @escaping @Sendable (String) -> UInt64? = { _ in nil },
                 persistRuns: @escaping ([ProjectRun]) -> Void = { _ in },
+                locationAlerts: @escaping @Sendable () -> [RetainedAlert] = { [] },
                 persist: @escaping ([Incident], [IncidentEvent]) -> Void) {
         self.configFile = configFile
         self.development = development
@@ -74,6 +77,7 @@ public final class Detector: @unchecked Sendable {
         self.resolver = resolver ?? ProjectResolver(home: home)
         self.measure = measure
         self.persistRuns = persistRuns
+        self.locationAlerts = locationAlerts
         profiles = ProfileBook(runs: runs, historyRuns: configFile.config.profiles.historyRuns)
     }
 
@@ -189,7 +193,11 @@ public final class Detector: @unchecked Sendable {
                                      envelope: profiles.envelope(project, config: pc),
                                      runSeconds: profiles.active[project].map { now - $0.started })
         }
-        let alerts = pc.enabled ? profiles.alerts.values.sorted { $0.project < $1.project } : []
+        let locationAlerts = self.locationAlerts()
+        let alerts = (pc.enabled ? profiles.alerts.values.sorted { $0.project < $1.project } : []) + locationAlerts
+        for alert in locationAlerts where titles[alert.key] == nil {
+            titles[alert.key] = String(alert.key.dropFirst(LocationKey.prefix.count))
+        }
 
         let input = RuleInput(now: now, samples: samples, folds: folds, kinds: batch.liveKinds, drivers: drivers,
                               ncpu: ncpu, ramBytes: ramBytes, tickSeconds: tickSeconds, rules: config.rules,
@@ -229,7 +237,9 @@ public final class Detector: @unchecked Sendable {
         var events = step.events
         for message in step.messages {
             guard let incident = byID[message.incidentID] ?? book.incident(message.incidentID) else { continue }
-            if let key = incident.workload, titles[key] == nil {
+            if let key = incident.workload, titles[key] == nil, key.hasPrefix(LocationKey.prefix) {
+                titles[key] = String(key.dropFirst(LocationKey.prefix.count))
+            } else if let key = incident.workload, titles[key] == nil {
                 titles[key] = key.hasPrefix(ProjectKey.prefix) ? ProjectKey.name(String(key.dropFirst(ProjectKey.prefix.count))) : title(key)
             }
             events += deliver(message, incident: incident, now: now, config: config)
@@ -316,6 +326,23 @@ public final class Detector: @unchecked Sendable {
         return ProfilesSnapshot(config: config, projects: projects,
                                 quiet: quietNow.values.sorted { ($0.since, $0.quiet.workload) < ($1.since, $1.quiet.workload) },
                                 quietLog: quietLog)
+    }
+
+    /// The projects, runs and processes the location monitor needs (section 25). `batch` is the fold just done.
+    public func locationContext(now: Double, batch: FoldBatch) -> LocationContext {
+        lock.lock()
+        defer { lock.unlock() }
+        var context = LocationContext()
+        for (project, run) in profiles.active { context.active[project] = run.started }
+        for (project, list) in profiles.runs {
+            for run in list { context.runs.append(RunSpan(project: project, started: run.started, ended: run.ended)) }
+        }
+        for (project, run) in profiles.active { context.runs.append(RunSpan(project: project, started: run.started, ended: now)) }
+        context.projects = Set(profiles.projects).union(projectMembers.keys).sorted()
+        for (project, keys) in projectMembers where context.active[project] != nil {
+            context.processes[project] = keys.flatMap { batch.pids[$0] ?? [] }
+        }
+        return context
     }
 
     // MARK: Ack and escalate (section 10.3)

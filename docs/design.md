@@ -1545,6 +1545,13 @@ good configuration and is reported on `/health` as `config=bad`.
     "retained_min_gib": 5, "creep_runs": 3, "creep_min_gib": 5, "floor_gib": 60,
     "measure_reuse_seconds": 900, "remeasure_seconds": 3600
   },
+  "locations": {
+    "enabled": true, "spec": "~/.config/loadmon/locations.json", "builtin": true, "watch": true,
+    "measure_seconds": 21600, "growth_gib": 10, "candidate_min_runs": 2,
+    "candidate_measure_seconds": 21600, "candidate_measure_limit": 20, "sample_processes": 400,
+    "spyder": {"enabled": true, "url": "http://127.0.0.1:3030/api/v1/sim_inventory",
+               "poll_seconds": 3600, "idle_days": 7, "min_gib": 5}
+  },
   "actions": {
     "never_touch": ["loginwindow", "Dock", "Finder", "WindowServer", "SystemUIServer", "ControlCenter",
                     "Terminal", "iTerm2", "Ghostty", "tmux", "sshd", "launchd", "supervisord"],
@@ -1929,6 +1936,12 @@ Add a dated line here whenever the build departs from this document or a
   live walk, of golang/go (4.6 GiB) at a load average of 50, took 67 s of
   wall time.
 
+- 2026-11-15, 🎯T3: the location spec is JSON, not the YAML the target
+  first named, to match `config.json` and need no parser. It lives at
+  `~/.config/loadmon/locations.json`, tracked by yadm, so a curator's pass
+  is a yadm commit. Location and spyder alerts are saved in `meta` and
+  stand again after a restart; project alerts are still not saved.
+
 ## 22. Owner gates
 
 | Gate | Step | Why it is the owner's |
@@ -1978,9 +1991,13 @@ Not verified; verify when the phase arrives and log the result.
 13. `sqlift` (the owner's SQLite migration tool) was not adopted, because
     it would add a C++ dependency to a Swift package. If the owner prefers
     it, section 8's migration paragraph changes and nothing else.
-14. Space a project keeps outside its tree (Xcode DerivedData, `~/.gradle`,
-    Unity's global cache) is not in its size, so `disk_retained` cannot see
-    it. The volume's free space still drives `disk_writer` and the floor.
+14. Space a project keeps outside its tree is seen only where the spec of
+    section 25 names it. Candidates come from FSEvents, which has no pid,
+    and from open files sampled once a fold, which miss files opened and
+    closed in between. Spyder's inventory (its 🎯T189) is not built yet;
+    until it is, the spyder alerts stay unknown.
+17. A location on another volume than its project is left out of the
+    project's size, like a worktree there.
 15. Runs in progress and the quiet log live in memory: a restart drops a
     run that was going, and its next busy fold starts a new one.
 16. APFS clones are counted in full by the walk, so a project's size is
@@ -2076,3 +2093,139 @@ runs, run in progress, last size and alert, plus the pairs kept quiet now and
 the latest to go quiet. `loadmonctl profiles` prints the same. Incident
 evidence carries `profile_*` numbers when a profile was consulted.
 
+## 25. Space outside project trees (🎯T3)
+
+A project's tree is not the only place its runs leave space. Xcode keeps
+DerivedData under `~/Library/Developer`, Go its build cache under
+`~/Library/Caches`, Gradle and Unity their own caches, and simulators live
+in CoreSimulator. macOS has no way for an unprivileged process to learn
+which process wrote where (Endpoint Security needs an entitlement only Apple
+grants; `fs_usage` needs root), so loadmon gathers evidence, a curator turns
+it into a spec, and loadmon measures what the spec names. Configuration is
+the `locations` object of section 18.
+
+### 25.1 Parts
+
+- **Candidates** (25.5): directories outside any project that projects'
+  runs write to, with the evidence.
+- **The spec** (25.2): a JSON file naming locations, kept by an
+  ephemeral curator (`docs/curator.md`).
+- **Shared locations** (25.3): walked every `measure_seconds`; growth past
+  their low point is a `disk_retained` incident on `location:<name>`.
+- **Project locations** (25.2): counted in their project's size, so section
+  24.4 judges them with the tree.
+- **Spyder** (25.4): simulators, emulators and runtimes come from spyder's
+  inventory, not a walk.
+
+### 25.2 The spec
+
+`~/.config/loadmon/locations.json` (`locations.spec`):
+
+```json
+{
+  "locations": [
+    {"name": "go-build-cache", "tool": "go", "command": ["go", "env", "GOCACHE"],
+     "clean": "go clean -cache", "clean_safe": true, "limit_gib": 20},
+    {"name": "racing-derived-data", "tool": "xcode",
+     "path": "~/Library/Developer/Xcode/DerivedData/Racing-*",
+     "scope": "project", "project": "/Users/me/work/github.com/acme/racing",
+     "note": "Unity's iOS export builds here"},
+    {"name": "npm-cache", "disabled": true}
+  ],
+  "ignore": [{"path": "~/Library/Metadata/CoreSpotlight", "reason": "Spotlight's index, not a build"}]
+}
+```
+
+An entry has exactly one of `path` (with `~` and `*`) and `command` (an
+argv whose first line of output is the path; a bare name is found on
+`/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin`). `scope` is `shared` (the
+default) or `project`, which needs `project`. `clean` is quoted in
+messages; `clean_safe` says the tool rebuilds what cleaning removes.
+`limit_gib` replaces `growth_gib` for a shared entry.
+
+With `builtin`, the spec starts from built-in entries for Go, Xcode,
+Gradle, Unity, npm, Cargo, Homebrew, CocoaPods and Docker, and built-in
+ignores for CoreSimulator and `~/.android/avd`, which are spyder's. An entry
+of the same name replaces a built-in; `"disabled": true` removes it.
+
+Parsing is strict: an unknown key, a duplicate name, both or neither of
+`path` and `command`, or an ignore without a reason rejects the file, and
+the last good spec stays in force with the error on `/v1/locations`. The
+file is reread when its modification time changes. Entries are resolved at
+load and hourly; scope applies to `location:<name>` and, for a project
+entry, to its project's key, so a test daemon runs none of the owner's
+tools.
+
+### 25.3 Shared locations
+
+Each shared entry in scope is walked every `measure_seconds` (more often,
+every `remeasure_seconds`, while it is flagged), at background priority
+and one walk at a time. Its low point is the smallest size since its last
+alert cleared. When it has grown `limit_gib` (or `growth_gib`) past the low
+point, it is flagged: one `disk_retained` finding (severity `warn`) on
+`location:<name>`, whose driver is the owner. The message gives the path,
+the growth, the projects whose runs overlapped the growth (most run time
+first, with run counts), says the location is shared, and quotes `clean`.
+It clears when a walk shows the size back within half the limit of the low
+point, and the low point becomes that size.
+
+### 25.4 Spyder
+
+Spyder owns the simulator and emulator lifecycle, so loadmon reads its
+inventory instead of walking CoreSimulator: `POST
+<spyder.url>` with `{}` every `poll_seconds`, schema 1 (`devices` with
+`owner.kind` of `lease`, `pool` or `none`, `created_for`, `last_used_at`
+and `bytes`; `runtimes` with `bytes`, `deletable` and `used_by`). Two
+alerts:
+
+- `location:spyder-devices`: shut-down devices nothing owns, idle
+  `idle_days`, holding at least `min_gib`. The message names the projects
+  spyder made them for and the command `spyder sim prune --unowned --idle
+  <n>d`, which lists them without deleting; deleting needs `--yes --as
+  <owner>`.
+- `location:spyder-runtimes`: deletable runtimes and system images nothing
+  uses, at least `min_gib`, with `spyder sim prune-runtimes`.
+
+A standing alert clears below half `min_gib`. When spyder does not answer,
+or answers with another schema, the state is unknown, not zero: alerts
+that stand keep standing. Loadmon never deletes a simulator; whether a
+prune runs without asking is the owner's.
+
+### 25.5 Candidates
+
+With `watch`, an FSEvents stream on the home directory collects the
+directories that changed (directory events, 5 s latency, the daemon's
+own writes ignored, at most 50,000 distinct directories between folds).
+Each fold, the open files of the processes of projects in a run (at most
+`sample_processes`) are read for files open for writing. Paths inside any
+project, or the data directory, are dropped. The rest are collapsed to the
+tool's folder: three components under `~/Library` (four under
+`~/Library/Developer`), three under `~/.local`, two elsewhere in home, and
+`<a>/<b>/{T,C}/<name>` under `/private/var/folders`.
+
+A root changed in a fold counts, for every project in a run then, toward
+that run (FSEvents cannot say which). A write seen through open files
+counts for its own project only and records the executable. A root is
+listed once some project's runs touched it `candidate_min_runs` times and
+it changed no more often with nothing running than with something
+running, unless a process was caught writing there. Listed roots not
+covered by the spec are walked every `candidate_measure_seconds`, at most
+`candidate_measure_limit` a pass, so each shows what it gained. The book is
+saved in `meta` hourly and at stop, and keeps at most 2,000 roots.
+
+### 25.6 The curator
+
+`docs/curator.md` is the brief. A curator is a fresh, short-lived thread:
+it reads `/v1/locations/candidates`, the project repositories (read only)
+and the spec, and edits only the spec, committing each pass with yadm
+with its reasons. There is no long-running curator: the spec, its ignore
+entries and their history are its memory.
+
+### 25.7 Reading it
+
+`GET /v1/locations`: the spec's path and error, each entry with its
+resolved paths, size, low point and alert, the ignores, and spyder's
+status and alerts. `GET /v1/locations/candidates[?project=<path>&all=1]`:
+the listed candidates (all of them with `all=1`), each with its evidence and
+which entry covers it. `loadmonctl locations [--candidates [--all]
+[--project PATH]]` prints the same.

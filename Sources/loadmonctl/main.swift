@@ -45,6 +45,8 @@ let usage = """
       ack <id> --for 30m --reason TEXT    the load is needed for a while; exit 3 unknown
       escalate <id> --reason TEXT         the only fix is destructive: hand it to the owner; exit 3 unknown
       profiles [--project PATH]           each project's usual runs, and what its profile keeps quiet
+      locations [--candidates [--all] [--project PATH]]
+                                          space kept outside project trees; --candidates: where runs write
 
     Durations take s, m or h. Exit 4 when the daemon does not answer.
     --help-agent explains incidents and what to do about one.
@@ -508,6 +510,72 @@ case "profiles":
             print("  \(q["rule"] as? String ?? "") on \(q["workload"] as? String ?? "") since \(clock(q["since"])): "
                 + "\(q["measure"] as? String ?? "") \(String(format: "%.3g", number(q["value"]))) within \(String(format: "%.3g", number(q["limit"])))")
         }
+    }
+    exit(Exit.ok)
+
+case "locations":
+    let candidates = flag("--candidates")
+    if candidates {
+        let all = flag("--all")
+        let project = take("--project")
+        var query: [String] = []
+        if all { query.append("all=1") }
+        if let project { query.append("project=" + segment(project)) }
+        let response = get("/v1/locations/candidates" + (query.isEmpty ? "" : "?" + query.joined(separator: "&")))
+        guard response.status == 200, let object = response.object else { fail("\(response.status) \(response.text.prefix(200))", Exit.fail) }
+        if json {
+            printJSON(object)
+            exit(Exit.ok)
+        }
+        let list = object["candidates"] as? [[String: Any]] ?? []
+        if list.isEmpty { print("no candidates yet") }
+        for c in list {
+            let gained = c["gained_bytes"] is NSNull || c["gained_bytes"] == nil ? "" : " · gained \(bytes(c["gained_bytes"]))"
+            let covered = (c["covered"] as? String).map { " · covered by \($0)" } ?? ""
+            print("\(c["root"] as? String ?? "") · \(Int(number(c["busy_folds"]))) busy, \(Int(number(c["idle_folds"]))) idle folds\(gained)\(covered)")
+            for p in c["projects"] as? [[String: Any]] ?? [] {
+                let writers = (p["writers"] as? [[String: Any]] ?? []).prefix(4).map { "\($0["executable"] as? String ?? "")×\(Int(number($0["samples"])))" }
+                print("  \(p["project"] as? String ?? ""): \(Int(number(p["runs"]))) runs" + (writers.isEmpty ? "" : " · writers " + writers.joined(separator: ", ")))
+            }
+        }
+        exit(Exit.ok)
+    }
+    let response = get("/v1/locations")
+    guard response.status == 200, let object = response.object else { fail("\(response.status) \(response.text.prefix(200))", Exit.fail) }
+    if json {
+        printJSON(object)
+        exit(Exit.ok)
+    }
+    if let spec = object["spec"] as? [String: Any] {
+        let state = (spec["present"] as? Bool) == true ? "" : " (absent: built-ins only)"
+        print("spec: \(spec["path"] as? String ?? "")\(state)")
+        if let error = spec["error"] as? String { print("  ERROR (the last good spec stays in force): \(error)") }
+    }
+    for l in object["locations"] as? [[String: Any]] ?? [] {
+        let scope = l["scope"] as? String == "project" ? "project \(l["project"] as? String ?? "")" : "shared"
+        var line = "\(l["name"] as? String ?? "") · \(l["tool"] as? String ?? "") · \(scope)"
+        if let size = l["size"] as? [String: Any] {
+            line += " · \(bytes(size["bytes"])) at \(clock(size["measured_at"])) (low point \(bytes(size["baseline_bytes"])))"
+        }
+        print(line)
+        let paths = l["paths"] as? [String] ?? []
+        if !paths.isEmpty { print("  " + paths.joined(separator: ", ")) }
+        if let error = l["error"] as? String { print("  unresolved: \(error)") }
+        if let alert = l["alert"] as? [String: Any] { print("  ALERT: \(alert["finding"] as? String ?? "")") }
+    }
+    if let spyder = object["spyder"] as? [String: Any] {
+        print("")
+        if let inventory = spyder["inventory"] as? [String: Any] {
+            let idle = inventory["idle_unowned"] as? [String: Any] ?? [:]
+            let unused = inventory["unused_runtimes"] as? [String: Any] ?? [:]
+            print("spyder: \(Int(number(inventory["devices"]))) devices (\(bytes(inventory["device_bytes"]))), "
+                + "\(Int(number(inventory["runtimes"]))) runtimes (\(bytes(inventory["runtime_bytes"]))); "
+                + "\(Int(number(idle["count"]))) idle unowned (\(bytes(idle["bytes"]))), "
+                + "\(Int(number(unused["count"]))) unused runtimes (\(bytes(unused["bytes"])))")
+        } else {
+            print("spyder: unknown" + ((spyder["error"] as? String).map { " (\($0))" } ?? ""))
+        }
+        for alert in spyder["alerts"] as? [[String: Any]] ?? [] { print("  ALERT: \(alert["finding"] as? String ?? "")") }
     }
     exit(Exit.ok)
 

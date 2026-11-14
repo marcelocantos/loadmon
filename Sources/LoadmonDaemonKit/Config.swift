@@ -96,6 +96,7 @@ public struct DaemonConfig: Equatable, Sendable {
     public var rules = RuleConfig()
     public var notify = NotifyConfig()
     public var profiles = ProfileConfig()
+    public var locations = LocationConfig()
     public var neverTouch = ["loginwindow", "Dock", "Finder", "WindowServer", "SystemUIServer", "ControlCenter",
                              "Terminal", "iTerm2", "Ghostty", "tmux", "sshd", "launchd", "supervisord"]
     public var suspendAfterSeconds: Double = 120
@@ -230,6 +231,42 @@ public struct DaemonConfig: Equatable, Sendable {
             guard p.creepRuns >= 2 else { throw ConfigError.bad("profiles.creep_runs") }
             guard p.runMinCores > 0 || p.runMinWrittenMiBPerMinute > 0 else { throw ConfigError.bad("profiles.run_min_cores") }
             config.profiles = p
+        }
+        if let locations = try reader.object("locations") {
+            var l = config.locations
+            if let enabled = try locations.bool("enabled") { l.enabled = enabled }
+            if let spec = try locations.string("spec") {
+                guard !spec.isEmpty else { throw ConfigError.bad("locations.spec") }
+                l.specPath = spec
+            }
+            if let builtin = try locations.bool("builtin") { l.builtin = builtin }
+            if let watch = try locations.bool("watch") { l.watch = watch }
+            try locations.number("measure_seconds", &l.measureSeconds)
+            try locations.number("growth_gib", &l.growthGiB)
+            try locations.number("candidate_measure_seconds", &l.candidateMeasureSeconds)
+            var minRuns = Double(l.candidateMinRuns)
+            var measureLimit = Double(l.candidateMeasureLimit)
+            var sample = Double(l.sampleProcesses)
+            try locations.number("candidate_min_runs", &minRuns)
+            try locations.number("candidate_measure_limit", &measureLimit)
+            try locations.number("sample_processes", &sample)
+            l.candidateMinRuns = Int(minRuns)
+            l.candidateMeasureLimit = Int(measureLimit)
+            l.sampleProcesses = Int(sample)
+            guard l.candidateMinRuns >= 1 else { throw ConfigError.bad("locations.candidate_min_runs") }
+            guard l.growthGiB > 0 else { throw ConfigError.bad("locations.growth_gib") }
+            if let spyder = try locations.object("spyder") {
+                if let enabled = try spyder.bool("enabled") { l.spyder.enabled = enabled }
+                if let url = try spyder.string("url") {
+                    guard URL(string: url)?.scheme?.hasPrefix("http") == true else { throw ConfigError.bad("locations.spyder.url") }
+                    l.spyder.url = url
+                }
+                try spyder.number("poll_seconds", &l.spyder.pollSeconds)
+                try spyder.number("idle_days", &l.spyder.idleDays)
+                try spyder.number("min_gib", &l.spyder.minGiB)
+                guard l.spyder.minGiB > 0 else { throw ConfigError.bad("locations.spyder.min_gib") }
+            }
+            config.locations = l
         }
         config.notify.t3Path = expandTilde(config.notify.t3Path, home: home)
         config.notify.blurterPath = expandTilde(config.notify.blurterPath, home: home)
