@@ -24,7 +24,8 @@ extension DaemonAPI {
                 ] as [String: Any],
                 "locations": snap.entries.map { item -> [String: Any] in
                     var out: [String: Any] = [
-                        "name": item.entry.name, "key": item.entry.key, "tool": item.entry.tool,
+                        "id": item.entry.name, "name": item.entry.name, "key": item.entry.key, "tool": item.entry.tool,
+                        "last_changed_at": snap.lastChanged[item.entry.name].map { $0 as Any } ?? NSNull(),
                         "scope": item.entry.scope.rawValue, "builtin": item.entry.builtin,
                         "project": item.entry.project.map { $0 as Any } ?? NSNull(),
                         "path": item.entry.path.map { $0 as Any } ?? NSNull(),

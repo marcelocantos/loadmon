@@ -682,4 +682,19 @@ func journeyAWorkloadsHourSurvivesARestart() throws {
     let reply = journey.object("/v1/workloads?window=3600&sort=written&limit=5")
     #expect(after >= before * 0.95, "before \(before), after \(after): \(reply ?? [:])")
     #expect(((reply?["stored_seconds"] as? NSNumber)?.doubleValue ?? 0) > 0)
+
+    // The overview (🎯T7.4): every section, the writer in its top list, and well under 64 KiB.
+    let raw = journey.get("/v1/overview?window=3600") ?? ""
+    #expect(raw.utf8.count > 0 && raw.utf8.count < 64 * 1024, "overview is \(raw.utf8.count) bytes")
+    let overview = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any] ?? [:]
+    for section in ["health", "pressure", "workloads", "incidents", "disk", "coverage"] {
+        #expect(overview[section] is [String: Any], "no \(section) section: \(raw.prefix(500))")
+    }
+    let workloads = overview["workloads"] as? [String: Any] ?? [:]
+    let byWritten = workloads["by_written"] as? [[String: Any]] ?? []
+    #expect(byWritten.first { $0["key"] as? String == key } != nil, "\(byWritten)")
+    let disk = overview["disk"] as? [String: Any] ?? [:]
+    #expect(disk["fill_bytes_per_hour"] != nil && disk["text"] != nil)
+    #expect((overview["health"] as? [String: Any])?["state"] as? String == "ok")
+    #expect(journey.get("/v1/overview?window=5") == nil)
 }

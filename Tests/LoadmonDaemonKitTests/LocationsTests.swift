@@ -3,6 +3,7 @@
 
 import Darwin
 import Foundation
+import LoadmonKit
 @testable import LoadmonDaemonKit
 import Testing
 
@@ -428,4 +429,24 @@ private func touch(_ path: String) {
                 #"{"locations": {"candidate_min_runs": 0}}"#, #"{"locations": {"spec": ""}}"#] {
         #expect(throws: DaemonConfig.ConfigError.self) { try DaemonConfig.parse(Data(bad.utf8), development: false, home: home) }
     }
+}
+
+// MARK: The overview's census excerpt
+
+@Test func theCensusExcerptRanksBySizeAloneAndHidesNothing() {
+    func node(_ path: String, _ size: Double, _ children: [OccupancyNode] = []) -> OccupancyNode {
+        OccupancyNode(path: path, bytes: UInt64(size * Double(gib)), share: 0, bytesPerSec: 0, children: children)
+    }
+    // The popover hides /a/x under /b, which is heavier; the excerpt shows both.
+    let tree = node("/", 100, [
+        node("/a", 40, [node("/a/x", 30), node("/a/y", 10)]),
+        node("/b", 50, [node("/b/z", 5, [node("/b/z/deep", 4, [node("/b/z/deep/deeper", 3)])])]),
+    ])
+    let rows: [CensusExcerpt.Row] = CensusExcerpt.largest(tree, limit: 5, maxDepth: 3)
+    let paths: [String] = rows.map { $0.path }
+    let depths: [Int] = rows.map { $0.depth }
+    #expect(paths == ["/b", "/a", "/a/x", "/a/y", "/b/z"])
+    #expect(depths == [1, 1, 2, 2, 2])
+    #expect(CensusExcerpt.largest(tree, limit: 20, maxDepth: 3).contains { $0.path == "/b/z/deep" })
+    #expect(!CensusExcerpt.largest(tree, limit: 20, maxDepth: 3).contains { $0.path == "/b/z/deep/deeper" })
 }

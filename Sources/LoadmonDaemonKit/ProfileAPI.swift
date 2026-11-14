@@ -61,6 +61,8 @@ extension DaemonAPI {
             "trained": (p.envelope?.runs ?? 0) >= config.minRuns,
             "written_window_bytes": NSNumber(value: p.writtenHourBytes),
             "runs": p.runs.suffix(10).map(runJSON),
+            // Idleness (🎯T7.8): when its last run ended, or null while one is going or none has.
+            "last_run_ended": (p.active == nil ? p.runs.map(\.ended).max() : nil).map { $0 as Any } ?? NSNull(),
         ]
         if let e = p.envelope {
             out["envelope"] = [

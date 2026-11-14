@@ -1323,6 +1323,40 @@ after cleaning (section 11.2).
 (section 15, phase 7).
 `GET /v1/directories/trend?path=<abs path>&days=90` (section 16.4, phase 8).
 
+### 13.9 Overview (🎯T7.4)
+
+`GET /v1/overview?window=3600` (60 to 3600 s) answers what a host watcher asks
+each tick, in one reply bounded well under 64 KiB: fixed top-N lists and
+strings cut at 400 characters (titles at 80). Sections:
+
+- `health`: as `GET /v1/health`.
+- `pressure`: as `GET /v1/pressure`.
+- `workloads`: `seconds`, `stored_seconds`, `count`, the top 5 `by_cpu`,
+  `by_mem` and `by_written` over the window (restart-proof, section 13.5),
+  `system` and `unobserved` totals, and the free-space accounting `disk`.
+- `incidents`: every open incident (at most 40, with `truncated`): id, rule,
+  severity, state, driver, workload, opened, the finding, `owner_told` and
+  `owner_delivered`.
+- `disk`: state, free bytes, fill rate, hours to full, projection window,
+  the accounting and its sentence as `text`; `locations` (largest 16, each
+  with its stable `id`, paths, size, low point, `last_changed_at`, clean hint
+  and alert); `spyder` (reachable, idle unowned devices, unused runtimes,
+  alerts); `projects` with a standing retained-space alert; and `census`
+  (scanning, measured_at, partial, blocked_count, and the `largest` 20
+  directories to depth 6 by size alone, ancestors included, none hidden).
+- `coverage`: the headline shares of section 13.5's coverage.
+
+A section with nothing to say carries `unavailable` and a reason; the others
+still answer.
+
+Location ids are the spec's names. Sentinel's cleanup actions map as:
+homebrew → `homebrew-cache`, npm → `npm-cache`, xcode-derived-data →
+`xcode-derived-data`, ios-device-support → `xcode-device-support`,
+unavailable-simulators → `spyder-devices` (spyder's shut-down, unowned,
+idle devices; simctl's "unavailable" state is not reported separately).
+`last_changed_at` is when FSEvents last reported a directory under the
+location; `/v1/profiles` gives each project's `last_run_ended`.
+
 ## 14. `loadmonctl`
 
 A thin client of the API on `127.0.0.1:18746` (`--addr` overrides).

@@ -9,9 +9,11 @@ extension DaemonAPI {
     static let defaultIncidentLimit = 100
     static let maxIncidentLimit = 1000
 
-    func pressure() -> APIReply {
+    func pressure() -> APIReply { LoadmonAPI.jsonOK(pressureJSON()) }
+
+    func pressureJSON() -> [String: Any] {
         let state = daemon.detector.pressure
-        return LoadmonAPI.jsonOK([
+        return [
             "level": state.level.rawValue,
             "cpu": ["state": state.cpu.rawValue, "percent": state.cpuPercent] as [String: Any],
             "memory": ["state": state.memory.rawValue, "percent": state.memPercent, "pressure": state.memPressure,
@@ -21,7 +23,7 @@ extension DaemonAPI {
                      "fill_bytes_per_hour": state.fillBytesPerHour.map { $0 as Any } ?? NSNull(),
                      "projection_seconds": state.projectionSeconds] as [String: Any],
             "advice": state.advice,
-        ])
+        ]
     }
 
     func incidentRoute(path: String, query: [String: String], now: Double) -> APIReply? {

@@ -180,7 +180,7 @@ extension DaemonAPI {
         }
     }
 
-    private static func number(_ row: [String: Any], _ key: String) -> Double {
+    static func number(_ row: [String: Any], _ key: String) -> Double {
         (row[key] as? NSNumber)?.doubleValue ?? (row[key] as? Double) ?? 0
     }
 
@@ -339,6 +339,10 @@ extension DaemonAPI {
             }
             window = value
         }
+        return LoadmonAPI.jsonOK(coverageJSON(window: window, now: now))
+    }
+
+    func coverageJSON(window: Double, now: Double) -> [String: Any] {
         var data = daemon.database.coverage(from: Int64(now - window), to: Int64(now))
         let machine = data.byRule.removeValue(forKey: 0)
         let systemCPU = Double(machine?.cpuMs ?? 0) / 1000
@@ -364,7 +368,7 @@ extension DaemonAPI {
                 agentWritten += Double(row.writtenKB)
             }
         }
-        return LoadmonAPI.jsonOK([
+        return [
             "window": window,
             "minutes": data.minutes,
             "cpu": [
@@ -384,6 +388,6 @@ extension DaemonAPI {
                 "unobserved": systemMem > 0 ? max(0, 1 - measuredMem / systemMem) : 0,
                 "agent_share_of_measured": share(agentMem, measuredMem),
             ] as [String: Any],
-        ])
+        ]
     }
 }

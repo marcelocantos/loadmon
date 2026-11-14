@@ -43,6 +43,8 @@ public struct DaemonAPI {
             return LoadmonAPI.jsonOK(catalog())
         case "/v1/health":
             return LoadmonAPI.jsonOK(healthJSON(snap, now: now))
+        case "/v1/overview":
+            return overview(query: query, now: now)
         case "/v1/latest":
             return latest(snap)
         case "/v1/samples":
@@ -184,6 +186,7 @@ public struct DaemonAPI {
             "routes": [
                 "/health",
                 "/v1/health",
+                "/v1/overview?window=",
                 "/v1/latest",
                 "/v1/samples",
                 "/v1/graph",

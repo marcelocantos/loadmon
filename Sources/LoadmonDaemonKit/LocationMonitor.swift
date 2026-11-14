@@ -53,6 +53,7 @@ public final class LocationMonitor: @unchecked Sendable {
         var states: [String: LocationState]
         var alerts: [String: RetainedAlert]
         var spyderAlerts: [String: RetainedAlert]
+        var lastChanged: [String: Double]?
     }
 
     private let configFile: ConfigFile
@@ -87,6 +88,8 @@ public final class LocationMonitor: @unchecked Sendable {
     private var savedAt: Double
     private var candidatesSavedAt: Double
     private var droppedEvents = 0
+    /// When FSEvents last reported a change under each location (🎯T7.8).
+    private var lastChanged: [String: Double] = [:]
 
     public init(configFile: ConfigFile, home: String, dataDirectory: String, resolver: ProjectResolver,
                 watchRoot: String? = nil,
@@ -114,6 +117,7 @@ public final class LocationMonitor: @unchecked Sendable {
             book = LocationBook(states: saved.states)
             book.restore(saved.alerts)
             spyderAlerts = saved.spyderAlerts
+            lastChanged = saved.lastChanged ?? [:]
         }
         if let text = load(LocationMonitor.candidatesKey),
            let saved = try? decoder.decode(CandidateBook.self, from: Data(text.utf8)) {
@@ -136,6 +140,15 @@ public final class LocationMonitor: @unchecked Sendable {
 
         // Gather outside the lock: reading open files and resolving projects touch the kernel and the disk.
         let drained: (paths: Set<String>, dropped: Int) = watch?.drain() ?? ([], 0)
+        lock.lock()
+        let locationPaths = resolved.flatMap { name, have in have.paths.map { (path: $0, name: name) } }
+        lock.unlock()
+        var touchedLocations = Set<String>()
+        for dir in drained.paths {
+            for location in locationPaths where !touchedLocations.contains(location.name) && CandidateRoot.covers(location.path, dir) {
+                touchedLocations.insert(location.name)
+            }
+        }
         var writes: [(project: String, path: String, writer: String)] = []
         if lc.watch {
             var budget = lc.sampleProcesses
@@ -169,6 +182,7 @@ public final class LocationMonitor: @unchecked Sendable {
         }
 
         lock.lock()
+        for name in touchedLocations { lastChanged[name] = now }
         droppedEvents += drained.dropped
         lastRuns = context.runs
         if lc.watch, !(changed.isEmpty && bookWrites.isEmpty) {
@@ -228,7 +242,7 @@ public final class LocationMonitor: @unchecked Sendable {
     /// Writes the books to the database now (also called at stop).
     public func saveState(candidates includeCandidates: Bool = true) {
         lock.lock()
-        let saved = Saved(states: book.states, alerts: book.alerts, spyderAlerts: spyderAlerts)
+        let saved = Saved(states: book.states, alerts: book.alerts, spyderAlerts: spyderAlerts, lastChanged: lastChanged)
         let candidateData = includeCandidates ? try? JSONEncoder().encode(candidates) : nil
         lock.unlock()
         if let data = try? JSONEncoder().encode(saved) { save(LocationMonitor.stateKey, String(decoding: data, as: UTF8.self)) }
@@ -451,6 +465,7 @@ public final class LocationMonitor: @unchecked Sendable {
         public var spyder: SpyderStatus
         public var spyderAlerts: [RetainedAlert]
         public var droppedEvents: Int
+        public var lastChanged: [String: Double]
     }
 
     public func snapshot() -> Snapshot {
@@ -462,7 +477,7 @@ public final class LocationMonitor: @unchecked Sendable {
         }
         return Snapshot(config: config, specPath: specPath, specPresent: specPresent, specError: specError, entries: entries,
                         ignores: spec.ignores, spyder: spyder, spyderAlerts: spyderAlerts.values.sorted { $0.key < $1.key },
-                        droppedEvents: droppedEvents)
+                        droppedEvents: droppedEvents, lastChanged: lastChanged)
     }
 
     /// Candidates, with which location or ignore entry covers each. `all` includes those that do not qualify.
