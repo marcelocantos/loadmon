@@ -11,15 +11,11 @@ let package = Package(
         .executable(name: "loadmon-burn", targets: ["loadmon-burn"]),
     ],
     targets: [
+        // Shared by the app, loadmonctl and the daemon. Links nothing but Foundation,
+        // so the app cannot open the database or sample the kernel.
         .target(
             name: "LoadmonKit",
-            swiftSettings: [.swiftLanguageMode(.v5)],
-            linkerSettings: [
-                .linkedLibrary("sqlite3"),
-                .linkedFramework("IOKit"),
-                .linkedFramework("CoreWLAN"),
-                .linkedFramework("SystemConfiguration"),
-            ]
+            swiftSettings: [.swiftLanguageMode(.v5)]
         ),
         .target(
             name: "LoadmonDaemonKit",
@@ -27,6 +23,9 @@ let package = Package(
             swiftSettings: [.swiftLanguageMode(.v5)],
             linkerSettings: [
                 .linkedLibrary("sqlite3"),
+                .linkedFramework("IOKit"),
+                .linkedFramework("CoreWLAN"),
+                .linkedFramework("SystemConfiguration"),
             ]
         ),
         .executableTarget(
@@ -41,7 +40,6 @@ let package = Package(
         ),
         .executableTarget(
             name: "loadmond",
-            dependencies: ["LoadmonKit"],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
         .executableTarget(

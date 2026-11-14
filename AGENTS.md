@@ -18,8 +18,17 @@ This is local. It is not a push, a pull request, or a release.
    `writer=` field.
 
 Do not replace the installed LaunchDaemon `loadmond`, and do not sudo, unless
-the user explicitly asks. If health says `writer=root`, the root helper is
-still the writer and the supervised process is only reading. Say so.
+the user explicitly asks. The supervised `loadmon-api` is the only writer of
+`loadmon.sqlite`; `writer=` is always `user`. Report the `installed=` and
+`rows=` fields too: `installed` is when the running binary was installed, and
+`rows` is what the last minute fold wrote.
+
+## Design
+
+`docs/design.md` is the plan this repo is executing, phase by phase, as the
+targets under 🎯T2. Read its section 2 before working on any of them. Develop
+against a second daemon with `--data-dir` and another `--addr` port, never
+against the live data directory.
 
 ## Gates
 

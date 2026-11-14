@@ -7,30 +7,6 @@ import Foundation
 import IOKit
 import SystemConfiguration
 
-struct RawReading {
-    var mono: UInt64
-    var cpuBusy: UInt32
-    var cpuTotal: UInt32
-    var gpuDevice: Double
-    var gpuTimeByPid: [Int32: UInt64]
-    var gpuNameByPid: [Int32: String]
-    var diskReadTime: UInt64
-    var diskWriteTime: UInt64
-    var diskReadBytes: UInt64
-    var diskWriteBytes: UInt64
-    var diskDevice: String
-    var netRx: UInt64
-    var netTx: UInt64
-    var netIface: String
-    var linkMbps: Double
-    var wifi: Bool
-    var procCPU: [Int32: UInt64]
-    var procName: [Int32: String]
-    var procKey: [Int32: Data]
-    var procStarted: [Int32: Double]
-    var procPPID: [Int32: Int32]
-}
-
 /// Whole-machine counters for one moment. Counters are cumulative; the caller takes deltas.
 public struct SystemReading: Sendable {
     public var mono: UInt64
@@ -52,52 +28,10 @@ public struct SystemReading: Sendable {
 
 public final class SystemProbe {
     public let ncpu: Int
-    private let ticksToNsNumer: UInt64
-    private let ticksToNsDenom: UInt64
     private var diskBSD: String?
 
     public init() {
         ncpu = max(1, ProcessInfo.processInfo.processorCount)
-        var timebase = mach_timebase_info_data_t(numer: 1, denom: 1)
-        mach_timebase_info(&timebase)
-        ticksToNsNumer = UInt64(timebase.numer)
-        ticksToNsDenom = UInt64(max(1, timebase.denom))
-    }
-
-    /// `proc_taskinfo` CPU times are mach absolute ticks, not nanoseconds.
-    func machToNanoseconds(_ ticks: UInt64) -> UInt64 {
-        ticks * ticksToNsNumer / ticksToNsDenom
-    }
-
-    func read() -> RawReading {
-        let cpu = readCPU()
-        let gpu = readGPU()
-        let disk = readDisk()
-        let net = readNet()
-        let procs = readProcesses()
-        return RawReading(
-            mono: clock_gettime_nsec_np(CLOCK_MONOTONIC),
-            cpuBusy: cpu.busy,
-            cpuTotal: cpu.total,
-            gpuDevice: gpu.device,
-            gpuTimeByPid: gpu.timeByPid,
-            gpuNameByPid: gpu.nameByPid,
-            diskReadTime: disk.readTime,
-            diskWriteTime: disk.writeTime,
-            diskReadBytes: disk.readBytes,
-            diskWriteBytes: disk.writeBytes,
-            diskDevice: disk.device,
-            netRx: net.rx,
-            netTx: net.tx,
-            netIface: net.iface,
-            linkMbps: net.linkMbps,
-            wifi: net.wifi,
-            procCPU: procs.cpu,
-            procName: procs.names,
-            procKey: procs.keys,
-            procStarted: procs.started,
-            procPPID: procs.ppid
-        )
     }
 
     /// Everything except the per-process sweep. The daemon measures processes itself.
@@ -123,12 +57,6 @@ public final class SystemProbe {
             linkMbps: net.linkMbps,
             wifi: net.wifi
         )
-    }
-
-    /// Pid plus kernel start time. The same call after this pid has been reused returns a new key.
-    func processIdentity(_ pid: Int32) -> (key: Data, started: Double, ppid: Int32)? {
-        guard let row = kernelProcess(pid) else { return nil }
-        return (row.key, row.started, row.ppid)
     }
 
     private func readCPU() -> (busy: UInt32, total: UInt32) {
@@ -391,64 +319,6 @@ public final class SystemProbe {
         else { return nil }
         return name
     }
-
-    private func readProcesses() -> (cpu: [Int32: UInt64], names: [Int32: String], keys: [Int32: Data], started: [Int32: Double], ppid: [Int32: Int32]) {
-        let pids = listAllPids()
-        var cpu: [Int32: UInt64] = [:]
-        var names: [Int32: String] = [:]
-        var keys: [Int32: Data] = [:]
-        var started: [Int32: Double] = [:]
-        var ppid: [Int32: Int32] = [:]
-        cpu.reserveCapacity(pids.count)
-        for pid in pids where pid > 0 {
-            if let identity = processIdentity(pid) {
-                keys[pid] = identity.key
-                started[pid] = identity.started
-                ppid[pid] = identity.ppid
-            }
-            if let name = processName(pid) {
-                names[pid] = name
-            }
-            var info = proc_taskinfo()
-            let got = proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &info, Int32(MemoryLayout<proc_taskinfo>.size))
-            guard got == Int32(MemoryLayout<proc_taskinfo>.size) else { continue }
-            cpu[pid] = info.pti_total_user &+ info.pti_total_system
-        }
-        return (cpu, names, keys, started, ppid)
-    }
-
-    private func processName(_ pid: Int32) -> String? {
-        var buf = [CChar](repeating: 0, count: 256)
-        let n = proc_name(pid, &buf, UInt32(buf.count))
-        if n > 0 {
-            let name = String(cString: buf)
-            if !name.isEmpty { return name }
-        }
-        var path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
-        let pn = proc_pidpath(pid, &path, UInt32(path.count))
-        guard pn > 0 else { return nil }
-        let full = String(cString: path)
-        let base = URL(fileURLWithPath: full).lastPathComponent
-        return base.isEmpty ? nil : base
-    }
-}
-
-private func kernelProcess(_ pid: Int32) -> (key: Data, started: Double, name: String, ppid: Int32)? {
-    guard pid > 0 else { return nil }
-    var info = proc_bsdinfo()
-    let size = Int32(MemoryLayout<proc_bsdinfo>.size)
-    guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size, info.pbi_start_tvsec > 0 else {
-        return nil
-    }
-    let started = Double(info.pbi_start_tvsec) + Double(info.pbi_start_tvusec) / 1_000_000
-    let key = ProcessKey.make(pid: pid, startSeconds: info.pbi_start_tvsec, startMicroseconds: info.pbi_start_tvusec).bytes
-    let parent = Int32(truncatingIfNeeded: info.pbi_ppid)
-    let ppid: Int32 = parent > 0 && parent != pid ? parent : 0
-    let raw = withUnsafePointer(to: info.pbi_comm) { ptr in
-        ptr.withMemoryRebound(to: CChar.self, capacity: MemoryLayout.size(ofValue: info.pbi_comm)) { String(cString: $0) }
-    }
-    let name = raw.isEmpty ? "pid \(pid)" : raw
-    return (key, started, name, ppid)
 }
 
 private func registryProperties(_ entry: io_registry_entry_t) -> NSDictionary? {

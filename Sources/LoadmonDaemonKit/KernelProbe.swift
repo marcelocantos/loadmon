@@ -173,6 +173,18 @@ public final class KernelProbe: ProcessSource {
         )
     }
 
+    /// Bytes this process has written through the file system, whether or not they have reached the disk yet.
+    /// `ri_diskio_byteswritten` misses a SQLite WAL that the kernel flushes later on nobody's account.
+    public func logicalWrites(_ pid: Int32) -> UInt64? {
+        var info = rusage_info_v4()
+        let result = withUnsafeMutablePointer(to: &info) { ptr in
+            ptr.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) {
+                proc_pid_rusage(pid, RUSAGE_INFO_V4, $0)
+            }
+        }
+        return result == 0 ? info.ri_logical_writes : nil
+    }
+
     public func facts(_ proc: KernelProc) -> ProcFacts {
         var facts = ProcFacts()
         facts.exe = executablePath(proc.pid) ?? ""

@@ -390,3 +390,12 @@ private let ms: UInt64 = 1_000_000
     #expect(WorkloadKey.sanitize("a/b:c") == "a_b_c")
     #expect(WorkloadKey.sanitize("") == "_")
 }
+
+@Test func nettopRowSplitsThePidFromTheTruncatedName() {
+    let row = parseNettop("Google Chrome H.4242,1024,2048,")
+    #expect(row?.pid == 4242)
+    #expect(row?.name == "Google Chrome H")
+    #expect(row?.rx == 1024)
+    #expect(row?.tx == 2048)
+    #expect(parseNettop("time,bytes_in,bytes_out") == nil)
+}

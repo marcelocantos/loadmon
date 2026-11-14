@@ -186,6 +186,10 @@ public final class Daemon: @unchecked Sendable {
         probe.usage(getpid())
     }
 
+    public func selfLogicalWrites() -> UInt64? {
+        probe.logicalWrites(getpid())
+    }
+
     /// System series on the log time axis, oldest column first. Nil where there is no data.
     public func graph(columns: Int) -> [String: [Double?]] {
         stateLock.lock()
@@ -199,6 +203,66 @@ public final class Daemon: @unchecked Sendable {
             out[name] = binned.map { $0?[index] }
         }
         graphCache = (at, columns, out)
+        return out
+    }
+
+    /// One process on the log time axis: stored minute rows, then its ring for the last hour.
+    /// `hourOnly` skips the database, for sparklines. Series: cpu (percent of all cores),
+    /// gpu, net (not recorded per process yet, so empty), disk_io (empty), mem (percent of RAM).
+    public func processGraph(_ id: ProcID, columns: Int, hourOnly: Bool) -> [String: [Double?]] {
+        let snap = snapshot()
+        let now = snap.tickAt ?? Date().timeIntervalSince1970
+        let ncpu = Double(snap.ncpu)
+        let ram = Double(ProcessInfo.processInfo.physicalMemory)
+        ledgerLock.lock()
+        let ring = ledger.ring(id)
+        let live = ledger.isLive(id)
+        let dbID = ledger.dbID(id)
+        ledgerLock.unlock()
+
+        var points: [GraphPoint] = []
+        let ringStart = ring.first?.ts ?? now
+        if !hourOnly, let stored = dbID ?? database.storedProc(id)?.dbID {
+            let from = Int64(now - Defaults.graphSeconds)
+            let rows = database.procSeries(dbID: stored, from: from, to: Int64(ringStart) - Defaults.foldSeconds,
+                                           hourly: false, limit: 20_000)
+            let minute = Double(Defaults.foldSeconds)
+            for row in rows {
+                let cpu = clamp(100 * Double(row.cpuMs + row.reapedMs) / 1000 / minute / ncpu)
+                let gpu = clamp(100 * Double(row.gpuMs) / 1000 / minute)
+                let mem = ram > 0 ? clamp(100 * Double(row.memMB << 20) / ram) : 0
+                points.append(GraphPoint(ts: Double(row.ts) + minute, values: [cpu, gpu, 0, 0, mem, 0]))
+            }
+        }
+        // The ring is sparse: a tick with nothing moving is absent. Fill those ticks with zero
+        // CPU and the last known memory, so a quiet stretch reads as quiet, not as missing.
+        let step = Defaults.tickSeconds
+        let tickNs = step * 1e9
+        var lastMem = 0.0
+        var cursor: Double?
+        func fill(until ts: Double) {
+            guard var at = cursor else { return }
+            while at + step < ts - step / 2 {
+                at += step
+                points.append(GraphPoint(ts: at, values: [0, 0, 0, 0, lastMem, 0]))
+            }
+        }
+        for point in ring {
+            fill(until: point.ts)
+            let usage = point.usage
+            let cpu = clamp(100 * Double(usage.cpuNs &+ usage.reapedNs) / tickNs / ncpu)
+            let gpu = clamp(100 * Double(usage.gpuNs) / tickNs)
+            lastMem = ram > 0 ? clamp(100 * Double(usage.memBytes) / ram) : 0
+            points.append(GraphPoint(ts: point.ts, values: [cpu, gpu, 0, 0, lastMem, 0]))
+            cursor = point.ts
+        }
+        if live { fill(until: now + step) }
+
+        let binned = Daemon.bin(points, now: now, columns: columns, series: GraphSeriesName.system.count)
+        var out: [String: [Double?]] = [:]
+        for (index, name) in GraphSeriesName.system.enumerated() where name != "disk_used" {
+            out[name] = binned.map { $0?[index] }
+        }
         return out
     }
 
@@ -405,8 +469,7 @@ public final class Daemon: @unchecked Sendable {
         stateLock.lock()
         let requested = now - detailRequestedAt < Defaults.detailRequestSeconds
         stateLock.unlock()
-        let legacyFlag = options.development ? false : LoadmonPaths.detailIsFresh(home: options.home)
-        let wanted = requested || legacyFlag || netPercent > Defaults.detailNetPercent
+        let wanted = requested || netPercent > Defaults.detailNetPercent
         if wanted, netPump == nil {
             let pump = LinePump { [net] line in net.ingest(line: line) }
             do {

@@ -70,6 +70,8 @@ public final class Database: @unchecked Sendable {
     private let reader: SQLiteDB
     private let writeLock = NSLock()
     private let readLock = NSLock()
+    /// Names and paths repeat across thousands of process rows, so each distinct one is stored once.
+    private var textIDs: [String: Int64] = [:]
 
     public init(path: String) throws {
         self.path = path
@@ -164,13 +166,13 @@ public final class Database: @unchecked Sendable {
             for proc in batch.procs {
                 try writer.run(
                     """
-                    INSERT INTO proc (id, pid, start_us, parent_id, workload_id, uid, name, exe, cwd, first_seen)
+                    INSERT INTO proc (id, pid, start_us, parent_id, workload_id, uid, name_id, exe_id, cwd_id, first_seen)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT (pid, start_us) DO NOTHING
                     """,
                     [.int(proc.id), .int(proc.proc.pid), .int(proc.proc.startUs), .optionalInt(proc.parentID),
-                     .int(proc.workloadID), .int(proc.uid), .text(proc.name), .text(proc.exe), .text(proc.cwd),
-                     .int(proc.firstSeen)]
+                     .int(proc.workloadID), .int(proc.uid), .int(try textID(proc.name)), .int(try textID(proc.exe)),
+                     .int(try textID(proc.cwd)), .int(proc.firstSeen)]
                 )
                 rows += 1
             }
@@ -192,6 +194,17 @@ public final class Database: @unchecked Sendable {
             }
             return rows
         }
+    }
+
+    /// Id of a stored string, adding it if new. Call inside the writer's transaction.
+    private func textID(_ value: String) throws -> Int64 {
+        if let id = textIDs[value] { return id }
+        try writer.run("INSERT INTO text_value (value) VALUES (?) ON CONFLICT (value) DO NOTHING", [.text(value)])
+        guard let id = try writer.scalarInt("SELECT id FROM text_value WHERE value = ?", [.text(value)]) else {
+            throw SQLiteError.statement("text_value lost \(value.prefix(40))", sql: "")
+        }
+        textIDs[value] = id
+        return id
     }
 
     /// Rolls complete hours into the hourly tables, then applies retention. Safe to repeat.
@@ -266,6 +279,17 @@ public final class Database: @unchecked Sendable {
                 """
             )
         }
+        try writer.transaction {
+            try writer.run(
+                """
+                DELETE FROM text_value
+                WHERE NOT EXISTS (SELECT 1 FROM proc WHERE proc.name_id = text_value.id)
+                  AND NOT EXISTS (SELECT 1 FROM proc WHERE proc.exe_id = text_value.id)
+                  AND NOT EXISTS (SELECT 1 FROM proc WHERE proc.cwd_id = text_value.id)
+                """
+            )
+        }
+        textIDs.removeAll()
         try writer.exec("PRAGMA optimize")
     }
 
@@ -309,8 +333,15 @@ public final class Database: @unchecked Sendable {
     public func storedProc(_ proc: ProcID) -> StoredProc? {
         var out: StoredProc?
         read { db in
-            try db.run("SELECT id, name, first_seen, ended FROM proc WHERE pid = ? AND start_us = ?",
-                       [.int(proc.pid), .int(proc.startUs)]) { row in
+            try db.run(
+                """
+                SELECT proc.id, text_value.value, proc.first_seen, proc.ended
+                FROM proc
+                JOIN text_value ON text_value.id = proc.name_id
+                WHERE proc.pid = ? AND proc.start_us = ?
+                """,
+                [.int(proc.pid), .int(proc.startUs)]
+            ) { row in
                 out = StoredProc(dbID: row.int(0), proc: proc, name: row.text(1), firstSeen: row.int(2),
                                  ended: row.isNull(3) ? nil : row.int(3))
             }
@@ -321,8 +352,16 @@ public final class Database: @unchecked Sendable {
     public func lives(limit: Int) -> (rows: [StoredProc], truncated: Bool) {
         var rows: [StoredProc] = []
         read { db in
-            try db.run("SELECT id, pid, start_us, name, first_seen, ended FROM proc ORDER BY first_seen DESC, id DESC LIMIT ?",
-                       [.int(limit + 1)]) { row in
+            try db.run(
+                """
+                SELECT proc.id, proc.pid, proc.start_us, text_value.value, proc.first_seen, proc.ended
+                FROM proc
+                JOIN text_value ON text_value.id = proc.name_id
+                ORDER BY proc.first_seen DESC, proc.id DESC
+                LIMIT ?
+                """,
+                [.int(limit + 1)]
+            ) { row in
                 rows.append(StoredProc(
                     dbID: row.int(0),
                     proc: ProcID(pid: Int32(truncatingIfNeeded: row.int(1)), startUs: UInt64(row.int(2))),

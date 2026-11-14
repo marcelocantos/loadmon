@@ -5,7 +5,6 @@ import Foundation
 import LoadmonKit
 
 /// The daemon's routes. Section 13 of docs/design.md.
-/// Directory routes still come from the legacy census until phase 8.
 public struct DaemonAPI {
     public static let apiVersion = 2
     public static let defaultWindow: Int64 = 3600
@@ -16,12 +15,10 @@ public struct DaemonAPI {
     public static let maxColumns = 2000
 
     public let daemon: Daemon
-    public let legacy: () -> Store?
     public let disk: () -> OccupancyView?
 
-    public init(daemon: Daemon, legacy: @escaping () -> Store?, disk: @escaping () -> OccupancyView?) {
+    public init(daemon: Daemon, disk: @escaping () -> OccupancyView?) {
         self.daemon = daemon
-        self.legacy = legacy
         self.disk = disk
     }
 
@@ -43,7 +40,7 @@ public struct DaemonAPI {
         case "/v1/processes":
             return LoadmonAPI.jsonOK(["processes": snap.ranked.map(processJSON)])
         case "/v1/processes/tree":
-            return LoadmonAPI.reply(method: method, target: target, store: nil, tree: snap.tree, now: now)
+            return LoadmonAPI.reply(method: method, target: target, tree: snap.tree, now: now)
         case "/v1/lives":
             return lives(query: query)
         case "/v1/graph":
@@ -51,7 +48,7 @@ public struct DaemonAPI {
         case "/v1/ui/status":
             return status(query: query, snap: snap, now: now)
         case "/v1/directories", "/v1/directories/growth", "/v1/directories/problems":
-            return LoadmonAPI.reply(method: method, target: target, store: legacy(),
+            return LoadmonAPI.reply(method: method, target: target,
                                     disk: path == "/v1/directories/problems" ? disk() : nil, now: now)
         default:
             return processRoute(path: path, query: query, snap: snap, now: now)
@@ -92,6 +89,12 @@ public struct DaemonAPI {
             body["disk_io"] = sample.diskIO
             body["mem"] = sample.mem
             body["disk_used"] = sample.diskUsed
+            body["mem_pressure"] = sample.memPressure
+            body["net_bytes_per_sec"] = tick.netBytesPerSec
+            body["disk_bytes_per_sec"] = tick.diskBytesPerSec
+            body["link_mbps"] = tick.linkMbps
+            body["interface"] = tick.interface
+            body["disk_device"] = tick.diskDevice
         } else {
             body["ts"] = NSNull()
         }
@@ -100,6 +103,9 @@ public struct DaemonAPI {
             me["cpu_ns"] = NSNumber(value: usage.ownNs)
             me["written_bytes"] = NSNumber(value: usage.writtenBytes)
             me["resident_bytes"] = NSNumber(value: usage.footprint)
+        }
+        if let logical = daemon.selfLogicalWrites() {
+            me["logical_written_bytes"] = NSNumber(value: logical)
         }
         me["database_bytes"] = NSNumber(value: daemon.database.fileBytes())
         body["self"] = me
@@ -140,7 +146,6 @@ public struct DaemonAPI {
 
     private func latest(_ snap: DaemonSnapshot) -> APIReply {
         guard let tick = snap.tick, let at = snap.tickAt else { return LoadmonAPI.jsonOK(["sample": NSNull()]) }
-        let directories = legacy()?.latest()?.tick.directories ?? []
         return LoadmonAPI.jsonOK([
             "ts": at,
             "cpu": tick.sample.cpu,
@@ -159,15 +164,7 @@ public struct DaemonAPI {
             "disk_device": tick.diskDevice,
             "root": false,
             "processes": snap.ranked.map(processJSON),
-            "directories": directories.map { row -> [String: Any] in
-                [
-                    "path": row.path,
-                    "bytes_per_sec": row.bytesPerSec,
-                    "share": row.share,
-                    "scattered": row.scattered,
-                    "hottest_file": row.hottestFile ?? NSNull(),
-                ]
-            },
+            "directories": [],
         ])
     }
 
@@ -205,10 +202,18 @@ public struct DaemonAPI {
             guard let value = Int(raw), value >= 1, value <= DaemonAPI.maxColumns else { return LoadmonAPI.badRequest("bad query") }
             columns = value
         }
-        guard query["workload"] == nil, query["process"] == nil else {
-            return LoadmonAPI.badRequest("per-process graphs arrive in phase 2")
+        guard query["workload"] == nil else { return LoadmonAPI.badRequest("workload graphs arrive in phase 3") }
+        let series: [String: [Double?]]
+        if let raw = query["process"] {
+            guard let key = ProcessKey.parse(raw), let id = ProcID(key: key) else {
+                return LoadmonAPI.badRequest("bad process id")
+            }
+            let history = query["history"] ?? "all"
+            guard history == "all" || history == "hour" else { return LoadmonAPI.badRequest("bad query") }
+            series = daemon.processGraph(id, columns: columns, hourOnly: history == "hour")
+        } else {
+            series = daemon.graph(columns: columns)
         }
-        let series = daemon.graph(columns: columns)
         var out: [String: Any] = [:]
         for (name, values) in series {
             out[name] = values.map { value -> Any in value.map { $0 } ?? NSNull() }

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Foundation
+@testable import LoadmonDaemonKit
 import LoadmonKit
 import Testing
 

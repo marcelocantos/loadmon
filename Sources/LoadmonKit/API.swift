@@ -22,7 +22,7 @@ public enum ServeError: Error, Equatable {
     case alreadyStarted
 }
 
-/// Read API over the five-second samples. The log graph's column averages are not served.
+/// Request parsing, JSON replies, and the process-tree and directory renderers the daemon shares.
 public enum LoadmonAPI {
     public static let defaultHost = "127.0.0.1"
     public static let defaultPort: UInt16 = 18746
@@ -32,47 +32,31 @@ public enum LoadmonAPI {
     public static let defaultLifeLimit = 100
     public static let maxLifeLimit = 1000
 
+    /// The routes this module renders. Everything else belongs to the daemon.
+    /// `/v1/directories/growth` and `/v1/directories` answer an empty window until
+    /// the disk tree of phase 8 records growth again.
     public static func reply(
         method: String,
         target: String,
-        store: Store?,
         tree: [ProcessNode]? = nil,
         disk: OccupancyView? = nil,
         now: Double
     ) -> APIReply {
-        guard method == "GET" else {
-            return APIReply(status: 405, contentType: jsonType, body: json(["error": "method not allowed"]))
-        }
-        guard target.count <= 512, target.unicodeScalars.allSatisfy({ allowedTarget.contains($0) }) else {
-            return bad("bad request")
-        }
-        let path = pathOnly(target)
-        guard path.hasPrefix("/"), !path.contains("//") else { return bad("bad request") }
-        guard let query = queryItems(target) else { return bad("bad query") }
-
-        switch path {
-        case "/health":
-            return health(store: store, now: now)
-        case "/v1":
-            return APIReply(status: 200, contentType: jsonType, body: json(catalog()))
-        case "/v1/latest":
-            return latest(store: store)
-        case "/v1/samples":
-            return systemSamples(store: store, query: query, now: now)
-        case "/v1/processes":
-            return processes(store: store)
+        _ = now
+        guard method == "GET" else { return notAllowed() }
+        guard let parsed = parseTarget(target) else { return bad("bad request") }
+        let query = parsed.query
+        switch parsed.path {
         case "/v1/processes/tree":
-            return processTree(store: store, tree: tree, query: query)
-        case "/v1/lives":
-            return lives(store: store, query: query)
+            return processTree(tree: tree, query: query)
         case "/v1/directories":
-            return directories(store: store)
+            return jsonReply(["directories": []])
         case "/v1/directories/growth":
-            return directoryGrowth(store: store, query: query)
+            return directoryGrowth(query: query)
         case "/v1/directories/problems":
-            return directoryProblems(store: store, disk: disk, query: query)
+            return directoryProblems(disk: disk, query: query)
         default:
-            return processRoute(path: path, store: store, query: query, now: now)
+            return missing()
         }
     }
 
@@ -112,90 +96,17 @@ public enum LoadmonAPI {
     private static let textType = "text/plain; charset=utf-8"
     private static let allowedTarget = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._/?=&%")
 
-    private static func catalog() -> [String: Any] {
-        [
-            "service": "loadmon",
-            "interval_seconds": TimeScale.interval,
-            "source": "five-second samples",
-            "routes": [
-                "/health",
-                "/v1/latest",
-                "/v1/samples",
-                "/v1/processes",
-                "/v1/processes/tree",
-                "/v1/processes/{id}",
-                "/v1/processes/{id}/samples",
-                "/v1/lives",
-                "/v1/directories",
-                "/v1/directories/growth",
-                "/v1/directories/problems",
-            ],
-        ]
-    }
-
-    private static func health(store: Store?, now: Double) -> APIReply {
-        guard let store else {
-            return APIReply(status: 200, contentType: textType, body: Data("empty loadmon no database\n".utf8))
-        }
-        let probe = store.systemPulse()
-        guard let latest = probe.reading else {
-            let line = probe.busy ? "busy loadmon database locked\n" : "empty loadmon no samples\n"
-            return APIReply(status: 200, contentType: textType, body: Data(line.utf8))
-        }
-        let age = max(0, Int((now - latest.updatedAt).rounded(.down)))
-        let state = now - latest.updatedAt <= Store.writerStaleAfter ? "ok" : "stale"
-        let writer = latest.tick.root ? "root" : "user"
-        let line = String(
-            format: "%@ cpu=%.1f gpu=%.1f net=%.1f disk=%.1f age=%ds writer=%@\n",
-            state,
-            finite(latest.tick.cpu),
-            finite(latest.tick.gpu),
-            finite(latest.tick.net),
-            finite(latest.tick.disk),
-            age,
-            writer
-        )
-        return APIReply(status: 200, contentType: textType, body: Data(line.utf8))
-    }
-
-    private static func latest(store: Store?) -> APIReply {
-        guard let store else { return unavailable() }
-        guard let latest = store.latest() else { return jsonReply(["sample": NSNull()]) }
-        return jsonReply(tickJSON(latest.tick))
-    }
-
-    private static func systemSamples(store: Store?, query: [String: String], now: Double) -> APIReply {
-        guard let store else { return unavailable() }
-        guard let window = sampleWindow(query: query, now: now) else { return bad("bad query") }
-        let page = store.systemSamples(from: window.from, to: window.to, limit: window.limit)
-        return jsonReply(samplePageJSON(page, from: window.from, to: window.to, limit: window.limit, disk: true))
-    }
-
-    private static func processes(store: Store?) -> APIReply {
-        guard let store else { return unavailable() }
-        let rows = store.latest()?.tick.processes ?? []
-        return jsonReply(["processes": rows.map(processJSON)])
-    }
-
     /// Cumulative load. Children stay, largest first, until they cover the cutoff of that level.
     /// A live sweep tree is already aggregated. The store path is only the fallback.
-    private static func processTree(store: Store?, tree: [ProcessNode]?, query: [String: String]) -> APIReply {
+    private static func processTree(tree: [ProcessNode]?, query: [String: String]) -> APIReply {
         guard let cutoff = cutoff(from: query) else { return bad("bad query") }
         guard let depth = queryBound(query, "depth", min: 1, max: 8) else { return bad("bad query") }
         guard let limit = queryBound(query, "limit", min: 1, max: 80) else { return bad("bad query") }
         guard let pid = queryPid(query) else { return bad("bad query") }
         guard let hidden = queryFlag(query, "hidden") else { return bad("bad query") }
         let hiddenOnly = hidden == true
-        let forest: [ProcessNode]
-        if cutoff >= 1, let tree {
-            forest = tree
-        } else if let tree {
-            forest = ProcessRanker.clip(tree, cutoff: cutoff)
-        } else if let store {
-            forest = ProcessRanker.tree(store.processLoads(), cutoff: cutoff)
-        } else {
-            return unavailable()
-        }
+        guard let tree else { return unavailable() }
+        let forest = cutoff >= 1 ? tree : ProcessRanker.clip(tree, cutoff: cutoff)
         // One level: the nodes themselves, and how many children each has. No grandchildren.
         if pid != nil || depth == .some(1) || hiddenOnly {
             let level: (shown: [ProcessNode], omitted: Int)
@@ -246,12 +157,6 @@ public enum LoadmonAPI {
         return nil
     }
 
-    private static func directories(store: Store?) -> APIReply {
-        guard let store else { return unavailable() }
-        let rows = store.latest()?.tick.directories ?? []
-        return jsonReply(["directories": rows.map(directoryJSON)])
-    }
-
     /// Nil means the key was absent. A present key that is not an integer in range fails the caller's guard.
     private static func queryBound(_ query: [String: String], _ key: String, min: Int, max: Int) -> Int?? {
         guard let raw = query[key] else { return .some(nil) }
@@ -267,61 +172,32 @@ public enum LoadmonAPI {
         return DirectoryRanker.problemCutoff
     }
 
-    /// Recent file I/O. Useful when a tree is growing quickly. Not disk occupancy.
-    private static func directoryGrowth(store: Store?, query: [String: String]) -> APIReply {
-        guard let store else { return unavailable() }
+    /// Recent file I/O. Empty until the disk tree records growth again (phase 8).
+    /// The shape is what Sentinel reads: `window_seconds` 0 means no recent window.
+    private static func directoryGrowth(query: [String: String]) -> APIReply {
         guard let cutoff = cutoff(from: query) else { return bad("bad query") }
-        let stored = store.directoryObservations()
-        let tree = DirectoryRanker.problems(stored.observations, cutoff: cutoff)
-        let window = stored.windowSeconds
         return jsonReply([
             "measure": "directory_io_bytes",
-            "window_seconds": window,
+            "window_seconds": 0,
             "cutoff": cutoff,
-            "bytes": NSNumber(value: tree.bytes),
-            "bytes_per_sec": window > 0 ? Double(tree.bytes) / window : 0,
-            "tree": growthJSON(tree, window: window),
+            "bytes": 0,
+            "bytes_per_sec": 0,
+            "tree": ["path": "/", "bytes": 0, "bytes_per_sec": 0, "share": 1, "children": []] as [String: Any],
         ])
     }
 
     /// Directories whose stored bytes cover the cutoff at each level.
     /// `bytes_per_sec` on a node is recent I/O under that directory, stamped by the sweep.
-    private static func directoryProblems(store: Store?, disk: OccupancyView?, query: [String: String]) -> APIReply {
+    private static func directoryProblems(disk: OccupancyView?, query: [String: String]) -> APIReply {
         guard let cutoff = cutoff(from: query) else { return bad("bad query") }
         guard let depth = queryBound(query, "depth", min: 1, max: 8) else { return bad("bad query") }
         guard let hidden = queryFlag(query, "hidden") else { return bad("bad query") }
         let hiddenOnly = hidden == true
         let wanted = query["path"]?.removingPercentEncoding
         if query["path"] != nil && wanted == nil { return bad("bad query") }
-        if let disk {
-            return occupancyReply(disk, cutoff: cutoff, depth: depth, path: wanted, hiddenOnly: hiddenOnly)
-        }
-        guard let store else { return unavailable() }
-        let volume = store.volumeSnapshot()
-        let growth = store.directoryObservations()
-        let tree = DirectoryRanker.problems(volume.observations, cutoff: cutoff)
-        let sliced = (hiddenOnly || depth != nil || wanted != nil)
-            ? slicedDirectory(tree, depth: depth, path: wanted, hiddenOnly: hiddenOnly)
-            : tree
-        // A hidden reply is the left-out children, so it always includes that one level.
-        let levels = hiddenOnly ? max(depth ?? 2, 2) : depth
-        var body: [String: Any] = [
-            "measure": "directory_bytes",
-            "cutoff": cutoff,
-            "measured": volume.measuredAt != nil,
-            "partial": volume.partial,
-            "blocked_count": volume.blockedCount,
-            "blocked": volume.blocked,
-            "bytes": NSNumber(value: sliced?.bytes ?? 0),
-            "window_seconds": growth.windowSeconds,
-            "tree": sliced.map { volumeJSON($0, growth: growth.observations, window: growth.windowSeconds, levels: levels) } ?? NSNull(),
-        ]
-        if let measuredAt = volume.measuredAt {
-            body["measured_at"] = measuredAt
-        } else {
-            body["measured_at"] = NSNull()
-        }
-        return jsonReply(body)
+        let view = disk ?? OccupancyView(scanning: false, measuredAt: nil, partial: false, blockedCount: 0,
+                                         blocked: [], windowSeconds: 0, tree: nil)
+        return occupancyReply(view, cutoff: cutoff, depth: depth, path: wanted, hiddenOnly: hiddenOnly)
     }
 
     /// The server already cut and stamped this tree. `cutoff` was checked so a bad query still fails.
@@ -470,168 +346,6 @@ public enum LoadmonAPI {
         return best
     }
 
-    private static func slicedDirectory(
-        _ root: DirectoryProblem,
-        depth: Int?,
-        path: String?,
-        hiddenOnly: Bool
-    ) -> DirectoryProblem? {
-        if hiddenOnly || path != nil {
-            guard let located = DirectoryRanker.children(of: path ?? root.path, in: root, hiddenOnly: hiddenOnly) else {
-                return nil
-            }
-            return DirectoryProblem(
-                path: path ?? root.path,
-                bytes: root.bytes,
-                share: root.share,
-                children: located.shown,
-                childCount: located.shown.count + located.omitted,
-                omitted: located.omitted
-            )
-        }
-        if depth == 1 {
-            var copy = root
-            copy.childCount = root.children.count
-            copy.children = []
-            return copy
-        }
-        return root
-    }
-
-    private static func lives(store: Store?, query: [String: String]) -> APIReply {
-        guard let store else { return unavailable() }
-        let limit: Int
-        if let raw = query["limit"] {
-            guard let value = Int(raw), value >= 1 else { return bad("bad query") }
-            limit = min(value, maxLifeLimit)
-        } else {
-            limit = defaultLifeLimit
-        }
-        let page = store.processLives(limit: limit)
-        return jsonReply([
-            "limit": limit,
-            "truncated": page.truncated,
-            "lives": page.lives.map(lifeJSON),
-        ])
-    }
-
-    private static func processRoute(path: String, store: Store?, query: [String: String], now: Double) -> APIReply {
-        let prefix = "/v1/processes/"
-        guard path.hasPrefix(prefix) else { return missing() }
-        let rest = String(path.dropFirst(prefix.count))
-        let pieces = rest.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
-        guard pieces.count == 1 || (pieces.count == 2 && pieces[1] == "samples") else { return missing() }
-        guard let id = ProcessKey.parse(pieces[0])?.bytes else { return bad("bad process id") }
-        guard let store else { return unavailable() }
-        if pieces.count == 1 {
-            let record = store.processRecord(id: id)
-            guard record.life != nil || record.current != nil else { return missing() }
-            var body: [String: Any] = ["id": ProcessKey(bytes: id).text]
-            if let life = record.life {
-                body["pid"] = Int(life.pid)
-                body["name"] = life.name
-                body["started"] = life.started
-                body["ended"] = life.ended ?? NSNull()
-            }
-            if let current = record.current {
-                body["present"] = true
-                body["cpu"] = current.cpu
-                body["gpu"] = current.gpu
-                body["net"] = current.net
-                body["score"] = current.score
-                if body["name"] == nil { body["name"] = current.name }
-                if body["pid"] == nil { body["pid"] = Int(current.pid) }
-            } else {
-                body["present"] = false
-            }
-            return jsonReply(body)
-        }
-        guard let window = sampleWindow(query: query, now: now) else { return bad("bad query") }
-        let record = store.processRecord(id: id)
-        let page = store.processSamples(id: id, from: window.from, to: window.to, limit: window.limit)
-        guard record.life != nil || record.current != nil || !page.samples.isEmpty else { return missing() }
-        var body = samplePageJSON(page, from: window.from, to: window.to, limit: window.limit, disk: false)
-        body["id"] = ProcessKey(bytes: id).text
-        return jsonReply(body)
-    }
-
-    private struct Window {
-        var from: Double
-        var to: Double
-        var limit: Int
-    }
-
-    private static func sampleWindow(query: [String: String], now: Double) -> Window? {
-        let to: Double
-        if let raw = query["to"] {
-            guard let value = Double(raw), value.isFinite else { return nil }
-            to = value
-        } else {
-            to = now
-        }
-        let from: Double
-        if let raw = query["from"] {
-            guard let value = Double(raw), value.isFinite else { return nil }
-            from = value
-        } else {
-            from = to - defaultWindow
-        }
-        guard from < to else { return nil }
-        let appliedFrom = to - from > Store.retention ? to - Store.retention : from
-        let limit: Int
-        if let raw = query["limit"] {
-            guard let value = Int(raw), value >= 1 else { return nil }
-            limit = min(value, maxSampleLimit)
-        } else {
-            limit = defaultSampleLimit
-        }
-        return Window(from: appliedFrom, to: to, limit: limit)
-    }
-
-    private static func samplePageJSON(_ page: SamplePage, from: Double, to: Double, limit: Int, disk: Bool) -> [String: Any] {
-        var body: [String: Any] = [
-            "interval_seconds": TimeScale.interval,
-            "from": from,
-            "to": to,
-            "limit": limit,
-            "truncated": page.truncated,
-            "samples": page.samples.map { sampleJSON($0, disk: disk) },
-        ]
-        if page.truncated, let last = page.samples.last {
-            body["next_from"] = last.ts
-        }
-        return body
-    }
-
-    private static func sampleJSON(_ sample: SamplePoint, disk: Bool) -> [String: Any] {
-        var item: [String: Any] = [
-            "ts": sample.ts,
-            "cpu": sample.cpu,
-            "gpu": sample.gpu,
-            "net": sample.net,
-        ]
-        if disk { item["disk"] = sample.disk }
-        return item
-    }
-
-    private static func processJSON(_ row: ProcessDemand) -> [String: Any] {
-        [
-            "id": row.id.count == 16 ? ProcessKey(bytes: row.id).text : NSNull(),
-            "pid": Int(row.pid),
-            "ppid": Int(row.ppid),
-            "name": row.name,
-            "cpu": row.cpu,
-            "gpu": row.gpu,
-            "net": row.net,
-            "score": row.score,
-            "own_cpu": row.ownCPU,
-            "own_gpu": row.ownGPU,
-            "own_net": row.ownNet,
-            "depth": row.depth,
-            "share": row.share,
-        ]
-    }
-
     private static func processNodeJSON(_ node: ProcessNode) -> [String: Any] {
         [
             "id": node.id.count == 16 ? ProcessKey(bytes: node.id).text : NSNull(),
@@ -648,84 +362,6 @@ public enum LoadmonAPI {
             "share": node.share,
             "omitted": node.omitted,
             "children": node.children.map(processNodeJSON),
-        ]
-    }
-
-    private static func lifeJSON(_ life: ProcessLife) -> [String: Any] {
-        [
-            "id": ProcessKey(bytes: life.id).text,
-            "pid": Int(life.pid),
-            "name": life.name,
-            "started": life.started,
-            "ended": life.ended ?? NSNull(),
-        ]
-    }
-
-    private static func growthBytes(under path: String, observations: [DirectoryObservation]) -> UInt64 {
-        observations.reduce(0) { sum, row in
-            let inside = path == "/" || row.directory == path || row.directory.hasPrefix(path + "/")
-            return inside ? sum + row.bytes : sum
-        }
-    }
-
-    private static func volumeJSON(
-        _ node: DirectoryProblem,
-        growth: [DirectoryObservation],
-        window: Double,
-        levels: Int? = nil
-    ) -> [String: Any] {
-        let io = growthBytes(under: node.path, observations: growth)
-        let includeChildren = levels == nil || (levels ?? 0) > 1
-        let next = levels.map { $0 - 1 }
-        let children: [[String: Any]] = includeChildren
-            ? node.children.map { volumeJSON($0, growth: growth, window: window, levels: next) }
-            : []
-        return [
-            "path": node.path,
-            "bytes": NSNumber(value: node.bytes),
-            "share": node.share,
-            "bytes_per_sec": window > 0 ? Double(io) / window : 0,
-            "child_count": node.childCount > 0 ? node.childCount : node.children.count,
-            "omitted": node.omitted,
-            "children": children,
-        ]
-    }
-
-    private static func growthJSON(_ node: DirectoryProblem, window: Double) -> [String: Any] {
-        [
-            "path": node.path,
-            "bytes": NSNumber(value: node.bytes),
-            "bytes_per_sec": window > 0 ? Double(node.bytes) / window : 0,
-            "share": node.share,
-            "children": node.children.map { growthJSON($0, window: window) },
-        ]
-    }
-
-    private static func directoryJSON(_ row: DirectoryDemand) -> [String: Any] {
-        [
-            "path": row.path,
-            "bytes_per_sec": row.bytesPerSec,
-            "share": row.share,
-            "scattered": row.scattered,
-            "hottest_file": row.hottestFile ?? NSNull(),
-        ]
-    }
-
-    private static func tickJSON(_ tick: Tick) -> [String: Any] {
-        [
-            "ts": tick.ts,
-            "cpu": tick.cpu,
-            "gpu": tick.gpu,
-            "net": tick.net,
-            "disk": tick.disk,
-            "net_bytes_per_sec": tick.netBytesPerSec,
-            "disk_bytes_per_sec": tick.diskBytesPerSec,
-            "link_mbps": tick.linkMbps,
-            "interface": tick.interfaceName,
-            "disk_device": tick.diskDevice,
-            "root": tick.root,
-            "processes": tick.processes.map(processJSON),
-            "directories": tick.directories.map(directoryJSON),
         ]
     }
 
@@ -770,7 +406,7 @@ public enum LoadmonAPI {
     }
 
     private static func unavailable() -> APIReply {
-        APIReply(status: 503, contentType: jsonType, body: json(["error": "no database"]))
+        APIReply(status: 503, contentType: jsonType, body: json(["error": "not ready"]))
     }
 
     private static func reason(_ status: Int) -> String {
@@ -796,23 +432,6 @@ public final class LoadmonServer: @unchecked Sendable {
 
     public init(handler: @escaping Handler) {
         self.handler = handler
-    }
-
-    public convenience init(
-        store: @escaping () -> Store?,
-        tree: @escaping () -> [ProcessNode]? = { nil },
-        disk: @escaping () -> OccupancyView? = { nil }
-    ) {
-        self.init { method, target in
-            LoadmonAPI.reply(
-                method: method,
-                target: target,
-                store: store(),
-                tree: tree(),
-                disk: target.contains("/directories") ? disk() : nil,
-                now: Date().timeIntervalSince1970
-            )
-        }
     }
 
     deinit { stop() }

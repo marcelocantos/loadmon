@@ -3,6 +3,7 @@
 
 import Darwin
 import Foundation
+import LoadmonKit
 
 /// Identity of one mounted file system. A walk does not enter a different one.
 public struct VolumeID: Equatable, Sendable {
@@ -178,50 +179,6 @@ struct OSVolumeFS: VolumeFS {
 
 /// One directory in the occupancy tree the server keeps. `bytes` includes
 /// descendants. `bytesPerSec` is recent I/O under this directory, already summed.
-public struct OccupancyNode: Equatable, Sendable {
-    public var path: String
-    public var bytes: UInt64
-    public var share: Double
-    public var bytesPerSec: Double
-    public var children: [OccupancyNode]
-
-    public init(path: String, bytes: UInt64, share: Double, bytesPerSec: Double, children: [OccupancyNode]) {
-        self.path = path
-        self.bytes = bytes
-        self.share = share
-        self.bytesPerSec = bytesPerSec
-        self.children = children
-    }
-}
-
-public struct OccupancyView: Equatable, Sendable {
-    public var scanning: Bool
-    public var measuredAt: Double?
-    public var partial: Bool
-    public var blockedCount: Int
-    public var blocked: [String]
-    public var windowSeconds: Double
-    public var tree: OccupancyNode?
-
-    public init(
-        scanning: Bool,
-        measuredAt: Double?,
-        partial: Bool,
-        blockedCount: Int,
-        blocked: [String],
-        windowSeconds: Double,
-        tree: OccupancyNode?
-    ) {
-        self.scanning = scanning
-        self.measuredAt = measuredAt
-        self.partial = partial
-        self.blockedCount = blockedCount
-        self.blocked = blocked
-        self.windowSeconds = windowSeconds
-        self.tree = tree
-    }
-}
-
 /// Census and I/O rates for the directory tree. The walk and the rate stamp
 /// both happen on the server, away from whoever is drawing the tree.
 public final class OccupancyTree: @unchecked Sendable {
@@ -394,77 +351,6 @@ public final class OccupancyWalker {
         }
         tree.replace(census: census, at: Date().timeIntervalSince1970)
         let bytes = census.observations.reduce(UInt64(0)) { $0 + $1.bytes }
-        let duration = Date().timeIntervalSince(started)
-        fputs(
-            String(
-                format: "loadmon: volume census root=%@ bytes=%llu dirs=%d files=%d blocked=%d mounts=%d duration=%.1fs\n",
-                root,
-                bytes,
-                census.directories,
-                census.files,
-                census.blockedCount,
-                census.mounts.count,
-                duration
-            ),
-            stderr
-        )
-    }
-}
-
-/// Writes a census into SQLite. The running server keeps its own in-memory tree
-/// and does not need this write.
-public final class VolumeWalker {
-    public static let interval: TimeInterval = 24 * 60 * 60
-
-    private let store: Store
-    private let root: String
-    private let volumeID: VolumeID
-    private let fs: VolumeFS
-    private var stopped = false
-
-    public init(store: Store, root: String, volumeID: VolumeID) {
-        self.store = store
-        self.root = root
-        self.volumeID = volumeID
-        self.fs = OSVolumeFS()
-    }
-
-    public func start() {
-        let thread = Thread { [weak self] in self?.loop() }
-        thread.name = "loadmon-volume"
-        thread.start()
-    }
-
-    public func stop() {
-        stopped = true
-    }
-
-    private func loop() {
-        while !stopped {
-            pass()
-            let deadline = Date().addingTimeInterval(Self.interval)
-            while !stopped, Date() < deadline {
-                Thread.sleep(forTimeInterval: 1)
-            }
-        }
-    }
-
-    private func pass() {
-        let started = Date()
-        let census = VolumeWalk.list(root: root, volumeID: volumeID, fs: fs)
-        if stopped { return }
-        let bytes = census.observations.reduce(UInt64(0)) { $0 + $1.bytes }
-        do {
-            try store.replaceVolume(
-                observations: census.observations,
-                blocked: census.blocked,
-                blockedCount: census.blockedCount,
-                measuredAt: Date().timeIntervalSince1970
-            )
-        } catch {
-            fputs("loadmon: volume census: \(error)\n", stderr)
-            return
-        }
         let duration = Date().timeIntervalSince(started)
         fputs(
             String(

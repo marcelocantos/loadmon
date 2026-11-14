@@ -43,34 +43,6 @@ import Testing
     }
 }
 
-@Test func graphBinsKeepRecentOnTheRightAndDropTheIncompleteEdge() {
-    let now = 1_000_000.0
-    let samples = [
-        SamplePoint(ts: now - TimeScale.recentAge, cpu: 10, gpu: 0, net: 0, disk: 0),
-        SamplePoint(ts: now - TimeScale.distantAge, cpu: 90, gpu: 0, net: 0, disk: 0),
-        SamplePoint(ts: now - 1, cpu: 50, gpu: 0, net: 0, disk: 0),
-    ]
-    let bins = GraphSeries.bins(samples: samples, now: now, columns: 100)
-    #expect(bins.last?.cpu == 10)
-    #expect(bins.first?.cpu == 90)
-    #expect(bins.allSatisfy { $0.cpu != 50 })
-    // The sample at the right edge covers the 5s window that ends there, so more
-    // than the last column is filled, and nothing else in between is.
-    let recent = bins.dropFirst().filter { $0.count > 0 }
-    #expect(recent.count > 1)
-    #expect(recent.allSatisfy { $0.cpu == 10 })
-}
-
-@Test func graphBinsAverageASpikeIntoItsFiveSecondWindow() {
-    let now = 1_000_000.0
-    let samples = (0..<5).map { index in
-        SamplePoint(ts: 999_991 + Double(index), cpu: index == 4 ? 100 : 0, gpu: 0, net: 0, disk: 0)
-    }
-    let bins = GraphSeries.bins(samples: samples, now: now, columns: 100)
-    #expect(bins.contains { abs($0.cpu - 20) < 1e-9 })
-    #expect(bins.allSatisfy { $0.count == 0 || abs($0.cpu - 20) < 1e-9 })
-}
-
 @Test func oneSaturatedDimensionOutranksAMildSpread() {
     let peg = DemandScore.process(cpu: 100, gpu: 0, net: 0)
     let spread = DemandScore.process(cpu: 40, gpu: 40, net: 40)
@@ -79,15 +51,6 @@ import Testing
     #expect(abs(peg - (100 / 3.squareRoot())) < 1e-9)
     #expect(peg > spread)
     #expect(DemandScore.process(cpu: -5, gpu: 0, net: 0) == 0)
-}
-
-@Test func smootherHoldsAProcessThenDecaysIt() {
-    var smoother = ProcessSmoother(decay: 0.5)
-    let first = smoother.push([ProcessSample(pid: 1, name: "a", cpu: 100, gpu: 0, net: 0)])
-    #expect(first.count == 1)
-    #expect(abs(first[0].score - DemandScore.process(cpu: 100, gpu: 0, net: 0)) < 1e-6)
-    let second = smoother.push([ProcessSample(pid: 1, name: "a", cpu: 0, gpu: 0, net: 0)])
-    #expect(abs(second[0].cpu - 50) < 1e-6)
 }
 
 @Test func problemTreeStopsOnceTheLevelCoversTheCutoff() {
@@ -400,94 +363,6 @@ import Testing
     #expect(FsUsageLine.parse("no bytes here") == nil)
 }
 
-@Test func nettopRowSplitsThePidFromTheTruncatedName() {
-    let row = parseNettop("CoreDeviceServi.3393,383657,20581,")
-    #expect(row?.pid == 3393)
-    #expect(row?.name == "CoreDeviceServi")
-    #expect(row?.rx == 383657)
-    #expect(row?.tx == 20581)
-    #expect(parseNettop(",bytes_in,bytes_out,") == nil)
-}
-
-@Test func storeKeepsRecentSamplesAndDropsRowsPastRetention() throws {
-    let root = FileManager.default.temporaryDirectory
-        .appendingPathComponent("loadmon-test-\(UUID().uuidString)")
-    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-    defer { try? FileManager.default.removeItem(at: root) }
-    let store = try Store(path: root.appendingPathComponent("metrics.sqlite").path)
-    let now = Date().timeIntervalSince1970
-    try store.record(sample(ts: now - 10 * 24 * 60 * 60, cpu: 1), retaining: Store.retention)
-    try store.record(sample(ts: now, cpu: 42), retaining: Store.retention)
-    #expect(store.sampleCount() == 1)
-    let latest = store.latest()
-    #expect(latest?.tick.cpu == 42)
-    #expect(latest?.tick.processes.first?.name == "worker")
-    #expect(latest?.tick.directories.first?.path == "/Users/marcelo/proj")
-    #expect(store.rootWriterIsLive(at: now) == false)
-    try store.record(sample(ts: now, cpu: 7, root: true), retaining: Store.retention)
-    #expect(store.rootWriterIsLive(at: now))
-    try store.record(sample(ts: now - 4, cpu: 0), retaining: Store.retention)
-    try store.record(sample(ts: now - 3, cpu: 0), retaining: Store.retention)
-    try store.record(sample(ts: now - 2, cpu: 0), retaining: Store.retention)
-    try store.record(sample(ts: now - 1, cpu: 0), retaining: Store.retention)
-    try store.record(sample(ts: now, cpu: 100, root: true), retaining: Store.retention)
-    let mean = store.average(from: now - 5, to: now)
-    #expect(abs((mean?.cpu ?? -1) - 20) < 1e-6)
-}
-
-@Test func launchdCountsAsAliveEvenThoughThisUserCannotSignalIt() {
-    #expect(ProcessPresence.isAlive(1))
-    #expect(ProcessPresence.isAlive(getpid()))
-    #expect(!ProcessPresence.isAlive(0))
-    var pid: pid_t = 2_000_000
-    var foundDead = false
-    while pid > 100_000 {
-        errno = 0
-        if kill(pid, 0) != 0, errno == ESRCH {
-            #expect(!ProcessPresence.isAlive(pid))
-            foundDead = true
-            break
-        }
-        pid -= 997
-    }
-    #expect(foundDead)
-}
-
-@Test func rootHelperTracksALiveExecutable() throws {
-    let binary = "/bin/sleep"
-    let already = RootHelper.isRunning(binary: binary)
-    let proc = Process()
-    proc.executableURL = URL(fileURLWithPath: binary)
-    proc.arguments = ["30"]
-    try proc.run()
-    #expect(RootHelper.isRunning(binary: binary))
-    #expect(ProcessPresence.isAlive(proc.processIdentifier))
-    proc.terminate()
-    proc.waitUntilExit()
-    #expect(!ProcessPresence.isAlive(proc.processIdentifier))
-    if !already {
-        #expect(!RootHelper.isRunning(binary: binary))
-    }
-}
-
 private func covers(_ ages: [Double], from start: Int, through end: Int, by step: Int) -> Bool {
     stride(from: start, through: end, by: step).allSatisfy { ages.contains(Double($0)) }
-}
-
-private func sample(ts: Double, cpu: Double, root: Bool = false) -> Tick {
-    Tick(
-        ts: ts,
-        cpu: cpu,
-        gpu: 2,
-        net: 3,
-        disk: 4,
-        netBytesPerSec: 1000,
-        diskBytesPerSec: 2000,
-        linkMbps: 2401,
-        interfaceName: "en0",
-        diskDevice: "disk0s2",
-        root: root,
-        processes: [ProcessDemand(pid: 9, name: "worker", cpu: cpu, gpu: 0, net: 0, score: 10)],
-        directories: [DirectoryDemand(path: "/Users/marcelo/proj", bytesPerSec: 50, share: 100, scattered: false, hottestFile: nil)]
-    )
 }

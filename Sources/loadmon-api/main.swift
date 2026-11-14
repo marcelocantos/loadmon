@@ -72,7 +72,7 @@ guard let home = LoadmonPaths.homeDirectory() else {
     exit(1)
 }
 
-let liveDirectory = (LoadmonPaths.databasePath(home: home) as NSString).deletingLastPathComponent
+let liveDirectory = LoadmonPaths.dataDirectory(home: home)
 let development = argumentValue("--data-dir") != nil
 let dataDirectory = argumentValue("--data-dir").map { ($0 as NSString).expandingTildeInPath } ?? liveDirectory
 
@@ -83,12 +83,6 @@ do {
     fputs("loadmon-api: \(error)\n", stderr)
     exit(1)
 }
-
-// The legacy file is read for the directory routes until phase 8. It is never written.
-let legacyPath = (dataDirectory as NSString).appendingPathComponent("metrics.sqlite")
-let legacy: Store? = FileManager.default.fileExists(atPath: legacyPath)
-    ? (try? Store(path: legacyPath, busyTimeoutMS: 400))
-    : nil
 
 let occupancy = OccupancyTree()
 var walker: OccupancyWalker?
@@ -103,7 +97,7 @@ if !CommandLine.arguments.contains("--no-disk-walk") {
 }
 let walking = walker != nil
 
-let api = DaemonAPI(daemon: daemon, legacy: { legacy }, disk: { walking ? occupancy.view() : nil })
+let api = DaemonAPI(daemon: daemon, disk: { walking ? occupancy.view() : nil })
 let server = LoadmonServer { method, target in api.reply(method: method, target: target) }
 let port: UInt16
 do {

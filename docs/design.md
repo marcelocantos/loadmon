@@ -1791,6 +1791,15 @@ Add a dated line here whenever the build departs from this document or a
   phase 4 adds them as the next migration step.
 - 2026-11-14, phase 1: `/v1/graph` answers for the system only; the
   `process` and `workload` parameters arrive with the app in phase 2.
+- 2026-11-14, phase 2: the row sparklines read only the daemon's
+  in-memory last hour (`/v1/graph?process=…&history=hour`); 24 of them a
+  refresh would otherwise scan a week of minute rows each. The selected
+  process's graph reads the full history.
+- 2026-11-14, phase 2: `LoadmonServer` and the tree and directory renderers
+  stay in `LoadmonKit`; they link nothing, so the app still cannot open the
+  database. `SystemProbe`, the disk walk and the stream readers moved to
+  `LoadmonDaemonKit`. `PathCanon`, `FsUsageLine` and `DirectoryRanker.rank`
+  stay, unused, for the phase 9 `fs_usage` feed.
 - 2026-11-14: second review pass. Changed: matching in section 6.4 happens
   after all measurement, and a vanished process's unmatched credit travels
   with it; one transition table for both driver kinds, with actions decided

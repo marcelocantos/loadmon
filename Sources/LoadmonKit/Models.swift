@@ -3,70 +3,28 @@
 
 import Foundation
 
-/// One stored system sample. `ts` is seconds since the Unix epoch.
-public struct SamplePoint: Equatable, Sendable {
-    public var ts: Double
-    public var cpu: Double
-    public var gpu: Double
-    public var net: Double
-    public var disk: Double
-
-    public init(ts: Double, cpu: Double, gpu: Double, net: Double, disk: Double) {
-        self.ts = ts
-        self.cpu = cpu
-        self.gpu = gpu
-        self.net = net
-        self.disk = disk
-    }
-}
-
+/// One graph column. `disk` is disk I/O service time; `diskUsed` is occupancy.
 public struct SeriesBin: Equatable, Sendable {
     public var cpu: Double
     public var gpu: Double
     public var net: Double
     public var disk: Double
+    public var mem: Double
+    public var diskUsed: Double
     public var count: Int
 
-    public init(cpu: Double = 0, gpu: Double = 0, net: Double = 0, disk: Double = 0, count: Int = 0) {
+    public init(cpu: Double = 0, gpu: Double = 0, net: Double = 0, disk: Double = 0,
+                mem: Double = 0, diskUsed: Double = 0, count: Int = 0) {
         self.cpu = cpu
         self.gpu = gpu
         self.net = net
         self.disk = disk
+        self.mem = mem
+        self.diskUsed = diskUsed
         self.count = count
     }
 
     public var isEmpty: Bool { count == 0 }
-}
-
-public struct ProcessSample: Equatable, Sendable {
-    public var pid: Int32
-    public var ppid: Int32
-    public var name: String
-    public var cpu: Double
-    public var gpu: Double
-    public var net: Double
-    public var key: Data
-    public var started: Double
-
-    public init(
-        pid: Int32,
-        name: String,
-        cpu: Double,
-        gpu: Double,
-        net: Double,
-        key: Data = Data(),
-        started: Double = 0,
-        ppid: Int32 = 0
-    ) {
-        self.pid = pid
-        self.ppid = ppid
-        self.name = name
-        self.cpu = cpu
-        self.gpu = gpu
-        self.net = net
-        self.key = key
-        self.started = started
-    }
 }
 
 public struct ProcessDemand: Equatable, Sendable {
@@ -183,98 +141,6 @@ public struct DirectoryProblem: Equatable, Sendable {
     }
 }
 
-public struct DirectoryDemand: Equatable, Sendable {
-    public var path: String
-    public var bytesPerSec: Double
-    /// Share of attributed file I/O, 0–100.
-    public var share: Double
-    public var scattered: Bool
-    public var hottestFile: String?
-
-    public init(path: String, bytesPerSec: Double, share: Double, scattered: Bool, hottestFile: String?) {
-        self.path = path
-        self.bytesPerSec = bytesPerSec
-        self.share = share
-        self.scattered = scattered
-        self.hottestFile = hottestFile
-    }
-}
-
-public struct Tick: Equatable, Sendable {
-    public var ts: Double
-    public var cpu: Double
-    public var gpu: Double
-    public var net: Double
-    public var disk: Double
-    public var netBytesPerSec: Double
-    public var diskBytesPerSec: Double
-    public var linkMbps: Double
-    public var interfaceName: String
-    public var diskDevice: String
-    public var root: Bool
-    public var processes: [ProcessDemand]
-    /// Own load of each live process, plus idle ancestors, before the tree cut.
-    /// Empty on a tick that only carries the ranked rows.
-    public var processLoads: [ProcessDemand]
-    public var directories: [DirectoryDemand]
-    /// Every process we could identify this tick, including idle ones. Not the ranked list.
-    public var series: [ProcessObservation]
-    /// Directory I/O over the ranking window, before the popover's dominance cut.
-    public var directoryObservations: [DirectoryObservation]
-    /// Seconds `directoryObservations` covers. Zero when this tick has none.
-    public var directoryWindowSeconds: Double
-
-    public init(
-        ts: Double,
-        cpu: Double,
-        gpu: Double,
-        net: Double,
-        disk: Double,
-        netBytesPerSec: Double,
-        diskBytesPerSec: Double,
-        linkMbps: Double,
-        interfaceName: String,
-        diskDevice: String,
-        root: Bool,
-        processes: [ProcessDemand],
-        directories: [DirectoryDemand],
-        series: [ProcessObservation] = [],
-        directoryObservations: [DirectoryObservation] = [],
-        directoryWindowSeconds: Double = 0,
-        processLoads: [ProcessDemand] = []
-    ) {
-        self.ts = ts
-        self.cpu = cpu
-        self.gpu = gpu
-        self.net = net
-        self.disk = disk
-        self.netBytesPerSec = netBytesPerSec
-        self.diskBytesPerSec = diskBytesPerSec
-        self.linkMbps = linkMbps
-        self.interfaceName = interfaceName
-        self.diskDevice = diskDevice
-        self.root = root
-        self.processes = processes
-        self.processLoads = processLoads
-        self.directories = directories
-        self.series = series
-        self.directoryObservations = directoryObservations
-        self.directoryWindowSeconds = directoryWindowSeconds
-    }
-}
-
-public struct LatestReading: Equatable, Sendable {
-    public var tick: Tick
-    public var updatedAt: Double
-    public var writerPID: Int32
-
-    public init(tick: Tick, updatedAt: Double, writerPID: Int32) {
-        self.tick = tick
-        self.updatedAt = updatedAt
-        self.writerPID = writerPID
-    }
-}
-
 public struct AxisTick: Equatable, Sendable {
     public var age: Double
     /// Nil marks a grid line with no caption. Labels use one letter and no space, as in `5s` or `4h`.
@@ -288,40 +154,46 @@ public struct AxisTick: Equatable, Sendable {
     }
 }
 
-/// A page of stored five-second samples. `truncated` means the query stopped at the limit
-/// and older-to-newer rows remain after the last sample.
-public struct SamplePage: Equatable, Sendable {
-    public var samples: [SamplePoint]
-    public var truncated: Bool
+public struct OccupancyNode: Equatable, Sendable {
+    public var path: String
+    public var bytes: UInt64
+    public var share: Double
+    public var bytesPerSec: Double
+    public var children: [OccupancyNode]
 
-    public init(samples: [SamplePoint], truncated: Bool) {
-        self.samples = samples
-        self.truncated = truncated
+    public init(path: String, bytes: UInt64, share: Double, bytesPerSec: Double, children: [OccupancyNode]) {
+        self.path = path
+        self.bytes = bytes
+        self.share = share
+        self.bytesPerSec = bytesPerSec
+        self.children = children
     }
 }
 
-public struct ProcessLife: Equatable, Sendable {
-    public var id: Data
-    public var pid: Int32
-    public var name: String
-    public var started: Double
-    public var ended: Double?
+public struct OccupancyView: Equatable, Sendable {
+    public var scanning: Bool
+    public var measuredAt: Double?
+    public var partial: Bool
+    public var blockedCount: Int
+    public var blocked: [String]
+    public var windowSeconds: Double
+    public var tree: OccupancyNode?
 
-    public init(id: Data, pid: Int32, name: String, started: Double, ended: Double?) {
-        self.id = id
-        self.pid = pid
-        self.name = name
-        self.started = started
-        self.ended = ended
-    }
-}
-
-public struct ProcessRecord: Equatable, Sendable {
-    public var life: ProcessLife?
-    public var current: ProcessDemand?
-
-    public init(life: ProcessLife?, current: ProcessDemand?) {
-        self.life = life
-        self.current = current
+    public init(
+        scanning: Bool,
+        measuredAt: Double?,
+        partial: Bool,
+        blockedCount: Int,
+        blocked: [String],
+        windowSeconds: Double,
+        tree: OccupancyNode?
+    ) {
+        self.scanning = scanning
+        self.measuredAt = measuredAt
+        self.partial = partial
+        self.blockedCount = blockedCount
+        self.blocked = blocked
+        self.windowSeconds = windowSeconds
+        self.tree = tree
     }
 }

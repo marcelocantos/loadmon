@@ -1,0 +1,113 @@
+// Copyright 2026 Marcelo Cantos
+// SPDX-License-Identifier: Apache-2.0
+
+import Foundation
+
+/// What `/v1/ui/status` reports.
+public struct DaemonStatus: Equatable, Sendable {
+    public var cpu: Double
+    public var gpu: Double
+    public var net: Double
+    public var diskIO: Double
+    public var mem: Double
+    public var diskUsed: Double
+    public var netBytesPerSec: Double
+    public var diskBytesPerSec: Double
+    public var linkMbps: Double
+    public var interface: String
+    public var diskDevice: String
+    public var api: Int
+}
+
+/// A blocking client of the daemon's loopback API. Call it off the main thread.
+public enum DaemonClient {
+    public static var base = "http://127.0.0.1:\(LoadmonAPI.defaultPort)"
+    public static let apiVersion = 2
+    static let timeout: TimeInterval = 2
+    /// Ephemeral: no cookie store and no on-disk response cache for loopback JSON.
+    public static let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = timeout
+        config.urlCache = nil
+        return URLSession(configuration: config)
+    }()
+
+    /// The decoded JSON object at `path` (which includes any query), or nil on any failure.
+    public static func get(_ path: String) -> [String: Any]? {
+        guard let url = URL(string: base + path) else { return nil }
+        var request = URLRequest(url: url, timeoutInterval: timeout)
+        request.httpMethod = "GET"
+        let done = DispatchSemaphore(value: 0)
+        var body: Data?
+        var status = 0
+        session.dataTask(with: request) { data, response, _ in
+            body = data
+            status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            done.signal()
+        }.resume()
+        guard done.wait(timeout: .now() + timeout) == .success, status == 200, let body else { return nil }
+        return (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
+    }
+
+    /// Nil when the daemon does not answer, has no sample yet, or speaks another API version.
+    public static func status(detail: Bool) -> DaemonStatus? {
+        guard let object = get("/v1/ui/status" + (detail ? "?detail=1" : "")),
+              let api = (object["api"] as? NSNumber)?.intValue, api == apiVersion,
+              object["cpu"] != nil
+        else { return nil }
+        func num(_ key: String) -> Double { (object[key] as? NSNumber)?.doubleValue ?? 0 }
+        return DaemonStatus(
+            cpu: num("cpu"),
+            gpu: num("gpu"),
+            net: num("net"),
+            diskIO: num("disk_io"),
+            mem: num("mem"),
+            diskUsed: num("disk_used"),
+            netBytesPerSec: num("net_bytes_per_sec"),
+            diskBytesPerSec: num("disk_bytes_per_sec"),
+            linkMbps: num("link_mbps"),
+            interface: object["interface"] as? String ?? "",
+            diskDevice: object["disk_device"] as? String ?? "",
+            api: api
+        )
+    }
+
+    /// Graph columns, oldest first. `process` is a 16-byte process id; nil is the whole machine.
+    /// `hourOnly` reads only the daemon's in-memory last hour, which is cheap enough for sparklines.
+    public static func graph(process: Data?, columns: Int, hourOnly: Bool) -> [SeriesBin]? {
+        var path = "/v1/graph?columns=\(columns)"
+        if let process {
+            path += "&process=" + ProcessKey(bytes: process).text
+            if hourOnly { path += "&history=hour" }
+        }
+        guard let object = get(path), let series = object["series"] as? [String: Any] else { return nil }
+        return bins(series, columns: columns)
+    }
+
+    /// Turns named series of nullable numbers into columns. A column is empty when CPU is null.
+    public static func bins(_ series: [String: Any], columns: Int) -> [SeriesBin] {
+        func values(_ name: String) -> [Double?] {
+            guard let raw = series[name] as? [Any] else { return [] }
+            return raw.map { ($0 as? NSNumber)?.doubleValue }
+        }
+        let cpu = values("cpu")
+        let gpu = values("gpu")
+        let net = values("net")
+        let disk = values("disk_io")
+        let mem = values("mem")
+        let used = values("disk_used")
+        func at(_ list: [Double?], _ index: Int) -> Double { index < list.count ? (list[index] ?? 0) : 0 }
+        return (0..<columns).map { index in
+            guard index < cpu.count, cpu[index] != nil else { return SeriesBin() }
+            return SeriesBin(
+                cpu: at(cpu, index),
+                gpu: at(gpu, index),
+                net: at(net, index),
+                disk: at(disk, index),
+                mem: at(mem, index),
+                diskUsed: at(used, index),
+                count: 1
+            )
+        }
+    }
+}

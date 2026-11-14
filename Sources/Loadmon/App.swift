@@ -9,12 +9,16 @@ import SwiftUI
 private let version = "0.1.0"
 
 private enum Palette {
+    /// The first four are the menu-bar meters. Memory and disk used are graph-only.
     static let channels: [(name: String, r: CGFloat, g: CGFloat, b: CGFloat)] = [
         ("CPU", 0.30, 0.55, 1.0),
         ("GPU", 0.69, 0.42, 1.0),
         ("Net", 0.24, 0.72, 0.60),
         ("Disk", 0.88, 0.64, 0.23),
+        ("Mem", 0.93, 0.36, 0.45),
+        ("Used", 0.60, 0.60, 0.62),
     ]
+    static let meters = 4
 
     static var nsColors: [NSColor] {
         channels.map { NSColor(srgbRed: $0.r, green: $0.g, blue: $0.b, alpha: 1) }
@@ -39,10 +43,10 @@ enum Main {
                 Menu-bar load monitor. Launch the app with no arguments.
 
                 --help-agent:
-                The status item is four meters: CPU, GPU, network, disk. Click opens an
-                NSPopover. History is a SQLite file under ~/Library/Application Support/Loadmon.
-                A root helper (loadmond) is required for other users' processes and for
-                directory attribution. Install it from the popover; do not sudo the GUI.
+                The status item is four meters: CPU, GPU, network, disk I/O. Click opens an
+                NSPopover. Every figure comes from the loadmon daemon's API on
+                http://127.0.0.1:18746 (supervisor program "loadmon"). The app reads no
+                files and samples nothing itself.
                 """
             )
             exit(0)
@@ -63,11 +67,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var timer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        do {
-            try model.open()
-        } catch {
-            fputs("loadmon: \(error)\n", stderr)
-        }
         let item = NSStatusBar.system.statusItem(withLength: 28)
         item.button?.target = self
         item.button?.action = #selector(click)
@@ -84,8 +83,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
         model.onChange = { [weak self] in self?.redraw() }
         redraw()
-        // One second, not the sample period. refresh() publishes numbers every
-        // five seconds; this tick only keeps the detail flag and the helper check warm.
+        // One second, not the sample period. refresh() asks the daemon every five
+        // seconds; the faster tick only lets an opened popover fetch at once.
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             self?.model.refresh()
         }
@@ -125,10 +124,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func redraw() {
         let values = model.values
         popover?.contentSize = NSSize(width: Panel.width, height: Panel.height(focused: model.focus != nil))
-        statusItem?.button?.image = MeterImage.make(values: values)
-        let text = zip(Palette.channels, values)
-            .map { "\($0.0.name) \(RateFormat.percent($0.1))" }
-            .joined(separator: ", ")
+        statusItem?.button?.image = MeterImage.make(values: values, offline: model.daemonDown)
+        let text = model.daemonDown
+            ? "Loadmon daemon is not running"
+            : zip(Palette.channels, values)
+                .map { "\($0.0.name) \(RateFormat.percent($0.1))" }
+                .joined(separator: ", ")
         statusItem?.button?.toolTip = text
         statusItem?.button?.setAccessibilityLabel("Loadmon")
         statusItem?.button?.setAccessibilityValue(text)
@@ -136,7 +137,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 }
 
 enum MeterImage {
-    static func make(values: [Double]) -> NSImage {
+    /// `offline` draws empty tracks with a slash: the daemon is not answering.
+    static func make(values: [Double], offline: Bool = false) -> NSImage {
         let width: CGFloat = 22
         let height: CGFloat = 16
         let scale: CGFloat = 2
@@ -166,8 +168,14 @@ enum MeterImage {
         let gap: CGFloat = 2
         let maxH: CGFloat = 14
         let colors = Palette.nsColors
-        for index in 0..<min(4, values.count) {
+        for index in 0..<min(Palette.meters, values.count) {
             let x = 1 + CGFloat(index) * (barWidth + gap)
+            if offline {
+                let track = NSBezierPath(roundedRect: NSRect(x: x, y: 1, width: barWidth, height: maxH), xRadius: 1, yRadius: 1)
+                NSColor.white.withAlphaComponent(0.18).setFill()
+                track.fill()
+                continue
+            }
             let track = NSBezierPath(roundedRect: NSRect(x: x, y: 1, width: barWidth, height: maxH), xRadius: 1, yRadius: 1)
             NSColor.white.withAlphaComponent(0.28).setFill()
             track.fill()
@@ -179,6 +187,14 @@ enum MeterImage {
                 fill.fill()
             }
         }
+        if offline {
+            let slash = NSBezierPath()
+            slash.move(to: NSPoint(x: 1, y: 1))
+            slash.line(to: NSPoint(x: width - 3, y: maxH + 1))
+            slash.lineWidth = 1.5
+            NSColor.white.withAlphaComponent(0.8).setStroke()
+            slash.stroke()
+        }
         NSGraphicsContext.restoreGraphicsState()
         let image = NSImage(size: NSSize(width: width, height: height))
         image.addRepresentation(rep)
@@ -189,16 +205,14 @@ enum MeterImage {
 
 final class DashboardModel: ObservableObject {
     @Published var values: [Double] = [0, 0, 0, 0]
-    @Published var reading: LatestReading?
+    /// The latest `/v1/ui/status`. Nil until the daemon has answered.
+    @Published var reading: DaemonStatus?
+    /// The daemon did not answer the last status request.
+    @Published var daemonDown = false
     @Published var bins: [SeriesBin] = []
     /// History of the selected process. Empty when the system graph is the only one.
     @Published var focusBins: [SeriesBin] = []
     @Published var status = "Measuring…"
-    @Published var installError: String?
-    @Published var installing = false
-    /// The installed LaunchDaemon, not the latest sample's root bit. That bit flips
-    /// while the menu-bar app and loadmond both write, which flickered the banner.
-    @Published var rootHelperRunning = false
     /// Set when a process row is selected. Its graph is drawn under the system graph.
     @Published var focus: ProcessFocus?
     @Published var sparklines: [Data: [SeriesBin]] = [:]
@@ -212,9 +226,6 @@ final class DashboardModel: ObservableObject {
     @Published var diskLoading = false
 
     var onChange: (() -> Void)?
-    private var store: Store?
-    private var collector: Collector?
-    private let writerLock = WriterLock()
     private var historyGeneration = 0
     private var historyTick = 0
     private var detail = false
@@ -238,79 +249,45 @@ final class DashboardModel: ObservableObject {
     private var nextTreeAt = 0.0
     private var nextDiskAt = 0.0
     private var diskMeasuredAt = -1.0
-    /// A database read is in flight. The main thread does not wait for it.
+    /// A status request is in flight. The main thread does not wait for it.
     private var probeInFlight = false
-
-    func open() throws {
-        guard let home = LoadmonPaths.homeDirectory() else {
-            throw StoreError.open("no home directory")
-        }
-        store = try Store(path: LoadmonPaths.databasePath(home: home))
-    }
 
     func refresh() {
         let now = Date().timeIntervalSince1970
-        // The tree does not wait on the database. A click schedules it before any sample read.
+        // The tree does not wait on the status. A click schedules it first.
         if detail, now >= nextTreeAt {
             refreshProcessTree()
         }
         if diskWanted, detail, now >= nextDiskAt {
             refreshDiskTree()
         }
-        if detail {
-            collector?.setDetail(true)
-            touchDetailFlag()
-        }
-        guard let store, !probeInFlight else { return }
-        probeInFlight = true
         historyTick += 1
-        let wantSample = historyTick % max(1, Int(TimeScale.interval.rounded())) == 1 || reading == nil
+        let due = historyTick % max(1, Int(TimeScale.interval.rounded())) == 1 || reading == nil
+        guard due, !probeInFlight else { return }
+        probeInFlight = true
+        let wantDetail = detail
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let helper = RootHelper.isRunning()
-            let writerLive = store.rootWriterIsLive(at: now)
-            var sample: LatestReading?
-            if wantSample, var latest = store.systemPulse().reading {
-                if let mean = store.average(from: latest.tick.ts - TimeScale.interval, to: latest.tick.ts) {
-                    latest.tick.cpu = mean.cpu
-                    latest.tick.gpu = mean.gpu
-                    latest.tick.net = mean.net
-                    latest.tick.disk = mean.disk
-                }
-                sample = latest
-            }
+            let status = DaemonClient.status(detail: wantDetail)
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.probeInFlight = false
-                self.applyProbe(helper: helper, writerLive: writerLive, sample: sample)
+                self.applyStatus(status)
             }
         }
     }
 
-    /// The supervised API and the root helper each hold the writer lock while
-    /// they collect. This app writes only when neither of them is doing it.
-    private func applyProbe(helper: Bool, writerLive: Bool, sample: LatestReading?) {
-        rootHelperRunning = helper
-        let yieldToRoot = helper || writerLive
-        if yieldToRoot {
-            if collector != nil {
-                collector?.stop()
-                collector = nil
-            }
-            writerLock.release()
-        } else if collector == nil, let store {
-            let lockPath = LoadmonPaths.writerLock(database: store.path)
-            if writerLock.tryAcquire(path: lockPath) {
-                let collector = Collector(store: store)
-                collector.start()
-                self.collector = collector
-            }
+    private func applyStatus(_ fetched: DaemonStatus?) {
+        guard let fetched else {
+            daemonDown = true
+            status = "The loadmon daemon is not answering. Run make supervise in the loadmon repo."
+            onChange?()
+            return
         }
-        if let sample {
-            reading = sample
-            values = [sample.tick.cpu, sample.tick.gpu, sample.tick.net, sample.tick.disk]
-            status = ""
-            refreshHistory()
-        }
+        daemonDown = false
+        reading = fetched
+        values = [fetched.cpu, fetched.gpu, fetched.net, fetched.diskIO]
+        status = ""
+        if detail { refreshHistory() }
         onChange?()
     }
 
@@ -527,7 +504,7 @@ final class DashboardModel: ObservableObject {
         request.httpMethod = "GET"
         let done = DispatchSemaphore(value: 0)
         var body: Data?
-        URLSession.shared.dataTask(with: request) { data, _, _ in
+        DaemonClient.session.dataTask(with: request) { data, _, _ in
             body = data
             done.signal()
         }.resume()
@@ -719,7 +696,7 @@ final class DashboardModel: ObservableObject {
         request.httpMethod = "GET"
         let done = DispatchSemaphore(value: 0)
         var body: Data?
-        URLSession.shared.dataTask(with: request) { data, _, _ in
+        DaemonClient.session.dataTask(with: request) { data, _, _ in
             body = data
             done.signal()
         }.resume()
@@ -760,22 +737,20 @@ final class DashboardModel: ObservableObject {
     }
 
     func refreshHistory() {
-        guard let store else { return }
         historyGeneration += 1
         let generation = historyGeneration
-        let now = Date().timeIntervalSince1970
         let focusID = focus?.id
         let sparkIDs = detail ? processIdentifiers(in: processTree, limit: 24) : []
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let bins = store.bins(now: now, columns: TimeScale.columns)
-            let focused = focusID.map { store.seriesBins(id: $0, now: now, columns: TimeScale.columns) } ?? []
+            let bins = DaemonClient.graph(process: nil, columns: TimeScale.columns, hourOnly: false)
+            let focused = focusID.flatMap { DaemonClient.graph(process: $0, columns: TimeScale.columns, hourOnly: false) } ?? []
             var sparks: [Data: [SeriesBin]] = [:]
             for id in sparkIDs {
-                sparks[id] = store.seriesBins(id: id, now: now, columns: 48)
+                sparks[id] = DaemonClient.graph(process: id, columns: 48, hourOnly: true) ?? []
             }
             DispatchQueue.main.async {
                 guard let self, self.historyGeneration == generation else { return }
-                self.bins = bins
+                if let bins { self.bins = bins }
                 self.focusBins = focused
                 self.sparklines = sparks
             }
@@ -784,34 +759,12 @@ final class DashboardModel: ObservableObject {
 
     func setDetail(_ enabled: Bool) {
         detail = enabled
-        collector?.setDetail(enabled)
-        touchDetailFlag()
         if enabled {
+            historyTick = 0
             nextTreeAt = 0
             nextDiskAt = 0
             refreshProcessTree()
             if diskWanted { refreshDiskTree() }
-        }
-    }
-
-    private func touchDetailFlag() {
-        guard let path = detailFlagPath() else { return }
-        if detail {
-            FileManager.default.createFile(atPath: path, contents: Data("1".utf8))
-        } else {
-            try? FileManager.default.removeItem(atPath: path)
-        }
-    }
-
-    func installRoot() {
-        installing = true
-        installError = nil
-        DispatchQueue.global(qos: .userInitiated).async {
-            let error = RootInstaller.install()
-            DispatchQueue.main.async {
-                self.installing = false
-                self.installError = error
-            }
         }
     }
 
@@ -830,76 +783,6 @@ final class DashboardModel: ObservableObject {
         return ranked.prefix(limit).map(\.0)
     }
 
-    private func detailFlagPath() -> String? {
-        guard let home = LoadmonPaths.homeDirectory() else { return nil }
-        return LoadmonPaths.detailFlag(home: home)
-    }
-}
-
-enum RootInstaller {
-    /// Returns an error string, or nil on success.
-    static func install() -> String? {
-        let helper = Bundle.main.executableURL?
-            .deletingLastPathComponent()
-            .appendingPathComponent("loadmond")
-            .path ?? ""
-        guard FileManager.default.isExecutableFile(atPath: helper) else {
-            return "loadmond is not next to the app."
-        }
-        let plist = NSTemporaryDirectory() + "com.marcelocantos.loadmond.plist"
-        let body = """
-        <?xml version="1.0" encoding="UTF-8"?>
-        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-        <plist version="1.0"><dict>
-        <key>Label</key><string>com.marcelocantos.loadmond</string>
-        <key>ProgramArguments</key><array>
-        <string>\(LoadmonPaths.helperBinary)</string>
-        </array>
-        <key>RunAtLoad</key><true/>
-        <key>KeepAlive</key><true/>
-        </dict></plist>
-        """
-        do {
-            try body.write(toFile: plist, atomically: true, encoding: .utf8)
-        } catch {
-            return error.localizedDescription
-        }
-        let shell = """
-        set -e
-        mkdir -p \(quote(LoadmonPaths.systemSupport))
-        cp \(quote(helper)) \(quote(LoadmonPaths.helperBinary))
-        chmod 755 \(quote(LoadmonPaths.helperBinary))
-        cp \(quote(plist)) \(quote(LoadmonPaths.launchDaemon))
-        chmod 644 \(quote(LoadmonPaths.launchDaemon))
-        launchctl bootout system/com.marcelocantos.loadmond || true
-        launchctl bootstrap system \(quote(LoadmonPaths.launchDaemon))
-        """
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        process.arguments = [
-            "-e", "on run argv\ndo shell script (item 1 of argv) with administrator privileges\nend run",
-            "--", shell,
-        ]
-        let pipe = Pipe()
-        process.standardError = pipe
-        process.standardOutput = pipe
-        do {
-            try process.run()
-        } catch {
-            return error.localizedDescription
-        }
-        process.waitUntilExit()
-        let output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        if process.terminationStatus != 0 {
-            let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.isEmpty ? "Administrator install failed." : trimmed
-        }
-        return nil
-    }
-
-    private static func quote(_ value: String) -> String {
-        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
-    }
 }
 
 private enum BoardTab: Hashable {
@@ -910,14 +793,13 @@ private enum BoardTab: Hashable {
 struct Dashboard: View {
     @ObservedObject var model: DashboardModel
     @State private var tab = BoardTab.processes
+    /// Series switched off in the legend, by index into `Palette.channels`.
+    @State private var hidden: Set<Int> = []
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             header
             graph
-            if !model.rootHelperRunning {
-                rootBanner
-            }
             Picker("Section", selection: $tab) {
                 Text("Processes").tag(BoardTab.processes)
                 Text("Disk use").tag(BoardTab.disk)
@@ -947,8 +829,8 @@ struct Dashboard: View {
         HStack(alignment: .firstTextBaseline) {
             Text("Loadmon").font(.headline)
             Spacer()
-            if let tick = model.reading?.tick {
-                Text(tick.interfaceName.isEmpty ? "" : "\(tick.interfaceName) \(Int(tick.linkMbps)) Mbps")
+            if let reading = model.reading, !model.daemonDown {
+                Text(reading.interface.isEmpty ? "" : "\(reading.interface) \(Int(reading.linkMbps)) Mbps")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
@@ -959,21 +841,30 @@ struct Dashboard: View {
 
     private var graph: some View {
         VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 14) {
+            HStack(spacing: 12) {
                 ForEach(Array(Palette.channels.enumerated()), id: \.offset) { index, channel in
-                    HStack(spacing: 4) {
-                        Circle().fill(Palette.colors[index]).frame(width: 8, height: 8)
-                        Text(channel.name).font(.caption)
-                        Text(legendPercent(index))
-                            .font(.caption.monospacedDigit())
+                    Button {
+                        if hidden.contains(index) { hidden.remove(index) } else { hidden.insert(index) }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(hidden.contains(index) ? Color.secondary.opacity(0.3) : Palette.colors[index])
+                                .frame(width: 8, height: 8)
+                            Text(channel.name).font(.caption)
+                            Text(legendPercent(index))
+                                .font(.caption.monospacedDigit())
+                        }
+                        .opacity(hidden.contains(index) ? 0.45 : 1)
                     }
+                    .buttonStyle(.plain)
+                    .help("Show or hide this series")
                 }
             }
-            HistoryGraph(bins: model.bins, showsDisk: true)
+            HistoryGraph(bins: model.bins, hidden: hidden)
                 .frame(height: 200)
             timeAxis
-            if let tick = model.reading?.tick {
-                Text("Net \(RateFormat.bytesPerSecond(tick.netBytesPerSec)) of the link · Disk \(RateFormat.bytesPerSecond(tick.diskBytesPerSec)) on \(tick.diskDevice)")
+            if let reading = model.reading, !model.daemonDown {
+                Text("Net \(RateFormat.bytesPerSecond(reading.netBytesPerSec)) of the link · Disk \(RateFormat.bytesPerSecond(reading.diskBytesPerSec)) on \(reading.diskDevice) · Disk used is space, Disk is I/O time")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -1008,10 +899,10 @@ struct Dashboard: View {
                     }
                 }
             }
-            HistoryGraph(bins: model.focusBins, showsDisk: false, focused: true)
+            HistoryGraph(bins: model.focusBins, hidden: [2, 3, 5], focused: true)
                 .frame(height: 150)
             timeAxis
-            Text("CPU, GPU, and network for this process. Select the row again to close this graph.")
+            Text("CPU (including children it reaped), GPU and memory for this process. Select the row again to close this graph.")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
         }
@@ -1019,7 +910,9 @@ struct Dashboard: View {
     }
 
     private func legendPercent(_ index: Int) -> String {
-        model.reading.map { RateFormat.percent(value($0.tick, index)) } ?? "—"
+        guard let reading = model.reading, !model.daemonDown else { return "—" }
+        let values = [reading.cpu, reading.gpu, reading.net, reading.diskIO, reading.mem, reading.diskUsed]
+        return index < values.count ? RateFormat.percent(values[index]) : "—"
     }
 
     private func focusPercent(_ focus: ProcessFocus, _ index: Int) -> String {
@@ -1057,26 +950,6 @@ struct Dashboard: View {
         if fraction < 0.02 { return .leading }
         if fraction > 0.98 { return .trailing }
         return .center
-    }
-
-    private var rootBanner: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("Other users' processes, and the disk census, need the root collector.")
-                .font(.caption)
-            HStack {
-                Button(model.installing ? "Waiting for approval…" : "Enable full monitoring") {
-                    model.installRoot()
-                }
-                .disabled(model.installing)
-                if let error = model.installError {
-                    Text(error).font(.caption2).foregroundStyle(.red).lineLimit(2)
-                }
-            }
-        }
-        .padding(8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.primary.opacity(0.05))
-        .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 
     private var processSection: some View {
@@ -1127,15 +1000,6 @@ struct Dashboard: View {
             Button("Quit") { NSApp.terminate(nil) }
                 .buttonStyle(.borderless)
                 .font(.caption)
-        }
-    }
-
-    private func value(_ tick: Tick, _ index: Int) -> Double {
-        switch index {
-        case 0: return tick.cpu
-        case 1: return tick.gpu
-        case 2: return tick.net
-        default: return tick.disk
         }
     }
 }
@@ -1481,7 +1345,8 @@ struct Sparkline: View {
 
 struct HistoryGraph: View {
     var bins: [SeriesBin]
-    var showsDisk = true
+    /// Indexes into `Palette.channels` that are not drawn.
+    var hidden: Set<Int> = []
     var focused = false
 
     var body: some View {
@@ -1505,15 +1370,12 @@ struct HistoryGraph: View {
                 context.stroke(line, with: .color(.primary.opacity(0.16)), lineWidth: 1)
             }
             guard !bins.isEmpty else { return }
-            var series: [(KeyPath<SeriesBin, Double>, Color)] = [
-                (\.net, Palette.colors[2]),
-                (\.gpu, Palette.colors[1]),
-                (\.cpu, Palette.colors[0]),
+            // Drawn back to front, so CPU ends on top.
+            let all: [(Int, KeyPath<SeriesBin, Double>)] = [
+                (5, \.diskUsed), (4, \.mem), (3, \.disk), (2, \.net), (1, \.gpu), (0, \.cpu),
             ]
-            if showsDisk {
-                series.insert((\.disk, Palette.colors[3]), at: 0)
-            }
-            for (key, color) in series {
+            for (index, key) in all where !hidden.contains(index) {
+                let color = Palette.colors[index]
                 var path = Path()
                 var drawing = false
                 for index in bins.indices {

@@ -108,6 +108,10 @@ enum Schema {
           last_seen  INTEGER NOT NULL,
           ended      INTEGER
         );
+        CREATE TABLE text_value (
+          id    INTEGER PRIMARY KEY,
+          value TEXT    NOT NULL UNIQUE
+        );
         CREATE TABLE proc (
           id          INTEGER PRIMARY KEY,
           pid         INTEGER NOT NULL,
@@ -115,9 +119,9 @@ enum Schema {
           parent_id   INTEGER REFERENCES proc (id) ON DELETE SET NULL,
           workload_id INTEGER NOT NULL REFERENCES workload (id),
           uid         INTEGER NOT NULL,
-          name        TEXT    NOT NULL,
-          exe         TEXT    NOT NULL DEFAULT '',
-          cwd         TEXT    NOT NULL DEFAULT '',
+          name_id     INTEGER NOT NULL REFERENCES text_value (id),
+          exe_id      INTEGER NOT NULL REFERENCES text_value (id),
+          cwd_id      INTEGER NOT NULL REFERENCES text_value (id),
           first_seen  INTEGER NOT NULL,
           ended       INTEGER,
           UNIQUE (pid, start_us)
