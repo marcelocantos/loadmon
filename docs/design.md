@@ -381,8 +381,10 @@ Each tick, in this order:
                 + the sum of carry(D) for D in V whose kparent was C
    For each C in V whose kparent is a live measured process P (not in V):
        append (carry(C), now) to P.pending
-   A vanished process whose kparent is pid 1, unmeasured, or unknown
-   contributes nothing.
+   A vanished process whose kparent is unmeasured or unknown contributes
+   nothing. Pid 1 is no exception: when launchd is measured (phase 9) it is
+   credited like any other reaper, and when it is not, the guard above
+   drops the carry.
 
 5. For each live measured process P:
        known       = min(reaped_delta, sum of P.pending amounts)
@@ -1595,10 +1597,10 @@ Each spawns `loadmon-burn` and reads it through the real `Probe` and
 
 | Test | Passes when | Phase |
 |---|---|---|
-| CPU | a 1-second single-thread burn reads 0.9 to 1.1 CPU-seconds | 1 |
+| CPU | after a 1-second single-thread burn, the probe's CPU reading is within 10% of the burn's own `getrusage` figure (a busy machine may not give the burn a whole core, so the target is not a fixed second) | 1 |
 | Memory | touching 256 MiB raises footprint by 250 to 270 MiB | 1 |
 | Disk | writing 64 MiB with `fsync` raises written bytes by 64 to 70 MiB | 1 |
-| Reaped | a parent that runs 10 children of 0.2 s each, sampled every second, is credited 1.8 to 2.4 CPU-seconds in total across own, reaped and the children's own rows, with nothing counted twice | 1 |
+| Reaped | a parent that runs 10 children of 0.2 s each, sampled every second, is credited within 10% of its own `getrusage` self-plus-children figure in total across own, reaped and the children's own rows, with nothing counted twice | 1 |
 | Identity | start times from `KERN_PROC_ALL` equal `proc_bsdinfo`'s for the test's own children | 1 |
 | Zombie | an exited, unreaped child stays in the table until reaped, and its final CPU is not lost (confirms fact R3) | 1 |
 | Stamp | a child started with `LOADMON_OWNER=test:cal` is attributed to `owner:test:cal` | 3 |
@@ -1777,6 +1779,18 @@ Add a dated line here whenever the build departs from this document or a
   kinds with a plain-file journal; development-run scope; process ids keep
   their form; legacy import dropped; module split; phase scope of routes
   and commands.
+- 2026-11-14, phase 1: the CPU and reaped calibration tests compare the
+  probe with the burn tool's own `getrusage`, because a loaded machine did
+  not give the burn a whole core (it read 0.40 s for a 1-second burn).
+- 2026-11-14, phase 1: workload series (`wl_1m`) are not written until
+  phase 3. With the phase 1 stub every program name is its own workload,
+  which would write hundreds of meaningless rows a minute. The `workload`
+  table holds stub rows (`svc:<name>`, rule 8) only because `proc` rows need
+  one; phase 3 replaces them.
+- 2026-11-14, phase 1: the incident tables are not in schema version 1;
+  phase 4 adds them as the next migration step.
+- 2026-11-14, phase 1: `/v1/graph` answers for the system only; the
+  `process` and `workload` parameters arrive with the app in phase 2.
 - 2026-11-14: second review pass. Changed: matching in section 6.4 happens
   after all measurement, and a vanished process's unmatched credit travels
   with it; one transition table for both driver kinds, with actions decided

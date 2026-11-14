@@ -1,0 +1,481 @@
+// Copyright 2026 Marcelo Cantos
+// SPDX-License-Identifier: Apache-2.0
+
+import Darwin
+import Foundation
+import LoadmonKit
+
+/// Every default threshold and period of the daemon. Section 18 of docs/design.md.
+public enum Defaults {
+    public static let tickSeconds = 5.0
+    public static let foldSeconds: Int64 = 60
+    public static let hourSeconds: Int64 = 3600
+    public static let graphSeconds = TimeScale.distantAge
+    public static let detailRequestSeconds = 10.0
+    public static let detailNetPercent = 50.0
+    /// No fold for this many fold periods means the writer is broken.
+    public static let staleFolds: Int64 = 2
+}
+
+/// The system figures of the latest tick, and what they were measured on.
+public struct SystemTick: Equatable, Sendable {
+    public var sample: SysSample
+    public var netBytesPerSec: Double
+    public var diskBytesPerSec: Double
+    public var linkMbps: Double
+    public var interface: String
+    public var diskDevice: String
+    public var wifi: Bool
+}
+
+/// What API readers see. Replaced whole after each tick; never mutated.
+public struct DaemonSnapshot: Sendable {
+    public var started: Double
+    public var installed: Date?
+    public var tick: SystemTick?
+    public var tickAt: Double?
+    public var elapsed: Double
+    public var ncpu: Int
+    public var processes: [ProcID: LiveProcess]
+    public var loads: [ProcessDemand]
+    public var ranked: [ProcessDemand]
+    public var tree: [ProcessNode]
+    public var lastFoldAt: Double?
+    public var lastFoldRows: Int
+    public var foldError: String?
+    public var detail: Bool
+}
+
+public struct DaemonOptions: Sendable {
+    public var dataDirectory: String
+    public var home: String
+    public var development: Bool
+
+    public init(dataDirectory: String, home: String, development: Bool) {
+        self.dataDirectory = dataDirectory
+        self.home = home
+        self.development = development
+    }
+
+    public var databasePath: String {
+        (dataDirectory as NSString).appendingPathComponent("loadmon.sqlite")
+    }
+}
+
+/// One point of the in-memory graph history.
+struct GraphPoint {
+    var ts: Double
+    var values: [Double]
+}
+
+public enum GraphSeriesName {
+    public static let system = ["cpu", "gpu", "net", "disk_io", "mem", "disk_used"]
+}
+
+public final class Daemon: @unchecked Sendable {
+    public let options: DaemonOptions
+    public let database: Database
+    private let ledger: Ledger
+    private let probe = KernelProbe()
+    private let system = SystemProbe()
+    private let tree = RunningTree()
+    private let net = NettopCounters()
+    private var netPump: LinePump?
+    private let dbQueue = DispatchQueue(label: "com.marcelocantos.loadmon.db")
+    private let ledgerLock = NSLock()
+    private let stateLock = NSLock()
+    private var published: DaemonSnapshot
+    private var history: [GraphPoint] = []
+    private var graphCache: (at: Double, columns: Int, series: [String: [Double?]])?
+    private var buffered: [SysSample] = []
+    private var currentMinute: Int64?
+    private var currentHour: Int64?
+    private var detailRequestedAt = 0.0
+    private var previous: SystemReading?
+    private var thread: Thread?
+    private var stopping = false
+    private var volumeTotal: UInt64 = 0
+
+    public init(options: DaemonOptions) throws {
+        self.options = options
+        database = try Database(path: options.databasePath)
+        ledger = Ledger(seed: try database.seed())
+        let now = Date().timeIntervalSince1970
+        published = DaemonSnapshot(
+            started: now,
+            installed: Daemon.installTime(),
+            tick: nil,
+            tickAt: nil,
+            elapsed: Defaults.tickSeconds,
+            ncpu: system.ncpu,
+            processes: [:],
+            loads: [],
+            ranked: [],
+            tree: [],
+            lastFoldAt: nil,
+            lastFoldRows: 0,
+            foldError: nil,
+            detail: false
+        )
+        volumeTotal = HostProbe.volume(options.home)?.totalBytes ?? 0
+        let since = Int64(now - Defaults.graphSeconds)
+        history = database.recentSamples(since: since).map { sample in
+            GraphPoint(ts: Double(sample.ts), values: Daemon.graphValues(sample, total: volumeTotal))
+        }
+    }
+
+    public func start() {
+        dbQueue.async { [database] in
+            do {
+                try database.hourly(now: Int64(Date().timeIntervalSince1970))
+            } catch {
+                fputs("loadmon: hourly: \(error)\n", stderr)
+            }
+        }
+        let thread = Thread { [weak self] in self?.loop() }
+        thread.name = "loadmon-sample"
+        thread.qualityOfService = .utility
+        thread.start()
+        self.thread = thread
+    }
+
+    /// Writes what is buffered and closes the database. Called on SIGTERM.
+    public func stop() {
+        stateLock.lock()
+        stopping = true
+        stateLock.unlock()
+        let deadline = Date().addingTimeInterval(3)
+        while let thread, thread.isExecuting, Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        netPump?.stop()
+        netPump = nil
+        ledgerLock.lock()
+        if let minute = currentMinute {
+            let batch = ledger.fold(minute: minute)
+            let samples = buffered
+            buffered = []
+            dbQueue.sync {
+                _ = try? database.writeMinute(samples: samples, batch: batch)
+            }
+        }
+        ledgerLock.unlock()
+        dbQueue.sync { database.close() }
+    }
+
+    public func snapshot() -> DaemonSnapshot {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return published
+    }
+
+    /// The popover is open: keep the per-process network stream running.
+    public func requestDetail() {
+        stateLock.lock()
+        detailRequestedAt = Date().timeIntervalSince1970
+        stateLock.unlock()
+    }
+
+    public func ring(_ id: ProcID) -> [RingPoint] {
+        ledgerLock.lock()
+        defer { ledgerLock.unlock() }
+        return ledger.ring(id)
+    }
+
+    public func selfUsage() -> ProcUsage? {
+        probe.usage(getpid())
+    }
+
+    /// System series on the log time axis, oldest column first. Nil where there is no data.
+    public func graph(columns: Int) -> [String: [Double?]] {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        let at = published.tickAt ?? 0
+        if let cache = graphCache, cache.at == at, cache.columns == columns { return cache.series }
+        let now = at > 0 ? at : Date().timeIntervalSince1970
+        let binned = Daemon.bin(history, now: now, columns: columns, series: GraphSeriesName.system.count)
+        var out: [String: [Double?]] = [:]
+        for (index, name) in GraphSeriesName.system.enumerated() {
+            out[name] = binned.map { $0?[index] }
+        }
+        graphCache = (at, columns, out)
+        return out
+    }
+
+    // MARK: Loop
+
+    private func isStopping() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return stopping
+    }
+
+    private func loop() {
+        let period = UInt64(Defaults.tickSeconds * 1_000_000_000)
+        let slice: UInt64 = 1_000_000_000
+        var gauges: [Double] = []
+        while !isStopping() {
+            let started = clock_gettime_nsec_np(CLOCK_MONOTONIC)
+            autoreleasepool {
+                tick(gauges: gauges)
+            }
+            gauges = []
+            var elapsed = clock_gettime_nsec_np(CLOCK_MONOTONIC) &- started
+            while !isStopping(), elapsed + slice < period {
+                usleep(useconds_t(slice / 1000))
+                gauges.append(system.deviceUtilization())
+                elapsed = clock_gettime_nsec_np(CLOCK_MONOTONIC) &- started
+            }
+            if !isStopping(), elapsed < period {
+                usleep(useconds_t((period - elapsed) / 1000))
+            }
+        }
+    }
+
+    private func tick(gauges: [Double]) {
+        let reading = system.readSystem()
+        let now = Date().timeIntervalSince1970
+        guard let prior = previous else {
+            previous = reading
+            ledgerLock.lock()
+            _ = ledger.tick(now: now, elapsed: Defaults.tickSeconds, source: probe, gpu: reading.gpuTimeByPid, net: nil)
+            ledgerLock.unlock()
+            return
+        }
+        previous = reading
+        let wall = reading.mono > prior.mono ? reading.mono &- prior.mono : 0
+        guard wall >= 200_000_000, wall <= 60_000_000_000 else { return }
+        let seconds = Double(wall) / 1e9
+
+        let busy = reading.cpuBusy &- prior.cpuBusy
+        let total = reading.cpuTotal &- prior.cpuTotal
+        let cpu = total == 0 ? 0 : clamp(100 * Double(busy) / Double(total))
+        let allGauges = [reading.gpuDevice] + gauges
+        let gpu = clamp(allGauges.reduce(0, +) / Double(allGauges.count))
+        let rx = Double(Ledger.rise(reading.netRx, from: prior.netRx))
+        let tx = Double(Ledger.rise(reading.netTx, from: prior.netTx))
+        let netBytes = reading.wifi ? rx + tx : max(rx, tx)
+        let capacity = reading.linkMbps * 1_000_000 / 8
+        let netPercent = capacity > 1 ? clamp(100 * (netBytes / seconds) / capacity) : 0
+        var diskIO = 0.0
+        var diskBytes: UInt64 = 0
+        if reading.diskDevice == prior.diskDevice, !reading.diskDevice.isEmpty,
+           reading.diskReadTime >= prior.diskReadTime, reading.diskWriteTime >= prior.diskWriteTime {
+            let service = (reading.diskReadTime - prior.diskReadTime) + (reading.diskWriteTime - prior.diskWriteTime)
+            diskIO = clamp(100 * Double(service) / Double(wall))
+            diskBytes = Ledger.rise(reading.diskReadBytes, from: prior.diskReadBytes)
+                &+ Ledger.rise(reading.diskWriteBytes, from: prior.diskWriteBytes)
+        }
+        let memory = HostProbe.memory()
+        let volume = HostProbe.volume(options.home)
+        if let volume { volumeTotal = volume.totalBytes }
+
+        let detail = updateDetail(now: now, netPercent: netPercent)
+        var netByPid: [Int32: UInt64]?
+        if detail {
+            let snap = net.snapshot()
+            if snap.at > 0 { netByPid = snap.rows.mapValues { $0.rx &+ $0.tx } }
+        }
+
+        ledgerLock.lock()
+        let result = ledger.tick(now: now, elapsed: seconds, source: probe, gpu: reading.gpuTimeByPid, net: netByPid)
+        ledgerLock.unlock()
+
+        let sample = SysSample(
+            ts: Int64(now),
+            cpu: cpu,
+            gpu: gpu,
+            net: netPercent,
+            diskIO: diskIO,
+            mem: memory.usedPercent,
+            memPressure: memory.pressure,
+            swapBytes: memory.swapUsed,
+            diskFreeBytes: volume?.freeBytes ?? 0,
+            diskUsed: volume?.usedPercent ?? 0,
+            netBytes: UInt64(netBytes),
+            diskBytes: diskBytes
+        )
+        let systemTick = SystemTick(
+            sample: sample,
+            netBytesPerSec: netBytes / seconds,
+            diskBytesPerSec: Double(diskBytes) / seconds,
+            linkMbps: reading.linkMbps,
+            interface: reading.netIface,
+            diskDevice: reading.diskDevice,
+            wifi: reading.wifi
+        )
+
+        let loads = processLoads(result, seconds: seconds, capacity: capacity, gpuDevice: gpu)
+        tree.update(loads)
+        let ranked = ProcessRanker.rows(loads.filter { $0.score > 0 || $0.cpu > 0 })
+        var byID: [ProcID: LiveProcess] = [:]
+        for process in result.processes { byID[process.id] = process }
+
+        stateLock.lock()
+        published.tick = systemTick
+        published.tickAt = now
+        published.elapsed = seconds
+        published.processes = byID
+        published.loads = loads
+        published.ranked = ranked
+        published.tree = tree.snapshot()
+        published.detail = detail
+        history.append(GraphPoint(ts: now, values: Daemon.graphValues(sample, total: volumeTotal)))
+        let horizon = now - Defaults.graphSeconds
+        if let first = history.first, first.ts < horizon {
+            history.removeFirst(history.prefix { $0.ts < horizon }.count)
+        }
+        stateLock.unlock()
+
+        buffered.append(sample)
+        foldIfDue(now: now)
+    }
+
+    private func processLoads(_ result: LedgerTick, seconds: Double, capacity: Double, gpuDevice: Double) -> [ProcessDemand] {
+        let wallNs = seconds * 1e9
+        let ncpu = Double(system.ncpu)
+        var loads: [ProcessDemand] = []
+        loads.reserveCapacity(result.processes.count)
+        for process in result.processes {
+            let usage = process.usage
+            let cpu = clamp(100 * Double(usage.cpuNs &+ usage.reapedNs) / wallNs / ncpu)
+            let gpu = clamp(100 * Double(usage.gpuNs) / wallNs)
+            let net = capacity > 1 ? clamp(100 * (Double(usage.netBytes) / seconds) / capacity) : 0
+            loads.append(ProcessDemand(
+                pid: process.id.pid,
+                name: process.name,
+                cpu: cpu,
+                gpu: gpu,
+                net: net,
+                score: DemandScore.process(cpu: cpu, gpu: gpu, net: net),
+                id: process.id.key.bytes,
+                ppid: process.parentPid
+            ))
+        }
+        // The process sum cannot claim more GPU than the device reports.
+        let gpuSum = loads.reduce(0) { $0 + $1.gpu }
+        if gpuSum > gpuDevice + 5, gpuSum > 0 {
+            let scale = gpuDevice / gpuSum
+            for index in loads.indices where loads[index].gpu > 0 {
+                loads[index].gpu *= scale
+                loads[index].score = DemandScore.process(cpu: loads[index].cpu, gpu: loads[index].gpu, net: loads[index].net)
+            }
+        }
+        return loads
+    }
+
+    private func foldIfDue(now: Double) {
+        let minute = Int64(now) / Defaults.foldSeconds * Defaults.foldSeconds
+        guard let current = currentMinute else {
+            currentMinute = minute
+            return
+        }
+        guard minute != current else { return }
+        currentMinute = minute
+        ledgerLock.lock()
+        let batch = ledger.fold(minute: current)
+        ledgerLock.unlock()
+        let samples = buffered.filter { $0.ts >= current && $0.ts < current + Defaults.foldSeconds }
+        buffered.removeAll { $0.ts < minute }
+        let hour = Int64(now) / Defaults.hourSeconds
+        let runHourly = currentHour.map { $0 != hour } ?? false
+        currentHour = hour
+        dbQueue.async { [weak self, database] in
+            var rows = 0
+            var failure: String?
+            do {
+                rows = try database.writeMinute(samples: samples, batch: batch)
+                if runHourly { try database.hourly(now: Int64(now)) }
+            } catch {
+                failure = "\(error)"
+                fputs("loadmon: write: \(error)\n", stderr)
+            }
+            guard let self else { return }
+            self.stateLock.lock()
+            if failure == nil {
+                self.published.lastFoldAt = Date().timeIntervalSince1970
+                self.published.lastFoldRows = rows
+            }
+            self.published.foldError = failure
+            self.stateLock.unlock()
+        }
+    }
+
+    private func updateDetail(now: Double, netPercent: Double) -> Bool {
+        stateLock.lock()
+        let requested = now - detailRequestedAt < Defaults.detailRequestSeconds
+        stateLock.unlock()
+        let legacyFlag = options.development ? false : LoadmonPaths.detailIsFresh(home: options.home)
+        let wanted = requested || legacyFlag || netPercent > Defaults.detailNetPercent
+        if wanted, netPump == nil {
+            let pump = LinePump { [net] line in net.ingest(line: line) }
+            do {
+                try pump.start(
+                    executable: "/usr/bin/nettop",
+                    arguments: ["-P", "-L", "0", "-x", "-c", "-s", "1", "-t", "external", "-J", "bytes_in,bytes_out", "-n"]
+                )
+                netPump = pump
+            } catch {
+                fputs("loadmon: nettop: \(error)\n", stderr)
+            }
+        } else if !wanted, let pump = netPump {
+            pump.stop()
+            netPump = nil
+        }
+        return netPump != nil
+    }
+
+    // MARK: Helpers
+
+    static func graphValues(_ sample: SysSample, total: UInt64) -> [Double] {
+        let used: Double
+        if sample.diskUsed > 0 {
+            used = sample.diskUsed
+        } else if total > 0, sample.diskFreeBytes > 0, sample.diskFreeBytes <= total {
+            used = 100 * Double(total - sample.diskFreeBytes) / Double(total)
+        } else {
+            used = 0
+        }
+        return [sample.cpu, sample.gpu, sample.net, sample.diskIO, sample.mem, used]
+    }
+
+    /// Averages the points that fall in each log column. A column narrower than one
+    /// tick repeats the tick that covers it, as `GraphSeries.bins` does.
+    static func bin(_ points: [GraphPoint], now: Double, columns: Int, series: Int) -> [[Double]?] {
+        guard columns > 0 else { return [] }
+        var edges = [Double](repeating: 0, count: columns + 1)
+        for index in 0...columns {
+            edges[index] = now - TimeScale.age(fraction: Double(index) / Double(columns))
+        }
+        var out = [[Double]?](repeating: nil, count: columns)
+        // Points are in time order, so one pass with a moving window is enough.
+        var cursor = 0
+        for column in 0..<columns {
+            let start = edges[column] - TimeScale.interval
+            let end = edges[column + 1]
+            while cursor < points.count, points[cursor].ts <= start { cursor += 1 }
+            var sums = [Double](repeating: 0, count: series)
+            var count = 0
+            var index = cursor
+            while index < points.count, points[index].ts <= end {
+                for s in 0..<series { sums[s] += points[index].values[s] }
+                count += 1
+                index += 1
+            }
+            if count > 0 { out[column] = sums.map { $0 / Double(count) } }
+        }
+        return out
+    }
+
+    private static func installTime() -> Date? {
+        guard let path = KernelProbe().executablePath(getpid()),
+              let attrs = try? FileManager.default.attributesOfItem(atPath: path)
+        else { return nil }
+        return attrs[.modificationDate] as? Date
+    }
+}
+
+func clamp(_ value: Double) -> Double {
+    guard value.isFinite else { return 0 }
+    return min(100, max(0, value))
+}

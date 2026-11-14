@@ -1,0 +1,389 @@
+// Copyright 2026 Marcelo Cantos
+// SPDX-License-Identifier: Apache-2.0
+
+import Foundation
+
+/// One five-second system row. Percentages are 0-100.
+public struct SysSample: Equatable, Sendable {
+    public var ts: Int64
+    public var cpu: Double
+    public var gpu: Double
+    public var net: Double
+    public var diskIO: Double
+    public var mem: Double
+    public var memPressure: Int
+    public var swapBytes: UInt64
+    public var diskFreeBytes: UInt64
+    public var diskUsed: Double
+    public var netBytes: UInt64
+    public var diskBytes: UInt64
+
+    public init(ts: Int64, cpu: Double, gpu: Double, net: Double, diskIO: Double, mem: Double, memPressure: Int,
+                swapBytes: UInt64, diskFreeBytes: UInt64, diskUsed: Double, netBytes: UInt64, diskBytes: UInt64) {
+        self.ts = ts
+        self.cpu = cpu
+        self.gpu = gpu
+        self.net = net
+        self.diskIO = diskIO
+        self.mem = mem
+        self.memPressure = memPressure
+        self.swapBytes = swapBytes
+        self.diskFreeBytes = diskFreeBytes
+        self.diskUsed = diskUsed
+        self.netBytes = netBytes
+        self.diskBytes = diskBytes
+    }
+}
+
+public struct StoredProc: Equatable, Sendable {
+    public var dbID: Int64
+    public var proc: ProcID
+    public var name: String
+    public var firstSeen: Int64
+    public var ended: Int64?
+}
+
+/// One stored process row at a resolution: `step` seconds per row.
+public struct ProcSeriesRow: Equatable, Sendable {
+    public var ts: Int64
+    public var cpuMs: Int64
+    public var reapedMs: Int64
+    public var memMB: Int64
+    public var writtenKB: Int64
+    public var gpuMs: Int64
+    public var netKB: Int64
+}
+
+public enum Retention {
+    public static let sys5s: Int64 = 8 * 86_400
+    public static let sys1m: Int64 = 60 * 86_400
+    public static let proc1m: Int64 = 8 * 86_400
+    public static let proc1h: Int64 = 90 * 86_400
+    public static let wl1m: Int64 = 60 * 86_400
+}
+
+/// The daemon's SQLite file. One writer connection and one reader connection,
+/// each behind its own lock, so a slow API read never holds up a fold.
+public final class Database: @unchecked Sendable {
+    public let path: String
+    private let writer: SQLiteDB
+    private let reader: SQLiteDB
+    private let writeLock = NSLock()
+    private let readLock = NSLock()
+
+    public init(path: String) throws {
+        self.path = path
+        let directory = (path as NSString).deletingLastPathComponent
+        try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+        writer = try SQLiteDB(path: path)
+        try writer.exec("PRAGMA journal_mode = WAL")
+        try writer.exec("PRAGMA synchronous = NORMAL")
+        try writer.exec("PRAGMA foreign_keys = ON")
+        try Schema.migrate(writer)
+        try writer.exec("PRAGMA optimize = 0x10002")
+        reader = try SQLiteDB(path: path, readOnly: true)
+    }
+
+    public var schemaVersion: Int { Schema.version }
+
+    public func close() {
+        writeLock.lock()
+        try? writer.exec("PRAGMA optimize")
+        writer.close()
+        writeLock.unlock()
+        readLock.lock()
+        reader.close()
+        readLock.unlock()
+    }
+
+    // MARK: Writes
+
+    public func seed() throws -> LedgerSeed {
+        writeLock.lock()
+        defer { writeLock.unlock() }
+        var seed = LedgerSeed()
+        try writer.run("SELECT id, pid, start_us FROM proc WHERE ended IS NULL") { row in
+            seed.openProcs[ProcID(pid: Int32(truncatingIfNeeded: row.int(1)), startUs: UInt64(row.int(2)))] = row.int(0)
+        }
+        seed.nextProcID = (try writer.scalarInt("SELECT max(id) FROM proc") ?? 0) + 1
+        try writer.run("SELECT id, key FROM workload") { row in
+            seed.workloads[row.text(1)] = row.int(0)
+        }
+        seed.nextWorkloadID = (try writer.scalarInt("SELECT max(id) FROM workload") ?? 0) + 1
+        return seed
+    }
+
+    /// One transaction per minute. Returns the number of rows written.
+    @discardableResult
+    public func writeMinute(samples: [SysSample], batch: FoldBatch) throws -> Int {
+        writeLock.lock()
+        defer { writeLock.unlock() }
+        return try writer.transaction {
+            var rows = 0
+            for sample in samples {
+                try writer.run(
+                    """
+                    INSERT INTO sys_5s (ts, cpu, gpu, net, disk_io, mem, mem_pressure, swap_bytes, disk_free_bytes, net_bytes, disk_bytes)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (ts) DO NOTHING
+                    """,
+                    [.int(sample.ts), .double(sample.cpu), .double(sample.gpu), .double(sample.net), .double(sample.diskIO),
+                     .double(sample.mem), .int(sample.memPressure), .int(sample.swapBytes), .int(sample.diskFreeBytes),
+                     .int(sample.netBytes), .int(sample.diskBytes)]
+                )
+                rows += 1
+            }
+            if !samples.isEmpty {
+                try writer.run(
+                    """
+                    INSERT INTO sys_1m (ts, cpu_avg, cpu_max, gpu_avg, gpu_max, net_avg, net_max, disk_io_avg, disk_io_max,
+                                        mem_avg, mem_max, mem_pressure_max, swap_bytes_max, disk_free_bytes_min, net_bytes, disk_bytes)
+                    SELECT ?, avg(cpu), max(cpu), avg(gpu), max(gpu), avg(net), max(net), avg(disk_io), max(disk_io),
+                           avg(mem), max(mem), max(mem_pressure), max(swap_bytes), min(disk_free_bytes), sum(net_bytes), sum(disk_bytes)
+                    FROM sys_5s
+                    WHERE ts >= ? AND ts < ?
+                    HAVING count(*) > 0
+                    ON CONFLICT (ts) DO NOTHING
+                    """,
+                    [.int(batch.minute), .int(batch.minute), .int(batch.minute + 60)]
+                )
+                rows += writer.changes
+            }
+            for workload in batch.workloads {
+                try writer.run(
+                    """
+                    INSERT INTO workload (id, key, kind, rule, title, first_seen, last_seen)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (key) DO NOTHING
+                    """,
+                    [.int(workload.id), .text(workload.key), .text(workload.kind), .int(workload.rule),
+                     .text(workload.title), .int(workload.firstSeen), .int(workload.firstSeen)]
+                )
+                rows += 1
+            }
+            for proc in batch.procs {
+                try writer.run(
+                    """
+                    INSERT INTO proc (id, pid, start_us, parent_id, workload_id, uid, name, exe, cwd, first_seen)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (pid, start_us) DO NOTHING
+                    """,
+                    [.int(proc.id), .int(proc.proc.pid), .int(proc.proc.startUs), .optionalInt(proc.parentID),
+                     .int(proc.workloadID), .int(proc.uid), .text(proc.name), .text(proc.exe), .text(proc.cwd),
+                     .int(proc.firstSeen)]
+                )
+                rows += 1
+            }
+            for minute in batch.minutes {
+                try writer.run(
+                    """
+                    INSERT INTO proc_1m (ts, proc_id, cpu_ms, reaped_ms, cpu_peak, mem_mb, read_kb, written_kb, gpu_ms, net_kb)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (ts, proc_id) DO NOTHING
+                    """,
+                    [.int(batch.minute), .int(minute.procID), .int(minute.cpuMs), .int(minute.reapedMs), .int(minute.cpuPeak),
+                     .int(minute.memMB), .int(minute.readKB), .int(minute.writtenKB), .int(minute.gpuMs), .int(minute.netKB)]
+                )
+                rows += 1
+            }
+            for ended in batch.ended {
+                try writer.run("UPDATE proc SET ended = ? WHERE id = ? AND ended IS NULL", [.int(ended.at), .int(ended.id)])
+                rows += writer.changes
+            }
+            return rows
+        }
+    }
+
+    /// Rolls complete hours into the hourly tables, then applies retention. Safe to repeat.
+    public func hourly(now: Int64) throws {
+        writeLock.lock()
+        defer { writeLock.unlock() }
+        let currentHour = now / 3600 * 3600
+        let folded = try writer.scalarInt("SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'hour_folded_until'")
+        let earliest = try writer.scalarInt("SELECT min(ts) FROM sys_1m") ?? currentHour
+        var hour = max(folded ?? (earliest / 3600 * 3600), currentHour - Retention.sys1m)
+        try writer.transaction {
+            while hour < currentHour {
+                let end = hour + 3600
+                try writer.run(
+                    """
+                    INSERT INTO sys_1h (ts, cpu_avg, cpu_max, gpu_avg, gpu_max, net_avg, net_max, disk_io_avg, disk_io_max,
+                                        mem_avg, mem_max, mem_pressure_max, swap_bytes_max, disk_free_bytes_min, net_bytes, disk_bytes)
+                    SELECT ?, avg(cpu_avg), max(cpu_max), avg(gpu_avg), max(gpu_max), avg(net_avg), max(net_max),
+                           avg(disk_io_avg), max(disk_io_max), avg(mem_avg), max(mem_max), max(mem_pressure_max),
+                           max(swap_bytes_max), min(disk_free_bytes_min), sum(net_bytes), sum(disk_bytes)
+                    FROM sys_1m
+                    WHERE ts >= ? AND ts < ?
+                    HAVING count(*) > 0
+                    ON CONFLICT (ts) DO NOTHING
+                    """,
+                    [.int(hour), .int(hour), .int(end)]
+                )
+                try writer.run(
+                    """
+                    INSERT INTO proc_1h (ts, proc_id, cpu_ms, reaped_ms, cpu_peak, mem_mb, read_kb, written_kb, gpu_ms, net_kb)
+                    SELECT ?, proc_id, sum(cpu_ms), sum(reaped_ms), max(cpu_peak), max(mem_mb), sum(read_kb),
+                           sum(written_kb), sum(gpu_ms), sum(net_kb)
+                    FROM proc_1m
+                    WHERE ts >= ? AND ts < ?
+                    GROUP BY proc_id
+                    ON CONFLICT (ts, proc_id) DO NOTHING
+                    """,
+                    [.int(hour), .int(hour), .int(end)]
+                )
+                try writer.run(
+                    """
+                    INSERT INTO wl_1h (ts, workload_id, cpu_ms, cpu_peak, mem_mb, read_kb, written_kb, gpu_ms, net_kb, procs)
+                    SELECT ?, workload_id, sum(cpu_ms), max(cpu_peak), max(mem_mb), sum(read_kb), sum(written_kb),
+                           sum(gpu_ms), sum(net_kb), max(procs)
+                    FROM wl_1m
+                    WHERE ts >= ? AND ts < ?
+                    GROUP BY workload_id
+                    ON CONFLICT (ts, workload_id) DO NOTHING
+                    """,
+                    [.int(hour), .int(hour), .int(end)]
+                )
+                hour = end
+            }
+            try writer.run(
+                "INSERT INTO meta (key, value) VALUES ('hour_folded_until', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                [.text(String(currentHour))]
+            )
+        }
+        try writer.transaction { try writer.run("DELETE FROM sys_5s WHERE ts < ?", [.int(now - Retention.sys5s)]) }
+        try writer.transaction { try writer.run("DELETE FROM sys_1m WHERE ts < ?", [.int(now - Retention.sys1m)]) }
+        try writer.transaction { try writer.run("DELETE FROM proc_1m WHERE ts < ?", [.int(now - Retention.proc1m)]) }
+        try writer.transaction { try writer.run("DELETE FROM proc_1h WHERE ts < ?", [.int(now - Retention.proc1h)]) }
+        try writer.transaction { try writer.run("DELETE FROM wl_1m WHERE ts < ?", [.int(now - Retention.wl1m)]) }
+        try writer.transaction {
+            try writer.run(
+                """
+                DELETE FROM proc
+                WHERE ended IS NOT NULL
+                  AND NOT EXISTS (SELECT 1 FROM proc_1m WHERE proc_1m.proc_id = proc.id)
+                  AND NOT EXISTS (SELECT 1 FROM proc_1h WHERE proc_1h.proc_id = proc.id)
+                  AND NOT EXISTS (SELECT 1 FROM proc AS child WHERE child.parent_id = proc.id AND child.ended IS NULL)
+                """
+            )
+        }
+        try writer.exec("PRAGMA optimize")
+    }
+
+    // MARK: Reads
+
+    public func sysSamples(from: Int64, to: Int64, limit: Int) -> (rows: [SysSample], truncated: Bool) {
+        var rows: [SysSample] = []
+        read { db in
+            try db.run(
+                """
+                SELECT ts, cpu, gpu, net, disk_io, mem, mem_pressure, swap_bytes, disk_free_bytes, net_bytes, disk_bytes
+                FROM sys_5s
+                WHERE ts > ? AND ts <= ?
+                ORDER BY ts
+                LIMIT ?
+                """,
+                [.int(from), .int(to), .int(limit + 1)]
+            ) { row in rows.append(Database.sample(row)) }
+        }
+        let truncated = rows.count > limit
+        return (Array(rows.prefix(limit)), truncated)
+    }
+
+    /// Recent system rows for the graph cache at startup.
+    public func recentSamples(since: Int64) -> [SysSample] {
+        var rows: [SysSample] = []
+        read { db in
+            try db.run(
+                """
+                SELECT ts, cpu, gpu, net, disk_io, mem, mem_pressure, swap_bytes, disk_free_bytes, net_bytes, disk_bytes
+                FROM sys_5s
+                WHERE ts > ?
+                ORDER BY ts
+                """,
+                [.int(since)]
+            ) { row in rows.append(Database.sample(row)) }
+        }
+        return rows
+    }
+
+    public func storedProc(_ proc: ProcID) -> StoredProc? {
+        var out: StoredProc?
+        read { db in
+            try db.run("SELECT id, name, first_seen, ended FROM proc WHERE pid = ? AND start_us = ?",
+                       [.int(proc.pid), .int(proc.startUs)]) { row in
+                out = StoredProc(dbID: row.int(0), proc: proc, name: row.text(1), firstSeen: row.int(2),
+                                 ended: row.isNull(3) ? nil : row.int(3))
+            }
+        }
+        return out
+    }
+
+    public func lives(limit: Int) -> (rows: [StoredProc], truncated: Bool) {
+        var rows: [StoredProc] = []
+        read { db in
+            try db.run("SELECT id, pid, start_us, name, first_seen, ended FROM proc ORDER BY first_seen DESC, id DESC LIMIT ?",
+                       [.int(limit + 1)]) { row in
+                rows.append(StoredProc(
+                    dbID: row.int(0),
+                    proc: ProcID(pid: Int32(truncatingIfNeeded: row.int(1)), startUs: UInt64(row.int(2))),
+                    name: row.text(3),
+                    firstSeen: row.int(4),
+                    ended: row.isNull(5) ? nil : row.int(5)
+                ))
+            }
+        }
+        return (Array(rows.prefix(limit)), rows.count > limit)
+    }
+
+    /// `hourly` false reads minute rows, true reads hour rows.
+    public func procSeries(dbID: Int64, from: Int64, to: Int64, hourly: Bool, limit: Int) -> [ProcSeriesRow] {
+        var rows: [ProcSeriesRow] = []
+        let table = hourly ? "proc_1h" : "proc_1m"
+        read { db in
+            try db.run(
+                """
+                SELECT ts, cpu_ms, reaped_ms, mem_mb, written_kb, gpu_ms, net_kb
+                FROM \(table)
+                WHERE ts >= ? AND ts < ? AND proc_id = ?
+                ORDER BY ts
+                LIMIT ?
+                """,
+                [.int(from), .int(to), .int(dbID), .int(limit)]
+            ) { row in
+                rows.append(ProcSeriesRow(ts: row.int(0), cpuMs: row.int(1), reapedMs: row.int(2), memMB: row.int(3),
+                                          writtenKB: row.int(4), gpuMs: row.int(5), netKB: row.int(6)))
+            }
+        }
+        return rows
+    }
+
+    public func fileBytes() -> UInt64 {
+        var total: UInt64 = 0
+        for suffix in ["", "-wal", "-shm"] {
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: path + suffix),
+               let size = attrs[.size] as? NSNumber {
+                total += size.uint64Value
+            }
+        }
+        return total
+    }
+
+    private func read(_ body: (SQLiteDB) throws -> Void) {
+        readLock.lock()
+        defer { readLock.unlock() }
+        do {
+            try body(reader)
+        } catch {
+            fputs("loadmon: read: \(error)\n", stderr)
+        }
+    }
+
+    private static func sample(_ row: Row) -> SysSample {
+        SysSample(
+            ts: row.int(0), cpu: row.double(1), gpu: row.double(2), net: row.double(3), diskIO: row.double(4),
+            mem: row.double(5), memPressure: Int(row.int(6)), swapBytes: UInt64(max(0, row.int(7))),
+            diskFreeBytes: UInt64(max(0, row.int(8))), diskUsed: 0, netBytes: UInt64(max(0, row.int(9))),
+            diskBytes: UInt64(max(0, row.int(10)))
+        )
+    }
+}

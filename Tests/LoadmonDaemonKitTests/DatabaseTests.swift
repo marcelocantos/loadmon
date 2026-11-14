@@ -1,0 +1,117 @@
+// Copyright 2026 Marcelo Cantos
+// SPDX-License-Identifier: Apache-2.0
+
+import Foundation
+@testable import LoadmonDaemonKit
+import LoadmonKit
+import Testing
+
+private func tempDatabase() throws -> (Database, URL) {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("loadmon-db-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    return (try Database(path: root.appendingPathComponent("loadmon.sqlite").path), root)
+}
+
+private func sample(_ ts: Int64, cpu: Double = 10) -> SysSample {
+    SysSample(ts: ts, cpu: cpu, gpu: 1, net: 2, diskIO: 3, mem: 40, memPressure: 1, swapBytes: 5,
+              diskFreeBytes: 100, diskUsed: 50, netBytes: 7, diskBytes: 9)
+}
+
+@Test func aMinuteIsWrittenInOneTransactionAndRolledUp() throws {
+    let (db, root) = try tempDatabase()
+    defer { db.close(); try? FileManager.default.removeItem(at: root) }
+    let minute: Int64 = 1_794_600_000
+    let samples = (0..<12).map { sample(minute + Int64($0) * 5, cpu: Double($0)) }
+    var batch = FoldBatch(minute: minute)
+    batch.workloads = [WorkloadRow(id: 1, key: "svc:cc", kind: "svc", rule: 8, title: "cc", firstSeen: minute)]
+    batch.procs = [ProcRow(id: 1, proc: ProcID(pid: 10, startUs: 5), parentID: nil, workloadID: 1, uid: 501,
+                           name: "cc", exe: "/usr/bin/cc", cwd: "/tmp", firstSeen: minute)]
+    batch.minutes = [ProcMinuteRow(procID: 1, cpuMs: 1500, reapedMs: 200, cpuPeak: 900, memMB: 64,
+                                   readKB: 1, writtenKB: 2048, gpuMs: 0, netKB: 0)]
+    let rows = try db.writeMinute(samples: samples, batch: batch)
+    #expect(rows == 12 + 1 + 1 + 1 + 1)
+    let page = db.sysSamples(from: minute - 1, to: minute + 60, limit: 100)
+    #expect(page.rows.count == 12)
+    #expect(!page.truncated)
+    let series = db.procSeries(dbID: 1, from: minute, to: minute + 60, hourly: false, limit: 10)
+    #expect(series.first?.cpuMs == 1500)
+    #expect(db.storedProc(ProcID(pid: 10, startUs: 5))?.name == "cc")
+
+    // The hour after is complete, so the hourly fold rolls it up once, however often it runs.
+    let later = minute / 3600 * 3600 + 7200
+    try db.hourly(now: later)
+    try db.hourly(now: later)
+    let hourly = db.procSeries(dbID: 1, from: minute / 3600 * 3600, to: later, hourly: true, limit: 10)
+    #expect(hourly.count == 1)
+    #expect(hourly.first?.cpuMs == 1500)
+}
+
+@Test func retentionDropsOldRowsAndProcessRowsNothingRefersTo() throws {
+    let (db, root) = try tempDatabase()
+    defer { db.close(); try? FileManager.default.removeItem(at: root) }
+    let old: Int64 = 1_700_000_000
+    var batch = FoldBatch(minute: old)
+    batch.workloads = [WorkloadRow(id: 1, key: "svc:x", kind: "svc", rule: 8, title: "x", firstSeen: old)]
+    batch.procs = [
+        ProcRow(id: 1, proc: ProcID(pid: 1, startUs: 1), parentID: nil, workloadID: 1, uid: 0, name: "parent", exe: "", cwd: "", firstSeen: old),
+        ProcRow(id: 2, proc: ProcID(pid: 2, startUs: 2), parentID: 1, workloadID: 1, uid: 0, name: "child", exe: "", cwd: "", firstSeen: old),
+    ]
+    batch.minutes = [ProcMinuteRow(procID: 2, cpuMs: 100, reapedMs: 0, cpuPeak: 1, memMB: 0, readKB: 0, writtenKB: 0, gpuMs: 0, netKB: 0)]
+    batch.ended = [(1, old + 10), (2, old + 10)]
+    try db.writeMinute(samples: [sample(old)], batch: batch)
+    // A year later every series row is past retention, so both process rows go, parent first or not.
+    try db.hourly(now: old + 365 * 86_400)
+    #expect(db.storedProc(ProcID(pid: 1, startUs: 1)) == nil)
+    #expect(db.storedProc(ProcID(pid: 2, startUs: 2)) == nil)
+    #expect(db.sysSamples(from: 0, to: old + 100, limit: 10).rows.isEmpty)
+}
+
+@Test func reopeningKeepsOpenProcessRowsAndIdCounters() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("loadmon-db-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let path = root.appendingPathComponent("loadmon.sqlite").path
+    do {
+        let db = try Database(path: path)
+        var batch = FoldBatch(minute: 60)
+        batch.workloads = [WorkloadRow(id: 3, key: "svc:a", kind: "svc", rule: 8, title: "a", firstSeen: 60)]
+        batch.procs = [ProcRow(id: 7, proc: ProcID(pid: 9, startUs: 99), parentID: nil, workloadID: 3, uid: 501,
+                               name: "a", exe: "", cwd: "", firstSeen: 60)]
+        try db.writeMinute(samples: [], batch: batch)
+        db.close()
+    }
+    let db = try Database(path: path)
+    defer { db.close() }
+    let seed = try db.seed()
+    #expect(seed.openProcs[ProcID(pid: 9, startUs: 99)] == 7)
+    #expect(seed.nextProcID == 8)
+    #expect(seed.workloads["svc:a"] == 3)
+    #expect(seed.nextWorkloadID == 4)
+}
+
+@Test func healthKeepsItsFirstSevenFields() {
+    let tick = SystemTick(sample: sample(1000), netBytesPerSec: 0, diskBytesPerSec: 0, linkMbps: 1000,
+                          interface: "en0", diskDevice: "disk0", wifi: false)
+    var snap = DaemonSnapshot(started: 900, installed: Date(timeIntervalSince1970: 0), tick: tick, tickAt: 1000,
+                              elapsed: 5, ncpu: 16, processes: [:], loads: [], ranked: [], tree: [],
+                              lastFoldAt: 990, lastFoldRows: 42, foldError: nil, detail: false)
+    let line = DaemonAPI.healthLine(snap, schema: 1, now: 1002)
+    let fields = line.split(separator: " ").map(String.init)
+    #expect(fields.prefix(7) == ["ok", "cpu=10.0", "gpu=1.0", "net=2.0", "disk=3.0", "age=2s", "writer=user"])
+    #expect(line.contains("rows=42"))
+    #expect(line.hasSuffix("\n"))
+    #expect(line.utf8.count < 512)
+    // No fold for two fold periods is a broken writer.
+    snap.lastFoldAt = 1000 - 200
+    #expect(DaemonAPI.healthLine(snap, schema: 1, now: 1002).hasPrefix("stale "))
+}
+
+@Test func graphBinsAverageThePointsInEachColumn() {
+    let now = 10_000.0
+    let points = (0..<100).map { GraphPoint(ts: now - Double($0) * 5, values: [Double($0), 0, 0, 0, 0, 0]) }.reversed()
+    let columns = Daemon.bin(Array(points), now: now, columns: 320, series: 6)
+    #expect(columns.count == 320)
+    #expect(columns.last??.first != nil)
+    // Older than seven days: nothing.
+    #expect(columns.first! == nil)
+}

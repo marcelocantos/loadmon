@@ -5,17 +5,17 @@ import Darwin
 import Foundation
 
 /// Runs a command with its stdout on a pseudo-terminal so stdio stays line-buffered.
-final class LinePump {
+public final class LinePump {
     private var process: Process?
     private var master: Int32 = -1
     private var thread: Thread?
     private let onLine: (String) -> Void
 
-    init(onLine: @escaping (String) -> Void) {
+    public init(onLine: @escaping (String) -> Void) {
         self.onLine = onLine
     }
 
-    func start(executable: String, arguments: [String]) throws {
+    public func start(executable: String, arguments: [String]) throws {
         let master = posix_openpt(O_RDWR | O_NOCTTY)
         guard master >= 0 else { throw StreamError.pty }
         grantpt(master)
@@ -47,7 +47,7 @@ final class LinePump {
         self.thread = thread
     }
 
-    func stop() {
+    public func stop() {
         process?.terminate()
         let fd = master
         master = -1
@@ -153,13 +153,15 @@ final class DirectoryFeed {
     }
 }
 
-final class NettopCounters {
+public final class NettopCounters {
+    public init() {}
+
     private let lock = NSLock()
     private var building: [Int32: (UInt64, UInt64, String)] = [:]
     private var latest: [Int32: (rx: UInt64, tx: UInt64, name: String)] = [:]
     private var latestAt: UInt64 = 0
 
-    func ingest(line: String) {
+    public func ingest(line: String) {
         if line.hasPrefix(","), line.contains("bytes_in") {
             lock.lock()
             if !building.isEmpty {
@@ -176,7 +178,7 @@ final class NettopCounters {
         lock.unlock()
     }
 
-    func snapshot() -> (at: UInt64, rows: [Int32: (rx: UInt64, tx: UInt64, name: String)]) {
+    public func snapshot() -> (at: UInt64, rows: [Int32: (rx: UInt64, tx: UInt64, name: String)]) {
         lock.lock()
         defer { lock.unlock() }
         return (latestAt, latest)

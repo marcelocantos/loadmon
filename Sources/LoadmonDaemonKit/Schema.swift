@@ -1,0 +1,138 @@
+// Copyright 2026 Marcelo Cantos
+// SPDX-License-Identifier: Apache-2.0
+
+import Foundation
+
+/// Forward-only migrations. Each step runs once, in its own transaction.
+/// Never edit a step that has shipped; add the next one.
+enum Schema {
+    static let steps: [String] = [stepOne]
+
+    static var version: Int { steps.count }
+
+    static func migrate(_ db: SQLiteDB) throws {
+        try db.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID")
+        var current = 0
+        try db.run("SELECT value FROM meta WHERE key = 'schema_version'") { row in
+            current = Int(row.text(0)) ?? 0
+        }
+        guard current <= steps.count else {
+            throw SQLiteError.statement("database schema \(current) is newer than this build (\(steps.count))", sql: "")
+        }
+        for index in current..<steps.count {
+            try db.transaction {
+                try db.exec(steps[index])
+                try db.run(
+                    "INSERT INTO meta (key, value) VALUES ('schema_version', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                    [.text(String(index + 1))]
+                )
+            }
+        }
+    }
+
+    private static let sysMinuteColumns = """
+          ts                  INTEGER PRIMARY KEY,
+          cpu_avg             REAL    NOT NULL,
+          cpu_max             REAL    NOT NULL,
+          gpu_avg             REAL    NOT NULL,
+          gpu_max             REAL    NOT NULL,
+          net_avg             REAL    NOT NULL,
+          net_max             REAL    NOT NULL,
+          disk_io_avg         REAL    NOT NULL,
+          disk_io_max         REAL    NOT NULL,
+          mem_avg             REAL    NOT NULL,
+          mem_max             REAL    NOT NULL,
+          mem_pressure_max    INTEGER NOT NULL,
+          swap_bytes_max      INTEGER NOT NULL,
+          disk_free_bytes_min INTEGER NOT NULL,
+          net_bytes           INTEGER NOT NULL,
+          disk_bytes          INTEGER NOT NULL
+        """
+
+    private static let procSeriesColumns = """
+          ts         INTEGER NOT NULL,
+          proc_id    INTEGER NOT NULL,
+          cpu_ms     INTEGER NOT NULL,
+          reaped_ms  INTEGER NOT NULL,
+          cpu_peak   INTEGER NOT NULL,
+          mem_mb     INTEGER NOT NULL,
+          read_kb    INTEGER NOT NULL,
+          written_kb INTEGER NOT NULL,
+          gpu_ms     INTEGER NOT NULL,
+          net_kb     INTEGER NOT NULL,
+          PRIMARY KEY (ts, proc_id)
+        """
+
+    private static let workloadSeriesColumns = """
+          ts          INTEGER NOT NULL,
+          workload_id INTEGER NOT NULL,
+          cpu_ms      INTEGER NOT NULL,
+          cpu_peak    INTEGER NOT NULL,
+          mem_mb      INTEGER NOT NULL,
+          read_kb     INTEGER NOT NULL,
+          written_kb  INTEGER NOT NULL,
+          gpu_ms      INTEGER NOT NULL,
+          net_kb      INTEGER NOT NULL,
+          procs       INTEGER NOT NULL,
+          PRIMARY KEY (ts, workload_id)
+        """
+
+    /// Section 8 of docs/design.md, without the incident and disk tables of later phases.
+    private static let stepOne = """
+        CREATE TABLE sys_5s (
+          ts              INTEGER PRIMARY KEY,
+          cpu             REAL    NOT NULL,
+          gpu             REAL    NOT NULL,
+          net             REAL    NOT NULL,
+          disk_io         REAL    NOT NULL,
+          mem             REAL    NOT NULL,
+          mem_pressure    INTEGER NOT NULL CHECK (mem_pressure IN (1, 2, 4)),
+          swap_bytes      INTEGER NOT NULL,
+          disk_free_bytes INTEGER NOT NULL,
+          net_bytes       INTEGER NOT NULL,
+          disk_bytes      INTEGER NOT NULL
+        ) WITHOUT ROWID;
+        CREATE TABLE sys_1m (
+        \(sysMinuteColumns)
+        ) WITHOUT ROWID;
+        CREATE TABLE sys_1h (
+        \(sysMinuteColumns)
+        ) WITHOUT ROWID;
+        CREATE TABLE workload (
+          id         INTEGER PRIMARY KEY,
+          key        TEXT    NOT NULL UNIQUE,
+          kind       TEXT    NOT NULL,
+          rule       INTEGER NOT NULL CHECK (rule IN (1, 2, 3, 4, 7, 8)),
+          title      TEXT    NOT NULL DEFAULT '',
+          first_seen INTEGER NOT NULL,
+          last_seen  INTEGER NOT NULL,
+          ended      INTEGER
+        );
+        CREATE TABLE proc (
+          id          INTEGER PRIMARY KEY,
+          pid         INTEGER NOT NULL,
+          start_us    INTEGER NOT NULL,
+          parent_id   INTEGER REFERENCES proc (id) ON DELETE SET NULL,
+          workload_id INTEGER NOT NULL REFERENCES workload (id),
+          uid         INTEGER NOT NULL,
+          name        TEXT    NOT NULL,
+          exe         TEXT    NOT NULL DEFAULT '',
+          cwd         TEXT    NOT NULL DEFAULT '',
+          first_seen  INTEGER NOT NULL,
+          ended       INTEGER,
+          UNIQUE (pid, start_us)
+        );
+        CREATE TABLE proc_1m (
+        \(procSeriesColumns)
+        ) WITHOUT ROWID;
+        CREATE TABLE proc_1h (
+        \(procSeriesColumns)
+        ) WITHOUT ROWID;
+        CREATE TABLE wl_1m (
+        \(workloadSeriesColumns)
+        ) WITHOUT ROWID;
+        CREATE TABLE wl_1h (
+        \(workloadSeriesColumns)
+        ) WITHOUT ROWID;
+        """
+}

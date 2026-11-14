@@ -76,6 +76,25 @@ public enum LoadmonAPI {
         }
     }
 
+    /// Path and query of a request target, or nil when the target is malformed.
+    public static func parseTarget(_ target: String) -> (path: String, query: [String: String])? {
+        guard target.count <= 512, target.unicodeScalars.allSatisfy({ allowedTarget.contains($0) }) else { return nil }
+        let path = pathOnly(target)
+        guard path.hasPrefix("/"), !path.contains("//") else { return nil }
+        guard let query = queryItems(target) else { return nil }
+        return (path, query)
+    }
+
+    public static func jsonOK(_ value: [String: Any]) -> APIReply { jsonReply(value) }
+    public static func badRequest(_ message: String) -> APIReply { bad(message) }
+    public static func notFound() -> APIReply { missing() }
+    public static func notAllowed() -> APIReply {
+        APIReply(status: 405, contentType: jsonType, body: json(["error": "method not allowed"]))
+    }
+    public static func text(_ line: String) -> APIReply {
+        APIReply(status: 200, contentType: textType, body: Data(line.utf8))
+    }
+
     public static func bytes(_ reply: APIReply) -> Data {
         var head = "HTTP/1.1 \(reply.status) \(reason(reply.status))\r\n"
         head += "Content-Type: \(reply.contentType)\r\n"
@@ -766,24 +785,34 @@ public enum LoadmonAPI {
     }
 }
 
-/// One loopback HTTP listener. Connections are answered one at a time.
+/// One loopback HTTP listener. Each connection is answered on its own queue item.
 public final class LoadmonServer: @unchecked Sendable {
-    private let store: () -> Store?
-    private let tree: () -> [ProcessNode]?
-    private let disk: () -> OccupancyView?
+    public typealias Handler = (_ method: String, _ target: String) -> APIReply
+    private let handler: Handler
     private let state = NSLock()
     private var stopFlag = false
     private var listenFD: Int32 = -1
     private var thread: Thread?
 
-    public init(
+    public init(handler: @escaping Handler) {
+        self.handler = handler
+    }
+
+    public convenience init(
         store: @escaping () -> Store?,
         tree: @escaping () -> [ProcessNode]? = { nil },
         disk: @escaping () -> OccupancyView? = { nil }
     ) {
-        self.store = store
-        self.tree = tree
-        self.disk = disk
+        self.init { method, target in
+            LoadmonAPI.reply(
+                method: method,
+                target: target,
+                store: store(),
+                tree: tree(),
+                disk: target.contains("/directories") ? disk() : nil,
+                now: Date().timeIntervalSince1970
+            )
+        }
     }
 
     deinit { stop() }
@@ -902,15 +931,7 @@ public final class LoadmonServer: @unchecked Sendable {
     private func answer(_ fd: Int32) {
         let reply: APIReply
         if let request = readRequest(fd) {
-            let needsDisk = request.target.contains("/directories")
-            reply = LoadmonAPI.reply(
-                method: request.method,
-                target: request.target,
-                store: store(),
-                tree: tree(),
-                disk: needsDisk ? disk() : nil,
-                now: Date().timeIntervalSince1970
-            )
+            reply = handler(request.method, request.target)
         } else {
             reply = APIReply(status: 400, contentType: "application/json; charset=utf-8", body: Data("{\"error\":\"bad request\"}\n".utf8))
         }

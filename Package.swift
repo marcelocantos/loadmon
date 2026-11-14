@@ -8,6 +8,7 @@ let package = Package(
         .executable(name: "Loadmon", targets: ["Loadmon"]),
         .executable(name: "loadmond", targets: ["loadmond"]),
         .executable(name: "loadmon-api", targets: ["loadmon-api"]),
+        .executable(name: "loadmon-burn", targets: ["loadmon-burn"]),
     ],
     targets: [
         .target(
@@ -18,6 +19,14 @@ let package = Package(
                 .linkedFramework("IOKit"),
                 .linkedFramework("CoreWLAN"),
                 .linkedFramework("SystemConfiguration"),
+            ]
+        ),
+        .target(
+            name: "LoadmonDaemonKit",
+            dependencies: ["LoadmonKit"],
+            swiftSettings: [.swiftLanguageMode(.v5)],
+            linkerSettings: [
+                .linkedLibrary("sqlite3"),
             ]
         ),
         .executableTarget(
@@ -37,12 +46,21 @@ let package = Package(
         ),
         .executableTarget(
             name: "loadmon-api",
-            dependencies: ["LoadmonKit"],
+            dependencies: ["LoadmonKit", "LoadmonDaemonKit"],
+            swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
+        .executableTarget(
+            name: "loadmon-burn",
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
         .testTarget(
             name: "LoadmonKitTests",
             dependencies: ["LoadmonKit"],
+            swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
+        .testTarget(
+            name: "LoadmonDaemonKitTests",
+            dependencies: ["LoadmonDaemonKit", "LoadmonKit", "loadmon-burn"],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
     ]

@@ -3,6 +3,7 @@
 
 import Darwin
 import Foundation
+import LoadmonDaemonKit
 import LoadmonKit
 
 let version = "0.1.0"
@@ -15,28 +16,29 @@ if CommandLine.arguments.contains("--help") || CommandLine.arguments.contains("-
     print(
         """
         loadmon-api \(version)
-        usage: loadmon-api [--addr 127.0.0.1:\(LoadmonAPI.defaultPort)]
+        usage: loadmon-api [--addr 127.0.0.1:\(LoadmonAPI.defaultPort)] [--data-dir DIR] [--no-disk-walk]
 
-        Local read API for the Loadmon database. Binds loopback only.
+        The Loadmon daemon. Samples CPU, GPU, network, disk I/O, memory and disk
+        space, and every process the user can read, every five seconds. Writes
+        loadmon.sqlite in the data directory and serves a loopback HTTP API.
+
+        --addr          listen address; loopback only
+        --data-dir DIR  use DIR instead of ~/Library/Application Support/Loadmon.
+                        A run with --data-dir is a development run.
+        --no-disk-walk  do not build the disk-use census
+
         GET /health is one plain-text line. GET /v1 lists the JSON routes.
-        Samples are the stored five-second readings. This process writes them
-        when loadmond is not running, and only reads while that root helper is
-        alive. The process tree and the disk-use tree are kept in memory
-        either way. The disk walk runs here, not in the menu bar.
 
         --help-agent:
-        Other agents should use this API instead of opening metrics.sqlite.
+        Other agents should use this API instead of opening the database.
         Sentinel probes GET http://127.0.0.1:\(LoadmonAPI.defaultPort)/health and keeps 512 bytes.
-        Explore with /v1/latest, /v1/samples, /v1/processes, /v1/processes/tree,
-        /v1/processes/{id}/samples, /v1/lives, /v1/directories,
-        /v1/directories/problems, and /v1/directories/growth.
-        /v1/processes/tree is the sweep's tree. Totals are already rolled up
-        from the leaves. cutoff (default 0.6) only hides lighter siblings.
-        /v1/processes/{id} is that process alone. problems is stored size, the
-        same cutoff on directory bytes. growth is recent file I/O, and the same
-        bytes-per-second figure is on each problem node.
-        The disk-use tree is this process's in-memory census of the home volume.
-        Do not start a second writer.
+        /v1/samples are stored five-second system rows. /v1/processes/tree is the
+        latest tick's process tree, totals rolled up from the leaves.
+        /v1/processes/{id}/samples is one process: five-second rows for the last
+        hour, minute rows for eight days, hourly rows after that.
+        /v1/directories/problems is the disk-use census of the home volume.
+        Run development builds with --data-dir and another --addr port. Never
+        point a second daemon at the live data directory.
         """
     )
     exit(0)
@@ -70,34 +72,39 @@ guard let home = LoadmonPaths.homeDirectory() else {
     exit(1)
 }
 
-let store: Store
+let liveDirectory = (LoadmonPaths.databasePath(home: home) as NSString).deletingLastPathComponent
+let development = argumentValue("--data-dir") != nil
+let dataDirectory = argumentValue("--data-dir").map { ($0 as NSString).expandingTildeInPath } ?? liveDirectory
+
+let daemon: Daemon
 do {
-    store = try Store(path: LoadmonPaths.databasePath(home: home), busyTimeoutMS: 400)
+    daemon = try Daemon(options: DaemonOptions(dataDirectory: dataDirectory, home: home, development: development))
 } catch {
     fputs("loadmon-api: \(error)\n", stderr)
     exit(1)
 }
 
-let collector = Collector(store: store)
+// The legacy file is read for the directory routes until phase 8. It is never written.
+let legacyPath = (dataDirectory as NSString).appendingPathComponent("metrics.sqlite")
+let legacy: Store? = FileManager.default.fileExists(atPath: legacyPath)
+    ? (try? Store(path: legacyPath, busyTimeoutMS: 400))
+    : nil
+
 let occupancy = OccupancyTree()
-collector.trackOccupancy(occupancy)
-collector.setRecording(false)
-collector.start()
-let walker: OccupancyWalker?
-if let volume = VolumeMount.containing(home) {
-    let started = OccupancyWalker(tree: occupancy, root: volume.mount, volumeID: volume.id)
-    started.start()
-    walker = started
-} else {
-    walker = nil
-    fputs("loadmon-api: no volume for \(home)\n", stderr)
+var walker: OccupancyWalker?
+if !CommandLine.arguments.contains("--no-disk-walk") {
+    if let volume = VolumeMount.containing(home) {
+        let started = OccupancyWalker(tree: occupancy, root: volume.mount, volumeID: volume.id)
+        started.start()
+        walker = started
+    } else {
+        fputs("loadmon-api: no volume for \(home)\n", stderr)
+    }
 }
-_ = walker
-let server = LoadmonServer(
-    store: { store },
-    tree: { collector.processTree() },
-    disk: { occupancy.view() }
-)
+let walking = walker != nil
+
+let api = DaemonAPI(daemon: daemon, legacy: { legacy }, disk: { walking ? occupancy.view() : nil })
+let server = LoadmonServer { method, target in api.reply(method: method, target: target) }
 let port: UInt16
 do {
     port = try server.start(host: address.host, port: address.port)
@@ -105,29 +112,19 @@ do {
     fputs("loadmon-api: \(error)\n", stderr)
     exit(1)
 }
-fputs("loadmon-api listening on \(address.host):\(port)\n", stderr)
+daemon.start()
+fputs("loadmon-api \(version) listening on \(address.host):\(port) data \(dataDirectory)\(development ? " (development)" : "")\n", stderr)
 
-let lock = WriterLock()
-let lockPath = LoadmonPaths.writerLock(database: store.path)
-var collecting = false
-var reportedYield = false
-while true {
-    let now = Date().timeIntervalSince1970
-    let yield = RootHelper.isRunning() || store.rootWriterIsLive(at: now)
-    if yield {
-        if collecting || !reportedYield {
-            collector.setRecording(false)
-            fputs("loadmon-api reading only; root collector is live\n", stderr)
-            collecting = false
-            reportedYield = true
-        }
-        lock.release()
-    } else if !collecting, lock.tryAcquire(path: lockPath) {
-        collector.setRecording(true)
-        collecting = true
-        reportedYield = false
-        fputs("loadmon-api collecting\n", stderr)
+var signalSources: [DispatchSourceSignal] = []
+for number in [SIGTERM, SIGINT] {
+    signal(number, SIG_IGN)
+    let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
+    source.setEventHandler {
+        server.stop()
+        daemon.stop()
+        exit(0)
     }
-    collector.setDetail(LoadmonPaths.detailIsFresh(home: home))
-    Thread.sleep(forTimeInterval: 1)
+    source.resume()
+    signalSources.append(source)
 }
+dispatchMain()

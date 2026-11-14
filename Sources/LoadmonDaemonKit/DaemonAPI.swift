@@ -1,0 +1,384 @@
+// Copyright 2026 Marcelo Cantos
+// SPDX-License-Identifier: Apache-2.0
+
+import Foundation
+import LoadmonKit
+
+/// The daemon's routes. Section 13 of docs/design.md.
+/// Directory routes still come from the legacy census until phase 8.
+public struct DaemonAPI {
+    public static let apiVersion = 2
+    public static let defaultWindow: Int64 = 3600
+    public static let maxSampleLimit = 4096
+    public static let defaultSampleLimit = 720
+    public static let defaultLifeLimit = 100
+    public static let maxLifeLimit = 1000
+    public static let maxColumns = 2000
+
+    public let daemon: Daemon
+    public let legacy: () -> Store?
+    public let disk: () -> OccupancyView?
+
+    public init(daemon: Daemon, legacy: @escaping () -> Store?, disk: @escaping () -> OccupancyView?) {
+        self.daemon = daemon
+        self.legacy = legacy
+        self.disk = disk
+    }
+
+    public func reply(method: String, target: String, now: Double = Date().timeIntervalSince1970) -> APIReply {
+        guard method == "GET" else { return LoadmonAPI.notAllowed() }
+        guard let parsed = LoadmonAPI.parseTarget(target) else { return LoadmonAPI.badRequest("bad request") }
+        let path = parsed.path
+        let query = parsed.query
+        let snap = daemon.snapshot()
+        switch path {
+        case "/health":
+            return LoadmonAPI.text(DaemonAPI.healthLine(snap, schema: daemon.database.schemaVersion, now: now))
+        case "/v1":
+            return LoadmonAPI.jsonOK(catalog())
+        case "/v1/latest":
+            return latest(snap)
+        case "/v1/samples":
+            return samples(query: query, now: now)
+        case "/v1/processes":
+            return LoadmonAPI.jsonOK(["processes": snap.ranked.map(processJSON)])
+        case "/v1/processes/tree":
+            return LoadmonAPI.reply(method: method, target: target, store: nil, tree: snap.tree, now: now)
+        case "/v1/lives":
+            return lives(query: query)
+        case "/v1/graph":
+            return graph(query: query, snap: snap, now: now)
+        case "/v1/ui/status":
+            return status(query: query, snap: snap, now: now)
+        case "/v1/directories", "/v1/directories/growth", "/v1/directories/problems":
+            return LoadmonAPI.reply(method: method, target: target, store: legacy(),
+                                    disk: path == "/v1/directories/problems" ? disk() : nil, now: now)
+        default:
+            return processRoute(path: path, query: query, snap: snap, now: now)
+        }
+    }
+
+    // MARK: Health and status
+
+    /// One line under 512 bytes. The first seven fields keep the format Sentinel reads.
+    public static func healthLine(_ snap: DaemonSnapshot, schema: Int, now: Double) -> String {
+        guard let tick = snap.tick, let at = snap.tickAt else { return "empty loadmon no samples\n" }
+        let age = max(0, Int((now - at).rounded(.down)))
+        let foldLimit = Double(Defaults.staleFolds * Defaults.foldSeconds) + Defaults.tickSeconds
+        let lastWrite = snap.lastFoldAt ?? snap.started
+        let fresh = now - at <= 3 * Defaults.tickSeconds && now - lastWrite <= foldLimit && snap.foldError == nil
+        let installed = snap.installed.map { iso($0) } ?? "unknown"
+        let sample = tick.sample
+        return String(
+            format: "%@ cpu=%.1f gpu=%.1f net=%.1f disk=%.1f age=%ds writer=user mem=%.1f schema=%d installed=%@ rows=%d\n",
+            fresh ? "ok" : "stale",
+            sample.cpu, sample.gpu, sample.net, sample.diskIO, age,
+            sample.mem, schema, installed, snap.lastFoldRows
+        )
+    }
+
+    private func status(query: [String: String], snap: DaemonSnapshot, now: Double) -> APIReply {
+        if let raw = query["detail"] {
+            guard raw == "0" || raw == "1" else { return LoadmonAPI.badRequest("bad query") }
+            if raw == "1" { daemon.requestDetail() }
+        }
+        var body: [String: Any] = ["api": DaemonAPI.apiVersion, "level": "ok", "incidents_open": 0, "mode": "observe"]
+        if let tick = snap.tick, let at = snap.tickAt {
+            let sample = tick.sample
+            body["ts"] = at
+            body["cpu"] = sample.cpu
+            body["gpu"] = sample.gpu
+            body["net"] = sample.net
+            body["disk_io"] = sample.diskIO
+            body["mem"] = sample.mem
+            body["disk_used"] = sample.diskUsed
+        } else {
+            body["ts"] = NSNull()
+        }
+        var me: [String: Any] = ["started": snap.started]
+        if let usage = daemon.selfUsage() {
+            me["cpu_ns"] = NSNumber(value: usage.ownNs)
+            me["written_bytes"] = NSNumber(value: usage.writtenBytes)
+            me["resident_bytes"] = NSNumber(value: usage.footprint)
+        }
+        me["database_bytes"] = NSNumber(value: daemon.database.fileBytes())
+        body["self"] = me
+        if let view = disk() {
+            body["disk"] = ["scanning": view.scanning, "measured_at": view.measuredAt ?? NSNull()] as [String: Any]
+        } else {
+            body["disk"] = ["scanning": false, "measured_at": NSNull()] as [String: Any]
+        }
+        body["detail"] = snap.detail
+        return LoadmonAPI.jsonOK(body)
+    }
+
+    private func catalog() -> [String: Any] {
+        [
+            "service": "loadmon",
+            "api": DaemonAPI.apiVersion,
+            "interval_seconds": Defaults.tickSeconds,
+            "source": "five-second samples",
+            "routes": [
+                "/health",
+                "/v1/latest",
+                "/v1/samples",
+                "/v1/graph",
+                "/v1/ui/status",
+                "/v1/processes",
+                "/v1/processes/tree",
+                "/v1/processes/{id}",
+                "/v1/processes/{id}/samples",
+                "/v1/lives",
+                "/v1/directories",
+                "/v1/directories/growth",
+                "/v1/directories/problems",
+            ],
+        ]
+    }
+
+    // MARK: System
+
+    private func latest(_ snap: DaemonSnapshot) -> APIReply {
+        guard let tick = snap.tick, let at = snap.tickAt else { return LoadmonAPI.jsonOK(["sample": NSNull()]) }
+        let directories = legacy()?.latest()?.tick.directories ?? []
+        return LoadmonAPI.jsonOK([
+            "ts": at,
+            "cpu": tick.sample.cpu,
+            "gpu": tick.sample.gpu,
+            "net": tick.sample.net,
+            "disk": tick.sample.diskIO,
+            "mem": tick.sample.mem,
+            "mem_pressure": tick.sample.memPressure,
+            "swap_bytes": NSNumber(value: tick.sample.swapBytes),
+            "disk_free_bytes": NSNumber(value: tick.sample.diskFreeBytes),
+            "disk_used": tick.sample.diskUsed,
+            "net_bytes_per_sec": tick.netBytesPerSec,
+            "disk_bytes_per_sec": tick.diskBytesPerSec,
+            "link_mbps": tick.linkMbps,
+            "interface": tick.interface,
+            "disk_device": tick.diskDevice,
+            "root": false,
+            "processes": snap.ranked.map(processJSON),
+            "directories": directories.map { row -> [String: Any] in
+                [
+                    "path": row.path,
+                    "bytes_per_sec": row.bytesPerSec,
+                    "share": row.share,
+                    "scattered": row.scattered,
+                    "hottest_file": row.hottestFile ?? NSNull(),
+                ]
+            },
+        ])
+    }
+
+    private func samples(query: [String: String], now: Double) -> APIReply {
+        guard let window = DaemonAPI.window(query, now: now) else { return LoadmonAPI.badRequest("bad query") }
+        let page = daemon.database.sysSamples(from: window.from, to: window.to, limit: window.limit)
+        var body: [String: Any] = [
+            "interval_seconds": Defaults.tickSeconds,
+            "step": Int(Defaults.tickSeconds),
+            "from": window.from,
+            "to": window.to,
+            "limit": window.limit,
+            "truncated": page.truncated,
+            "samples": page.rows.map { row -> [String: Any] in
+                [
+                    "ts": row.ts,
+                    "cpu": row.cpu,
+                    "gpu": row.gpu,
+                    "net": row.net,
+                    "disk": row.diskIO,
+                    "mem": row.mem,
+                    "mem_pressure": row.memPressure,
+                    "swap_bytes": NSNumber(value: row.swapBytes),
+                    "disk_free_bytes": NSNumber(value: row.diskFreeBytes),
+                ]
+            },
+        ]
+        if page.truncated, let last = page.rows.last { body["next_from"] = last.ts }
+        return LoadmonAPI.jsonOK(body)
+    }
+
+    private func graph(query: [String: String], snap: DaemonSnapshot, now: Double) -> APIReply {
+        var columns = TimeScale.columns
+        if let raw = query["columns"] {
+            guard let value = Int(raw), value >= 1, value <= DaemonAPI.maxColumns else { return LoadmonAPI.badRequest("bad query") }
+            columns = value
+        }
+        guard query["workload"] == nil, query["process"] == nil else {
+            return LoadmonAPI.badRequest("per-process graphs arrive in phase 2")
+        }
+        let series = daemon.graph(columns: columns)
+        var out: [String: Any] = [:]
+        for (name, values) in series {
+            out[name] = values.map { value -> Any in value.map { $0 } ?? NSNull() }
+        }
+        return LoadmonAPI.jsonOK([
+            "columns": columns,
+            "newest_age": TimeScale.recentAge,
+            "oldest_age": TimeScale.distantAge,
+            "ts": snap.tickAt ?? now,
+            "series": out,
+        ])
+    }
+
+    // MARK: Processes
+
+    private func lives(query: [String: String]) -> APIReply {
+        var limit = DaemonAPI.defaultLifeLimit
+        if let raw = query["limit"] {
+            guard let value = Int(raw), value >= 1 else { return LoadmonAPI.badRequest("bad query") }
+            limit = min(value, DaemonAPI.maxLifeLimit)
+        }
+        let page = daemon.database.lives(limit: limit)
+        return LoadmonAPI.jsonOK([
+            "limit": limit,
+            "truncated": page.truncated,
+            "lives": page.rows.map { row -> [String: Any] in
+                [
+                    "id": row.proc.key.text,
+                    "pid": Int(row.proc.pid),
+                    "name": row.name,
+                    "started": Double(row.proc.startUs) / 1e6,
+                    "ended": row.ended.map { $0 as Any } ?? NSNull(),
+                ]
+            },
+        ])
+    }
+
+    private func processRoute(path: String, query: [String: String], snap: DaemonSnapshot, now: Double) -> APIReply {
+        let prefix = "/v1/processes/"
+        guard path.hasPrefix(prefix) else { return LoadmonAPI.notFound() }
+        let pieces = path.dropFirst(prefix.count).split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard pieces.count == 1 || (pieces.count == 2 && pieces[1] == "samples") else { return LoadmonAPI.notFound() }
+        guard let key = ProcessKey.parse(pieces[0]), let id = ProcID(key: key) else {
+            return LoadmonAPI.badRequest("bad process id")
+        }
+        let live = snap.processes[id]
+        let stored = daemon.database.storedProc(id)
+        if pieces.count == 1 {
+            guard live != nil || stored != nil else { return LoadmonAPI.notFound() }
+            var body: [String: Any] = [
+                "id": id.key.text,
+                "pid": Int(id.pid),
+                "started": Double(id.startUs) / 1e6,
+                "present": live != nil,
+                "ended": stored?.ended.map { $0 as Any } ?? NSNull(),
+                "name": live?.name ?? stored?.name ?? "",
+            ]
+            if let live {
+                let load = snap.loads.first { $0.id == id.key.bytes }
+                body["cpu"] = load?.cpu ?? 0
+                body["gpu"] = load?.gpu ?? 0
+                body["net"] = load?.net ?? 0
+                body["score"] = load?.score ?? 0
+                body["mem_bytes"] = NSNumber(value: live.usage.memBytes)
+                body["written_bytes"] = NSNumber(value: live.usage.writtenBytes)
+                body["read_bytes"] = NSNumber(value: live.usage.readBytes)
+                body["reaped_cpu_ns"] = NSNumber(value: live.usage.reapedNs)
+                body["parent"] = live.parent.map { $0.key.text as Any } ?? NSNull()
+                body["exe"] = live.exe
+                body["cwd"] = live.cwd
+                body["workload"] = live.workload
+                body["measured"] = live.measured
+            }
+            return LoadmonAPI.jsonOK(body)
+        }
+        guard let window = DaemonAPI.window(query, now: now) else { return LoadmonAPI.badRequest("bad query") }
+        let ncpu = Double(snap.ncpu)
+        var rows: [[String: Any]] = []
+        var step = Int(Defaults.tickSeconds)
+        if window.from >= Int64(now) - Int64(LedgerLimits.ringSeconds), snap.processes[id] != nil || !daemon.ring(id).isEmpty {
+            for point in daemon.ring(id) where Int64(point.ts) > window.from && Int64(point.ts) <= window.to {
+                let ns = Defaults.tickSeconds * 1e9
+                rows.append([
+                    "ts": point.ts,
+                    "cpu": clamp(100 * Double(point.usage.cpuNs &+ point.usage.reapedNs) / ns / ncpu),
+                    "gpu": clamp(100 * Double(point.usage.gpuNs) / ns),
+                    "net": 0.0,
+                    "mem_bytes": NSNumber(value: point.usage.memBytes),
+                    "written_bytes": NSNumber(value: point.usage.writtenBytes),
+                ])
+            }
+        } else if let stored {
+            let hourly = window.from < Int64(now) - Retention.proc1m
+            step = hourly ? Int(Defaults.hourSeconds) : Int(Defaults.foldSeconds)
+            let seconds = Double(step)
+            for row in daemon.database.procSeries(dbID: stored.dbID, from: window.from, to: window.to, hourly: hourly, limit: window.limit + 1) {
+                rows.append([
+                    "ts": row.ts,
+                    "cpu": clamp(100 * Double(row.cpuMs + row.reapedMs) / 1000 / seconds / ncpu),
+                    "gpu": clamp(100 * Double(row.gpuMs) / 1000 / seconds),
+                    "net": 0.0,
+                    "mem_bytes": NSNumber(value: row.memMB << 20),
+                    "written_bytes": NSNumber(value: row.writtenKB << 10),
+                ])
+            }
+        } else if live == nil {
+            return LoadmonAPI.notFound()
+        }
+        let truncated = rows.count > window.limit
+        return LoadmonAPI.jsonOK([
+            "id": id.key.text,
+            "interval_seconds": step,
+            "step": step,
+            "from": window.from,
+            "to": window.to,
+            "limit": window.limit,
+            "truncated": truncated,
+            "samples": Array(rows.prefix(window.limit)),
+        ])
+    }
+
+    private func processJSON(_ row: ProcessDemand) -> [String: Any] {
+        [
+            "id": row.id.count == 16 ? ProcessKey(bytes: row.id).text : NSNull(),
+            "pid": Int(row.pid),
+            "ppid": Int(row.ppid),
+            "name": row.name,
+            "cpu": row.cpu,
+            "gpu": row.gpu,
+            "net": row.net,
+            "score": row.score,
+            "own_cpu": row.ownCPU,
+            "own_gpu": row.ownGPU,
+            "own_net": row.ownNet,
+            "depth": row.depth,
+            "share": row.share,
+        ]
+    }
+
+    // MARK: Helpers
+
+    struct Window {
+        var from: Int64
+        var to: Int64
+        var limit: Int
+    }
+
+    static func window(_ query: [String: String], now: Double) -> Window? {
+        var to = Int64(now)
+        if let raw = query["to"] {
+            guard let value = Double(raw), value.isFinite else { return nil }
+            to = Int64(value)
+        }
+        var from = to - defaultWindow
+        if let raw = query["from"] {
+            guard let value = Double(raw), value.isFinite else { return nil }
+            from = Int64(value)
+        }
+        guard from < to else { return nil }
+        var limit = defaultSampleLimit
+        if let raw = query["limit"] {
+            guard let value = Int(raw), value >= 1 else { return nil }
+            limit = min(value, maxSampleLimit)
+        }
+        return Window(from: from, to: to, limit: limit)
+    }
+
+    static func iso(_ date: Date) -> String {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter.string(from: date)
+    }
+}

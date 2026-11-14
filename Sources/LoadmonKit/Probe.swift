@@ -19,8 +19,8 @@ struct RawReading {
     var diskReadBytes: UInt64
     var diskWriteBytes: UInt64
     var diskDevice: String
-    var netRx: UInt32
-    var netTx: UInt32
+    var netRx: UInt64
+    var netTx: UInt64
     var netIface: String
     var linkMbps: Double
     var wifi: Bool
@@ -31,13 +31,32 @@ struct RawReading {
     var procPPID: [Int32: Int32]
 }
 
-final class SystemProbe {
-    let ncpu: Int
+/// Whole-machine counters for one moment. Counters are cumulative; the caller takes deltas.
+public struct SystemReading: Sendable {
+    public var mono: UInt64
+    public var cpuBusy: UInt32
+    public var cpuTotal: UInt32
+    public var gpuDevice: Double
+    public var gpuTimeByPid: [Int32: UInt64]
+    public var diskReadTime: UInt64
+    public var diskWriteTime: UInt64
+    public var diskReadBytes: UInt64
+    public var diskWriteBytes: UInt64
+    public var diskDevice: String
+    public var netRx: UInt64
+    public var netTx: UInt64
+    public var netIface: String
+    public var linkMbps: Double
+    public var wifi: Bool
+}
+
+public final class SystemProbe {
+    public let ncpu: Int
     private let ticksToNsNumer: UInt64
     private let ticksToNsDenom: UInt64
     private var diskBSD: String?
 
-    init() {
+    public init() {
         ncpu = max(1, ProcessInfo.processInfo.processorCount)
         var timebase = mach_timebase_info_data_t(numer: 1, denom: 1)
         mach_timebase_info(&timebase)
@@ -81,6 +100,31 @@ final class SystemProbe {
         )
     }
 
+    /// Everything except the per-process sweep. The daemon measures processes itself.
+    public func readSystem() -> SystemReading {
+        let cpu = readCPU()
+        let gpu = readGPU()
+        let disk = readDisk()
+        let net = readNet()
+        return SystemReading(
+            mono: clock_gettime_nsec_np(CLOCK_MONOTONIC),
+            cpuBusy: cpu.busy,
+            cpuTotal: cpu.total,
+            gpuDevice: gpu.device,
+            gpuTimeByPid: gpu.timeByPid,
+            diskReadTime: disk.readTime,
+            diskWriteTime: disk.writeTime,
+            diskReadBytes: disk.readBytes,
+            diskWriteBytes: disk.writeBytes,
+            diskDevice: disk.device,
+            netRx: net.rx,
+            netTx: net.tx,
+            netIface: net.iface,
+            linkMbps: net.linkMbps,
+            wifi: net.wifi
+        )
+    }
+
     /// Pid plus kernel start time. The same call after this pid has been reused returns a new key.
     func processIdentity(_ pid: Int32) -> (key: Data, started: Double, ppid: Int32)? {
         guard let row = kernelProcess(pid) else { return nil }
@@ -106,7 +150,7 @@ final class SystemProbe {
 
     /// Instantaneous device gauge. Cheap enough to read several times inside one
     /// sample period; the per-process client walk stays on the period itself.
-    func deviceUtilization() -> Double {
+    public func deviceUtilization() -> Double {
         var device = 0.0
         for className in ["AGXAccelerator", "IOAccelerator"] {
             var iter: io_iterator_t = 0
@@ -288,29 +332,12 @@ final class SystemProbe {
         return nil
     }
 
-    private func readNet() -> (rx: UInt32, tx: UInt32, iface: String, linkMbps: Double, wifi: Bool) {
+    private func readNet() -> (rx: UInt64, tx: UInt64, iface: String, linkMbps: Double, wifi: Bool) {
         let iface = primaryInterface() ?? "en0"
-        var rx: UInt32 = 0
-        var tx: UInt32 = 0
-        var baud: UInt32 = 0
-        var head: UnsafeMutablePointer<ifaddrs>?
-        if getifaddrs(&head) == 0, let head {
-            defer { freeifaddrs(head) }
-            var cursor: UnsafeMutablePointer<ifaddrs>? = head
-            while let current = cursor {
-                let name = String(cString: current.pointee.ifa_name)
-                if name == iface,
-                   let addr = current.pointee.ifa_addr,
-                   addr.pointee.sa_family == sa_family_t(AF_LINK),
-                   let data = current.pointee.ifa_data {
-                    let stats = data.assumingMemoryBound(to: if_data.self).pointee
-                    rx = stats.ifi_ibytes
-                    tx = stats.ifi_obytes
-                    baud = stats.ifi_baudrate
-                }
-                cursor = current.pointee.ifa_next
-            }
-        }
+        let counters = interfaceCounters(iface)
+        let rx = counters?.rx ?? 0
+        let tx = counters?.tx ?? 0
+        let baud = counters?.baud ?? 0
         let wifi = CWWiFiClient.shared().interface(withName: iface)
         let txRate = wifi?.transmitRate() ?? 0
         let mbps: Double
@@ -326,6 +353,34 @@ final class SystemProbe {
             isWifi = false
         }
         return (rx, tx, iface, mbps, isWifi)
+    }
+
+    /// 64-bit byte counters from the routing socket. `getifaddrs` reports 32-bit counters that wrap at 4 GiB.
+    private func interfaceCounters(_ name: String) -> (rx: UInt64, tx: UInt64, baud: UInt64)? {
+        let index = if_nametoindex(name)
+        guard index != 0 else { return nil }
+        var mib: [Int32] = [CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, Int32(index)]
+        var size = 0
+        guard sysctl(&mib, UInt32(mib.count), nil, &size, nil, 0) == 0, size > 0 else { return nil }
+        var buffer = [UInt8](repeating: 0, count: size)
+        guard sysctl(&mib, UInt32(mib.count), &buffer, &size, nil, 0) == 0 else { return nil }
+        return buffer.withUnsafeBytes { raw -> (UInt64, UInt64, UInt64)? in
+            var offset = 0
+            while offset + MemoryLayout<if_msghdr>.size <= size {
+                let header = raw.loadUnaligned(fromByteOffset: offset, as: if_msghdr.self)
+                let length = Int(header.ifm_msglen)
+                guard length > 0, offset + length <= size else { return nil }
+                if Int32(header.ifm_type) == RTM_IFINFO2,
+                   length >= MemoryLayout<if_msghdr2>.size {
+                    let info = raw.loadUnaligned(fromByteOffset: offset, as: if_msghdr2.self)
+                    if info.ifm_index == UInt16(index) {
+                        return (info.ifm_data.ifi_ibytes, info.ifm_data.ifi_obytes, UInt64(info.ifm_data.ifi_baudrate))
+                    }
+                }
+                offset += length
+            }
+            return nil
+        }
     }
 
     private func primaryInterface() -> String? {

@@ -41,20 +41,24 @@ The Disk meter and the graph series stay disk I/O, the service time described ab
 
 ## Local API
 
-`loadmon-api` serves that SQLite file on `127.0.0.1:18746`. Supervisor keeps the process up. It is not the menu bar app, and it is not `loadmond`. While `loadmond` is running, this process only reads. Otherwise it is the user-space collector, and the menu bar app leaves the writing to it. A lock file next to the database (`writer.lock`) is how those writers stay singular.
+`loadmon-api` is the daemon. Supervisor keeps it up, and it serves `127.0.0.1:18746`. It samples the machine and every process the user can read every five seconds, and it is the only writer of `~/Library/Application Support/Loadmon/loadmon.sqlite`. Each process has CPU (its own, and the CPU of children too short-lived to sample, credited when it reaps them), memory footprint, disk bytes read and written, GPU time, and network bytes while the popover is open. The machine adds memory used, memory pressure, swap and free disk space. Five-second system rows are kept eight days; minute rows sixty days for the system and eight days per process; hourly rows longer. The design is [docs/design.md](docs/design.md).
 
-Every value the API returns is one stored five-second reading. It does not return the log graph's column averages.
+During the move to that design the menu bar app still reads `metrics.sqlite`, which the older root helper `loadmond` writes, and the directory routes still come from that file and from the daemon's disk census.
+
+Run a development build beside the installed one with `--data-dir` and another port, for example `.build/release/loadmon-api --addr 127.0.0.1:18747 --data-dir /tmp/loadmon-dev --no-disk-walk`. Never point a second daemon at the live data directory.
 
 | Method | Path | Body |
 | --- | --- | --- |
-| GET | `/health` | One plain-text line: `ok`, `stale`, `empty`, or `busy`, then the latest CPU, GPU, network, and disk percentages. |
+| GET | `/health` | One plain-text line: `ok`, `stale` or `empty`, then the latest CPU, GPU, network and disk percentages, the age of the sample, `writer=user`, memory used, the schema version, when the running binary was installed, and the rows written by the last minute fold. `stale` means no sample for fifteen seconds or no database write for two minutes. |
 | GET | `/v1` | The route list. |
 | GET | `/v1/latest` | Latest system sample, process ranking, and directory ranking. |
 | GET | `/v1/samples?from=&to=&limit=` | System samples with `from < ts <= to`, in Unix seconds. The default window is the last hour. `limit` defaults to 720 and stops at 4096. Rows are oldest first. `next_from` is set when more rows remain; pass it back as `from`. |
 | GET | `/v1/processes` | Current process tree, flattened. `cpu`, `gpu`, `net`, and `score` include descendants. `own_cpu`, `own_gpu`, and `own_net` are that process alone. Children are indented by `depth` and kept, largest first, until they cover 60% of the level. |
 | GET | `/v1/processes/tree?cutoff=&depth=&limit=&pid=&hidden=` | The same tree, nested. `cutoff` defaults to `0.6`. `depth=1` returns that level only: each node has an empty `children` and `omitted` equal to how many children it has. `pid` asks for that process's children. A child that would sit above a heavier row later in the tree is left out of the default reply and counted in the top-level `omitted`; `hidden=1` returns those instead. Absent `depth` and `pid` return the full cutoff tree. `measure` is `process_subtree`. |
 | GET | `/v1/processes/{id}` | That process's life, and its own current demand if it is stored. This is the process alone, not its children. |
-| GET | `/v1/processes/{id}/samples` | That process's five-second CPU, GPU, and network slots. The window and limit match the system samples. Disk is not a per-process series. |
+| GET | `/v1/processes/{id}/samples` | That process alone. `step` is 5 for the last hour, 60 for minute rows (eight days) and 3600 beyond. Each sample has `cpu` (percent of all cores, including reaped children), `gpu`, `mem_bytes` and `written_bytes`. A process is stored only for minutes in which it was notable: 100 ms of CPU, 1 MiB of disk or network, or at least 64 MiB of memory that moved 10%. |
+| GET | `/v1/graph?columns=` | System series on the log time axis, oldest column first: `cpu`, `gpu`, `net`, `disk_io`, `mem`, `disk_used`. A column with no data is `null`. |
+| GET | `/v1/ui/status?detail=` | The meters for the menu bar, the daemon's own CPU, writes, memory and database size. `detail=1` keeps per-process network sampling running for ten seconds. |
 | GET | `/v1/lives?limit=` | Known process lives, newest start first. `limit` defaults to 100 and stops at 1000. |
 | GET | `/v1/directories` | Current directory ranking, the same dominance cut as the popover. This is recent I/O. |
 | GET | `/v1/directories/problems?cutoff=&depth=&path=&hidden=` | Trees that hold the bytes on disk. At each directory, children are ordered by stored subtree bytes and kept until they cover `cutoff` of that level. `cutoff` defaults to `0.6`. `depth=1` is that directory alone, with `child_count` and no children. `depth=2` adds its children and not theirs. `path` selects the directory; without `depth` that is the directory plus one level of children. `hidden=1` returns the children that sit above a heavier directory. `measure` is `directory_bytes` (allocated file bytes). `bytes_per_sec` on a node is recent I/O under that tree. `measured` is false until the server has finished a census. `scanning` is true while a walk is in progress. `partial` means some directories could not be read. Absent `depth` and `path` returns the whole cutoff tree. |
