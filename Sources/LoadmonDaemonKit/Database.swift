@@ -467,6 +467,25 @@ public final class Database: @unchecked Sendable {
         return out
     }
 
+    /// The free bytes of the first stored sample at or after `ts`, and its time.
+    public func freeBytes(atOrAfter ts: Int64) -> (ts: Int64, bytes: UInt64)? {
+        var out: (Int64, UInt64)?
+        read { db in
+            try db.run("SELECT ts, disk_free_bytes FROM sys_5s WHERE ts >= ? AND disk_free_bytes > 0 ORDER BY ts LIMIT 1",
+                       [.int(ts)]) { row in out = (row.int(0), UInt64(max(0, row.int(1)))) }
+        }
+        return out
+    }
+
+    /// The first stored workload minute, or nil when there is none.
+    public func firstWorkloadMinute() -> Int64? {
+        var out: Int64?
+        read { db in
+            try db.run("SELECT min(ts) FROM wl_1m") { row in out = row.isNull(0) ? nil : row.int(0) }
+        }
+        return out
+    }
+
     /// One workload's rows: minute rows, or hour rows when `hourly`.
     public func workloadSeries(key: String, from: Int64, to: Int64, hourly: Bool) -> [(ts: Int64, cpuMs: Int64, memMB: Int64, writtenKB: Int64, procs: Int64)] {
         let table = hourly ? "wl_1h" : "wl_1m"

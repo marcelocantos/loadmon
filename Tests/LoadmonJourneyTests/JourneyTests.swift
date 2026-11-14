@@ -126,11 +126,17 @@ private final class Journey {
     }
 
     func stop() {
+        halt()
+        try? FileManager.default.removeItem(at: root)
+    }
+
+    /// Stops the daemon (SIGTERM, so it writes what it buffered) and keeps its data.
+    func halt() {
         if let daemon, daemon.isRunning {
             daemon.terminate()
             daemon.waitUntilExit()
         }
-        try? FileManager.default.removeItem(at: root)
+        daemon = nil
     }
 
     func get(_ path: String) -> String? {
@@ -648,4 +654,32 @@ func journeySpaceKeptInAProjectsLocationOutsideItsTreeGoesToTheOwner() throws {
 
     try FileManager.default.removeItem(at: output)
     #expect(waitUntil(60) { journey.incidents(all: false).isEmpty }, "the incident did not resolve after the space was freed")
+}
+
+/// Journey 9: a workload's hour of writes survives a restart of the daemon (🎯T7.1). After the
+/// restart the in-memory hour is empty; stored rows fill the part before it.
+@Test(.enabled(if: enabled), .timeLimit(.minutes(4)))
+func journeyAWorkloadsHourSurvivesARestart() throws {
+    let thread = threadID(9)
+    let journey = try Journey(config: ["mode": "observe"], thread: thread)
+    defer { journey.stop() }
+    try journey.start()
+    let key = "t3:\(thread)"
+    func written() -> Double {
+        let list = journey.object("/v1/workloads?window=3600&sort=written&limit=500")?["workloads"] as? [[String: Any]] ?? []
+        return (list.first { $0["key"] as? String == key }?["written_bytes"] as? NSNumber)?.doubleValue ?? 0
+    }
+    let burner = try burn(["--delay", "3", "--write", "300", "--hold", "8"], environment: ["T3CODE_THREAD_ID": thread],
+                          in: journey.root)
+    burner.waitUntilExit()
+    #expect(waitUntil(60) { written() >= 290 * 1_048_576 }, "the writes were never counted: \(written())")
+    let before = written()
+    // Let the fold that holds the writes reach the database, then restart.
+    Thread.sleep(forTimeInterval: 12)
+    journey.halt()
+    try journey.start()
+    let after = written()
+    let reply = journey.object("/v1/workloads?window=3600&sort=written&limit=5")
+    #expect(after >= before * 0.95, "before \(before), after \(after): \(reply ?? [:])")
+    #expect(((reply?["stored_seconds"] as? NSNumber)?.doubleValue ?? 0) > 0)
 }

@@ -214,3 +214,16 @@ private func rules(_ evaluation: Evaluation, _ key: String?) -> [RuleName] {
     #expect(!Glob.matches("owner:test:*", "owner:jevons:x"))
     #expect(Glob.matches("*:x", "owner:test:x"))
 }
+
+@Test func freeSpaceAccountingLabelsWhatWritesDoNotExplain() {
+    let gibs = Int64(gib)
+    let short = FreeAccounting(seconds: 3600, fellBytes: 50 * gibs, writtenBytes: UInt64(0.1 * Double(gib)))
+    #expect(short.unexplainedBytes == 50 * gibs - Int64(0.1 * Double(gib)))
+    #expect(short.text.contains("Free space fell 50.0 GiB over the last 60 min"))
+    #expect(short.text.contains("49.9 GiB is unexplained"))
+    let over = FreeAccounting(seconds: 3600, fellBytes: 2 * gibs, writtenBytes: 9 * UInt64(gib))
+    #expect(over.unexplainedBytes == -7 * gibs)
+    #expect(over.text.contains("more than the fall: writes are not space"))
+    let rose = FreeAccounting(seconds: 1800, fellBytes: -3 * gibs, writtenBytes: UInt64(gib))
+    #expect(rose.text.contains("did not fall over the last 30 min (it rose 3.0 GiB)"))
+}

@@ -1276,6 +1276,17 @@ daemon probes that pid and its parent chain at once and attributes them
  "memory": {"by_rule": {}, "unobserved": 0.0}}
 ```
 
+Windows of an hour or less come from the in-memory rings. The part of the
+window before this daemon started is filled from stored `wl_1m` rows, up
+to the fold it started in, so a restart does not empty the hour (🎯T7.1).
+`seconds` is what the rates divide by, and `stored_seconds` is how much of
+it came from stored rows. `disk` accounts for free space over the window
+(🎯T7.2): `free_fell_bytes` (negative when free space rose) from the first
+stored sample of the window to now, `written_bytes` summed over every
+workload, and `unexplained_bytes`, the difference. Writes are logical
+bytes and are not space, so the remainder is labelled rather than
+assigned, and it is negative when writes exceed the fall.
+
 ### 13.6 Incidents
 
 `GET /v1/incidents?state=open|all&workload=<key>&limit=100`

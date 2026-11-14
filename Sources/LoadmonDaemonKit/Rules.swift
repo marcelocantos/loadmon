@@ -639,6 +639,38 @@ public enum Rules {
     }
 }
 
+/// How far free space fell over a window against what the measured workloads wrote (🎯T7.2).
+/// Writes are logical bytes, so they are not space: an overwrite or a file deleted again writes
+/// without using space, and APFS snapshots, swap and processes Loadmon cannot read use space
+/// without a measured write. The remainder is labelled unexplained, never assigned.
+public struct FreeAccounting: Equatable, Sendable {
+    public var seconds: Double
+    /// Positive when free space fell; negative when it rose.
+    public var fellBytes: Int64
+    public var writtenBytes: UInt64
+    public var unexplainedBytes: Int64
+    public var text: String
+
+    public init(seconds: Double, fellBytes: Int64, writtenBytes: UInt64) {
+        self.seconds = seconds
+        self.fellBytes = fellBytes
+        self.writtenBytes = writtenBytes
+        unexplainedBytes = fellBytes - Int64(clamping: writtenBytes)
+        let span = Format.duration(seconds)
+        if fellBytes <= 0 {
+            text = "Free space did not fall over the last \(span) (it rose \(Format.bytes(UInt64(-fellBytes)))); "
+                + "measured workloads wrote \(Format.bytes(writtenBytes))."
+        } else if unexplainedBytes > 0 {
+            text = "Free space fell \(Format.bytes(UInt64(fellBytes))) over the last \(span); measured workloads wrote "
+                + "\(Format.bytes(writtenBytes)), so \(Format.bytes(UInt64(unexplainedBytes))) is unexplained: processes Loadmon "
+                + "cannot read, APFS snapshots, swap, or files that grew in place."
+        } else {
+            text = "Free space fell \(Format.bytes(UInt64(fellBytes))) over the last \(span); measured workloads wrote "
+                + "\(Format.bytes(writtenBytes)), more than the fall: writes are not space (overwrites, files deleted again)."
+        }
+    }
+}
+
 /// Numbers in messages are formatted by Loadmon (section 11.2).
 public enum Format {
     public static func bytes(_ value: UInt64) -> String {

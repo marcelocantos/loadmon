@@ -43,58 +43,131 @@ extension DaemonAPI {
         return value
     }
 
-    /// Workload totals for a window: the rings for an hour or less, minute rows beyond.
-    /// Rates divide by the part of the window the daemon has actually been running.
-    private func totals(window requested: Double, now: Double) -> [[String: Any]] {
-        let window = max(daemon.tickSeconds, min(requested, now - daemon.snapshot().started))
+    /// The span of a window that rows stored before this daemon started cover (🎯T7.1): from the
+    /// window's start, or the first stored minute, up to the fold this daemon started in. The
+    /// fold of the restart is left to the ring, so it is not counted twice.
+    func storedSpan(requested: Double, now: Double) -> (from: Double, to: Double)? {
+        let started = daemon.snapshot().started
+        let fold = Double(daemon.foldSeconds)
+        let to = (started / fold).rounded(.down) * fold
+        guard let first = daemon.database.firstWorkloadMinute() else { return nil }
+        let from = max(now - requested, Double(first))
+        return to > from ? (from, to) : nil
+    }
+
+    struct Accumulated {
+        var key: String
+        var kind: String
+        var rule: Int
+        var title: String
+        var view: WorkloadView?
+        var cpuNs: UInt64 = 0
+        var peakCores = 0.0
+        var memMax: UInt64 = 0
+        var readBytes: UInt64 = 0
+        var writtenBytes: UInt64 = 0
+        var netBytes: UInt64 = 0
+        var gpuNs: UInt64 = 0
+        var procs = 0
+    }
+
+    /// Workload totals for a window, and the seconds the rates divide by. An hour or less comes
+    /// from the rings, with the part before this daemon started filled from stored minute rows;
+    /// longer windows come from stored rows alone.
+    func totals(window requested: Double, now: Double) -> (rows: [[String: Any]], seconds: Double, storedSeconds: Double) {
+        let started = daemon.snapshot().started
         var openByKey: [String: Int] = [:]
         for incident in daemon.detector.openIncidents() {
             if let key = incident.workload { openByKey[key, default: 0] += 1 }
         }
+        var acc: [String: Accumulated] = [:]
+        var seconds: Double
+        var storedSeconds = 0.0
+        func addStored(from: Double, to: Double) {
+            for row in daemon.database.workloadTotals(from: Int64(from), to: Int64(to)) {
+                var a = acc[row.key] ?? Accumulated(key: row.key, kind: row.kind, rule: row.rule, title: row.title)
+                a.cpuNs &+= UInt64(max(0, row.cpuMs)) * 1_000_000
+                a.peakCores = max(a.peakCores, Double(row.peak) / 1000)
+                a.memMax = max(a.memMax, UInt64(max(0, row.memMB)) << 20)
+                a.readBytes &+= UInt64(max(0, row.readKB)) << 10
+                a.writtenBytes &+= UInt64(max(0, row.writtenKB)) << 10
+                a.netBytes &+= UInt64(max(0, row.netKB)) << 10
+                a.gpuNs &+= UInt64(max(0, row.gpuMs)) * 1_000_000
+                a.procs = max(a.procs, Int(row.procs))
+                acc[row.key] = a
+            }
+        }
         if requested <= DaemonAPI.ringWindow {
-            return daemon.workloadTotals(since: now - window).map { totals in
+            let ringFrom = max(now - requested, started)
+            for totals in daemon.workloadTotals(since: ringFrom) {
                 let view = totals.view
+                var a = acc[view.ref.key] ?? Accumulated(key: view.ref.key, kind: view.ref.kind, rule: view.ref.rule, title: view.title)
+                a.view = view
+                a.cpuNs &+= totals.cpuNs
+                a.peakCores = max(a.peakCores, Double(totals.peakCPUNsPerTick) / 1e9 / daemon.tickSeconds)
+                a.memMax = max(a.memMax, totals.memMax)
+                a.readBytes &+= totals.readBytes
+                a.writtenBytes &+= totals.writtenBytes
+                a.netBytes &+= totals.netBytes
+                a.gpuNs &+= totals.gpuNs
+                a.procs = max(a.procs, totals.procsMax)
+                acc[view.ref.key] = a
+            }
+            seconds = now - ringFrom
+            if let span = storedSpan(requested: requested, now: now) {
+                addStored(from: span.from, to: span.to)
+                storedSeconds = span.to - span.from
+                seconds = now - span.from
+            }
+        } else {
+            seconds = min(requested, now - Double(daemon.database.firstWorkloadMinute() ?? Int64(started)))
+            addStored(from: now - seconds, to: now)
+            storedSeconds = seconds
+        }
+        seconds = max(daemon.tickSeconds, seconds)
+        let rows = acc.values.map { a -> [String: Any] in
+            var row: [String: Any] = [
+                "incidents_open": openByKey[a.key] ?? 0,
+                "key": a.key,
+                "kind": a.kind,
+                "rule": a.rule,
+                "title": a.view?.title ?? a.title,
+                "cpu_cores": Double(a.cpuNs) / 1e9 / seconds,
+                "cpu_peak_cores": a.peakCores,
+                "mem_bytes": NSNumber(value: a.memMax),
+                "read_bytes": NSNumber(value: a.readBytes),
+                "written_bytes": NSNumber(value: a.writtenBytes),
+                "net_bytes": NSNumber(value: a.netBytes),
+                "gpu_cores": Double(a.gpuNs) / 1e9 / seconds,
+                "procs": a.procs,
+            ]
+            if let view = a.view {
                 var driver: [String: Any] = ["state": NSNull()]
                 if let known = daemon.detector.driver(view.ref.key) {
                     driver = ["state": known.state, "link": known.link.map { $0 as Any } ?? NSNull()]
                 }
-                return [
-                    "driver": driver,
-                    "incidents_open": openByKey[view.ref.key] ?? 0,
-                    "key": view.ref.key,
-                    "kind": view.ref.kind,
-                    "rule": view.ref.rule,
-                    "title": view.title,
-                    "live_processes": view.live,
-                    "anchor": view.anchor.map { $0.key.text as Any } ?? NSNull(),
-                    "anchor_gone_at": view.anchorGoneAt.map { $0 as Any } ?? NSNull(),
-                    "cpu_cores": Double(totals.cpuNs) / 1e9 / window,
-                    "cpu_peak_cores": Double(totals.peakCPUNsPerTick) / 1e9 / daemon.tickSeconds,
-                    "mem_bytes": NSNumber(value: totals.memMax),
-                    "read_bytes": NSNumber(value: totals.readBytes),
-                    "written_bytes": NSNumber(value: totals.writtenBytes),
-                    "net_bytes": NSNumber(value: totals.netBytes),
-                    "gpu_cores": Double(totals.gpuNs) / 1e9 / window,
-                    "procs": totals.procsMax,
-                ]
+                row["driver"] = driver
+                row["live_processes"] = view.live
+                row["anchor"] = view.anchor.map { $0.key.text as Any } ?? NSNull()
+                row["anchor_gone_at"] = view.anchorGoneAt.map { $0 as Any } ?? NSNull()
             }
+            return row
         }
-        return daemon.database.workloadTotals(from: Int64(now - window), to: Int64(now)).map { row in
-            [
-                "key": row.key,
-                "kind": row.kind,
-                "rule": row.rule,
-                "title": row.title,
-                "cpu_cores": Double(row.cpuMs) / 1000 / window,
-                "cpu_peak_cores": Double(row.peak) / 1000,
-                "mem_bytes": NSNumber(value: row.memMB << 20),
-                "read_bytes": NSNumber(value: row.readKB << 10),
-                "written_bytes": NSNumber(value: row.writtenKB << 10),
-                "net_bytes": NSNumber(value: row.netKB << 10),
-                "gpu_cores": Double(row.gpuMs) / 1000 / window,
-                "procs": row.procs,
-            ]
-        }
+        return (rows, seconds, storedSeconds)
+    }
+
+    /// Free space now against the first stored sample of the window, and every workload's writes.
+    func freeAccounting(seconds: Double, rows: [[String: Any]], now: Double) -> FreeAccounting? {
+        guard let free = daemon.snapshot().tick?.sample.diskFreeBytes, free > 0,
+              let first = daemon.database.freeBytes(atOrAfter: Int64(now - seconds)) else { return nil }
+        let written = rows.reduce(UInt64(0)) { $0 &+ UInt64(DaemonAPI.number($1, "written_bytes")) }
+        return FreeAccounting(seconds: max(daemon.tickSeconds, now - Double(first.ts)),
+                              fellBytes: Int64(clamping: first.bytes) - Int64(clamping: free), writtenBytes: written)
+    }
+
+    static func accountingJSON(_ a: FreeAccounting) -> [String: Any] {
+        ["seconds": a.seconds, "free_fell_bytes": NSNumber(value: a.fellBytes), "written_bytes": NSNumber(value: a.writtenBytes),
+         "unexplained_bytes": NSNumber(value: a.unexplainedBytes), "text": a.text]
     }
 
     private static func sortKey(_ sort: String) -> String {
@@ -121,7 +194,8 @@ extension DaemonAPI {
             limit = min(value, DaemonAPI.maxWorkloadLimit)
         }
         let field = DaemonAPI.sortKey(sort)
-        let rows = totals(window: window, now: now).sorted { lhs, rhs in
+        let computed = totals(window: window, now: now)
+        let rows = computed.rows.sorted { lhs, rhs in
             let left = DaemonAPI.number(lhs, field)
             let right = DaemonAPI.number(rhs, field)
             if left == right { return (lhs["key"] as? String ?? "") < (rhs["key"] as? String ?? "") }
@@ -138,7 +212,10 @@ extension DaemonAPI {
             unobserved["cpu_cores"] = max(0, totals.coreSeconds / seconds - measuredCores)
         }
         return LoadmonAPI.jsonOK([
+            "disk": freeAccounting(seconds: computed.seconds, rows: computed.rows, now: now).map(DaemonAPI.accountingJSON) ?? NSNull(),
             "window": window,
+            "seconds": computed.seconds,
+            "stored_seconds": computed.storedSeconds,
             "sort": sort,
             "system": system,
             "unobserved": unobserved,
@@ -149,7 +226,8 @@ extension DaemonAPI {
 
     private func workload(key: String, query: [String: String], now: Double) -> APIReply {
         guard let window = window(query) else { return LoadmonAPI.badRequest("bad window") }
-        let rows = totals(window: min(window, DaemonAPI.ringWindow), now: now)
+        let computed = totals(window: min(window, DaemonAPI.ringWindow), now: now)
+        let rows = computed.rows
         let view = daemon.workloadView(key)
         guard view != nil || daemon.database.workloadExists(key) else { return LoadmonAPI.notFound() }
         var body = rows.first { $0["key"] as? String == key } ?? [
@@ -167,6 +245,8 @@ extension DaemonAPI {
             body["ended_at"] = view.endedAt.map { $0 as Any } ?? NSNull()
         }
         body["window"] = min(window, DaemonAPI.ringWindow)
+        body["seconds"] = computed.seconds
+        body["stored_seconds"] = computed.storedSeconds
         let processes = daemon.processTotals(workload: key, since: now - min(window, DaemonAPI.ringWindow))
             .sorted { lhs, rhs in
                 let left = lhs.cpuNs &+ lhs.reapedNs
