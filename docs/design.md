@@ -176,7 +176,8 @@ measurements above are why.
 | `loadmon-api` | user, under supervisor program `loadmon` | The daemon. Name kept so `make supervise` and Sentinel's port record keep working. |
 | `Loadmon` | user, menu bar | API client only. |
 | `loadmonctl` | whoever runs it | Thin API client for agents and the owner (section 14). The name avoids a clash between `Loadmon` and `loadmon` on a case-insensitive volume. |
-| `loadmon-burn` | tests only | Synthetic load: `--cpu N --mem MiB --write MiB --seconds S --children N --child-seconds S`. Not installed. A dependency of the test target so tests can find it in the build products. |
+| `loadmon-burn` | tests only | Synthetic load: `--cpu N --mem MiB --write MiB --seconds S --children N --child-seconds S --setsid`
+  (`--setsid` puts it in its own session, away from any terminal's foreground group). Not installed. A dependency of the test target so tests can find it in the build products. |
 | `loadmond` | root, optional | Privileged probe (section 5.4, phase 9). |
 
 The stale installed `loadmond` keeps running until the owner removes it
@@ -188,8 +189,9 @@ after phase 2.
 Two library targets, so that the app cannot touch the database by
 construction:
 
-- `LoadmonKit`: shared, pure. Models, `TimeScale`, `ProcessKey`, API JSON
-  types, an HTTP client, formatting. Links nothing but Foundation. The app
+- `LoadmonKit`: shared. Models, `TimeScale`, `ProcessKey`, API JSON types,
+  an HTTP client, formatting, and the action-journal replay (section 12.4).
+  Links nothing but Foundation. The app
   and `loadmonctl` depend only on this.
 - `LoadmonDaemonKit`: everything below. Links sqlite3 and IOKit. Only
   `loadmon-api`, `loadmond`, `loadmon-burn` and the tests depend on it.
@@ -308,8 +310,7 @@ refreshed once a minute.
 
 ### 6.3 Metrics
 
-Processes are measured in ascending `start_us` (parents before children;
-section 6.4 depends on it). Per process, per tick, as deltas of cumulative
+Processes are measured in ascending `start_us`. Per process, per tick, as deltas of cumulative
 counters from `proc_pid_rusage(RUSAGE_INFO_V4)`:
 
 | Metric | Unit | Source |
@@ -365,23 +366,30 @@ Each tick, in this order:
 ```
 1. List processes (KERN_PROC_ALL).
 
-2. V = processes that vanished this tick.
-   For each C in V, deepest first (descending start_us):
-       carry(C) = C.last_total + sum of carry(D) for D in V whose kparent was C
+2. Measure every listed process, in ascending start_us. For each one measured:
+       cpu_ns       = own_total_now - own_total      (first-sample rule of 6.3 applies)
+       reaped_delta = child_total_now - child_total  (zero on a first sample of a process seen mid-life)
+       own_total, child_total = the new cumulative values
+
+3. V = the processes that vanished this tick: those absent from the list,
+   plus those listed but whose measurement failed and that are not zombies
+   (they were reaped between step 1 and step 2).
+
+4. For each C in V, deepest first (descending start_us):
+       carry(C) = C.last_total
+                + the sum of C's unmatched pending amounts
+                + the sum of carry(D) for D in V whose kparent was C
    For each C in V whose kparent is a live measured process P (not in V):
        append (carry(C), now) to P.pending
    A vanished process whose kparent is pid 1, unmeasured, or unknown
    contributes nothing.
 
-3. For each live process P, in ascending start_us, measure it and compute:
-       cpu_ns       = own_total_now − P.own_total      (first-sample rule of 6.3 applies)
-       reaped_delta = child_total_now − P.child_total  (zero on a first sample of a process seen mid-life)
-       known        = min(reaped_delta, sum of P.pending amounts)
+5. For each live measured process P:
+       known       = min(reaped_delta, sum of P.pending amounts)
        remove `known` from P.pending, oldest entries first
-       P.reaped_ns  = reaped_delta − known
-       P.own_total, P.child_total = the new cumulative values
+       P.reaped_ns = reaped_delta - known
 
-4. Drop pending entries older than 60 seconds.
+6. Drop pending entries older than 60 seconds.
 ```
 
 Why each part is there:
@@ -391,12 +399,20 @@ Why each part is there:
   prior life onto its parent as one tick of `reaped_ns`.
 - `carry` handles a parent and child that exit in the same tick (the normal
   shape of a build: make, sh, cc). The child's known CPU travels with its
-  parent to the nearest surviving reaper.
+  parent to the nearest surviving reaper. A vanished process's own
+  unmatched pending travels too, because its reaper's counter includes it.
 - `kparent`, not `parent`, decides who gets the credit, because an orphan
   is reaped by launchd and its original parent's counters never rise.
-- Measuring parents before children means a child reaped in the middle of a
-  tick is seen as vanished on the next tick, when its credit and its
-  parent's counter rise meet. The opposite order would count it twice.
+- Matching happens after everything is measured and V is known, so a child
+  reaped in the middle of a tick meets its parent's counter rise in the
+  same tick whichever was read first. A credit whose counter rise has not
+  happened yet waits in `pending` for the next tick.
+
+Known bounded error: when a group kill makes a parent die before its
+child, launchd reaps the child, but the child's last known `kparent` was
+the dead parent, so its carry reaches a grandparent whose counter never
+receives it. That stale credit can cancel up to its own amount of genuine
+reaped CPU within 60 seconds: an undercount, never an overcount.
 
 `reaped_ns` belongs to P's workload and is shown on P's row as "exited
 children". Disk I/O of unobserved children cannot be recovered this way;
@@ -537,17 +553,24 @@ history stays.
   meets a rule's load condition or has an unresolved incident, at most once
   a minute, with a 20-second timeout. A failed poll is `unknown`, and
   `unknown` never satisfies a rule.
-- Every other kind: `active` while the anchor lives; `gone` from the moment
-  the anchor vanishes while other processes of the workload remain.
+- Every other kind: `active` while the anchor lives or any process in the
+  workload matches `agent_executables`; otherwise `gone`, from the moment
+  that stopped being true while other processes of the workload remain.
+  (A launcher that starts an agent and exits does not make the workload
+  `gone`; the agent exiting and leaving a dev server behind does.)
 
 ### 7.6 Coverage
 
 `GET /v1/coverage?window=` reports, for CPU-seconds, written bytes and
-footprint byte-seconds over the window, the share of the system total that
-belongs to workloads **created by** each rule (the `workload.rule` column),
-and the unobserved share. Rules 1 to 4 together are the agent-attributed
-share. This is the number that says whether the whole proposition holds
-(gate G1).
+footprint byte-seconds over the window:
+
+- `by_rule`: the share of the **system total** that belongs to workloads
+  created by each rule (the `workload.rule` column), and `unobserved`, the
+  share the daemon could not measure. These sum to 1.
+- `agent_share_of_measured`: the CPU, bytes or byte-seconds of workloads
+  created by rules 1 to 4, divided by everything measured (the system total
+  minus unobserved). This is the number gate G1 uses, so that system
+  processes the daemon cannot read before phase 9 do not count against it.
 
 ## 8. Storage
 
@@ -811,36 +834,43 @@ event).
 
 `driver` is fixed when the incident opens: `agent` when the workload has an
 agent driver that can be told (a `t3` thread that is neither `archived` nor
-`settled`, or a configured command); otherwise `owner`.
+`settled`, or a configured command); otherwise `owner`. If the T3 poll is
+`unknown` at that moment, treat the thread as tellable; a failed send then
+falls back to the owner (section 11.1).
 
 ### 10.2 Transitions
 
 `grace` = 10 minutes, `clear_after` = 5 minutes, `cooldown` = 60 minutes.
-"Cleared" means the rule's clear condition (section 9.2) has held for
-`clear_after`.
 
-Agent-driver incidents:
+- "Fires" means the rule's fire condition (section 9.2) holds at this
+  evaluation.
+- "Cleared" means the rule's clear condition has held for `clear_after`.
+- A rule can be doing neither (an `orphan` whose driver is active again but
+  whose load remains). Timers do not pause then; a step whose time has
+  passed happens at the first evaluation where the rule fires.
 
 | From | When | To | Effect |
 |---|---|---|---|
-| none | finding, and the pair's last incident resolved more than `cooldown` ago or never existed | `notified` | send the notice |
-| none | finding, and the pair's last incident resolved within `cooldown` | that incident, in its `prior_state` | reopen: send nothing already sent; timers keep their original timestamps, so an overdue step happens at the next evaluation |
-| `notified` | finding present, not acked, `grace` since `notified_at` | `reminded` | send the reminder |
-| `reminded` | finding present, not acked, `grace` since `reminded_at` | `escalated` | tell the owner (`info`); in `act` mode apply `background` |
-| `notified` or `reminded` | severity is `critical` | `escalated` | tell the owner (`problem`); in `act` mode apply section 12 |
+| none | fires, and the pair's last incident resolved more than `cooldown` ago or never existed | `notified` | send the notice |
+| none | fires, and the pair's last incident resolved within `cooldown` | that incident, in its `prior_state` | reopen: send nothing already sent; timers keep their original timestamps; in `act` mode re-apply `background` if the state is `escalated` |
+| `notified` | fires, not acked, `grace` since `notified_at` | `reminded` | send the reminder |
+| `reminded` | fires, not acked, `grace` since `reminded_at` | `escalated` | tell the owner (`info`); in `act` mode apply `background` |
+| `notified` or `reminded` | severity is `critical` | `escalated` | tell the owner (`problem`); in `act` mode apply section 12.1 |
+| `escalated` | severity becomes `critical`, and no owner `problem` has been sent for this incident | `escalated` | tell the owner (`problem`); in `act` mode apply section 12.1 |
 | any unresolved, no suspend outstanding | cleared | `resolved` | undo `background`; if `owner_told`, send the owner an `ok` |
 | any unresolved | workload ended | `resolved` | same |
 
-Owner-driver incidents (apps, services, sessions with no channel, and
-`unattributed`):
+Owner-driver incidents (apps, services, agent sessions with no channel, and
+`unattributed`) use the same table with these differences:
 
-| From | When | To | Effect |
-|---|---|---|---|
-| none | finding, as above | `notified` | one owner message: `problem` when critical, else `info` |
-| `notified` | severity becomes `critical` and the first message was `info` | `escalated` | one owner `problem` |
-| any unresolved | cleared, or workload ended | `resolved` | owner `ok` |
+- The notice goes to the owner: `problem` when critical, else `info`.
+- No reminder is sent; the state still advances, silently.
+- On reaching `escalated` the owner is told again only if the severity is
+  `critical` and the first message was `info`.
 
-Owner-driver incidents get no reminder and no actions.
+Actions depend on the workload's kind, not on who the driver is (section
+12): an agent-kind workload with the owner as driver is still throttled; an
+app or service never is.
 
 While a suspend is outstanding an incident cannot resolve: stopping the work
 removes the finding, so its absence proves nothing. After the suspend is
@@ -853,9 +883,11 @@ undone (section 12), clearing works normally.
   acked, the incident does not advance. A `critical` severity overrides an
   ack. The third ack of one incident also tells the owner (`info`).
 - `escalate(reason)`: moves to `escalated` and tells the owner (`problem`)
-  with the reason. It applies **no action**, in any mode. It is idempotent:
-  a second call records an event and sends nothing. This is the agent's
-  path when the only fix is destructive.
+  with the reason. The call itself applies **no action**, in any mode. It is
+  idempotent: a second call records an event and sends nothing. This is the
+  agent's path when the only fix is destructive. If the incident later
+  becomes `critical`, section 12.1 applies as for any other incident; the
+  owner already has a `problem`, so none is sent again.
 
 ### 10.4 Caps
 
@@ -900,7 +932,13 @@ protocol Notifier {
 |---|---|---|
 | T3 | `t3:` workloads whose thread is neither `archived` nor `settled` | `<t3_path> thread send --json <thread id> -`, message on stdin |
 | Command | `owner:<sub>:<id>` workloads with an entry `config.notify.commands[<sub>]` | the configured argv, with the single element `{id}` replaced by `<id>`, message on stdin |
-| Owner | owner-driver incidents and every escalation | `<blurter_path> send --app loadmon --severity <problem\|info\|ok> --subject <one line> --body - --key "<workload key>/<rule>" --link "http://127.0.0.1:18746/v1/incidents/<id>"` |
+| Owner | owner-driver incidents and every escalation | `<blurter_path> send --app loadmon --severity <problem\|info\|ok> --subject <one line> --body - --key "<owner key>" --link "http://127.0.0.1:18746/v1/incidents/<id>"` |
+
+Owner keys. blurter de-duplicates on `--key`, so distinct things get
+distinct keys: the incident's own condition uses
+`<workload key>/<rule>/<incident id>` for its `info`, `problem` and closing
+`ok`; an agent's escalation appends `/agent`; an automatic resume appends
+`/resume`; "the load is in protected processes" appends `/protected`.
 
 Rules for running a command:
 
@@ -988,11 +1026,17 @@ Two actions exist, both reversible:
 
 ### 12.1 When
 
-- An incident that reaches `escalated` by the reminder path: `background`.
-- An incident that reaches `escalated` by `critical` severity: `background`
-  at once; if it is still critical 2 minutes later and `suspend_used` is 0:
+Actions depend on the workload's kind and the incident's state, not on
+whether the driver is an agent or the owner.
+
+- An incident `escalated` with a non-critical severity: `background`.
+  `background` is part of being `escalated` in `act` mode: it is re-applied
+  after startup recovery and when a resolved incident reopens as
+  `escalated`.
+- An incident `escalated` with `critical` severity: `background` at once;
+  if it is still critical 2 minutes after that and `suspend_used` is 0:
   `suspend`.
-- An agent's `escalate` call: nothing.
+- An agent's `escalate` call by itself: nothing.
 
 ### 12.2 Which processes
 
@@ -1034,8 +1078,10 @@ load is in protected processes.
 - `suspend` is undone on `POST /v1/incidents/{id}/resume`, when the
   workload's driver or the owner asks; automatically after 60 minutes, with
   an owner `problem` ("resumed after 60 minutes; a decision is needed"); and
-  on daemon shutdown.
-- Any undo of a suspend sets `suspend_used`. An incident suspends at most
+  on daemon shutdown. The suspend actions message tells the driver about
+  the 60-minute limit.
+- Any undo of a suspend sets `suspend_used`, including an undo done by
+  startup recovery or by `loadmonctl recover`. An incident suspends at most
   once. If it is critical again afterwards it stays `escalated` with the
   owner already told.
 
@@ -1043,26 +1089,37 @@ load is in protected processes.
 
 `actions.journal` in the data directory is the source of truth for what
 Loadmon has changed. It is a plain append-only file of JSON lines
-`{"ts", "incident", "pid", "start_us", "action", "op": "do"|"undo"}`.
+`{"ts", "incident", "pid", "start_us", "action", "op": "do"|"undo"}`. The
+daemon holds an exclusive `flock` on it for as long as it runs.
+
+The replay code (read the journal, undo what is outstanding) lives in
+`LoadmonKit`, because both the daemon and `loadmonctl recover` use it. It
+needs only `kill`, `/usr/sbin/taskpolicy` and the start-time check.
 
 Invariants, each with a test:
 
-1. The action type is a two-case enum. The module contains no call that
-   sends a signal other than `SIGSTOP` and `SIGCONT`, and no call that
-   removes, truncates or writes a file other than the journal.
+1. The action type is a two-case enum. The action and replay code contain
+   no call that sends a signal other than `SIGSTOP` and `SIGCONT`, and no
+   call that removes, truncates or writes a file other than the journal.
 2. Before each do or undo: re-read the pid's start time and skip on
    mismatch.
 3. Append the `do` line and `fsync` before acting. Append `undo` after
    undoing.
 4. **Startup recovery runs first**, before the config or the database is
-   opened: read the journal, undo every `do` without an `undo` whose
-   process identity still matches, then truncate the journal. A daemon that
-   fails later in startup has therefore already released everything.
+   opened: take the lock, replay the journal, remember which incidents had
+   a suspend undone, truncate the journal. A daemon that fails later in
+   startup has therefore already released everything. Once the database is
+   open, set `suspend_used` on the remembered incidents and record an
+   `undo` event on each; then re-apply `background` where section 12.1
+   says it belongs.
 5. On `SIGTERM` and `SIGINT` the first thing the daemon does is undo every
    outstanding suspend, then every background, then the rest of shutdown.
    It must finish within the supervisor's 10-second stop wait (fact F17).
-6. `loadmonctl recover` performs the same journal replay without the
-   daemon, for the case where the daemon cannot start.
+6. `loadmonctl recover` performs the same replay without the daemon, for
+   the case where the daemon cannot start. It refuses to run when it cannot
+   take the lock (a daemon is alive). It leaves a marker line in the
+   journal naming the incidents it resumed, which the daemon's next startup
+   recovery reads for step 4.
 7. `observe` and `notify` modes never write the journal.
 
 ## 13. API
@@ -1192,7 +1249,8 @@ daemon probes that pid and its parent chain at once and attributes them
 
 ```json
 {"window": 86400,
- "cpu": {"total_core_seconds": 412000, "by_rule": {"1": 0.0, "2": 0.58, "3": 0.0, "4": 0.07, "7": 0.14, "8": 0.09}, "unobserved": 0.12},
+ "cpu": {"total_core_seconds": 412000, "by_rule": {"1": 0.0, "2": 0.58, "3": 0.0, "4": 0.07, "7": 0.14, "8": 0.09}, "unobserved": 0.12,
+         "agent_share_of_measured": 0.74},
  "written": {"total_bytes": 0, "by_rule": {}, "unobserved": 0.0},
  "memory": {"by_rule": {}, "unobserved": 0.0}}
 ```
@@ -1478,11 +1536,18 @@ good configuration and is reported on `/health` as `config=bad`.
     "suspend_after_seconds": 120,
     "suspend_max_seconds": 3600
   },
-  "timing": {"tick_seconds": 5, "fold_seconds": 60}
+  "timing": {"tick_seconds": 5, "fold_seconds": 60},
+  "dev": {"force_memory_state": null, "force_disk_state": null}
 }
 ```
 
-`timing` is honoured only in a development run; the deployed daemon always
+`timing` and `dev` are honoured only in a development run. `dev` forces a
+system state (`"warn"`, `"critical"`, `"low"`) that tests cannot produce on
+demand. When `scope.only` is set, a rule that compares workloads (largest
+footprint, share of bytes written, share of CPU) compares only the
+workloads in scope.
+
+For `timing`: the deployed daemon always
 uses 5 and 60. With `fold_seconds: 5` a "minute row" is a 5-second row and
 every rule window is whatever the config says in seconds, which is how the
 journeys run in under two minutes.
@@ -1563,15 +1628,19 @@ Each journey names its rule and thresholds in its config.
    then the owner stub receives one escalation. Run 60 seconds longer to
    prove no third driver message. (The per-workload and overall caps are
    proved by unit tests.)
-4. **Suspend and resume** (phase 6). Mode `act`. A `loadmon-burn` anchor
-   stamped `LOADMON_OWNER=test:j4` with `--children 2`, and `mem_pressure`
-   forced critical through thresholds. The children's state becomes stopped
-   (`ps -o state` shows `T`); the anchor's does not; the driver stub
-   receives the actions message. `loadmonctl resume` continues them and the
-   incident does not suspend again. Repeat and send the daemon `SIGTERM`
-   instead; the children continue. Repeat, `SIGKILL` the daemon, start it
-   again; the children continue. Repeat, `SIGKILL` the daemon, run
-   `loadmonctl recover`; the children continue.
+4. **Suspend and resume** (phase 6). Mode `act`;
+   `dev.force_memory_state` is `"critical"`; `mem_pressure.min_ram_share`
+   is 0.001; `notify.commands.test` is the stub, so the driver is an agent.
+   Start `loadmon-burn --setsid --mem 256 --children 2 --child-seconds 600`
+   stamped `LOADMON_OWNER=test:j4`; the burner is the anchor. The children's
+   state becomes stopped (`ps -o state` shows `T`); the anchor's does not;
+   the stub receives the notice and one actions message per action type.
+   `loadmonctl resume` continues the children and the incident does not
+   suspend again. Then three more runs, each from a fresh start: send the
+   daemon `SIGTERM` while suspended, and the children continue; `SIGKILL`
+   the daemon and start it again, and the children continue and
+   `suspend_used` is set; `SIGKILL` the daemon and run `loadmonctl recover`,
+   and the children continue.
 5. **Disk** (phase 8). `--disk-root` on a temporary directory. Write 2 GiB
    under it; within 2 minutes `/v1/directories/growth` includes that
    directory. Restart the daemon; `/v1/ui/status` shows `disk.walks`
@@ -1648,8 +1717,8 @@ Section 7 in full, the `workload` table, `/v1/workloads*`, `/v1/resolve`,
 Re-check facts R1 and R2 first.
 
 **Gate G1.** After 24 hours of deployed data, report `/v1/coverage` to the
-owner. If rules 1 to 4 together cover less than 60% of measured CPU-seconds
-on a day with agent work, stop: the proposition needs a different
+owner. If `cpu.agent_share_of_measured` is below 0.60 on a day with agent
+work, stop: the proposition needs a different
 attribution source, and that is the owner's decision.
 
 ### 20.4 Phase 4: detection in observe mode (🎯T2.4)
@@ -1708,6 +1777,13 @@ Add a dated line here whenever the build departs from this document or a
   kinds with a plain-file journal; development-run scope; process ids keep
   their form; legacy import dropped; module split; phase scope of routes
   and commands.
+- 2026-11-14: second review pass. Changed: matching in section 6.4 happens
+  after all measurement, and a vanished process's unmatched credit travels
+  with it; one transition table for both driver kinds, with actions decided
+  by workload kind; a transition from `escalated` to critical; recovery
+  sets `suspend_used`; distinct blurter keys; `recover` shares replay code
+  and takes a lock; driver state for kinds without T3; journey 4 made
+  runnable with a development-only state override.
 
 ## 22. Owner gates
 
@@ -1751,6 +1827,10 @@ Not verified; verify when the phase arrives and log the result.
 10. Whether `codex` and `grok` processes are caught by the default
     `agent_executables` through `invoked` or `script`. Check on live
     processes in phase 3 and extend the list.
-11. `sqlift` (the owner's SQLite migration tool) was not adopted, because
+11. How blurter treats a repeated `--key` (replace, or suppress). Its help
+    calls it a "dedup key override". Check in phase 5 and adjust the owner
+    keys of section 11.1 if distinct severities under one key are dropped.
+12. The group-kill undercount described at the end of section 6.4.
+13. `sqlift` (the owner's SQLite migration tool) was not adopted, because
     it would add a C++ dependency to a Swift package. If the owner prefers
     it, section 8's migration paragraph changes and nothing else.
