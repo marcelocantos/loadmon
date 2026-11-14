@@ -9,6 +9,7 @@ let package = Package(
         .executable(name: "loadmond", targets: ["loadmond"]),
         .executable(name: "loadmon-api", targets: ["loadmon-api"]),
         .executable(name: "loadmon-burn", targets: ["loadmon-burn"]),
+        .executable(name: "loadmonctl", targets: ["loadmonctl"]),
     ],
     targets: [
         // Shared by the app, loadmonctl and the daemon. Links nothing but Foundation,
@@ -48,6 +49,11 @@ let package = Package(
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
         .executableTarget(
+            name: "loadmonctl",
+            dependencies: ["LoadmonKit"],
+            swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
+        .executableTarget(
             name: "loadmon-burn",
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
@@ -59,6 +65,13 @@ let package = Package(
         .testTarget(
             name: "LoadmonDaemonKitTests",
             dependencies: ["LoadmonDaemonKit", "LoadmonKit", "loadmon-burn"],
+            swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
+        // Whole-daemon journeys (docs/design.md section 19.3). Skipped unless LOADMON_JOURNEY=1;
+        // `make journey` runs them.
+        .testTarget(
+            name: "LoadmonJourneyTests",
+            dependencies: ["loadmon-api", "loadmon-burn", "loadmonctl"],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
     ]

@@ -695,23 +695,26 @@ CREATE TABLE wl_1m (
 ) WITHOUT ROWID;
 
 CREATE TABLE incident (
-  id           INTEGER PRIMARY KEY,
-  workload_id  INTEGER REFERENCES workload(id),   -- NULL for the unattributed rule
-  rule         TEXT    NOT NULL,
-  severity     TEXT    NOT NULL CHECK (severity IN ('info', 'warn', 'critical')),
-  state        TEXT    NOT NULL CHECK (state IN ('notified', 'reminded', 'escalated', 'resolved')),
-  prior_state  TEXT    CHECK (prior_state IN ('notified', 'reminded', 'escalated')),  -- set while resolved
-  driver       TEXT    NOT NULL CHECK (driver IN ('agent', 'owner')),
-  opened       INTEGER NOT NULL,
-  notified_at  INTEGER NOT NULL,
-  reminded_at  INTEGER,
-  escalated_at INTEGER,
-  resolved     INTEGER,
-  acked_until  INTEGER,
-  ack_count    INTEGER NOT NULL DEFAULT 0,
-  owner_told   INTEGER NOT NULL DEFAULT 0 CHECK (owner_told IN (0, 1)),
-  suspend_used INTEGER NOT NULL DEFAULT 0 CHECK (suspend_used IN (0, 1)),
-  evidence     TEXT    NOT NULL    -- JSON, section 13.6
+  id              INTEGER PRIMARY KEY,
+  workload        TEXT,                -- the workload key; NULL for the unattributed rule
+  rule            TEXT    NOT NULL,
+  severity        TEXT    NOT NULL CHECK (severity IN ('info', 'warn', 'critical')),
+  state           TEXT    NOT NULL CHECK (state IN ('notified', 'reminded', 'escalated', 'resolved')),
+  prior_state     TEXT    CHECK (prior_state IN ('notified', 'reminded', 'escalated')),  -- set while resolved
+  driver          TEXT    NOT NULL CHECK (driver IN ('agent', 'owner')),
+  opened          INTEGER NOT NULL,
+  notified_at     INTEGER NOT NULL,
+  reminded_at     INTEGER,
+  escalated_at    INTEGER,
+  resolved        INTEGER,
+  acked_until     INTEGER,
+  ack_count       INTEGER NOT NULL DEFAULT 0,
+  owner_told      INTEGER NOT NULL DEFAULT 0 CHECK (owner_told IN (0, 1)),
+  owner_problem   INTEGER NOT NULL DEFAULT 0 CHECK (owner_problem IN (0, 1)),
+  agent_escalated INTEGER NOT NULL DEFAULT 0 CHECK (agent_escalated IN (0, 1)),
+  suspend_used    INTEGER NOT NULL DEFAULT 0 CHECK (suspend_used IN (0, 1)),
+  clear_since     INTEGER,
+  evidence        TEXT    NOT NULL    -- JSON, section 13.6
 );
 
 CREATE TABLE incident_event (
@@ -1616,8 +1619,8 @@ for `thread show --json` the stub prints
 `{"thread":{"status":"idle","activeRunId":null,"archived":false,"settled":false,"title":"journey","link":""}}`.
 Each journey names its rule and thresholds in its config.
 
-1. **Detect and resolve** (phase 4). `cpu_runaway` at 2 cores for 20
-   seconds. Start `loadmon-burn --cpu 4` stamped
+1. **Detect and resolve** (phase 4). `cpu_runaway` at 0.5 cores for 20
+   seconds (on a host already at 100% the burner gets about one core). Start `loadmon-burn --cpu 4` stamped
    `T3CODE_THREAD_ID=00000000-0000-4000-8000-000000000001`. An incident for
    that workload appears on `GET /v1/incidents`. Stop the burner; the
    incident becomes `resolved`.
@@ -1826,6 +1829,38 @@ Add a dated line here whenever the build departs from this document or a
   sets `suspend_used`; distinct blurter keys; `recover` shares replay code
   and takes a lock; driver state for kinds without T3; journey 4 made
   runnable with a development-only state override.
+
+- 2026-11-14: gate G1 waived by the owner after 131 minutes of data
+  (`cpu.agent_share_of_measured` 0.40, `unobserved` 0.26); phase 4 started.
+  The memory `by_rule` shares of `/v1/coverage` sum to about 1.07, because
+  per-process footprints overlap (shared and compressed pages) while rule 0
+  is memory in use.
+- 2026-11-14, phase 4: `incident.workload` is the workload key, not a
+  `workload` row id, because workload rows reach the file up to five minutes
+  after the fold that names them (section 8 is updated). Three columns keep
+  the state machine whole across a restart: `owner_problem` (whether a
+  `problem` has been sent), `agent_escalated` (so `escalate` is idempotent
+  even when the incident was already escalated by its timers) and
+  `clear_since`.
+- 2026-11-14, phase 4: the rules read an in-memory history: the 5-second
+  samples (seeded from `sys_5s` at startup) and one summary per fold of every
+  workload that used at least 10 ms of CPU, held 64 MiB or wrote anything.
+  The fold summaries are not stored, so after a restart `cpu_runaway` needs
+  its whole window again before it can fire.
+- 2026-11-14, phase 4: a window counts only when the history reaches back to
+  its start, so nothing fires from the first minutes after a start. The disk
+  projection needs samples spanning at least half its 60-minute window. Memory
+  states need the pressure level at or above the threshold in every sample of
+  their window. The `disk_writer` volume clause (20 GiB written while free
+  space fell 10 GiB) fires whatever the disk state.
+- 2026-11-14, phase 4: driver state exists only for agent kinds (`t3`,
+  `claude`, `owner`, `agent`). Apps and services have no driver, so `orphan`
+  never fires for them.
+- 2026-11-14, phase 4: the evaluator returns findings with their numbers; the
+  daemon adds the five heaviest processes afterwards, from the ledger.
+- 2026-11-14, phase 4: a config naming `notify` or `act` is refused in this
+  phase: the daemon keeps the last good configuration (or the defaults),
+  runs in `observe`, and `/health` shows `config=bad`.
 
 ## 22. Owner gates
 

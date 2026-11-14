@@ -1,0 +1,202 @@
+// Copyright 2026 Marcelo Cantos
+// SPDX-License-Identifier: Apache-2.0
+
+import Foundation
+@testable import LoadmonDaemonKit
+import Testing
+
+private let gib: UInt64 = 1 << 30
+private let now = 1_800_000_000.0
+private let step = 60.0
+private let ncpu = 16
+private let ram: UInt64 = 128 * gib
+private let thread = "t3:00000000-0000-4000-8000-000000000001"
+private let session = "claude:00000000-0000-4000-8000-000000000002"
+
+/// Folds ending at `now`, oldest first. `load` gives each workload's fold for a fold index (0 = oldest).
+private func folds(_ count: Int, systemCores: Double = 4, _ load: (Int) -> [String: WorkloadFold]) -> [FoldPoint] {
+    (0..<count).map { index in
+        FoldPoint(ts: now - Double(count - 1 - index) * step, seconds: step,
+                  systemCPUNs: UInt64(systemCores * step * 1e9), workloads: load(index))
+    }
+}
+
+private func cores(_ value: Double) -> UInt64 { UInt64(value * step * 1e9) }
+
+/// Five-second samples over the last `seconds`.
+private func samples(_ seconds: Double, cpu: Double = 20, pressure: Int = 1, free: UInt64 = 500 * gib,
+                     freeAt: ((Double) -> UInt64)? = nil) -> [SysPoint] {
+    stride(from: now - seconds, through: now, by: 5).map { ts in
+        SysPoint(ts: ts, cpu: cpu, mem: 50, memPressure: pressure, swapBytes: 0, diskFreeBytes: freeAt?(ts) ?? free)
+    }
+}
+
+private func input(samples: [SysPoint] = samples(3600), folds: [FoldPoint], kinds: [String: String],
+                   drivers: [String: DriverState] = [:], rules: RuleConfig = RuleConfig(),
+                   scope: ScopeConfig = ScopeConfig(), levelSince: Double? = nil) -> RuleInput {
+    RuleInput(now: now, samples: samples, folds: folds, kinds: kinds, drivers: drivers, ncpu: ncpu, ramBytes: ram,
+              tickSeconds: 5, rules: rules, scope: scope, levelSince: levelSince)
+}
+
+private func rules(_ evaluation: Evaluation, _ key: String?) -> [RuleName] {
+    evaluation.findings.filter { $0.workload == key }.map(\.rule)
+}
+
+@Test func orphanFiresOnlyForAnIdleOrGoneDriverWithLoad() {
+    let loadFolds = folds(10) { _ in [thread: WorkloadFold(cpuNs: cores(0.5)), session: WorkloadFold(cpuNs: cores(0.5))] }
+    let kinds = [thread: "t3", session: "claude", "app:Chrome": "app"]
+    let idle = Rules.evaluate(input(folds: loadFolds, kinds: kinds,
+                                    drivers: [thread: .idle(since: now - 700), session: .gone(since: now - 601)]))
+    #expect(rules(idle, thread) == [.orphan])
+    #expect(rules(idle, session) == [.orphan])
+    #expect(idle.findings.first { $0.workload == thread }?.evidence.finding.contains("idle for 11 min") == true)
+    #expect(idle.loaded.contains(thread))
+
+    // Not idle long enough, active, unknown, or no driver at all (an app): no finding.
+    for driver in [DriverState.idle(since: now - 300), .active, .unknown] {
+        let evaluation = Rules.evaluate(input(folds: loadFolds, kinds: kinds, drivers: [thread: driver]))
+        #expect(rules(evaluation, thread).isEmpty)
+        // Driver activity alone does not clear it: the load half is still true.
+        #expect(!evaluation.clears.contains(PairKey(workload: thread, rule: .orphan)))
+    }
+    #expect(rules(idle, "app:Chrome").isEmpty)
+
+    // Holding 2 GiB counts as load too; dropping both clears.
+    let memory = folds(10) { _ in [thread: WorkloadFold(memBytes: 3 * gib)] }
+    #expect(rules(Rules.evaluate(input(folds: memory, kinds: kinds, drivers: [thread: .idle(since: now - 700)])), thread) == [.orphan])
+    let quiet = Rules.evaluate(input(folds: folds(10) { _ in [:] }, kinds: kinds, drivers: [thread: .idle(since: now - 700)]))
+    #expect(quiet.clears.contains(PairKey(workload: thread, rule: .orphan)))
+}
+
+@Test func cpuContentionNeedsABusyMachineAndHalfItsCPU() {
+    let busy = samples(3600, cpu: 92)
+    let heavy = folds(10, systemCores: 10) { _ in [thread: WorkloadFold(cpuNs: cores(6))] }
+    let fires = Rules.evaluate(input(samples: busy, folds: heavy, kinds: [thread: "t3"]))
+    #expect(fires.system.cpu == .busy)
+    #expect(rules(fires, thread) == [.cpuContention])
+    #expect(fires.findings.first?.evidence.finding.contains("60% of it") == true)
+
+    let light = folds(10, systemCores: 10) { _ in [thread: WorkloadFold(cpuNs: cores(4))] }
+    let below = Rules.evaluate(input(samples: busy, folds: light, kinds: [thread: "t3"]))
+    #expect(rules(below, thread).isEmpty)
+    #expect(below.clears.contains(PairKey(workload: thread, rule: .cpuContention)))
+
+    let idleMachine = Rules.evaluate(input(samples: samples(3600, cpu: 50), folds: heavy, kinds: [thread: "t3"]))
+    #expect(rules(idleMachine, thread).isEmpty)
+}
+
+@Test func cpuRunawayNeedsEveryFoldOfTheWindow() {
+    let steady = folds(120) { _ in [thread: WorkloadFold(cpuNs: cores(2.5))] }
+    #expect(rules(Rules.evaluate(input(folds: steady, kinds: [thread: "t3"])), thread) == [.cpuRunaway])
+
+    let dip = folds(120) { index in [thread: WorkloadFold(cpuNs: cores(index == 60 ? 1 : 2.5))] }
+    let broken = Rules.evaluate(input(folds: dip, kinds: [thread: "t3"]))
+    #expect(rules(broken, thread).isEmpty)
+    #expect(broken.clears.contains(PairKey(workload: thread, rule: .cpuRunaway)))
+
+    // Less history than the window (a fresh start) proves nothing.
+    let short = folds(100) { _ in [thread: WorkloadFold(cpuNs: cores(2.5))] }
+    #expect(rules(Rules.evaluate(input(folds: short, kinds: [thread: "t3"])), thread).isEmpty)
+}
+
+@Test func memPressureNamesTheLargestWorkloadAndFollowsTheMemoryState() {
+    let held = folds(3) { _ in [thread: WorkloadFold(memBytes: 20 * gib), session: WorkloadFold(memBytes: 14 * gib)] }
+    let kinds = [thread: "t3", session: "claude"]
+    let warn = Rules.evaluate(input(samples: samples(3600, pressure: 2), folds: held, kinds: kinds))
+    #expect(warn.system.memory == .warn)
+    #expect(rules(warn, thread) == [.memPressure])
+    #expect(rules(warn, session).isEmpty)
+    #expect(warn.findings.first?.severity == .warn)
+
+    let critical = Rules.evaluate(input(samples: samples(3600, pressure: 4), folds: held, kinds: kinds))
+    #expect(critical.system.memory == .critical)
+    #expect(critical.findings.first { $0.rule == .memPressure }?.severity == .critical)
+
+    // Pressure that came and went within the window is not a state.
+    var flicker = samples(3600, pressure: 2)
+    flicker[flicker.count - 3].memPressure = 1
+    #expect(Rules.evaluate(input(samples: flicker, folds: held, kinds: kinds)).system.memory == .ok)
+
+    // Under 10% of RAM: no finding even when largest.
+    let small = folds(3) { _ in [thread: WorkloadFold(memBytes: 8 * gib)] }
+    #expect(rules(Rules.evaluate(input(samples: samples(3600, pressure: 2), folds: small, kinds: kinds)), thread).isEmpty)
+}
+
+@Test func memGrowthNeedsASteadyRiseToAHighFootprint() {
+    let rising = folds(31) { index in [thread: WorkloadFold(memBytes: UInt64((9 + Double(index) * 0.4) * Double(gib)))] }
+    let fires = Rules.evaluate(input(folds: rising, kinds: [thread: "t3"]))
+    #expect(rules(fires, thread) == [.memGrowth])
+    #expect(fires.findings.first?.evidence.finding.hasPrefix("Memory in this workload grew from 9.") == true)
+
+    // A fall of more than 10% between rows breaks the rise, and clears.
+    let dropped = folds(31) { index in
+        [thread: WorkloadFold(memBytes: index == 30 ? 17 * gib : UInt64((9 + Double(index) * 0.4) * Double(gib)))]
+    }
+    let broken = Rules.evaluate(input(folds: dropped, kinds: [thread: "t3"]))
+    #expect(rules(broken, thread).isEmpty)
+    #expect(broken.clears.contains(PairKey(workload: thread, rule: .memGrowth)))
+
+    // Still high and steady but not rising enough: neither fires nor clears.
+    let flat = folds(31) { _ in [thread: WorkloadFold(memBytes: 20 * gib)] }
+    let neither = Rules.evaluate(input(folds: flat, kinds: [thread: "t3"]))
+    #expect(rules(neither, thread).isEmpty)
+    #expect(!neither.clears.contains(PairKey(workload: thread, rule: .memGrowth)))
+}
+
+@Test func diskWriterFiresOnALowDiskOrOnHeavyWritesThatFillIt() {
+    let writes = folds(60) { _ in [thread: WorkloadFold(writtenBytes: gib / 10), session: WorkloadFold(writtenBytes: gib / 20)] }
+    let kinds = [thread: "t3", session: "claude"]
+    let low = Rules.evaluate(input(samples: samples(3600, free: 50 * gib), folds: writes, kinds: kinds))
+    #expect(low.system.disk == .low)
+    #expect(rules(low, thread) == [.diskWriter])
+    #expect(rules(low, session).isEmpty)
+    #expect(low.findings.first?.severity == .warn)
+
+    let critical = Rules.evaluate(input(samples: samples(3600, free: 20 * gib), folds: writes, kinds: kinds))
+    #expect(critical.system.disk == .critical)
+    #expect(critical.findings.first { $0.rule == .diskWriter }?.severity == .critical)
+
+    // Plenty free, but 24 GiB written while free space fell 12 GiB.
+    let heavy = folds(60) { _ in [thread: WorkloadFold(writtenBytes: 410 << 20)] }
+    let falling = samples(3600) { ts in UInt64(400 * Double(gib) - (ts - (now - 3600)) / 3600 * 12 * Double(gib)) }
+    let filling = Rules.evaluate(input(samples: falling, folds: heavy, kinds: kinds))
+    #expect(filling.system.disk == .ok)
+    #expect(rules(filling, thread) == [.diskWriter])
+}
+
+@Test func diskStateProjectsAFullDisk() {
+    // 100 GiB free, falling 10 GiB an hour: full in 10 hours, under the 24-hour line.
+    let points = samples(3600) { ts in UInt64(110 * Double(gib) - (ts - (now - 3600)) / 3600 * 10 * Double(gib)) }
+    let state = Rules.systemState(input(samples: points, folds: [], kinds: [:]))
+    #expect(state.disk == .low)
+    #expect(abs((state.hoursToFull ?? 0) - 10) < 0.2)
+    // A projection from ten minutes is noise.
+    let short = Array(points.suffix(120))
+    #expect(Rules.systemState(input(samples: short, folds: [], kinds: [:])).hoursToFull == nil)
+}
+
+@Test func unattributedOnlyWhenNoWorkloadExplainsAPersistentLevel() {
+    let quiet = folds(10) { _ in [:] }
+    let busy = samples(3600, cpu: 95)
+    let fires = Rules.evaluate(input(samples: busy, folds: quiet, kinds: [:], levelSince: now - 1000))
+    #expect(fires.findings.map(\.rule) == [.unattributed])
+    #expect(fires.findings.first?.severity == .info)
+    #expect(Rules.evaluate(input(samples: busy, folds: quiet, kinds: [:], levelSince: now - 300)).findings.isEmpty)
+    var scope = ScopeConfig()
+    scope.only = ["owner:test:*"]
+    #expect(Rules.evaluate(input(samples: busy, folds: quiet, kinds: [:], scope: scope, levelSince: now - 1000)).findings.isEmpty)
+}
+
+@Test func scopeExemptsAndLimits() {
+    let steady = folds(120) { _ in [thread: WorkloadFold(cpuNs: cores(3)), "owner:test:x": WorkloadFold(cpuNs: cores(3))] }
+    let kinds = [thread: "t3", "owner:test:x": "owner"]
+    var exempt = ScopeConfig()
+    exempt.exempt = ["t3:*"]
+    #expect(Rules.evaluate(input(folds: steady, kinds: kinds, scope: exempt)).findings.map(\.workload) == ["owner:test:x"])
+    var only = ScopeConfig()
+    only.only = ["owner:test:*"]
+    #expect(Rules.evaluate(input(folds: steady, kinds: kinds, scope: only)).findings.map(\.workload) == ["owner:test:x"])
+    #expect(Glob.matches("t3:00000000-*", "t3:00000000-0000-4000-8000-000000000001"))
+    #expect(!Glob.matches("owner:test:*", "owner:jevons:x"))
+    #expect(Glob.matches("*:x", "owner:test:x"))
+}

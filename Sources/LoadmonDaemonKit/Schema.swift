@@ -6,7 +6,7 @@ import Foundation
 /// Forward-only migrations. Each step runs once, in its own transaction.
 /// Never edit a step that has shipped; add the next one.
 enum Schema {
-    static let steps: [String] = [stepOne, stepTwo]
+    static let steps: [String] = [stepOne, stepTwo, stepThree]
 
     static var version: Int { steps.count }
 
@@ -153,5 +153,46 @@ enum Schema {
           mem_mb_seconds INTEGER NOT NULL,
           PRIMARY KEY (ts, rule)
         ) WITHOUT ROWID;
+        """
+
+    /// Phase 4: incidents (section 10). The workload is its key, not a `workload` row id:
+    /// workload rows reach the file up to five minutes after the fold that names them.
+    /// `clear_since`, `owner_problem` and `agent_escalated` keep the state machine whole
+    /// across a restart.
+    private static let stepThree = """
+        CREATE TABLE incident (
+          id              INTEGER PRIMARY KEY,
+          workload        TEXT,
+          rule            TEXT    NOT NULL,
+          severity        TEXT    NOT NULL CHECK (severity IN ('info', 'warn', 'critical')),
+          state           TEXT    NOT NULL CHECK (state IN ('notified', 'reminded', 'escalated', 'resolved')),
+          prior_state     TEXT    CHECK (prior_state IN ('notified', 'reminded', 'escalated')),
+          driver          TEXT    NOT NULL CHECK (driver IN ('agent', 'owner')),
+          opened          INTEGER NOT NULL,
+          notified_at     INTEGER NOT NULL,
+          reminded_at     INTEGER,
+          escalated_at    INTEGER,
+          resolved        INTEGER,
+          acked_until     INTEGER,
+          ack_count       INTEGER NOT NULL DEFAULT 0,
+          owner_told      INTEGER NOT NULL DEFAULT 0 CHECK (owner_told IN (0, 1)),
+          owner_problem   INTEGER NOT NULL DEFAULT 0 CHECK (owner_problem IN (0, 1)),
+          agent_escalated INTEGER NOT NULL DEFAULT 0 CHECK (agent_escalated IN (0, 1)),
+          suspend_used    INTEGER NOT NULL DEFAULT 0 CHECK (suspend_used IN (0, 1)),
+          clear_since     INTEGER,
+          evidence        TEXT    NOT NULL
+        );
+        CREATE INDEX incident_open ON incident (state, workload);
+        CREATE TABLE incident_event (
+          id          INTEGER PRIMARY KEY,
+          incident_id INTEGER NOT NULL REFERENCES incident (id),
+          ts          INTEGER NOT NULL,
+          kind        TEXT    NOT NULL CHECK (kind IN (
+                        'opened', 'reopened', 'severity', 'notify', 'remind', 'owner',
+                        'ack', 'escalate', 'action', 'undo', 'resume', 'resolve',
+                        'capped', 'send_failed')),
+          detail      TEXT    NOT NULL
+        );
+        CREATE INDEX incident_event_by_incident ON incident_event (incident_id, id);
         """
 }

@@ -329,6 +329,13 @@ public struct FoldBatch: Sendable {
     public var ruleMinutes: [RuleMinuteRow] = []
     public var workloadsSeen: [(id: Int64, at: Int64)] = []
     public var workloadsEnded: [(id: Int64, at: Int64)] = []
+    /// Every workload that moved or held memory this fold, for the rules (section 9). Not stored.
+    public var detection: [String: WorkloadFold] = [:]
+    /// Live workloads and their kinds.
+    public var liveKinds: [String: String] = [:]
+    /// Live workloads whose anchor lives or that hold a process named in `agent_executables`:
+    /// their driver is `active` (section 7.5).
+    public var agentLive: Set<String> = []
 }
 
 /// Seed state read from the database at startup.
@@ -353,6 +360,9 @@ public enum LedgerLimits {
     public static let notableNetBytes: UInt64 = 1 << 20
     public static let notableMemBytes: UInt64 = 64 << 20
     public static let notableMemChange = 0.10
+    /// A workload below both of these in a fold is left out of the rules' history: no rule can fire on it.
+    public static let detectionCPUNs: UInt64 = 10_000_000
+    public static let detectionMemBytes: UInt64 = 64 << 20
 }
 
 /// The process table. Pure given a `ProcessSource`: no clock and no files.
@@ -663,9 +673,22 @@ public final class Ledger {
         }
         exited.removeAll()
 
+        var agentLive = Set<String>()
+        for entry in entries.values where !agentLive.contains(entry.workload) {
+            if let state = workloads[entry.workload], state.anchor == entry.id
+                || entry.names.contains(where: { config.agentExecutables.contains($0) }) {
+                agentLive.insert(entry.workload)
+            }
+        }
+        batch.agentLive = agentLive
         for state in workloads.values.sorted(by: { $0.ref.key < $1.ref.key }) {
             let acc = state.minute
             state.minute = WorkloadMinute()
+            if state.live > 0 { batch.liveKinds[state.ref.key] = state.ref.kind }
+            if acc.cpuNs >= LedgerLimits.detectionCPUNs || acc.memMax >= LedgerLimits.detectionMemBytes || acc.writtenBytes > 0 {
+                batch.detection[state.ref.key] = WorkloadFold(cpuNs: acc.cpuNs, memBytes: acc.memMax,
+                                                              writtenBytes: acc.writtenBytes, procs: acc.procs)
+            }
             if notable(state, acc) {
                 let id = workloadID(state, batch: &batch)
                 let memMB = Int64(acc.memMax >> 20)

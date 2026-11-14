@@ -39,18 +39,28 @@ extension DaemonAPI {
 
     private func window(_ query: [String: String]) -> Double? {
         guard let raw = query["window"] else { return DaemonAPI.defaultWorkloadWindow }
-        guard let value = Double(raw), value >= Defaults.tickSeconds, value <= DaemonAPI.maxWorkloadWindow else { return nil }
+        guard let value = Double(raw), value >= daemon.tickSeconds, value <= DaemonAPI.maxWorkloadWindow else { return nil }
         return value
     }
 
     /// Workload totals for a window: the rings for an hour or less, minute rows beyond.
     /// Rates divide by the part of the window the daemon has actually been running.
     private func totals(window requested: Double, now: Double) -> [[String: Any]] {
-        let window = max(Defaults.tickSeconds, min(requested, now - daemon.snapshot().started))
+        let window = max(daemon.tickSeconds, min(requested, now - daemon.snapshot().started))
+        var openByKey: [String: Int] = [:]
+        for incident in daemon.detector.openIncidents() {
+            if let key = incident.workload { openByKey[key, default: 0] += 1 }
+        }
         if requested <= DaemonAPI.ringWindow {
             return daemon.workloadTotals(since: now - window).map { totals in
                 let view = totals.view
+                var driver: [String: Any] = ["state": NSNull()]
+                if let known = daemon.detector.driver(view.ref.key) {
+                    driver = ["state": known.state, "link": known.link.map { $0 as Any } ?? NSNull()]
+                }
                 return [
+                    "driver": driver,
+                    "incidents_open": openByKey[view.ref.key] ?? 0,
                     "key": view.ref.key,
                     "kind": view.ref.kind,
                     "rule": view.ref.rule,
@@ -59,7 +69,7 @@ extension DaemonAPI {
                     "anchor": view.anchor.map { $0.key.text as Any } ?? NSNull(),
                     "anchor_gone_at": view.anchorGoneAt.map { $0 as Any } ?? NSNull(),
                     "cpu_cores": Double(totals.cpuNs) / 1e9 / window,
-                    "cpu_peak_cores": Double(totals.peakCPUNsPerTick) / 1e9 / Defaults.tickSeconds,
+                    "cpu_peak_cores": Double(totals.peakCPUNsPerTick) / 1e9 / daemon.tickSeconds,
                     "mem_bytes": NSNumber(value: totals.memMax),
                     "read_bytes": NSNumber(value: totals.readBytes),
                     "written_bytes": NSNumber(value: totals.writtenBytes),
@@ -122,7 +132,7 @@ extension DaemonAPI {
         var unobserved: [String: Any] = [:]
         if window <= DaemonAPI.ringWindow {
             let totals = daemon.systemTotals(since: now - window)
-            let seconds = max(totals.seconds, Defaults.tickSeconds)
+            let seconds = max(totals.seconds, daemon.tickSeconds)
             system["cpu_cores"] = totals.coreSeconds / seconds
             system["mem_bytes"] = NSNumber(value: UInt64(totals.memByteSeconds / seconds))
             unobserved["cpu_cores"] = max(0, totals.coreSeconds / seconds - measuredCores)
@@ -164,7 +174,7 @@ extension DaemonAPI {
                 if left == right { return lhs.memMax > rhs.memMax }
                 return left > right
             }
-        let seconds = max(Defaults.tickSeconds, min(window, DaemonAPI.ringWindow, now - daemon.snapshot().started))
+        let seconds = max(daemon.tickSeconds, min(window, DaemonAPI.ringWindow, now - daemon.snapshot().started))
         body["processes"] = processes.prefix(DaemonAPI.processRows).map { process -> [String: Any] in
             [
                 "id": process.id.key.text,
@@ -199,14 +209,14 @@ extension DaemonAPI {
         var rows: [[Any]] = []
         let step: Int
         if from >= now - DaemonAPI.ringWindow {
-            step = Int(Defaults.tickSeconds)
+            step = Int(daemon.tickSeconds)
             for point in daemon.workloadRing(key) where point.ts > from && point.ts <= to {
-                rows.append([point.ts, Double(point.cpuNs) / 1e9 / Defaults.tickSeconds, NSNumber(value: point.memBytes),
+                rows.append([point.ts, Double(point.cpuNs) / 1e9 / daemon.tickSeconds, NSNumber(value: point.memBytes),
                              NSNumber(value: point.writtenBytes), point.procs])
             }
         } else {
             let hourly = from < now - Double(Retention.wl1m)
-            step = hourly ? Int(Defaults.hourSeconds) : Int(Defaults.foldSeconds)
+            step = hourly ? Int(Defaults.hourSeconds) : Int(daemon.foldSeconds)
             for row in daemon.database.workloadSeries(key: key, from: Int64(from), to: Int64(to), hourly: hourly) {
                 rows.append([row.ts, Double(row.cpuMs) / 1000 / Double(step), NSNumber(value: row.memMB << 20),
                              NSNumber(value: row.writtenKB << 10), row.procs])

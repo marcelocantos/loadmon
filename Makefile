@@ -1,10 +1,14 @@
-.PHONY: build test app run supervise release-dist
+.PHONY: build test journey app run supervise release-dist
 
 build:
 	swift build -c release
 
 test:
 	swift test
+
+journey:
+	swift build
+	LOADMON_JOURNEY=1 swift test --filter LoadmonJourneyTests
 
 app: build
 	bin=$$(swift build -c release --show-bin-path); \

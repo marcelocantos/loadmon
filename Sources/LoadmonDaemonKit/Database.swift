@@ -527,6 +527,141 @@ public final class Database: @unchecked Sendable {
         return total
     }
 
+    // MARK: Incidents
+
+    private static let incidentColumns = """
+        id, workload, rule, severity, state, prior_state, driver, opened, notified_at, reminded_at,
+        escalated_at, resolved, acked_until, ack_count, owner_told, owner_problem, agent_escalated,
+        suspend_used, clear_since, evidence
+        """
+
+    /// Incidents and their events, in one transaction.
+    public func saveIncidents(_ incidents: [Incident], events: [IncidentEvent]) throws {
+        guard !incidents.isEmpty || !events.isEmpty else { return }
+        writeLock.lock()
+        defer { writeLock.unlock() }
+        try writer.transaction {
+            for i in incidents {
+                func time(_ value: Double?) -> SQLValue { value.map { .integer(Int64($0.rounded(.down))) } ?? .null }
+                try writer.run(
+                    """
+                    INSERT INTO incident (\(Database.incidentColumns))
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (id) DO UPDATE SET
+                      severity = excluded.severity, state = excluded.state, prior_state = excluded.prior_state,
+                      reminded_at = excluded.reminded_at, escalated_at = excluded.escalated_at,
+                      resolved = excluded.resolved, acked_until = excluded.acked_until,
+                      ack_count = excluded.ack_count, owner_told = excluded.owner_told,
+                      owner_problem = excluded.owner_problem, agent_escalated = excluded.agent_escalated,
+                      suspend_used = excluded.suspend_used, clear_since = excluded.clear_since,
+                      evidence = excluded.evidence
+                    """,
+                    [
+                        .integer(i.id), i.workload.map { .text($0) } ?? .null, .text(i.rule.rawValue),
+                        .text(i.severity.rawValue), .text(i.state.rawValue),
+                        i.priorState.map { .text($0.rawValue) } ?? .null, .text(i.driver.rawValue),
+                        time(i.opened), time(i.notifiedAt), time(i.remindedAt), time(i.escalatedAt),
+                        time(i.resolved), time(i.ackedUntil), .int(i.ackCount), .int(i.ownerTold ? 1 : 0),
+                        .int(i.ownerProblem ? 1 : 0), .int(i.agentEscalated ? 1 : 0), .int(i.suspendUsed ? 1 : 0),
+                        time(i.clearSince), .text(IncidentJSON.text(IncidentJSON.evidence(i))),
+                    ]
+                )
+            }
+            for event in events {
+                try writer.run(
+                    "INSERT INTO incident_event (incident_id, ts, kind, detail) VALUES (?, ?, ?, ?)",
+                    [.integer(event.incidentID), .integer(Int64(event.ts.rounded(.down))), .text(event.kind.rawValue),
+                     .text(IncidentJSON.text(event.detail.mapValues(\.json)))]
+                )
+            }
+        }
+    }
+
+    /// The unresolved incidents, and the latest resolved one of each (workload, rule).
+    public func loadIncidents() throws -> (open: [Incident], lastResolved: [Incident], nextID: Int64) {
+        writeLock.lock()
+        defer { writeLock.unlock() }
+        var open: [Incident] = []
+        var resolved: [Incident] = []
+        try writer.run("SELECT \(Database.incidentColumns) FROM incident WHERE state <> 'resolved'") { row in
+            if let incident = Database.incident(row) { open.append(incident) }
+        }
+        try writer.run(
+            """
+            SELECT \(Database.incidentColumns)
+            FROM incident
+            WHERE id IN (SELECT max(id) FROM incident WHERE state = 'resolved' GROUP BY workload, rule)
+            """
+        ) { row in
+            if let incident = Database.incident(row) { resolved.append(incident) }
+        }
+        let next = (try writer.scalarInt("SELECT max(id) FROM incident") ?? 0) + 1
+        return (open, resolved, next)
+    }
+
+    /// Stored incidents, newest first.
+    public func incidents(openOnly: Bool, workload: String?, limit: Int) -> [Incident] {
+        var out: [Incident] = []
+        read { db in
+            var sql = "SELECT \(Database.incidentColumns) FROM incident WHERE 1 = 1"
+            var args: [SQLValue] = []
+            if openOnly { sql += " AND state <> 'resolved'" }
+            if let workload {
+                sql += " AND workload = ?"
+                args.append(.text(workload))
+            }
+            sql += " ORDER BY id DESC LIMIT ?"
+            args.append(.int(limit))
+            try db.run(sql, args) { row in
+                if let incident = Database.incident(row) { out.append(incident) }
+            }
+        }
+        return out
+    }
+
+    public func storedIncident(_ id: Int64) -> Incident? {
+        var out: Incident?
+        read { db in
+            try db.run("SELECT \(Database.incidentColumns) FROM incident WHERE id = ?", [.integer(id)]) { row in
+                out = Database.incident(row)
+            }
+        }
+        return out
+    }
+
+    public func incidentEvents(_ id: Int64) -> [IncidentEvent] {
+        var out: [IncidentEvent] = []
+        read { db in
+            try db.run("SELECT ts, kind, detail FROM incident_event WHERE incident_id = ? ORDER BY id", [.integer(id)]) { row in
+                guard let kind = EventKind(rawValue: row.text(1)) else { return }
+                out.append(IncidentEvent(incidentID: id, ts: Double(row.int(0)), kind: kind,
+                                         detail: IncidentJSON.detail(row.text(2))))
+            }
+        }
+        return out
+    }
+
+    private static func incident(_ row: Row) -> Incident? {
+        guard let rule = RuleName(rawValue: row.text(2)),
+              let severity = Severity(rawValue: row.text(3)),
+              let state = IncidentState(rawValue: row.text(4)),
+              let driver = DriverKind(rawValue: row.text(6))
+        else { return nil }
+        func time(_ column: Int32) -> Double? { row.isNull(column) ? nil : Double(row.int(column)) }
+        let stored = IncidentJSON.parseEvidence(row.text(19))
+        var incident = Incident(
+            id: row.int(0), workload: row.isNull(1) ? nil : row.text(1), rule: rule, severity: severity,
+            state: state, priorState: row.isNull(5) ? nil : IncidentState(rawValue: row.text(5)), driver: driver,
+            opened: Double(row.int(7)), notifiedAt: Double(row.int(8)), remindedAt: time(9), escalatedAt: time(10),
+            resolved: time(11), ackedUntil: time(12), ackCount: Int(row.int(13)), ownerTold: row.int(14) != 0,
+            ownerProblem: row.int(15) != 0, suspendUsed: row.int(17) != 0, clearSince: time(18),
+            evidence: stored.evidence
+        )
+        incident.agentEscalated = row.int(16) != 0
+        incident.processes = stored.processes
+        return incident
+    }
+
     private func read(_ body: (SQLiteDB) throws -> Void) {
         readLock.lock()
         defer { readLock.unlock() }

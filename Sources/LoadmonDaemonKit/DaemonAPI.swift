@@ -47,11 +47,14 @@ public struct DaemonAPI {
             return graph(query: query, snap: snap, now: now)
         case "/v1/ui/status":
             return status(query: query, snap: snap, now: now)
+        case "/v1/pressure":
+            return pressure()
         case "/v1/directories", "/v1/directories/growth", "/v1/directories/problems":
             return LoadmonAPI.reply(method: method, target: target,
                                     disk: path == "/v1/directories/problems" ? disk() : nil, now: now)
         default:
             if let reply = workloadRoute(path: path, query: query, now: now) { return reply }
+            if let reply = incidentRoute(path: path, query: query, now: now) { return reply }
             return processRoute(path: path, query: query, snap: snap, now: now)
         }
     }
@@ -62,17 +65,20 @@ public struct DaemonAPI {
     public static func healthLine(_ snap: DaemonSnapshot, schema: Int, now: Double) -> String {
         guard let tick = snap.tick, let at = snap.tickAt else { return "empty loadmon no samples\n" }
         let age = max(0, Int((now - at).rounded(.down)))
-        let foldLimit = Double(Defaults.staleFolds * Defaults.foldSeconds * Int64(Defaults.foldsPerWrite)) + Defaults.tickSeconds
+        let foldLimit = Double(Defaults.staleFolds * snap.foldSeconds * Int64(Defaults.foldsPerWrite)) + snap.tickSeconds
         let lastWrite = snap.lastFoldAt ?? snap.started
-        let fresh = now - at <= 3 * Defaults.tickSeconds && now - lastWrite <= foldLimit && snap.foldError == nil
+        let fresh = now - at <= 3 * snap.tickSeconds && now - lastWrite <= foldLimit && snap.foldError == nil
         let installed = snap.installed.map { iso($0) } ?? "unknown"
         let sample = tick.sample
-        return String(
-            format: "%@ cpu=%.1f gpu=%.1f net=%.1f disk=%.1f age=%ds writer=user mem=%.1f schema=%d installed=%@ rows=%d\n",
+        var line = String(
+            format: "%@ cpu=%.1f gpu=%.1f net=%.1f disk=%.1f age=%ds writer=user mem=%.1f schema=%d installed=%@ rows=%d level=%@ incidents=%d mode=%@",
             fresh ? "ok" : "stale",
             sample.cpu, sample.gpu, sample.net, sample.diskIO, age,
-            sample.mem, schema, installed, snap.lastFoldRows
+            sample.mem, schema, installed, snap.lastFoldRows,
+            snap.level.rawValue, snap.incidentsOpen, snap.mode.rawValue
         )
+        if snap.configError != nil { line += " config=bad" }
+        return line + "\n"
     }
 
     private func status(query: [String: String], snap: DaemonSnapshot, now: Double) -> APIReply {
@@ -80,7 +86,9 @@ public struct DaemonAPI {
             guard raw == "0" || raw == "1" else { return LoadmonAPI.badRequest("bad query") }
             if raw == "1" { daemon.requestDetail() }
         }
-        var body: [String: Any] = ["api": DaemonAPI.apiVersion, "level": "ok", "incidents_open": 0, "mode": "observe"]
+        var body: [String: Any] = ["api": DaemonAPI.apiVersion, "level": snap.level.rawValue,
+                                   "incidents_open": snap.incidentsOpen, "mode": snap.mode.rawValue]
+        if let problem = snap.configError { body["config_error"] = problem }
         if let tick = snap.tick, let at = snap.tickAt {
             let sample = tick.sample
             body["ts"] = at
@@ -123,7 +131,7 @@ public struct DaemonAPI {
         [
             "service": "loadmon",
             "api": DaemonAPI.apiVersion,
-            "interval_seconds": Defaults.tickSeconds,
+            "interval_seconds": daemon.tickSeconds,
             "source": "five-second samples",
             "routes": [
                 "/health",
@@ -141,6 +149,9 @@ public struct DaemonAPI {
                 "/v1/workloads/{key}/series?from=&to=",
                 "/v1/resolve?pid=|thread=",
                 "/v1/coverage?window=",
+                "/v1/pressure",
+                "/v1/incidents?state=open|all&workload=&limit=",
+                "/v1/incidents/{id}",
                 "/v1/directories",
                 "/v1/directories/growth",
                 "/v1/directories/problems",
@@ -178,8 +189,8 @@ public struct DaemonAPI {
         guard let window = DaemonAPI.window(query, now: now) else { return LoadmonAPI.badRequest("bad query") }
         let page = daemon.database.sysSamples(from: window.from, to: window.to, limit: window.limit)
         var body: [String: Any] = [
-            "interval_seconds": Defaults.tickSeconds,
-            "step": Int(Defaults.tickSeconds),
+            "interval_seconds": daemon.tickSeconds,
+            "step": Int(daemon.tickSeconds),
             "from": window.from,
             "to": window.to,
             "limit": window.limit,
@@ -298,10 +309,10 @@ public struct DaemonAPI {
         guard let window = DaemonAPI.window(query, now: now) else { return LoadmonAPI.badRequest("bad query") }
         let ncpu = Double(snap.ncpu)
         var rows: [[String: Any]] = []
-        var step = Int(Defaults.tickSeconds)
+        var step = Int(daemon.tickSeconds)
         if window.from >= Int64(now) - Int64(LedgerLimits.ringSeconds), snap.processes[id] != nil || !daemon.ring(id).isEmpty {
             for point in daemon.ring(id) where Int64(point.ts) > window.from && Int64(point.ts) <= window.to {
-                let ns = Defaults.tickSeconds * 1e9
+                let ns = daemon.tickSeconds * 1e9
                 rows.append([
                     "ts": point.ts,
                     "cpu": clamp(100 * Double(point.usage.cpuNs &+ point.usage.reapedNs) / ns / ncpu),
@@ -313,7 +324,7 @@ public struct DaemonAPI {
             }
         } else if let stored {
             let hourly = window.from < Int64(now) - Retention.proc1m
-            step = hourly ? Int(Defaults.hourSeconds) : Int(Defaults.foldSeconds)
+            step = hourly ? Int(Defaults.hourSeconds) : Int(daemon.foldSeconds)
             let seconds = Double(step)
             for row in daemon.database.procSeries(dbID: stored.dbID, from: window.from, to: window.to, hourly: hourly, limit: window.limit + 1) {
                 rows.append([

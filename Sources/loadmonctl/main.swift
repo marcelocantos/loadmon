@@ -1,0 +1,437 @@
+// Copyright 2026 Marcelo Cantos
+// SPDX-License-Identifier: Apache-2.0
+
+import Darwin
+import Foundation
+import LoadmonKit
+
+/// A thin client of the Loadmon daemon's loopback API. Section 14 of docs/design.md.
+
+let version = "0.1.0"
+
+enum Exit {
+    static let ok: Int32 = 0
+    static let fail: Int32 = 1
+    static let critical: Int32 = 2
+    static let unknown: Int32 = 3
+    static let unreachable: Int32 = 4
+    static let usage: Int32 = 64
+}
+
+/// The gates of section 19.4.
+enum Gate {
+    static let daemonCPUPercent = 1.0
+    static let appCPUPercent = 0.3
+    static let residentMiB = 150.0
+    static let writtenMiBPerHour = 5.0
+    static let workloadsP95Ms = 20.0
+    static let graphP95Ms = 10.0
+    static let latencySamples = 40
+}
+
+let usage = """
+    loadmonctl \(version)
+    usage: loadmonctl [--addr 127.0.0.1:\(LoadmonAPI.defaultPort)] [--json] <command> [args]
+
+    Commands:
+      status                              health line, pressure and open incidents
+      pressure                            machine pressure; exit 0 ok, 1 busy, 2 critical
+      me                                  the workload this command runs in; exit 3 when unresolved
+      workloads [--window 15m] [--sort cpu|mem|written|net|gpu] [--limit N]
+      workload <key> [--window 15m]       one workload and its heaviest processes; exit 3 unknown
+      incidents [--all]                   open incidents (or all)
+      incident <id>                       one incident with evidence and events; exit 3 unknown
+      selfcheck [--minutes 10]            measure Loadmon's own cost against its gates; exit 1 on a failure
+
+    Durations take s, m or h. Exit 4 when the daemon does not answer.
+    --help-agent explains incidents and what to do about one.
+    """
+
+let agentHelp = """
+    loadmonctl talks to Loadmon, which watches this Mac's load and attributes it to the
+    workload that drives it: a T3 Code thread, a Claude session, an agent, an app or a service.
+
+    Before heavy work (big builds, test matrices, simulators), run `loadmonctl pressure`.
+    Exit 0 means go ahead; 1 means the machine is busy, so defer what you can; 2 means
+    memory or disk is critical, so do not start heavy work.
+
+    `loadmonctl me` prints the workload you are running in. `loadmonctl workload <key>`
+    shows its heaviest processes.
+
+    An incident is Loadmon telling a workload's driver that its processes are creating
+    excess load: for example a dev server or watcher left running after the work ended,
+    a runaway process, memory growth, or a disk filling up. The message names the
+    incident id, the rule, the evidence and the heaviest processes. You have three responses:
+
+    1. The load is not needed: stop it (end the dev server, watcher, simulator or test run).
+       The incident resolves by itself once the load is gone.
+    2. The load is needed: say so and for how long.
+         loadmonctl ack <id> --for 30m --reason "<why>"
+    3. The only fix would delete data or uncommitted work: do not do it. Hand it to the owner.
+         loadmonctl escalate <id> --reason "<what would be lost>"
+
+    Loadmon never kills processes and never deletes files. It sends one notice and at most
+    one reminder; after that it tells the owner.
+
+    `loadmonctl incident <id>` shows an incident's evidence and history.
+    All commands accept --json for the raw API object. Exit 4: the daemon is not running.
+    """
+
+// MARK: Arguments
+
+var arguments = Array(CommandLine.arguments.dropFirst())
+if arguments.contains("--version") {
+    print(version)
+    exit(Exit.ok)
+}
+if arguments.contains("--help-agent") {
+    print(usage)
+    print(agentHelp)
+    exit(Exit.ok)
+}
+if arguments.isEmpty || arguments.contains("--help") || arguments.contains("-h") {
+    print(usage)
+    exit(arguments.isEmpty ? Exit.usage : Exit.ok)
+}
+
+func take(_ name: String) -> String? {
+    guard let index = arguments.firstIndex(of: name) else { return nil }
+    guard index + 1 < arguments.count else {
+        fputs("loadmonctl: \(name) needs a value\n", stderr)
+        exit(Exit.usage)
+    }
+    let value = arguments[index + 1]
+    arguments.removeSubrange(index...(index + 1))
+    return value
+}
+
+func flag(_ name: String) -> Bool {
+    guard let index = arguments.firstIndex(of: name) else { return false }
+    arguments.remove(at: index)
+    return true
+}
+
+func fail(_ message: String, _ code: Int32 = Exit.usage) -> Never {
+    fputs("loadmonctl: \(message)\n", stderr)
+    exit(code)
+}
+
+/// `90`, `90s`, `15m`, `2h` in seconds.
+func duration(_ text: String) -> Double? {
+    let units: [Character: Double] = ["s": 1, "m": 60, "h": 3600]
+    var number = text
+    var scale = 1.0
+    if let last = text.last, let unit = units[last] {
+        number = String(text.dropLast())
+        scale = unit
+    }
+    guard let value = Double(number), value.isFinite, value > 0 else { return nil }
+    return value * scale
+}
+
+func durationOption(_ name: String, default value: Double) -> Double {
+    guard let raw = take(name) else { return value }
+    guard let seconds = duration(raw) else { fail("bad \(name)") }
+    return seconds
+}
+
+func intOption(_ name: String, default value: Int) -> Int {
+    guard let raw = take(name) else { return value }
+    guard let number = Int(raw), number > 0 else { fail("bad \(name)") }
+    return number
+}
+
+let addr = take("--addr") ?? "\(LoadmonAPI.defaultHost):\(LoadmonAPI.defaultPort)"
+guard addr.hasPrefix("127.0.0.1:") || addr.hasPrefix("localhost:"), UInt16(addr.split(separator: ":").last ?? "") != nil else {
+    fail("--addr must be 127.0.0.1:<port>")
+}
+let base = "http://\(addr)"
+let json = flag("--json")
+
+// MARK: HTTP
+
+let session: URLSession = {
+    let config = URLSessionConfiguration.ephemeral
+    config.timeoutIntervalForRequest = 10
+    config.urlCache = nil
+    return URLSession(configuration: config)
+}()
+
+struct Response {
+    var status: Int
+    var data: Data
+    var object: [String: Any]? { (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] }
+    var text: String { String(decoding: data, as: UTF8.self) }
+}
+
+/// GET a path; exits 4 when the daemon does not answer.
+func get(_ path: String) -> Response {
+    guard let url = URL(string: base + path) else { fail("bad path \(path)") }
+    let done = DispatchSemaphore(value: 0)
+    var result: Response?
+    session.dataTask(with: URLRequest(url: url)) { data, response, _ in
+        if let response = response as? HTTPURLResponse {
+            result = Response(status: response.statusCode, data: data ?? Data())
+        }
+        done.signal()
+    }.resume()
+    _ = done.wait(timeout: .now() + 15)
+    guard let result else { fail("the daemon at \(base) does not answer", Exit.unreachable) }
+    return result
+}
+
+func getObject(_ path: String) -> [String: Any] {
+    let response = get(path)
+    guard response.status == 200, let object = response.object else {
+        fail("GET \(path): \(response.status) \(response.text.prefix(200))", Exit.fail)
+    }
+    return object
+}
+
+func printJSON(_ object: Any) {
+    guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys]) else { return }
+    print(String(decoding: data, as: UTF8.self))
+}
+
+func number(_ value: Any?) -> Double { (value as? NSNumber)?.doubleValue ?? 0 }
+
+func bytes(_ value: Any?) -> String {
+    let v = number(value)
+    let gib = Double(1 << 30)
+    let mib = Double(1 << 20)
+    if v >= gib { return String(format: "%.1f GiB", v / gib) }
+    if v >= mib { return String(format: "%.0f MiB", v / mib) }
+    return String(format: "%.0f KiB", v / 1024)
+}
+
+func pad(_ text: String, _ width: Int) -> String {
+    text.count >= width ? text : text + String(repeating: " ", count: width - text.count)
+}
+
+func clock(_ value: Any?) -> String {
+    guard let ts = (value as? NSNumber)?.doubleValue else { return "-" }
+    let formatter = DateFormatter()
+    formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+    return formatter.string(from: Date(timeIntervalSince1970: ts))
+}
+
+/// Workload keys pass the daemon's target filter as they are; anything else is percent-encoded.
+func segment(_ text: String) -> String {
+    text.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: "-._:@"))) ?? text
+}
+
+func incidentRows(_ incidents: [[String: Any]]) {
+    guard !incidents.isEmpty else {
+        print("no incidents")
+        return
+    }
+    print(pad("ID", 6) + pad("STATE", 11) + pad("SEVERITY", 10) + pad("RULE", 16) + pad("OPENED", 21) + "WORKLOAD")
+    for incident in incidents {
+        print(pad("\(Int(number(incident["id"])))", 6) + pad(incident["state"] as? String ?? "", 11)
+            + pad(incident["severity"] as? String ?? "", 10) + pad(incident["rule"] as? String ?? "", 16)
+            + pad(clock(incident["opened"]), 21) + (incident["workload"] as? String ?? "(machine)"))
+    }
+}
+
+// MARK: Commands
+
+guard !arguments.isEmpty else { fail("no command") }
+let command = arguments.removeFirst()
+
+switch command {
+case "status":
+    let health = get("/health")
+    let pressure = getObject("/v1/pressure")
+    let incidents = getObject("/v1/incidents")
+    if json {
+        printJSON(["health": health.text.trimmingCharacters(in: .newlines), "pressure": pressure, "incidents": incidents])
+    } else {
+        print(health.text.trimmingCharacters(in: .newlines))
+        print("pressure: \(pressure["level"] as? String ?? "?") — \(pressure["advice"] as? String ?? "")")
+        incidentRows(incidents["incidents"] as? [[String: Any]] ?? [])
+    }
+    exit(health.status == 200 ? Exit.ok : Exit.fail)
+
+case "pressure":
+    let pressure = getObject("/v1/pressure")
+    if json {
+        printJSON(pressure)
+    } else {
+        let cpu = pressure["cpu"] as? [String: Any] ?? [:]
+        let mem = pressure["memory"] as? [String: Any] ?? [:]
+        let disk = pressure["disk"] as? [String: Any] ?? [:]
+        print("level: \(pressure["level"] as? String ?? "?")")
+        print(String(format: "cpu: %@ %.0f%%", cpu["state"] as? String ?? "?", number(cpu["percent"])))
+        print(String(format: "memory: %@ %.0f%% pressure %d swap %@", mem["state"] as? String ?? "?", number(mem["percent"]),
+                     Int(number(mem["pressure"])), bytes(mem["swap_bytes"])))
+        var line = "disk: \(disk["state"] as? String ?? "?") \(bytes(disk["free_bytes"])) free"
+        if let hours = disk["hours_to_full"] as? NSNumber { line += String(format: ", full in %.1f h", hours.doubleValue) }
+        print(line)
+        print(pressure["advice"] as? String ?? "")
+    }
+    switch pressure["level"] as? String {
+    case "ok": exit(Exit.ok)
+    case "busy": exit(Exit.fail)
+    default: exit(Exit.critical)
+    }
+
+case "me":
+    let response = get("/v1/resolve?pid=\(getpid())")
+    guard response.status == 200, let key = response.object?["workload"] as? String else {
+        if json { printJSON(["workload": NSNull()]) } else { print("unresolved") }
+        exit(Exit.unknown)
+    }
+    if json { printJSON(["workload": key]) } else { print(key) }
+    exit(Exit.ok)
+
+case "workloads":
+    let window = durationOption("--window", default: 900)
+    let sort = take("--sort") ?? "cpu"
+    let limit = intOption("--limit", default: 25)
+    let object = getObject("/v1/workloads?window=\(Int(window))&sort=\(segment(sort))&limit=\(limit)")
+    if json {
+        printJSON(object)
+        exit(Exit.ok)
+    }
+    let system = object["system"] as? [String: Any] ?? [:]
+    let unobserved = object["unobserved"] as? [String: Any] ?? [:]
+    print(String(format: "window %.0f s · machine %.1f cores · unobserved %.1f cores", window,
+                 number(system["cpu_cores"]), number(unobserved["cpu_cores"])))
+    print(pad("CORES", 8) + pad("MEM", 11) + pad("WRITTEN", 11) + pad("PROCS", 7) + "WORKLOAD")
+    for row in object["workloads"] as? [[String: Any]] ?? [] {
+        let title = row["title"] as? String ?? ""
+        let key = row["key"] as? String ?? ""
+        let cores: String = pad(String(format: "%.2f", number(row["cpu_cores"])), 8)
+        let sizes: String = pad(bytes(row["mem_bytes"]), 11) + pad(bytes(row["written_bytes"]), 11)
+        let procs: String = pad("\(Int(number(row["procs"])))", 7)
+        let suffix: String = title.isEmpty || key.hasSuffix(title) ? "" : "  (\(title))"
+        print(cores + sizes + procs + key + suffix)
+    }
+    exit(Exit.ok)
+
+case "workload":
+    guard let key = arguments.first(where: { !$0.hasPrefix("--") }) else { fail("workload needs a key") }
+    arguments.removeAll { $0 == key }
+    let window = durationOption("--window", default: 900)
+    let response = get("/v1/workloads/\(segment(key))?window=\(Int(window))")
+    if response.status == 404 { fail("no workload \(key)", Exit.unknown) }
+    guard response.status == 200, let object = response.object else { fail("\(response.status) \(response.text.prefix(200))", Exit.fail) }
+    if json {
+        printJSON(object)
+        exit(Exit.ok)
+    }
+    print("\(key)  \(object["title"] as? String ?? "")")
+    print(String(format: "%.2f cores · %@ memory · %@ written · %d live processes · window %.0f s",
+                 number(object["cpu_cores"]), bytes(object["mem_bytes"]), bytes(object["written_bytes"]),
+                 Int(number(object["live_processes"])), number(object["window"])))
+    print(pad("PID", 8) + pad("CORES", 8) + pad("MEM", 11) + pad("WRITTEN", 11) + pad("NAME", 24) + "CWD")
+    for row in object["processes"] as? [[String: Any]] ?? [] {
+        print(pad("\(Int(number(row["pid"])))", 8) + pad(String(format: "%.2f", number(row["cpu_cores"])), 8)
+            + pad(bytes(row["mem_bytes"]), 11) + pad(bytes(row["written_bytes"]), 11)
+            + pad(row["name"] as? String ?? "", 24) + (row["cwd"] as? String ?? ""))
+    }
+    exit(Exit.ok)
+
+case "incidents":
+    let all = flag("--all")
+    let object = getObject("/v1/incidents?state=\(all ? "all" : "open")")
+    if json { printJSON(object) } else { incidentRows(object["incidents"] as? [[String: Any]] ?? []) }
+    exit(Exit.ok)
+
+case "incident":
+    guard let raw = arguments.first, let id = Int(raw), id > 0 else { fail("incident needs an id") }
+    let response = get("/v1/incidents/\(id)")
+    if response.status == 404 { fail("no incident \(id)", Exit.unknown) }
+    guard response.status == 200, let object = response.object else { fail("\(response.status) \(response.text.prefix(200))", Exit.fail) }
+    if json {
+        printJSON(object)
+        exit(Exit.ok)
+    }
+    let evidence = object["evidence"] as? [String: Any] ?? [:]
+    print("Incident \(id) · \(object["rule"] as? String ?? "") · \(object["severity"] as? String ?? "") · \(object["state"] as? String ?? "") · driver \(object["driver"] as? String ?? "")")
+    print("Workload: \(object["workload"] as? String ?? "(machine)")")
+    print("Opened: \(clock(object["opened"]))" + ((object["resolved"] as? NSNumber).map { "  Resolved: \(clock($0))" } ?? ""))
+    if let until = object["acked_until"] as? NSNumber { print("Acked until: \(clock(until))") }
+    print(evidence["finding"] as? String ?? "")
+    let processes = evidence["processes"] as? [[String: Any]] ?? []
+    if !processes.isEmpty {
+        print("")
+        print(pad("PID", 8) + pad("CORES", 8) + pad("MEM", 11) + pad("WRITTEN", 11) + pad("NAME", 24) + "CWD")
+        for row in processes {
+            print(pad("\(Int(number(row["pid"])))", 8) + pad(String(format: "%.2f", number(row["cpu_cores"])), 8)
+                + pad(bytes(row["mem_bytes"]), 11) + pad(bytes(row["written_bytes"]), 11)
+                + pad(row["name"] as? String ?? "", 24) + (row["cwd"] as? String ?? ""))
+        }
+    }
+    let events = object["events"] as? [[String: Any]] ?? []
+    if !events.isEmpty {
+        print("")
+        for event in events {
+            let detail = (event["detail"] as? [String: Any] ?? [:]).sorted { $0.key < $1.key }
+                .map { "\($0.key)=\($0.value)" }.joined(separator: " ")
+            print("\(clock(event["ts"]))  \(pad(event["kind"] as? String ?? "", 10))\(detail)")
+        }
+    }
+    exit(Exit.ok)
+
+case "selfcheck":
+    let minutes = Double(intOption("--minutes", default: 10))
+    func status() -> [String: Any] { getObject("/v1/ui/status") }
+    let first = status()
+    if (first["disk"] as? [String: Any])?["scanning"] as? Bool == true {
+        fputs("loadmonctl: the disk walk is running; the gates are measured after it finishes\n", stderr)
+    }
+    let started = Date()
+    if !json { print("measuring for \(Int(minutes)) minutes…") }
+    Thread.sleep(forTimeInterval: minutes * 60)
+    let last = status()
+    let seconds = Date().timeIntervalSince(started)
+    let a = first["self"] as? [String: Any] ?? [:]
+    let b = last["self"] as? [String: Any] ?? [:]
+    let cpu = 100 * (number(b["cpu_ns"]) - number(a["cpu_ns"])) / 1e9 / seconds
+    let written = (number(b["logical_written_bytes"]) - number(a["logical_written_bytes"])) / Double(1 << 20) / seconds * 3600
+    let resident = number(b["resident_bytes"]) / Double(1 << 20)
+    let growth = (number(b["database_bytes"]) - number(a["database_bytes"])) / Double(1 << 20) / seconds * 86_400
+    let apps = getObject("/v1/workloads?window=\(Int(seconds))&limit=500")["workloads"] as? [[String: Any]] ?? []
+    let app = apps.first { $0["key"] as? String == "app:Loadmon" }
+    let appCPU = 100 * number(app?["cpu_cores"])
+
+    func latency(_ path: String) -> Double {
+        var times: [Double] = []
+        for _ in 0..<Gate.latencySamples {
+            let t0 = Date()
+            _ = get(path)
+            times.append(Date().timeIntervalSince(t0) * 1000)
+        }
+        times.sort()
+        return times[min(times.count - 1, Int(Double(times.count) * 0.95))]
+    }
+    let workloadsMs = latency("/v1/workloads?window=900")
+    let graphMs = latency("/v1/graph")
+
+    let gates: [(String, Double, Double, String)] = [
+        ("daemon_cpu_percent", cpu, Gate.daemonCPUPercent, "% of one core"),
+        ("app_cpu_percent", appCPU, Gate.appCPUPercent, "% of one core"),
+        ("daemon_resident_mib", resident, Gate.residentMiB, "MiB"),
+        ("daemon_written_mib_per_hour", written, Gate.writtenMiBPerHour, "MiB/h"),
+        ("workloads_p95_ms", workloadsMs, Gate.workloadsP95Ms, "ms"),
+        ("graph_p95_ms", graphMs, Gate.graphP95Ms, "ms"),
+    ]
+    let passed = gates.allSatisfy { $0.1 <= $0.2 }
+    if json {
+        var out: [String: Any] = ["seconds": seconds, "passed": passed,
+                                  "database_growth_mib_per_day": growth]
+        out["gates"] = gates.map { ["name": $0.0, "value": $0.1, "limit": $0.2, "pass": $0.1 <= $0.2] as [String: Any] }
+        printJSON(out)
+    } else {
+        for gate in gates {
+            print(String(format: "%@ %@ %.2f %@ (limit %.2f)", gate.1 <= gate.2 ? "pass" : "FAIL", pad(gate.0, 30),
+                         gate.1, gate.3, gate.2))
+        }
+        print(String(format: "info database growth %.1f MiB/day over %.0f s (the gate is over a week)", growth, seconds))
+    }
+    exit(passed ? Exit.ok : Exit.fail)
+
+default:
+    fail("unknown command \(command); see --help")
+}

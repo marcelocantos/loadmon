@@ -57,7 +57,7 @@ public struct AttributionInput: Sendable {
     }
 }
 
-public struct AttributionConfig: Sendable {
+public struct AttributionConfig: Equatable, Sendable {
     public var agentExecutables: [String]
     public var transparentParents: [String]
 

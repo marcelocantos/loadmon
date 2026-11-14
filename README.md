@@ -40,6 +40,14 @@ Every process belongs to one workload: whatever drives it. The daemon reads thre
 
 `/v1/coverage` says how much of the machine's CPU, memory and writes those rules account for.
 
+## Incidents
+
+Each minute the daemon checks every workload against six rules: an orphan (its agent is idle or gone but its processes still use CPU or memory), CPU contention, a CPU runaway, memory pressure, memory growth, and a disk writer while the disk is low. A seventh, `unattributed`, fires when the machine stays busy and no workload explains it. A rule that fires opens an incident. The incident is noticed, then reminded once, then escalated to the owner, and it resolves once its rule has been clear for five minutes or the workload ends. A driver can ack it (the load is needed) or escalate it (the only fix would destroy work).
+
+This build runs in `observe` mode only: nothing is sent and no process is touched. Each message that would be sent is a line in `notify.log` in the data directory. `config.json` there holds the thresholds; docs/design.md section 18 lists them.
+
+`loadmonctl` is the command-line client, installed to `~/.local/bin` by `make supervise`: `status`, `pressure` (exit 0 ok, 1 busy, 2 critical), `me`, `workloads`, `workload <key>`, `incidents`, `incident <id>` and `selfcheck`. `loadmonctl --help-agent` explains incidents to an agent.
+
 ## Process history
 
 Every process gets an identity from its pid and its kernel start time, shown as a UUID. A reused pid starts a new history. Selecting a row adds that process's graph (CPU, GPU and memory) under the system graph. Select the same row again to remove it. The small graph on the row is the last hour.
@@ -66,7 +74,7 @@ Run a development build beside the installed one with `--data-dir` and another p
 
 | Method | Path | Body |
 | --- | --- | --- |
-| GET | `/health` | One plain-text line: `ok`, `stale` or `empty`, then the latest CPU, GPU, network and disk percentages, the age of the sample, `writer=user`, memory used, the schema version, when the running binary was installed, and the rows written by the last minute fold. `stale` means no sample for fifteen seconds or no database write for two minutes. |
+| GET | `/health` | One plain-text line: `ok`, `stale` or `empty`, then the latest CPU, GPU, network and disk percentages, the age of the sample, `writer=user`, memory used, the schema version, when the running binary was installed, the rows written by the last write, the pressure level, open incidents and the mode. `config=bad` is appended while `config.json` is invalid. `stale` means no sample for fifteen seconds or no database write for ten minutes. |
 | GET | `/v1` | The route list. |
 | GET | `/v1/latest` | Latest system sample, process ranking, and directory ranking. |
 | GET | `/v1/samples?from=&to=&limit=` | System samples with `from < ts <= to`, in Unix seconds. The default window is the last hour. `limit` defaults to 720 and stops at 4096. Rows are oldest first. `next_from` is set when more rows remain; pass it back as `from`. |
@@ -82,6 +90,9 @@ Run a development build beside the installed one with `--data-dir` and another p
 | GET | `/v1/workloads/{key}/series?from=&to=` | One workload over time: `[ts, cpu_cores, mem_bytes, written_bytes, procs]` rows, five-second for the last hour, minute rows to sixty days, hourly beyond. |
 | GET | `/v1/resolve?pid=` or `?thread=` | The workload a process (or a T3 thread id) belongs to. A pid the daemon has not sampled yet is attributed on the spot. |
 | GET | `/v1/coverage?window=` | For CPU, memory and writes, the share of the machine that belongs to workloads of each attribution rule, the unobserved share, and `agent_share_of_measured`. |
+| GET | `/v1/pressure` | The machine's CPU, memory and disk state, the overall `level` (`ok`, `busy`, `critical`) and one line of advice. Agents may check it before heavy work. |
+| GET | `/v1/incidents?state=open\|all&workload=&limit=` | Incidents, newest first: rule, severity, state, driver, timestamps and evidence. |
+| GET | `/v1/incidents/{id}` | One incident with its evidence (the finding, its numbers and the five heaviest processes) and its events. |
 | GET | `/v1/directories` | Recent directory I/O. Empty until the incremental disk tree lands. |
 | GET | `/v1/directories/problems?cutoff=&depth=&path=&hidden=` | Trees that hold the bytes on disk. At each directory, children are ordered by stored subtree bytes and kept until they cover `cutoff` of that level. `cutoff` defaults to `0.6`. `depth=1` is that directory alone, with `child_count` and no children. `depth=2` adds its children and not theirs. `path` selects the directory; without `depth` that is the directory plus one level of children. `hidden=1` returns the children that sit above a heavier directory. `measure` is `directory_bytes` (allocated file bytes). `bytes_per_sec` on a node is recent I/O under that tree. `measured` is false until the server has finished a census. `scanning` is true while a walk is in progress. `partial` means some directories could not be read. Absent `depth` and `path` returns the whole cutoff tree. |
 | GET | `/v1/directories/growth?cutoff=` | The same cut applied to recent file I/O, for a tree that is growing quickly even when it is not yet large. Until the incremental disk tree lands this is an empty window (`window_seconds` 0). |
@@ -103,7 +114,9 @@ make run
 
 `make run` builds a release `.app` at `.build/Loadmon.app` and opens it. Quit from the popover, or control-click the meters.
 
-`Loadmon --help-agent` and `loadmon-api --help-agent` print the usage text and the agent guide.
+`Loadmon --help-agent`, `loadmon-api --help-agent` and `loadmonctl --help-agent` print the usage text and the agent guide.
+
+`make journey` runs the whole-daemon journeys: a development daemon on a free port with a temporary data directory, a stamped synthetic load, and stubbed outbound commands.
 
 ## Removing the old root helper
 

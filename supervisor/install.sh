@@ -35,6 +35,14 @@ if [ -f "$BIN" ]; then
 fi
 mv "$new_bin" "$BIN"
 
+# loadmonctl: the agents' client of the API (docs/design.md section 14).
+CTL="$BIN_DIR/loadmonctl"
+new_ctl="$(mktemp "$BIN_DIR/.loadmonctl.XXXXXX")"
+trap 'rm -f "$new_bin" "$new_ctl"' EXIT HUP INT TERM
+cp "$REPO/.build/release/loadmonctl" "$new_ctl"
+chmod 755 "$new_ctl"
+mv "$new_ctl" "$CTL"
+
 tmp="$(mktemp "$CONF_DIR/.loadmon.XXXXXX")"
 trap 'rm -f "$tmp"' EXIT HUP INT TERM
 sed "s|@REPO@|$REPO|g" "$REPO/supervisor/loadmon.ini" > "$tmp"

@@ -1,0 +1,508 @@
+// Copyright 2026 Marcelo Cantos
+// SPDX-License-Identifier: Apache-2.0
+
+import Foundation
+
+/// System state and findings. Section 9 of docs/design.md. Pure: values in, values out.
+
+public enum Severity: String, Sendable, Comparable, CaseIterable {
+    case info, warn, critical
+
+    private var rank: Int {
+        switch self {
+        case .info: return 0
+        case .warn: return 1
+        case .critical: return 2
+        }
+    }
+
+    public static func < (lhs: Severity, rhs: Severity) -> Bool { lhs.rank < rhs.rank }
+}
+
+public enum RuleName: String, Sendable, CaseIterable {
+    case orphan
+    case cpuContention = "cpu_contention"
+    case cpuRunaway = "cpu_runaway"
+    case memPressure = "mem_pressure"
+    case memGrowth = "mem_growth"
+    case diskWriter = "disk_writer"
+    case unattributed
+
+    /// The dimension heaviest processes are ranked by in the evidence.
+    public var dimension: Dimension {
+        switch self {
+        case .orphan, .cpuContention, .cpuRunaway, .unattributed: return .cpu
+        case .memPressure, .memGrowth: return .mem
+        case .diskWriter: return .written
+        }
+    }
+}
+
+public enum Dimension: String, Sendable {
+    case cpu, mem, written
+}
+
+/// What a workload's driver is doing. Section 7.5.
+public enum DriverState: Equatable, Sendable {
+    case active
+    case idle(since: Double)
+    case gone(since: Double)
+    case unknown
+
+    public var name: String {
+        switch self {
+        case .active: return "active"
+        case .idle: return "idle"
+        case .gone: return "gone"
+        case .unknown: return "unknown"
+        }
+    }
+
+    public var since: Double? {
+        switch self {
+        case let .idle(since), let .gone(since): return since
+        default: return nil
+        }
+    }
+}
+
+/// One stored-resolution system sample.
+public struct SysPoint: Equatable, Sendable {
+    public var ts: Double
+    public var cpu: Double
+    public var mem: Double
+    public var memPressure: Int
+    public var swapBytes: UInt64
+    public var diskFreeBytes: UInt64
+
+    public init(ts: Double, cpu: Double, mem: Double, memPressure: Int, swapBytes: UInt64, diskFreeBytes: UInt64) {
+        self.ts = ts
+        self.cpu = cpu
+        self.mem = mem
+        self.memPressure = memPressure
+        self.swapBytes = swapBytes
+        self.diskFreeBytes = diskFreeBytes
+    }
+}
+
+/// One workload over one fold.
+public struct WorkloadFold: Equatable, Sendable {
+    public var cpuNs: UInt64 = 0
+    public var memBytes: UInt64 = 0
+    public var writtenBytes: UInt64 = 0
+    public var procs = 0
+
+    public init(cpuNs: UInt64 = 0, memBytes: UInt64 = 0, writtenBytes: UInt64 = 0, procs: Int = 0) {
+        self.cpuNs = cpuNs
+        self.memBytes = memBytes
+        self.writtenBytes = writtenBytes
+        self.procs = procs
+    }
+}
+
+/// Every workload's load over one fold, and the whole machine's CPU over the same ticks.
+public struct FoldPoint: Equatable, Sendable {
+    /// End of the fold.
+    public var ts: Double
+    public var seconds: Double
+    public var systemCPUNs: UInt64
+    public var workloads: [String: WorkloadFold]
+
+    public init(ts: Double, seconds: Double, systemCPUNs: UInt64, workloads: [String: WorkloadFold]) {
+        self.ts = ts
+        self.seconds = seconds
+        self.systemCPUNs = systemCPUNs
+        self.workloads = workloads
+    }
+}
+
+public struct RuleInput: Sendable {
+    public var now: Double
+    public var samples: [SysPoint]
+    public var folds: [FoldPoint]
+    /// Live workloads and their kinds. A workload absent here is not evaluated.
+    public var kinds: [String: String]
+    public var drivers: [String: DriverState]
+    public var ncpu: Int
+    public var ramBytes: UInt64
+    public var tickSeconds: Double
+    public var rules: RuleConfig
+    public var scope: ScopeConfig
+    public var dev: DevConfig
+    /// When the overall level last became something other than `ok`, if it is not `ok` now.
+    public var levelSince: Double?
+
+    public init(now: Double, samples: [SysPoint], folds: [FoldPoint], kinds: [String: String],
+                drivers: [String: DriverState], ncpu: Int, ramBytes: UInt64, tickSeconds: Double,
+                rules: RuleConfig, scope: ScopeConfig = ScopeConfig(), dev: DevConfig = DevConfig(),
+                levelSince: Double? = nil) {
+        self.now = now
+        self.samples = samples
+        self.folds = folds
+        self.kinds = kinds
+        self.drivers = drivers
+        self.ncpu = ncpu
+        self.ramBytes = ramBytes
+        self.tickSeconds = tickSeconds
+        self.rules = rules
+        self.scope = scope
+        self.dev = dev
+        self.levelSince = levelSince
+    }
+}
+
+public enum Level: String, Sendable {
+    case ok, busy, critical
+}
+
+public struct SystemState: Equatable, Sendable {
+    public enum CPU: String, Sendable { case ok, busy }
+    public enum Memory: String, Sendable { case ok, warn, critical }
+    public enum Disk: String, Sendable { case ok, low, critical }
+
+    public var cpu: CPU = .ok
+    public var cpuPercent = 0.0
+    public var memory: Memory = .ok
+    public var memPercent = 0.0
+    public var memPressure = 1
+    public var swapBytes: UInt64 = 0
+    public var disk: Disk = .ok
+    public var freeBytes: UInt64 = 0
+    public var hoursToFull: Double?
+
+    public var level: Level {
+        if memory == .critical || disk == .critical { return .critical }
+        if cpu == .busy || memory == .warn || disk == .low { return .busy }
+        return .ok
+    }
+
+    public var advice: String {
+        var reasons: [String] = []
+        if cpu == .busy { reasons.append("CPU has been above its busy threshold for 5 minutes") }
+        if memory != .ok { reasons.append("memory pressure is \(memory.rawValue)") }
+        if disk != .ok {
+            reasons.append(String(format: "the disk has %@ free", Format.bytes(freeBytes)))
+        }
+        guard !reasons.isEmpty else { return "No pressure: heavy work is fine." }
+        return "Defer heavy work if you can: " + reasons.joined(separator: "; ") + "."
+    }
+}
+
+public struct Evidence: Equatable, Sendable {
+    public var window: Double
+    public var finding: String
+    public var numbers: [String: Double]
+
+    public init(window: Double, finding: String, numbers: [String: Double]) {
+        self.window = window
+        self.finding = finding
+        self.numbers = numbers
+    }
+}
+
+public struct Finding: Equatable, Sendable {
+    public var workload: String?
+    public var rule: RuleName
+    public var severity: Severity
+    public var evidence: Evidence
+
+    public var pair: PairKey { PairKey(workload: workload, rule: rule) }
+}
+
+public struct PairKey: Hashable, Sendable {
+    public var workload: String?
+    public var rule: RuleName
+
+    public init(workload: String?, rule: RuleName) {
+        self.workload = workload
+        self.rule = rule
+    }
+}
+
+public struct Evaluation: Sendable {
+    public var system: SystemState
+    public var findings: [Finding]
+    /// Pairs whose clear condition holds now.
+    public var clears: Set<PairKey>
+    /// Workloads that meet a rule's load condition (orphan's load half), whose driver is worth polling.
+    public var loaded: Set<String>
+}
+
+public enum Rules {
+    static let gib = 1024.0 * 1024 * 1024
+
+    public static func evaluate(_ input: RuleInput) -> Evaluation {
+        let system = systemState(input)
+        let r = input.rules
+        let now = input.now
+        var findings: [Finding] = []
+        var clears = Set<PairKey>()
+        var loaded = Set<String>()
+        let keys = input.kinds.keys.filter { input.scope.includes($0) }.sorted()
+        let scoped = !input.scope.only.isEmpty
+
+        func folds(_ seconds: Double) -> ArraySlice<FoldPoint> {
+            let from = now - seconds
+            let start = input.folds.firstIndex { $0.ts - $0.seconds >= from - 0.5 } ?? input.folds.count
+            return input.folds[start...]
+        }
+        func covered(_ window: ArraySlice<FoldPoint>, _ seconds: Double) -> Bool {
+            let span = window.reduce(0) { $0 + $1.seconds }
+            return span >= seconds - 0.5
+        }
+        func cpuNs(_ key: String, _ window: ArraySlice<FoldPoint>) -> UInt64 {
+            window.reduce(0) { $0 &+ ($1.workloads[key]?.cpuNs ?? 0) }
+        }
+        func written(_ key: String, _ window: ArraySlice<FoldPoint>) -> UInt64 {
+            window.reduce(0) { $0 &+ ($1.workloads[key]?.writtenBytes ?? 0) }
+        }
+        let latest = input.folds.last
+        func memNow(_ key: String) -> UInt64 { latest?.workloads[key]?.memBytes ?? 0 }
+
+        // Shares compare against the in-scope workloads when scope.only is set (section 18).
+        let busyFolds = folds(r.cpuBusySeconds)
+        let busyTotal: UInt64 = scoped
+            ? keys.reduce(0) { $0 &+ cpuNs($1, busyFolds) }
+            : busyFolds.reduce(0) { $0 &+ $1.systemCPUNs }
+        let writerFolds = folds(r.diskWriterSeconds)
+        let writtenTotal: UInt64 = keys.reduce(0) { $0 &+ written($1, writerFolds) }
+        let largest = keys.max { memNow($0) == memNow($1) ? $0 > $1 : memNow($0) < memNow($1) }
+        let freeDrop = freeFall(input.samples, since: now - r.diskWriterSeconds)
+
+        for key in keys {
+            // orphan
+            let idleFolds = folds(r.orphanIdleSeconds)
+            let idleCores = Double(cpuNs(key, idleFolds)) / 1e9 / r.orphanIdleSeconds
+            let mem = memNow(key)
+            let orphanLoad = idleCores >= r.orphanMinCores || Double(mem) >= r.orphanMinGiB * gib
+            let orphanPair = PairKey(workload: key, rule: .orphan)
+            if orphanLoad { loaded.insert(key) } else { clears.insert(orphanPair) }
+            if orphanLoad, let driver = input.drivers[key], let since = driver.since, now - since >= r.orphanIdleSeconds {
+                let what = driver.name == "gone" ? "The agent that started this workload has exited" : "The thread has been idle for \(Format.duration(now - since))"
+                findings.append(Finding(
+                    workload: key, rule: .orphan, severity: .warn,
+                    evidence: Evidence(
+                        window: r.orphanIdleSeconds,
+                        finding: "\(what) but its processes still use \(Format.cores(idleCores)) cores and \(Format.bytes(mem)).",
+                        numbers: ["cpu_cores": idleCores, "mem_bytes": Double(mem), "driver_idle_seconds": now - since]
+                    )
+                ))
+            }
+
+            // cpu_contention
+            let busyNs = cpuNs(key, busyFolds)
+            let contentionPair = PairKey(workload: key, rule: .cpuContention)
+            if system.cpu == .busy, busyTotal > 0, Double(busyNs) >= r.contentionShare * Double(busyTotal) {
+                let share = Double(busyNs) / Double(busyTotal)
+                let cores = Double(busyNs) / 1e9 / r.cpuBusySeconds
+                findings.append(Finding(
+                    workload: key, rule: .cpuContention, severity: .warn,
+                    evidence: Evidence(
+                        window: r.cpuBusySeconds,
+                        finding: String(format: "The machine has been at %.0f%% CPU for %@ and this workload is using %.0f%% of it (%@ cores).",
+                                        system.cpuPercent, Format.duration(r.cpuBusySeconds), 100 * share, Format.cores(cores)),
+                        numbers: ["cpu_cores": cores, "share": share, "system_cpu_percent": system.cpuPercent]
+                    )
+                ))
+            } else {
+                clears.insert(contentionPair)
+            }
+
+            // cpu_runaway: at least `cores` in every fold of the window.
+            let runFolds = folds(r.runawaySeconds)
+            let runaway = covered(runFolds, r.runawaySeconds) && !runFolds.isEmpty && runFolds.allSatisfy { fold in
+                Double(fold.workloads[key]?.cpuNs ?? 0) / 1e9 / fold.seconds >= r.runawayCores
+            }
+            if runaway {
+                let cores = Double(cpuNs(key, runFolds)) / 1e9 / r.runawaySeconds
+                findings.append(Finding(
+                    workload: key, rule: .cpuRunaway, severity: .warn,
+                    evidence: Evidence(
+                        window: r.runawaySeconds,
+                        finding: "This workload has used at least \(Format.cores(r.runawayCores)) cores without a break for \(Format.duration(r.runawaySeconds)) (\(Format.cores(cores)) on average).",
+                        numbers: ["cpu_cores": cores]
+                    )
+                ))
+            } else {
+                clears.insert(PairKey(workload: key, rule: .cpuRunaway))
+            }
+
+            // mem_pressure
+            if system.memory != .ok, key == largest, Double(mem) >= r.memPressureMinRAMShare * Double(input.ramBytes), mem > 0 {
+                findings.append(Finding(
+                    workload: key, rule: .memPressure, severity: system.memory == .critical ? .critical : .warn,
+                    evidence: Evidence(
+                        window: r.memWarnSeconds,
+                        finding: "Memory pressure is \(system.memory.rawValue) and this workload holds the most memory: \(Format.bytes(mem)) (\(Format.percent(Double(mem) / Double(max(1, input.ramBytes)))) of RAM).",
+                        numbers: ["mem_bytes": Double(mem), "mem_pressure": Double(system.memPressure),
+                                  "swap_bytes": Double(system.swapBytes)]
+                    )
+                ))
+            } else {
+                clears.insert(PairKey(workload: key, rule: .memPressure))
+            }
+
+            // mem_growth
+            let growthFolds = folds(r.memGrowthSeconds)
+            let series = growthFolds.map { $0.workloads[key]?.memBytes ?? 0 }
+            let growthPair = PairKey(workload: key, rule: .memGrowth)
+            if let first = series.first, let last = series.last, covered(growthFolds, r.memGrowthSeconds) {
+                let steady = zip(series, series.dropFirst()).allSatisfy { Double($1) >= (1 - r.memGrowthMaxDrop) * Double($0) }
+                if steady, Double(last) - Double(first) >= r.memGrowthRiseGiB * gib, Double(last) >= r.memGrowthMinGiB * gib {
+                    findings.append(Finding(
+                        workload: key, rule: .memGrowth, severity: .warn,
+                        evidence: Evidence(
+                            window: r.memGrowthSeconds,
+                            finding: "Memory in this workload grew from \(Format.bytes(first)) to \(Format.bytes(last)) in \(Format.duration(r.memGrowthSeconds)).",
+                            numbers: ["mem_bytes": Double(last), "mem_start_bytes": Double(first)]
+                        )
+                    ))
+                }
+            }
+            let previous = series.count >= 2 ? series[series.count - 2] : nil
+            let fell = previous.map { Double(mem) < (1 - r.memGrowthMaxDrop) * Double($0) } ?? false
+            if Double(mem) < r.memGrowthMinGiB * gib || fell { clears.insert(growthPair) }
+
+            // disk_writer
+            let wrote = written(key, writerFolds)
+            let shareFires = system.disk != .ok && writtenTotal > 0 && Double(wrote) >= r.diskWriterShare * Double(writtenTotal)
+            let volumeFires = Double(wrote) >= r.diskWriterWrittenGiB * gib && freeDrop >= r.diskWriterFreeDropGiB * gib
+            if (shareFires || volumeFires) && wrote > 0 {
+                let rate = system.hoursToFull.map { _ in freeDrop / (r.diskWriterSeconds / 3600) }
+                var text = "This workload wrote \(Format.bytes(wrote)) in the last \(Format.duration(r.diskWriterSeconds)); the disk has \(Format.bytes(system.freeBytes)) free"
+                if let rate, rate > 0 { text += " and is filling at \(Format.bytes(UInt64(rate))) per hour" }
+                findings.append(Finding(
+                    workload: key, rule: .diskWriter, severity: system.disk == .critical ? .critical : .warn,
+                    evidence: Evidence(
+                        window: r.diskWriterSeconds,
+                        finding: text + ".",
+                        numbers: ["written_bytes": Double(wrote), "free_bytes": Double(system.freeBytes),
+                                  "share": writtenTotal > 0 ? Double(wrote) / Double(writtenTotal) : 0]
+                    )
+                ))
+            } else {
+                clears.insert(PairKey(workload: key, rule: .diskWriter))
+            }
+        }
+
+        // unattributed: the machine is under pressure and no workload explains it.
+        let unattributedPair = PairKey(workload: nil, rule: .unattributed)
+        if !scoped, findings.isEmpty, system.level != .ok, let since = input.levelSince, now - since >= r.unattributedSeconds {
+            findings.append(Finding(
+                workload: nil, rule: .unattributed, severity: .info,
+                evidence: Evidence(
+                    window: r.unattributedSeconds,
+                    finding: "The machine has been \(system.level.rawValue) for \(Format.duration(now - since)) and no workload rule explains it.",
+                    numbers: ["cpu_percent": system.cpuPercent, "mem_percent": system.memPercent,
+                              "free_bytes": Double(system.freeBytes)]
+                )
+            ))
+        } else {
+            clears.insert(unattributedPair)
+        }
+        return Evaluation(system: system, findings: findings, clears: clears, loaded: loaded)
+    }
+
+    /// Section 9.1, from the stored-resolution samples.
+    public static func systemState(_ input: RuleInput) -> SystemState {
+        let r = input.rules
+        let now = input.now
+        var state = SystemState()
+        guard let last = input.samples.last else { return state }
+        state.cpuPercent = last.cpu
+        state.memPercent = last.mem
+        state.memPressure = last.memPressure
+        state.swapBytes = last.swapBytes
+        state.freeBytes = last.diskFreeBytes
+
+        // A window counts only when the samples reach back to its start.
+        func window(_ seconds: Double) -> ArraySlice<SysPoint>? {
+            guard let first = input.samples.first, first.ts <= now - seconds + 1.5 * input.tickSeconds else { return nil }
+            let start = input.samples.firstIndex { $0.ts > now - seconds } ?? input.samples.count
+            let slice = input.samples[start...]
+            return slice.isEmpty ? nil : slice
+        }
+        if let busy = window(r.cpuBusySeconds) {
+            let mean = busy.reduce(0) { $0 + $1.cpu } / Double(busy.count)
+            state.cpuPercent = mean
+            if mean >= r.cpuBusyPercent { state.cpu = .busy }
+        }
+        if let critical = window(r.memCriticalSeconds), critical.allSatisfy({ $0.memPressure >= r.memCriticalLevel }) {
+            state.memory = .critical
+        } else if let warn = window(r.memWarnSeconds), warn.allSatisfy({ $0.memPressure >= r.memWarnLevel }) {
+            state.memory = .warn
+        }
+        switch input.dev.forceMemoryState {
+        case "warn": state.memory = .warn
+        case "critical": state.memory = .critical
+        default: break
+        }
+
+        let free = Double(last.diskFreeBytes)
+        state.hoursToFull = hoursToFull(input.samples, since: now - r.diskProjectionSeconds, minimumSpan: r.diskProjectionSeconds / 2)
+        if last.diskFreeBytes > 0 {
+            if free < r.diskCriticalGiB * gib || (state.hoursToFull.map { $0 < r.diskCriticalHoursToFull } ?? false) {
+                state.disk = .critical
+            } else if free < r.diskLowGiB * gib || (state.hoursToFull.map { $0 < r.diskLowHoursToFull } ?? false) {
+                state.disk = .low
+            }
+        }
+        switch input.dev.forceDiskState {
+        case "low": state.disk = .low
+        case "critical": state.disk = .critical
+        default: break
+        }
+        return state
+    }
+
+    /// Least-squares line through free bytes; nil when it does not fall or the samples
+    /// cover less than `minimumSpan` (a projection from a few minutes is noise).
+    static func hoursToFull(_ samples: [SysPoint], since: Double, minimumSpan: Double) -> Double? {
+        let points = samples.filter { $0.ts >= since && $0.diskFreeBytes > 0 }
+        guard points.count >= 2, let first = points.first, let last = points.last, last.ts - first.ts >= minimumSpan else { return nil }
+        let n = Double(points.count)
+        let meanX = points.reduce(0) { $0 + ($1.ts - first.ts) } / n
+        let meanY = points.reduce(0) { $0 + Double($1.diskFreeBytes) } / n
+        var sxy = 0.0
+        var sxx = 0.0
+        for point in points {
+            let dx = point.ts - first.ts - meanX
+            sxy += dx * (Double(point.diskFreeBytes) - meanY)
+            sxx += dx * dx
+        }
+        guard sxx > 0 else { return nil }
+        let slope = sxy / sxx
+        guard slope < 0 else { return nil }
+        return Double(last.diskFreeBytes) / -slope / 3600
+    }
+
+    /// How far free space fell from the start of the window to now (0 when it rose).
+    static func freeFall(_ samples: [SysPoint], since: Double) -> Double {
+        let points = samples.filter { $0.ts >= since && $0.diskFreeBytes > 0 }
+        guard let first = points.first, let last = points.last else { return 0 }
+        return max(0, Double(first.diskFreeBytes) - Double(last.diskFreeBytes))
+    }
+}
+
+/// Numbers in messages are formatted by Loadmon (section 11.2).
+public enum Format {
+    public static func bytes(_ value: UInt64) -> String {
+        let v = Double(value)
+        if v >= 1024 * 1024 * 1024 { return String(format: "%.1f GiB", v / (1024 * 1024 * 1024)) }
+        if v >= 1024 * 1024 { return String(format: "%.0f MiB", v / (1024 * 1024)) }
+        return String(format: "%.0f KiB", v / 1024)
+    }
+
+    public static func cores(_ value: Double) -> String { String(format: "%.1f", value) }
+
+    public static func percent(_ fraction: Double) -> String { String(format: "%.0f%%", 100 * fraction) }
+
+    public static func duration(_ seconds: Double) -> String {
+        let s = max(0, Int(seconds.rounded()))
+        if s < 120 { return "\(s) s" }
+        if s < 2 * 3600 { return "\(s / 60) min" }
+        let h = s / 3600
+        let m = (s % 3600) / 60
+        return m == 0 ? "\(h) h" : "\(h) h \(m) min"
+    }
+}

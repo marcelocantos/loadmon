@@ -47,6 +47,12 @@ public struct DaemonSnapshot: Sendable {
     public var lastFoldRows: Int
     public var foldError: String?
     public var detail: Bool
+    public var tickSeconds: Double = Defaults.tickSeconds
+    public var foldSeconds: Int64 = Defaults.foldSeconds
+    public var level: Level = .ok
+    public var incidentsOpen = 0
+    public var mode: Mode = .observe
+    public var configError: String?
 }
 
 public struct DaemonOptions: Sendable {
@@ -78,13 +84,18 @@ public enum GraphSeriesName {
 public final class Daemon: @unchecked Sendable {
     public let options: DaemonOptions
     public let database: Database
+    public let configFile: ConfigFile
+    public let detector: Detector
+    /// From the config in a development run; the defaults otherwise. Read once at start.
+    public let tickSeconds: Double
+    public let foldSeconds: Int64
     private let ledger: Ledger
     private let probe = KernelProbe()
-    private let system = SystemProbe()
+    private let system: SystemProbe
     private let tree = RunningTree()
     private let net = NettopCounters()
     private var netPump: LinePump?
-    private let dbQueue = DispatchQueue(label: "com.marcelocantos.loadmon.db")
+    private let dbQueue: DispatchQueue
     private let ledgerLock = NSLock()
     private let stateLock = NSLock()
     private var published: DaemonSnapshot
@@ -104,14 +115,39 @@ public final class Daemon: @unchecked Sendable {
     public init(options: DaemonOptions) throws {
         self.options = options
         database = try Database(path: options.databasePath)
-        ledger = Ledger(seed: try database.seed())
+        configFile = ConfigFile(path: (options.dataDirectory as NSString).appendingPathComponent("config.json"),
+                                development: options.development, home: options.home)
+        let config = configFile.config
+        tickSeconds = config.tickSeconds
+        foldSeconds = config.foldSeconds
+        ledger = Ledger(seed: try database.seed(), config: config.attribution)
         let now = Date().timeIntervalSince1970
+        let database = self.database
+        let dbQueue = DispatchQueue(label: "com.marcelocantos.loadmon.db")
+        self.dbQueue = dbQueue
+        let system = SystemProbe()
+        self.system = system
+        detector = Detector(
+            configFile: configFile, development: options.development, home: options.home,
+            dataDirectory: options.dataDirectory, ncpu: system.ncpu, ramBytes: ProcessInfo.processInfo.physicalMemory,
+            tickSeconds: config.tickSeconds, stored: try database.loadIncidents(),
+            persist: { incidents, events in
+                guard !incidents.isEmpty || !events.isEmpty else { return }
+                dbQueue.async {
+                    do {
+                        try database.saveIncidents(incidents, events: events)
+                    } catch {
+                        fputs("loadmon: incidents: \(error)\n", stderr)
+                    }
+                }
+            }
+        )
         published = DaemonSnapshot(
             started: now,
             installed: Daemon.installTime(),
             tick: nil,
             tickAt: nil,
-            elapsed: Defaults.tickSeconds,
+            elapsed: config.tickSeconds,
             ncpu: system.ncpu,
             processes: [:],
             loads: [],
@@ -120,13 +156,23 @@ public final class Daemon: @unchecked Sendable {
             lastFoldAt: nil,
             lastFoldRows: 0,
             foldError: nil,
-            detail: false
+            detail: false,
+            tickSeconds: config.tickSeconds,
+            foldSeconds: config.foldSeconds,
+            mode: detector.mode,
+            configError: configFile.error
         )
         volumeTotal = HostProbe.volume(options.home)?.totalBytes ?? 0
         let since = Int64(now - Defaults.graphSeconds)
-        history = database.recentSamples(since: since).map { sample in
+        let recent = database.recentSamples(since: since)
+        history = recent.map { sample in
             GraphPoint(ts: Double(sample.ts), values: Daemon.graphValues(sample, total: volumeTotal))
         }
+        let ruleHorizon = now - config.rules.longestWindow
+        detector.seed(recent.filter { Double($0.ts) >= ruleHorizon }.map { sample in
+            SysPoint(ts: Double(sample.ts), cpu: sample.cpu, mem: sample.mem, memPressure: sample.memPressure,
+                     swapBytes: sample.swapBytes, diskFreeBytes: sample.diskFreeBytes)
+        })
     }
 
     public func start() {
@@ -231,7 +277,7 @@ public final class Daemon: @unchecked Sendable {
         var seconds = 0.0
         var previous: Double?
         for point in history where point.ts > since {
-            let step = previous.map { min(point.ts - $0, 3 * Defaults.tickSeconds) } ?? Defaults.tickSeconds
+            let step = previous.map { min(point.ts - $0, 3 * tickSeconds) } ?? tickSeconds
             previous = point.ts
             cores += point.values[0] / 100 * ncpu * step
             mem += point.values[4] / 100 * ram * step
@@ -284,9 +330,9 @@ public final class Daemon: @unchecked Sendable {
         let ringStart = ring.first?.ts ?? now
         if !hourOnly, let stored = dbID ?? database.storedProc(id)?.dbID {
             let from = Int64(now - Defaults.graphSeconds)
-            let rows = database.procSeries(dbID: stored, from: from, to: Int64(ringStart) - Defaults.foldSeconds,
+            let rows = database.procSeries(dbID: stored, from: from, to: Int64(ringStart) - foldSeconds,
                                            hourly: false, limit: 20_000)
-            let minute = Double(Defaults.foldSeconds)
+            let minute = Double(foldSeconds)
             for row in rows {
                 let cpu = clamp(100 * Double(row.cpuMs + row.reapedMs) / 1000 / minute / ncpu)
                 let gpu = clamp(100 * Double(row.gpuMs) / 1000 / minute)
@@ -296,7 +342,7 @@ public final class Daemon: @unchecked Sendable {
         }
         // The ring is sparse: a tick with nothing moving is absent. Fill those ticks with zero
         // CPU and the last known memory, so a quiet stretch reads as quiet, not as missing.
-        let step = Defaults.tickSeconds
+        let step = tickSeconds
         let tickNs = step * 1e9
         var lastMem = 0.0
         var cursor: Double?
@@ -335,7 +381,7 @@ public final class Daemon: @unchecked Sendable {
     }
 
     private func loop() {
-        let period = UInt64(Defaults.tickSeconds * 1_000_000_000)
+        let period = UInt64(tickSeconds * 1_000_000_000)
         let slice: UInt64 = 1_000_000_000
         var gauges: [Double] = []
         while !isStopping() {
@@ -362,7 +408,7 @@ public final class Daemon: @unchecked Sendable {
         guard let prior = previous else {
             previous = reading
             ledgerLock.lock()
-            _ = ledger.tick(now: now, elapsed: Defaults.tickSeconds, source: probe, gpu: reading.gpuTimeByPid, net: nil)
+            _ = ledger.tick(now: now, elapsed: tickSeconds, source: probe, gpu: reading.gpuTimeByPid, net: nil)
             ledgerLock.unlock()
             return
         }
@@ -455,6 +501,7 @@ public final class Daemon: @unchecked Sendable {
         stateLock.unlock()
 
         buffered.append(sample)
+        detector.record(sample)
         foldIfDue(now: now)
     }
 
@@ -492,7 +539,7 @@ public final class Daemon: @unchecked Sendable {
     }
 
     private func foldIfDue(now: Double) {
-        let minute = Int64(now) / Defaults.foldSeconds * Defaults.foldSeconds
+        let minute = Int64(now) / foldSeconds * foldSeconds
         guard let current = currentMinute else {
             currentMinute = minute
             return
@@ -502,7 +549,8 @@ public final class Daemon: @unchecked Sendable {
         ledgerLock.lock()
         let batch = ledger.fold(minute: current)
         ledgerLock.unlock()
-        let samples = buffered.filter { $0.ts >= current && $0.ts < current + Defaults.foldSeconds }
+        runDetector(now: Double(minute), batch: batch)
+        let samples = buffered.filter { $0.ts >= current && $0.ts < current + foldSeconds }
         buffered.removeAll { $0.ts < minute }
         let hour = Int64(now) / Defaults.hourSeconds
         let runHourly = currentHour.map { $0 != hour } ?? false
@@ -530,6 +578,47 @@ public final class Daemon: @unchecked Sendable {
             self.published.foldError = failure
             self.stateLock.unlock()
         }
+    }
+
+    private func runDetector(now: Double, batch: FoldBatch) {
+        detector.fold(
+            now: now, seconds: Double(foldSeconds), batch: batch,
+            title: { [weak self] key in self?.workloadView(key)?.title },
+            processes: { [weak self] key, dimension, window in
+                self?.heaviest(workload: key, by: dimension, window: window, now: now) ?? []
+            }
+        )
+        let config = configFile.config
+        ledgerLock.lock()
+        if ledger.config != config.attribution { ledger.config = config.attribution }
+        ledgerLock.unlock()
+        stateLock.lock()
+        published.level = detector.pressure.level
+        published.incidentsOpen = detector.openCount
+        published.mode = detector.mode
+        published.configError = configFile.error
+        stateLock.unlock()
+    }
+
+    /// A workload's heaviest processes over a window, by one dimension.
+    func heaviest(workload: String, by dimension: Dimension, window: Double, now: Double) -> [EvidenceProcess] {
+        let since = now - window
+        let rows = processTotals(workload: workload, since: since)
+        let seconds = max(tickSeconds, min(window, now - snapshot().started))
+        func measure(_ row: ProcessTotals) -> Double {
+            switch dimension {
+            case .cpu: return Double(row.cpuNs &+ row.reapedNs)
+            case .mem: return Double(row.memMax)
+            case .written: return Double(row.writtenBytes)
+            }
+        }
+        return rows.sorted { measure($0) == measure($1) ? $0.id < $1.id : measure($0) > measure($1) }
+            .prefix(Detector.evidenceProcesses)
+            .map { row in
+                EvidenceProcess(id: row.id.key.text, pid: row.id.pid, name: MessageText.clean(row.name),
+                                cpuCores: Double(row.cpuNs &+ row.reapedNs) / 1e9 / seconds, memBytes: row.memMax,
+                                writtenBytes: row.writtenBytes, cwd: MessageText.clean(row.cwd))
+            }
     }
 
     private func updateDetail(now: Double, netPercent: Double) -> Bool {
