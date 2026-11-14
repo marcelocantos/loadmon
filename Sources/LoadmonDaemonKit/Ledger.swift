@@ -89,6 +89,9 @@ final class Entry {
     var kparent: Int32
     var facts: ProcFacts
     var workload: String
+    var workloadRef = WorkloadRef(key: "", kind: "", rule: 8)
+    /// The rule that assigned this process: its workload's rule when it created it, 5 when inherited.
+    var ownRule = 8
     let firstSeen: Double
     var ticksSeen = 0
     var cwdReadAt: Double
@@ -115,6 +118,16 @@ final class Entry {
 
     var lastTotal: UInt64 { ownTotal &+ childTotal }
 
+    /// Every name the process goes by, for matching agent and transparent-parent lists.
+    var names: [String] {
+        var out: [String] = []
+        for name in [kname, (facts.exe as NSString).lastPathComponent, facts.invoked, facts.script]
+        where !name.isEmpty && !out.contains(name) {
+            out.append(name)
+        }
+        return out
+    }
+
     var displayName: String {
         if !facts.script.isEmpty { return facts.script }
         if !facts.invoked.isEmpty { return facts.invoked }
@@ -139,6 +152,93 @@ final class Entry {
         pgid = proc.pgid
         self.fresh = fresh
     }
+}
+
+/// One tick of a workload: every measured process in it, added up.
+public struct WorkloadPoint: Equatable, Sendable {
+    public var ts: Double
+    public var cpuNs: UInt64 = 0
+    public var memBytes: UInt64 = 0
+    public var readBytes: UInt64 = 0
+    public var writtenBytes: UInt64 = 0
+    public var gpuNs: UInt64 = 0
+    public var netBytes: UInt64 = 0
+    public var procs: Int = 0
+}
+
+struct WorkloadMinute {
+    var cpuNs: UInt64 = 0
+    var peakMilliCores: Int64 = 0
+    var memMax: UInt64 = 0
+    var readBytes: UInt64 = 0
+    var writtenBytes: UInt64 = 0
+    var gpuNs: UInt64 = 0
+    var netBytes: UInt64 = 0
+    var procs = 0
+}
+
+final class WorkloadState {
+    let ref: WorkloadRef
+    var title: String
+    let anchor: ProcID?
+    let firstSeen: Double
+    var lastSeen: Double
+    var dbID: Int64?
+    var live = 0
+    var anchorGoneAt: Double?
+    var endedAt: Double?
+    var minute = WorkloadMinute()
+    var storedMemMB: Int64?
+    var ring: [WorkloadPoint] = []
+    var current = WorkloadPoint(ts: 0)
+
+    init(ref: WorkloadRef, title: String, anchor: ProcID?, now: Double) {
+        self.ref = ref
+        self.title = title
+        self.anchor = anchor
+        firstSeen = now
+        lastSeen = now
+    }
+}
+
+/// A workload as the API sees it.
+public struct WorkloadView: Equatable, Sendable {
+    public var ref: WorkloadRef
+    public var title: String
+    public var anchor: ProcID?
+    public var firstSeen: Double
+    public var live: Int
+    public var anchorGoneAt: Double?
+    public var endedAt: Double?
+}
+
+/// A workload's totals over a window.
+public struct WorkloadTotals: Equatable, Sendable {
+    public var view: WorkloadView
+    public var cpuNs: UInt64
+    public var peakCPUNsPerTick: UInt64
+    public var memMax: UInt64
+    public var readBytes: UInt64
+    public var writtenBytes: UInt64
+    public var gpuNs: UInt64
+    public var netBytes: UInt64
+    public var procsMax: Int
+}
+
+/// A process's totals over a window.
+public struct ProcessTotals: Equatable, Sendable {
+    public var id: ProcID
+    public var parent: ProcID?
+    public var name: String
+    public var cwd: String
+    public var workload: String
+    public var live: Bool
+    public var cpuNs: UInt64
+    public var reapedNs: UInt64
+    public var memMax: UInt64
+    public var writtenBytes: UInt64
+    public var readBytes: UInt64
+    public var gpuNs: UInt64
 }
 
 /// A live process as the API sees it after a tick.
@@ -198,12 +298,37 @@ public struct WorkloadRow: Equatable, Sendable {
     public var firstSeen: Int64
 }
 
+public struct WorkloadMinuteRow: Equatable, Sendable {
+    public var workloadID: Int64
+    public var cpuMs: Int64
+    public var cpuPeak: Int64
+    public var memMB: Int64
+    public var readKB: Int64
+    public var writtenKB: Int64
+    public var gpuMs: Int64
+    public var netKB: Int64
+    public var procs: Int64
+}
+
+/// Everything measured in a minute, by the rule that created each workload. Exact, unlike the
+/// notable-only workload rows, so coverage can be computed from it.
+public struct RuleMinuteRow: Equatable, Sendable {
+    public var rule: Int
+    public var cpuMs: Int64
+    public var writtenKB: Int64
+    public var memMBSeconds: Int64
+}
+
 public struct FoldBatch: Sendable {
     public var minute: Int64
     public var workloads: [WorkloadRow] = []
     public var procs: [ProcRow] = []
     public var minutes: [ProcMinuteRow] = []
     public var ended: [(id: Int64, at: Int64)] = []
+    public var workloadMinutes: [WorkloadMinuteRow] = []
+    public var ruleMinutes: [RuleMinuteRow] = []
+    public var workloadsSeen: [(id: Int64, at: Int64)] = []
+    public var workloadsEnded: [(id: Int64, at: Int64)] = []
 }
 
 /// Seed state read from the database at startup.
@@ -237,6 +362,11 @@ public final class Ledger {
     /// Gone from the kernel, waiting for the next fold to write their last minute.
     private var exited: [ProcID: Entry] = [:]
     private var rings: [ProcID: [RingPoint]] = [:]
+    /// Name, cwd, workload and parent of every process with a ring, kept after it exits.
+    private var ringOwners: [ProcID: (name: String, cwd: String, workload: String, parent: ProcID?)] = [:]
+    private var workloads: [String: WorkloadState] = [:]
+    private var ruleMinute: [Int: (cpuNs: UInt64, written: UInt64, memMBSeconds: Double)] = [:]
+    public var config: AttributionConfig
     private var previousTick: Double?
     private var openFromDB: [ProcID: Int64]
     private var nextProcID: Int64
@@ -244,11 +374,21 @@ public final class Ledger {
     private var nextWorkloadID: Int64
     private var pendingEnded: [(id: Int64, at: Int64)] = []
 
-    public init(seed: LedgerSeed = LedgerSeed()) {
+    public init(seed: LedgerSeed = LedgerSeed(), config: AttributionConfig = AttributionConfig()) {
+        self.config = config
         openFromDB = seed.openProcs
         nextProcID = seed.nextProcID
         workloadIDs = seed.workloads
         nextWorkloadID = seed.nextWorkloadID
+    }
+
+    /// The whole machine over this tick, for coverage's rule-0 row: CPU from the host counters
+    /// (core-nanoseconds) and memory in use (bytes).
+    public func recordSystem(cpuNs: UInt64, memBytes: UInt64, elapsed: Double) {
+        var row = ruleMinute[0] ?? (0, 0, 0)
+        row.cpuNs &+= cpuNs
+        row.memMBSeconds += Double(memBytes >> 20) * elapsed
+        ruleMinute[0] = row
     }
 
     public func tick(
@@ -277,7 +417,14 @@ public final class Ledger {
                     let facts = source.facts(proc)
                     if facts != entry.facts {
                         entry.facts = facts
-                        entry.workload = Ledger.stubWorkload(entry)
+                        // An exec may give the process a stamp or an agent name. It moves at most once,
+                        // and only from an inherited or program-named workload to an agent one.
+                        let result = attribute(entry, live: currentByPid)
+                        if result.creates, result.workload.rule <= 4, entry.ownRule >= 5,
+                           result.workload.key != entry.workload {
+                            leave(entry)
+                            join(entry, result, now: now)
+                        }
                     }
                     entry.cwdReadAt = now
                 } else if now - entry.cwdReadAt >= LedgerLimits.cwdRefreshSeconds {
@@ -292,7 +439,7 @@ public final class Ledger {
                 }
                 let fresh = previousTick.map { Double(proc.startUs) / 1e6 > $0 } ?? false
                 let entry = Entry(proc: proc, parent: parent, facts: source.facts(proc), now: now, fresh: fresh)
-                entry.workload = Ledger.stubWorkload(entry)
+                join(entry, attribute(entry, live: currentByPid), now: now)
                 if let stored = openFromDB.removeValue(forKey: id) { entry.dbID = stored }
                 entries[id] = entry
             }
@@ -402,6 +549,14 @@ public final class Ledger {
             entries.removeValue(forKey: entry.id)
             entry.endedAt = now
             exited[entry.id] = entry
+            leave(entry)
+        }
+        for state in workloads.values {
+            state.current = WorkloadPoint(ts: now)
+            if let anchor = state.anchor, state.anchorGoneAt == nil, entries[anchor] == nil {
+                state.anchorGoneAt = now
+            }
+            if state.live == 0, state.endedAt == nil { state.endedAt = now }
         }
 
         // Rings and minute totals.
@@ -417,6 +572,21 @@ public final class Ledger {
             if entry.measured {
                 measuredCPU &+= usage.cpuNs &+ usage.reapedNs
                 appendRing(id, usage: usage, at: now)
+                ringOwners[id] = (entry.displayName, entry.facts.cwd, entry.workload, entry.parent)
+                if let state = workloads[entry.workload] {
+                    state.current.cpuNs &+= usage.cpuNs &+ usage.reapedNs
+                    state.current.memBytes &+= usage.memBytes
+                    state.current.readBytes &+= usage.readBytes
+                    state.current.writtenBytes &+= usage.writtenBytes
+                    state.current.gpuNs &+= usage.gpuNs
+                    state.current.netBytes &+= usage.netBytes
+                    state.current.procs += 1
+                }
+                var rule = ruleMinute[entry.workloadRef.rule] ?? (0, 0, 0)
+                rule.cpuNs &+= usage.cpuNs &+ usage.reapedNs
+                rule.written &+= usage.writtenBytes
+                rule.memMBSeconds += Double(usage.memBytes >> 20) * elapsed
+                ruleMinute[entry.workloadRef.rule] = rule
             } else {
                 unmeasured += 1
             }
@@ -434,6 +604,29 @@ public final class Ledger {
                 firstSeen: entry.firstSeen,
                 usage: usage
             ))
+        }
+        for state in workloads.values where state.live > 0 || state.current.procs > 0 {
+            let point = state.current
+            state.lastSeen = now
+            state.minute.cpuNs &+= point.cpuNs
+            state.minute.readBytes &+= point.readBytes
+            state.minute.writtenBytes &+= point.writtenBytes
+            state.minute.gpuNs &+= point.gpuNs
+            state.minute.netBytes &+= point.netBytes
+            state.minute.memMax = max(state.minute.memMax, point.memBytes)
+            state.minute.procs = max(state.minute.procs, point.procs)
+            if elapsed > 0 {
+                let cores = Double(point.cpuNs) / (elapsed * 1e9)
+                state.minute.peakMilliCores = max(state.minute.peakMilliCores, Int64((cores * 1000).rounded()))
+            }
+            let moved = state.ring.last.map { last in
+                (last.memBytes > point.memBytes ? last.memBytes - point.memBytes : point.memBytes - last.memBytes)
+                    >= LedgerLimits.ringMemStepBytes || last.procs != point.procs
+            } ?? true
+            if point.cpuNs > 0 || point.writtenBytes > 0 || point.readBytes > 0 || point.gpuNs > 0
+                || point.netBytes > 0 || moved {
+                state.ring.append(point)
+            }
         }
         trimRings(now: now)
         previousTick = now
@@ -469,6 +662,40 @@ public final class Ledger {
             if let dbID = entry.dbID, let ended = entry.endedAt { batch.ended.append((dbID, Int64(ended))) }
         }
         exited.removeAll()
+
+        for state in workloads.values.sorted(by: { $0.ref.key < $1.ref.key }) {
+            let acc = state.minute
+            state.minute = WorkloadMinute()
+            if notable(state, acc) {
+                let id = workloadID(state, batch: &batch)
+                let memMB = Int64(acc.memMax >> 20)
+                state.storedMemMB = memMB
+                batch.workloadMinutes.append(WorkloadMinuteRow(
+                    workloadID: id,
+                    cpuMs: Int64(acc.cpuNs / 1_000_000),
+                    cpuPeak: acc.peakMilliCores,
+                    memMB: memMB,
+                    readKB: Int64(acc.readBytes >> 10),
+                    writtenKB: Int64(acc.writtenBytes >> 10),
+                    gpuMs: Int64(acc.gpuNs / 1_000_000),
+                    netKB: Int64(acc.netBytes >> 10),
+                    procs: Int64(acc.procs)
+                ))
+                batch.workloadsSeen.append((id, Int64(state.lastSeen)))
+            }
+            if let ended = state.endedAt, state.live == 0, let id = state.dbID {
+                batch.workloadsEnded.append((id, Int64(ended)))
+            }
+        }
+        for (rule, acc) in ruleMinute.sorted(by: { $0.key < $1.key }) {
+            batch.ruleMinutes.append(RuleMinuteRow(
+                rule: rule,
+                cpuMs: Int64(acc.cpuNs / 1_000_000),
+                writtenKB: Int64(acc.written >> 10),
+                memMBSeconds: Int64(acc.memMBSeconds.rounded())
+            ))
+        }
+        ruleMinute.removeAll()
         return batch
     }
 
@@ -484,11 +711,6 @@ public final class Ledger {
 
     static func rise(_ now: UInt64, from before: UInt64) -> UInt64 {
         now >= before ? now - before : 0
-    }
-
-    /// Phase 1 attribution: every process is its own service, named after its program.
-    static func stubWorkload(_ entry: Entry) -> String {
-        "svc:" + WorkloadKey.sanitize(entry.displayName)
     }
 
     /// The process the kernel will hand `child` to: its last known kernel parent, if that
@@ -520,8 +742,19 @@ public final class Ledger {
             let kept = ring.drop { $0.ts < horizon }
             if kept.isEmpty {
                 rings.removeValue(forKey: id)
+                ringOwners.removeValue(forKey: id)
             } else {
                 rings[id] = Array(kept)
+            }
+        }
+        for (key, state) in workloads {
+            if let first = state.ring.first, first.ts < horizon {
+                // Keep the newest point that is older than the horizon, so a quiet workload still has its memory.
+                let drop = state.ring.prefix { $0.ts < horizon }.count
+                state.ring.removeFirst(max(0, min(drop, state.ring.count - 1)))
+            }
+            if state.live == 0, let ended = state.endedAt, ended < horizon {
+                workloads.removeValue(forKey: key)
             }
         }
     }
@@ -565,20 +798,195 @@ public final class Ledger {
     }
 
     private func workloadRow(_ entry: Entry, batch: inout FoldBatch) -> Int64 {
+        if let state = workloads[entry.workload] { return workloadID(state, batch: &batch) }
+        // A process that exited after its workload was dropped: keep the key.
         if let id = workloadIDs[entry.workload] { return id }
+        let state = WorkloadState(ref: entry.workloadRef, title: entry.displayName, anchor: nil, now: entry.firstSeen)
+        return workloadID(state, batch: &batch)
+    }
+
+    private func workloadID(_ state: WorkloadState, batch: inout FoldBatch) -> Int64 {
+        if let id = state.dbID { return id }
+        if let id = workloadIDs[state.ref.key] {
+            state.dbID = id
+            return id
+        }
         let id = nextWorkloadID
         nextWorkloadID += 1
-        workloadIDs[entry.workload] = id
-        let kind = String(entry.workload.prefix { $0 != ":" })
+        workloadIDs[state.ref.key] = id
+        state.dbID = id
         batch.workloads.append(WorkloadRow(
             id: id,
-            key: entry.workload,
-            kind: kind,
-            rule: 8,
-            title: entry.displayName,
-            firstSeen: Int64(entry.firstSeen)
+            key: state.ref.key,
+            kind: state.ref.kind,
+            rule: state.ref.rule,
+            title: state.title,
+            firstSeen: Int64(state.firstSeen)
         ))
         return id
+    }
+
+    private func notable(_ state: WorkloadState, _ acc: WorkloadMinute) -> Bool {
+        if acc.cpuNs >= LedgerLimits.notableCPUNs { return true }
+        if acc.readBytes &+ acc.writtenBytes >= LedgerLimits.notableIOBytes { return true }
+        if acc.netBytes >= LedgerLimits.notableNetBytes { return true }
+        if acc.memMax >= LedgerLimits.notableMemBytes {
+            guard let stored = state.storedMemMB, stored > 0 else { return true }
+            let now = Double(acc.memMax >> 20)
+            return abs(now - Double(stored)) / Double(stored) >= LedgerLimits.notableMemChange
+        }
+        return false
+    }
+
+    // MARK: Attribution
+
+    private func attribute(_ entry: Entry, live: [Int32: ProcID]) -> Attribution {
+        func relative(_ id: ProcID?) -> AttributionInput.Relative? {
+            guard let id, let other = entries[id], !other.workload.isEmpty else { return nil }
+            return AttributionInput.Relative(pid: other.id.pid, names: other.names, workload: other.workloadRef)
+        }
+        let responsible = entry.facts.responsible > 0 ? live[entry.facts.responsible] : nil
+        let input = AttributionInput(
+            pid: entry.id.pid,
+            startUs: entry.id.startUs,
+            names: entry.names,
+            displayName: entry.displayName,
+            exe: entry.facts.exe,
+            stamps: entry.facts.stamps,
+            parent: relative(entry.parent),
+            responsible: responsible == entry.id ? nil : relative(responsible)
+        )
+        return Attributor.attribute(input, config: config)
+    }
+
+    private func join(_ entry: Entry, _ result: Attribution, now: Double) {
+        entry.workload = result.workload.key
+        entry.workloadRef = result.workload
+        entry.ownRule = result.creates ? result.workload.rule : 5
+        let state: WorkloadState
+        if let existing = workloads[result.workload.key] {
+            state = existing
+        } else {
+            state = WorkloadState(ref: result.workload, title: result.title.isEmpty ? entry.displayName : result.title,
+                                  anchor: result.creates ? entry.id : nil, now: now)
+            workloads[result.workload.key] = state
+        }
+        state.live += 1
+        state.endedAt = nil
+    }
+
+    private func leave(_ entry: Entry) {
+        guard let state = workloads[entry.workload] else { return }
+        state.live = max(0, state.live - 1)
+    }
+
+    // MARK: Queries
+
+    public func workloadKey(pid: Int32) -> String? {
+        entries.values.first { $0.id.pid == pid }?.workload
+    }
+
+    public func workloadView(_ key: String) -> WorkloadView? {
+        workloads[key].map(Ledger.view)
+    }
+
+    static func view(_ state: WorkloadState) -> WorkloadView {
+        WorkloadView(ref: state.ref, title: state.title, anchor: state.anchor, firstSeen: state.firstSeen,
+                     live: state.live, anchorGoneAt: state.anchorGoneAt, endedAt: state.endedAt)
+    }
+
+    /// Every workload with a ring point after `since`, with its totals over that span.
+    public func workloadTotals(since: Double) -> [WorkloadTotals] {
+        var out: [WorkloadTotals] = []
+        for state in workloads.values {
+            var totals = WorkloadTotals(view: Ledger.view(state), cpuNs: 0, peakCPUNsPerTick: 0, memMax: 0,
+                                        readBytes: 0, writtenBytes: 0, gpuNs: 0, netBytes: 0, procsMax: 0)
+            var any = false
+            for point in state.ring where point.ts > since {
+                any = true
+                totals.cpuNs &+= point.cpuNs
+                totals.peakCPUNsPerTick = max(totals.peakCPUNsPerTick, point.cpuNs)
+                totals.memMax = max(totals.memMax, point.memBytes)
+                totals.readBytes &+= point.readBytes
+                totals.writtenBytes &+= point.writtenBytes
+                totals.gpuNs &+= point.gpuNs
+                totals.netBytes &+= point.netBytes
+                totals.procsMax = max(totals.procsMax, point.procs)
+            }
+            // A workload whose memory never moved has one early point; it still holds that memory.
+            if !any, state.live > 0, let last = state.ring.last {
+                any = true
+                totals.memMax = last.memBytes
+                totals.procsMax = last.procs
+            }
+            if any { out.append(totals) }
+        }
+        return out
+    }
+
+    /// Processes of one workload (or all, when nil) with ring points after `since`.
+    public func processTotals(workload: String?, since: Double) -> [ProcessTotals] {
+        var out: [ProcessTotals] = []
+        for (id, ring) in rings {
+            guard let owner = ringOwners[id], workload == nil || owner.workload == workload else { continue }
+            var totals = ProcessTotals(id: id, parent: owner.parent, name: owner.name, cwd: owner.cwd,
+                                       workload: owner.workload, live: entries[id] != nil, cpuNs: 0, reapedNs: 0,
+                                       memMax: 0, writtenBytes: 0, readBytes: 0, gpuNs: 0)
+            var any = false
+            for point in ring where point.ts > since {
+                any = true
+                totals.cpuNs &+= point.usage.cpuNs
+                totals.reapedNs &+= point.usage.reapedNs
+                totals.memMax = max(totals.memMax, point.usage.memBytes)
+                totals.writtenBytes &+= point.usage.writtenBytes
+                totals.readBytes &+= point.usage.readBytes
+                totals.gpuNs &+= point.usage.gpuNs
+            }
+            if !any, totals.live, let last = ring.last {
+                any = true
+                totals.memMax = last.usage.memBytes
+            }
+            if any { out.append(totals) }
+        }
+        return out
+    }
+
+    /// The workload of a pid the ledger has not seen yet: attribute it and its unseen ancestors now,
+    /// the same way a tick would, without adding them to the table.
+    public func resolve(pid: Int32, source: ProcessSource) -> String? {
+        if let key = workloadKey(pid: pid) { return key }
+        let byPid = Dictionary(source.list().map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first })
+        var chain: [KernelProc] = []
+        var cursor = byPid[pid]
+        var known: Entry?
+        while let proc = cursor, chain.count < LedgerLimits.maxChain {
+            if let entry = entries[ProcID(pid: proc.pid, startUs: proc.startUs)] {
+                known = entry
+                break
+            }
+            chain.append(proc)
+            guard proc.ppid > 0, proc.ppid != proc.pid else { break }
+            cursor = byPid[proc.ppid]
+        }
+        guard !chain.isEmpty else { return known?.workload }
+        var parent: AttributionInput.Relative? = known.map {
+            AttributionInput.Relative(pid: $0.id.pid, names: $0.names, workload: $0.workloadRef)
+        }
+        var result: Attribution?
+        for proc in chain.reversed() {
+            let entry = Entry(proc: proc, parent: nil, facts: source.facts(proc), now: 0, fresh: false)
+            let input = AttributionInput(pid: proc.pid, startUs: proc.startUs, names: entry.names,
+                                         displayName: entry.displayName, exe: entry.facts.exe,
+                                         stamps: entry.facts.stamps, parent: parent, responsible: nil)
+            let attributed = Attributor.attribute(input, config: config)
+            result = attributed
+            parent = AttributionInput.Relative(pid: proc.pid, names: entry.names, workload: attributed.workload)
+        }
+        return result?.workload.key
+    }
+
+    public func workloadRing(_ key: String) -> [WorkloadPoint] {
+        workloads[key]?.ring ?? []
     }
 }
 

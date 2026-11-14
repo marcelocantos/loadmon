@@ -1,0 +1,143 @@
+// Copyright 2026 Marcelo Cantos
+// SPDX-License-Identifier: Apache-2.0
+
+import Foundation
+
+/// A workload as a process sees it: its key and the rule that created it.
+public struct WorkloadRef: Hashable, Sendable {
+    public var key: String
+    public var kind: String
+    public var rule: Int
+
+    public init(key: String, kind: String, rule: Int) {
+        self.key = key
+        self.kind = kind
+        self.rule = rule
+    }
+
+    public static let agentKinds: Set<String> = ["t3", "claude", "owner", "agent"]
+
+    public var isAgent: Bool { WorkloadRef.agentKinds.contains(kind) }
+}
+
+/// What attribution reads about one process. Section 7.3 of docs/design.md.
+public struct AttributionInput: Sendable {
+    public struct Relative: Sendable {
+        public var pid: Int32
+        public var names: [String]
+        public var workload: WorkloadRef
+
+        public init(pid: Int32, names: [String], workload: WorkloadRef) {
+            self.pid = pid
+            self.names = names
+            self.workload = workload
+        }
+    }
+
+    public var pid: Int32
+    public var startUs: UInt64
+    /// Kernel name, executable basename, invoked name and script name, without empties.
+    public var names: [String]
+    public var displayName: String
+    public var exe: String
+    public var stamps: [String: String]
+    public var parent: Relative?
+    public var responsible: Relative?
+
+    public init(pid: Int32, startUs: UInt64, names: [String], displayName: String, exe: String,
+                stamps: [String: String], parent: Relative?, responsible: Relative?) {
+        self.pid = pid
+        self.startUs = startUs
+        self.names = names
+        self.displayName = displayName
+        self.exe = exe
+        self.stamps = stamps
+        self.parent = parent
+        self.responsible = responsible
+    }
+}
+
+public struct AttributionConfig: Sendable {
+    public var agentExecutables: [String]
+    public var transparentParents: [String]
+
+    public init(agentExecutables: [String] = ["claude", "codex", "grok"],
+                transparentParents: [String] = ["supervisord"]) {
+        self.agentExecutables = agentExecutables
+        self.transparentParents = transparentParents
+    }
+}
+
+public struct Attribution: Equatable, Sendable {
+    public var workload: WorkloadRef
+    /// True when this process's own facts made the workload (rules 1-4, 7, 8): it is the anchor
+    /// if the workload is new.
+    public var creates: Bool
+    public var title: String
+}
+
+public enum Attributor {
+    static let uuid = try! NSRegularExpression(pattern: "^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$")
+    static let owner = try! NSRegularExpression(pattern: "^[a-z][a-z0-9_]{0,15}:[A-Za-z0-9._@][A-Za-z0-9._@-]{0,119}$")
+    static let key = try! NSRegularExpression(pattern: "^(t3|claude|owner|agent|app|svc):[A-Za-z0-9._@:-]{1,160}$")
+
+    static func matches(_ regex: NSRegularExpression, _ text: String) -> Bool {
+        regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
+    }
+
+    public static func isValidKey(_ text: String) -> Bool { matches(key, text) }
+
+    public static func validStamp(_ name: String, _ value: String?) -> String? {
+        guard let value else { return nil }
+        switch name {
+        case StampKeys.owner: return matches(owner, value) ? value : nil
+        case StampKeys.t3Thread, StampKeys.claudeSession: return matches(uuid, value) ? value.lowercased() : nil
+        default: return nil
+        }
+    }
+
+    /// First match wins. Rules 1-4 beat inheritance; 5 and 6 inherit; 7 and 8 name the program.
+    public static func attribute(_ input: AttributionInput, config: AttributionConfig) -> Attribution {
+        let parentRule = input.parent?.workload.rule
+        if let value = validStamp(StampKeys.owner, input.stamps[StampKeys.owner]) {
+            return Attribution(workload: WorkloadRef(key: "owner:" + value, kind: "owner", rule: 1), creates: true, title: value)
+        }
+        if let value = validStamp(StampKeys.t3Thread, input.stamps[StampKeys.t3Thread]) {
+            return Attribution(workload: WorkloadRef(key: "t3:" + value, kind: "t3", rule: 2), creates: true, title: "T3 thread " + value.prefix(8))
+        }
+        if let value = validStamp(StampKeys.claudeSession, input.stamps[StampKeys.claudeSession]),
+           !(parentRule.map { [1, 2, 4].contains($0) } ?? false) {
+            return Attribution(workload: WorkloadRef(key: "claude:" + value, kind: "claude", rule: 3), creates: true, title: "Claude session " + value.prefix(8))
+        }
+        if let agent = config.agentExecutables.first(where: { input.names.contains($0) }) {
+            let key = "agent:\(WorkloadKey.sanitize(agent)):\(input.pid)-\(input.startUs)"
+            return Attribution(workload: WorkloadRef(key: key, kind: "agent", rule: 4), creates: true, title: "\(agent) pid \(input.pid)")
+        }
+        let transparent = Set(config.transparentParents)
+        if let parent = input.parent, parent.pid != 1, transparent.isDisjoint(with: parent.names) {
+            return Attribution(workload: parent.workload, creates: false, title: "")
+        }
+        if let responsible = input.responsible, responsible.pid != 1, responsible.pid != input.pid,
+           transparent.isDisjoint(with: responsible.names) {
+            return Attribution(workload: responsible.workload, creates: false, title: "")
+        }
+        if let app = appName(input.exe) {
+            return Attribution(workload: WorkloadRef(key: "app:" + WorkloadKey.sanitize(app), kind: "app", rule: 7), creates: true, title: app)
+        }
+        return Attribution(
+            workload: WorkloadRef(key: "svc:" + WorkloadKey.sanitize(input.displayName), kind: "svc", rule: 8),
+            creates: true,
+            title: input.displayName
+        )
+    }
+
+    /// The outermost `.app` bundle in a path, unless a `.framework` comes before it
+    /// (Homebrew's Python lives inside `Python.framework/…/Python.app`).
+    static func appName(_ exe: String) -> String? {
+        for component in exe.split(separator: "/") {
+            if component.hasSuffix(".framework") { return nil }
+            if component.hasSuffix(".app"), component.count > 4 { return String(component.dropLast(4)) }
+        }
+        return nil
+    }
+}

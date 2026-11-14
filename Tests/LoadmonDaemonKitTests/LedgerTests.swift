@@ -105,7 +105,7 @@ final class Harness {
     }
 }
 
-private let ms: UInt64 = 1_000_000
+let ms: UInt64 = 1_000_000
 
 @Test func cpuOfAProcessSeenWholeIsCountedOnce() {
     let h = Harness()

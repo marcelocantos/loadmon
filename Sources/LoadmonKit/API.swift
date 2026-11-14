@@ -94,7 +94,8 @@ public enum LoadmonAPI {
 
     private static let jsonType = "application/json; charset=utf-8"
     private static let textType = "text/plain; charset=utf-8"
-    private static let allowedTarget = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._/?=&%")
+    /// `:` and `@` appear in workload keys, which are one path segment each.
+    private static let allowedTarget = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._/?=&%:@")
 
     /// Cumulative load. Children stay, largest first, until they cover the cutoff of that level.
     /// A live sweep tree is already aggregated. The store path is only the fallback.

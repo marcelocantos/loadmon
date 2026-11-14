@@ -6,7 +6,7 @@ import Foundation
 /// Forward-only migrations. Each step runs once, in its own transaction.
 /// Never edit a step that has shipped; add the next one.
 enum Schema {
-    static let steps: [String] = [stepOne]
+    static let steps: [String] = [stepOne, stepTwo]
 
     static var version: Int { steps.count }
 
@@ -137,6 +137,21 @@ enum Schema {
         ) WITHOUT ROWID;
         CREATE TABLE wl_1h (
         \(workloadSeriesColumns)
+        ) WITHOUT ROWID;
+        """
+
+    /// Phase 3: everything measured each minute, by the rule that created the workload.
+    /// Coverage (section 7.6) needs exact totals; workload rows are notable-only.
+    /// Rule 0 is the whole machine over the same ticks: CPU from the host counters and
+    /// memory in use, so the shares have a denominator measured the same way.
+    private static let stepTwo = """
+        CREATE TABLE rule_1m (
+          ts             INTEGER NOT NULL,
+          rule           INTEGER NOT NULL CHECK (rule IN (0, 1, 2, 3, 4, 7, 8)),
+          cpu_ms         INTEGER NOT NULL,
+          written_kb     INTEGER NOT NULL,
+          mem_mb_seconds INTEGER NOT NULL,
+          PRIMARY KEY (ts, rule)
         ) WITHOUT ROWID;
         """
 }

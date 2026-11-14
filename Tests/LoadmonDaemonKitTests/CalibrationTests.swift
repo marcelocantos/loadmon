@@ -223,3 +223,32 @@ final class SubtreeSource: ProcessSource {
     #expect(facts.invoked == "loadmon-burn")
     #expect(!String(describing: facts).contains("CANARY"))
 }
+
+@Test func calibrationAStampedChildKeepsItsWorkloadAfterItsParentExits() throws {
+    // sh starts the burn in the background and exits at once; the burn is re-parented to launchd.
+    let shell = Process()
+    shell.executableURL = URL(fileURLWithPath: "/bin/sh")
+    shell.arguments = ["-c", "\"$0\" --cpu 1 --seconds 2 --hold 2 >/dev/null & echo $!", Burn.binary().path]
+    var environment = ProcessInfo.processInfo.environment
+    environment["LOADMON_OWNER"] = "test:cal"
+    shell.environment = environment
+    let pipe = Pipe()
+    shell.standardOutput = pipe
+    let ledger = Ledger()
+    let probe = KernelProbe()
+    try shell.run()
+    let pid = try #require(Int32(String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        .trimmingCharacters(in: .whitespacesAndNewlines)))
+    shell.waitUntilExit()
+    defer { kill(pid, SIGTERM) }
+    let source = SubtreeSource(root: pid)
+    Thread.sleep(forTimeInterval: 0.3)
+    let first = ledger.tick(now: Date().timeIntervalSince1970, elapsed: 1, source: source)
+    #expect(first.processes.first { $0.id.pid == pid }?.workload == "owner:test:cal")
+    #expect(probe.list().first { $0.pid == pid }?.ppid == 1)
+    Thread.sleep(forTimeInterval: 1)
+    let second = ledger.tick(now: Date().timeIntervalSince1970, elapsed: 1, source: source)
+    let row = second.processes.first { $0.id.pid == pid }
+    #expect(row?.workload == "owner:test:cal")
+    #expect((row?.usage.cpuNs ?? 0) > 0)
+}

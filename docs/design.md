@@ -1800,6 +1800,18 @@ Add a dated line here whenever the build departs from this document or a
   database. `SystemProbe`, the disk walk and the stream readers moved to
   `LoadmonDaemonKit`. `PathCanon`, `FsUsageLine` and `DirectoryRanker.rank`
   stay, unused, for the phase 9 `fs_usage` feed.
+- 2026-11-14, phase 3: workload minute rows (`wl_1m`) are written only for
+  minutes in which the workload was notable (the process thresholds of
+  section 8, applied to the workload's sums), because about 600 workloads
+  hold memory at any moment and a row for each every minute would be
+  17 MB a day. Coverage needs exact totals, so schema step 2 adds
+  `rule_1m (ts, rule, cpu_ms, written_kb, mem_mb_seconds)`: one row per rule
+  per minute, plus rule 0, the whole machine over the same ticks (host CPU
+  and memory in use). Coverage divides by rule 0 rather than by `sys_1m`,
+  which over-counted partial minutes.
+- 2026-11-14, phase 3: workload rates divide by the part of the window the
+  daemon has been running, not by the whole window.
+- 2026-11-14, phase 3: T3 and Claude session ids are lower-cased in keys.
 - 2026-11-14: second review pass. Changed: matching in section 6.4 happens
   after all measurement, and a vanished process's unmatched credit travels
   with it; one transition table for both driver kinds, with actions decided

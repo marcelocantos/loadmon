@@ -27,6 +27,19 @@ with each term already a percent of machine capacity. A process saturated on all
 
 The daemon measures CPU, memory, disk I/O and GPU for every process the user owns. Other users' processes are listed but not measured; that needs a root probe, which a later phase adds. A process's CPU includes the CPU of children too short-lived to sample, credited when the process reaps them. Per-process network uses `nettop`, which runs only while the popover is open.
 
+## Workloads
+
+Every process belongs to one workload: whatever drives it. The daemon reads three environment variables, and nothing else, from each process at first sight. In order:
+
+1. `LOADMON_OWNER=<kind>:<id>` names an owner any tool can set (`owner:<kind>:<id>`).
+2. `T3CODE_THREAD_ID`, which T3 Code puts on everything a thread starts (`t3:<thread>`).
+3. `CLAUDE_CODE_SESSION_ID` for a Claude Code session outside T3 (`claude:<session>`).
+4. A `claude`, `codex` or `grok` process started some other way is its own workload (`agent:<name>:<pid>-<start>`).
+5. Otherwise a process belongs to its parent's workload, recorded when it was first seen, so a dev server keeps its owner after its shell exits. Supervisor is not a parent for this purpose: each supervised program is its own workload.
+6. Failing that, to the process macOS holds responsible for it, then to the app bundle it runs from (`app:<name>`), then to its program name (`svc:<name>`).
+
+`/v1/coverage` says how much of the machine's CPU, memory and writes those rules account for.
+
 ## Process history
 
 Every process gets an identity from its pid and its kernel start time, shown as a UUID. A reused pid starts a new history. Selecting a row adds that process's graph (CPU, GPU and memory) under the system graph. Select the same row again to remove it. The small graph on the row is the last hour.
@@ -63,7 +76,12 @@ Run a development build beside the installed one with `--data-dir` and another p
 | GET | `/v1/processes/{id}/samples` | That process alone. `step` is 5 for the last hour, 60 for minute rows (eight days) and 3600 beyond. Each sample has `cpu` (percent of all cores, including reaped children), `gpu`, `mem_bytes` and `written_bytes`. A process is stored only for minutes in which it was notable: 100 ms of CPU, 1 MiB of disk or network, or at least 64 MiB of memory that moved 10%. |
 | GET | `/v1/graph?columns=&process=&history=` | Series on the log time axis, oldest column first: `cpu`, `gpu`, `net`, `disk_io`, `mem`, `disk_used`. A column with no data is `null`. With `process=<id>`, that process alone (`cpu`, `gpu`, `mem`); `history=hour` limits it to the in-memory last hour. |
 | GET | `/v1/ui/status?detail=` | The meters for the menu bar, the daemon's own CPU, writes, memory and database size. `detail=1` keeps per-process network sampling running for ten seconds. |
-| GET | `/v1/lives?limit=` | Known process lives, newest start first. `limit` defaults to 100 and stops at 1000. |
+| GET | `/v1/lives?limit=` | Stored process lives, newest start first. `limit` defaults to 100 and stops at 1000. |
+| GET | `/v1/workloads?window=&sort=&limit=` | Workloads with their totals over the window (seconds, default 900): `cpu_cores`, `cpu_peak_cores`, `mem_bytes` (highest), `read_bytes`, `written_bytes`, `net_bytes`, `gpu_cores`, `procs`. `sort` is `cpu`, `mem`, `written`, `net` or `gpu`. Up to an hour comes from memory; longer windows read minute rows. `system` and `unobserved` give the machine's CPU and the part no measured process accounts for. |
+| GET | `/v1/workloads/{key}?window=` | One workload, with its heaviest processes over the window (up to an hour): pid, name, working directory, CPU including reaped children, memory and writes. |
+| GET | `/v1/workloads/{key}/series?from=&to=` | One workload over time: `[ts, cpu_cores, mem_bytes, written_bytes, procs]` rows, five-second for the last hour, minute rows to sixty days, hourly beyond. |
+| GET | `/v1/resolve?pid=` or `?thread=` | The workload a process (or a T3 thread id) belongs to. A pid the daemon has not sampled yet is attributed on the spot. |
+| GET | `/v1/coverage?window=` | For CPU, memory and writes, the share of the machine that belongs to workloads of each attribution rule, the unobserved share, and `agent_share_of_measured`. |
 | GET | `/v1/directories` | Recent directory I/O. Empty until the incremental disk tree lands. |
 | GET | `/v1/directories/problems?cutoff=&depth=&path=&hidden=` | Trees that hold the bytes on disk. At each directory, children are ordered by stored subtree bytes and kept until they cover `cutoff` of that level. `cutoff` defaults to `0.6`. `depth=1` is that directory alone, with `child_count` and no children. `depth=2` adds its children and not theirs. `path` selects the directory; without `depth` that is the directory plus one level of children. `hidden=1` returns the children that sit above a heavier directory. `measure` is `directory_bytes` (allocated file bytes). `bytes_per_sec` on a node is recent I/O under that tree. `measured` is false until the server has finished a census. `scanning` is true while a walk is in progress. `partial` means some directories could not be read. Absent `depth` and `path` returns the whole cutoff tree. |
 | GET | `/v1/directories/growth?cutoff=` | The same cut applied to recent file I/O, for a tree that is growing quickly even when it is not yet large. Until the incremental disk tree lands this is an empty window (`window_seconds` 0). |

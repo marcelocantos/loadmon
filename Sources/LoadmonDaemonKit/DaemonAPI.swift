@@ -51,6 +51,7 @@ public struct DaemonAPI {
             return LoadmonAPI.reply(method: method, target: target,
                                     disk: path == "/v1/directories/problems" ? disk() : nil, now: now)
         default:
+            if let reply = workloadRoute(path: path, query: query, now: now) { return reply }
             return processRoute(path: path, query: query, snap: snap, now: now)
         }
     }
@@ -135,6 +136,11 @@ public struct DaemonAPI {
                 "/v1/processes/{id}",
                 "/v1/processes/{id}/samples",
                 "/v1/lives",
+                "/v1/workloads?window=&sort=&limit=",
+                "/v1/workloads/{key}?window=",
+                "/v1/workloads/{key}/series?from=&to=",
+                "/v1/resolve?pid=|thread=",
+                "/v1/coverage?window=",
                 "/v1/directories",
                 "/v1/directories/growth",
                 "/v1/directories/problems",

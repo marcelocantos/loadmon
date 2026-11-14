@@ -182,6 +182,60 @@ public final class Daemon: @unchecked Sendable {
         return ledger.ring(id)
     }
 
+    // MARK: Workloads
+
+    public func workloadTotals(since: Double) -> [WorkloadTotals] {
+        ledgerLock.lock()
+        defer { ledgerLock.unlock() }
+        return ledger.workloadTotals(since: since)
+    }
+
+    public func processTotals(workload: String?, since: Double) -> [ProcessTotals] {
+        ledgerLock.lock()
+        defer { ledgerLock.unlock() }
+        return ledger.processTotals(workload: workload, since: since)
+    }
+
+    public func workloadView(_ key: String) -> WorkloadView? {
+        ledgerLock.lock()
+        defer { ledgerLock.unlock() }
+        return ledger.workloadView(key)
+    }
+
+    public func workloadRing(_ key: String) -> [WorkloadPoint] {
+        ledgerLock.lock()
+        defer { ledgerLock.unlock() }
+        return ledger.workloadRing(key)
+    }
+
+    public func resolve(pid: Int32) -> String? {
+        ledgerLock.lock()
+        defer { ledgerLock.unlock() }
+        return ledger.resolve(pid: pid, source: probe)
+    }
+
+    /// System CPU (core-seconds) and memory (byte-seconds) over the in-memory history since `since`.
+    public func systemTotals(since: Double) -> (coreSeconds: Double, memByteSeconds: Double, seconds: Double) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        let ncpu = Double(system.ncpu)
+        let ram = Double(ProcessInfo.processInfo.physicalMemory)
+        var cores = 0.0
+        var mem = 0.0
+        var seconds = 0.0
+        var previous: Double?
+        for point in history where point.ts > since {
+            let step = previous.map { min(point.ts - $0, 3 * Defaults.tickSeconds) } ?? Defaults.tickSeconds
+            previous = point.ts
+            cores += point.values[0] / 100 * ncpu * step
+            mem += point.values[4] / 100 * ram * step
+            seconds += step
+        }
+        return (cores, mem, seconds)
+    }
+
+    public var ncpu: Int { system.ncpu }
+
     public func selfUsage() -> ProcUsage? {
         probe.usage(getpid())
     }
@@ -343,6 +397,9 @@ public final class Daemon: @unchecked Sendable {
 
         ledgerLock.lock()
         let result = ledger.tick(now: now, elapsed: seconds, source: probe, gpu: reading.gpuTimeByPid, net: netByPid)
+        let ram = Double(ProcessInfo.processInfo.physicalMemory)
+        ledger.recordSystem(cpuNs: UInt64(cpu / 100 * Double(system.ncpu) * seconds * 1e9),
+                            memBytes: UInt64(memory.usedPercent / 100 * ram), elapsed: seconds)
         ledgerLock.unlock()
 
         let sample = SysSample(

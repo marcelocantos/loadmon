@@ -188,6 +188,35 @@ public final class Database: @unchecked Sendable {
                 )
                 rows += 1
             }
+            for row in batch.workloadMinutes {
+                try writer.run(
+                    """
+                    INSERT INTO wl_1m (ts, workload_id, cpu_ms, cpu_peak, mem_mb, read_kb, written_kb, gpu_ms, net_kb, procs)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (ts, workload_id) DO NOTHING
+                    """,
+                    [.int(batch.minute), .int(row.workloadID), .int(row.cpuMs), .int(row.cpuPeak), .int(row.memMB),
+                     .int(row.readKB), .int(row.writtenKB), .int(row.gpuMs), .int(row.netKB), .int(row.procs)]
+                )
+                rows += 1
+            }
+            for row in batch.ruleMinutes {
+                try writer.run(
+                    """
+                    INSERT INTO rule_1m (ts, rule, cpu_ms, written_kb, mem_mb_seconds)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT (ts, rule) DO NOTHING
+                    """,
+                    [.int(batch.minute), .int(row.rule), .int(row.cpuMs), .int(row.writtenKB), .int(row.memMBSeconds)]
+                )
+                rows += 1
+            }
+            for seen in batch.workloadsSeen {
+                try writer.run("UPDATE workload SET last_seen = ?, ended = NULL WHERE id = ?", [.int(seen.at), .int(seen.id)])
+            }
+            for ended in batch.workloadsEnded {
+                try writer.run("UPDATE workload SET ended = ? WHERE id = ? AND ended IS NULL", [.int(ended.at), .int(ended.id)])
+            }
             for ended in batch.ended {
                 try writer.run("UPDATE proc SET ended = ? WHERE id = ? AND ended IS NULL", [.int(ended.at), .int(ended.id)])
                 rows += writer.changes
@@ -268,6 +297,7 @@ public final class Database: @unchecked Sendable {
         try writer.transaction { try writer.run("DELETE FROM proc_1m WHERE ts < ?", [.int(now - Retention.proc1m)]) }
         try writer.transaction { try writer.run("DELETE FROM proc_1h WHERE ts < ?", [.int(now - Retention.proc1h)]) }
         try writer.transaction { try writer.run("DELETE FROM wl_1m WHERE ts < ?", [.int(now - Retention.wl1m)]) }
+        try writer.transaction { try writer.run("DELETE FROM rule_1m WHERE ts < ?", [.int(now - Retention.wl1m)]) }
         try writer.transaction {
             try writer.run(
                 """
@@ -394,6 +424,82 @@ public final class Database: @unchecked Sendable {
             }
         }
         return rows
+    }
+
+    /// Workload totals from minute rows (or hour rows for spans past their retention).
+    public func workloadTotals(from: Int64, to: Int64) -> [(key: String, kind: String, rule: Int, title: String,
+                                                           cpuMs: Int64, peak: Int64, memMB: Int64, readKB: Int64,
+                                                           writtenKB: Int64, gpuMs: Int64, netKB: Int64, procs: Int64)] {
+        let table = from < Int64(Date().timeIntervalSince1970) - Retention.wl1m ? "wl_1h" : "wl_1m"
+        var out: [(key: String, kind: String, rule: Int, title: String, cpuMs: Int64, peak: Int64, memMB: Int64,
+                   readKB: Int64, writtenKB: Int64, gpuMs: Int64, netKB: Int64, procs: Int64)] = []
+        read { db in
+            try db.run(
+                """
+                SELECT workload.key, workload.kind, workload.rule, workload.title,
+                       sum(series.cpu_ms), max(series.cpu_peak), max(series.mem_mb), sum(series.read_kb),
+                       sum(series.written_kb), sum(series.gpu_ms), sum(series.net_kb), max(series.procs)
+                FROM \(table) AS series
+                JOIN workload ON workload.id = series.workload_id
+                WHERE series.ts >= ? AND series.ts < ?
+                GROUP BY workload.id
+                """,
+                [.int(from), .int(to)]
+            ) { row in
+                out.append((row.text(0), row.text(1), Int(row.int(2)), row.text(3), row.int(4), row.int(5), row.int(6),
+                            row.int(7), row.int(8), row.int(9), row.int(10), row.int(11)))
+            }
+        }
+        return out
+    }
+
+    /// One workload's rows: minute rows, or hour rows when `hourly`.
+    public func workloadSeries(key: String, from: Int64, to: Int64, hourly: Bool) -> [(ts: Int64, cpuMs: Int64, memMB: Int64, writtenKB: Int64, procs: Int64)] {
+        let table = hourly ? "wl_1h" : "wl_1m"
+        var out: [(ts: Int64, cpuMs: Int64, memMB: Int64, writtenKB: Int64, procs: Int64)] = []
+        read { db in
+            try db.run(
+                """
+                SELECT series.ts, series.cpu_ms, series.mem_mb, series.written_kb, series.procs
+                FROM \(table) AS series
+                JOIN workload ON workload.id = series.workload_id
+                WHERE series.ts >= ? AND series.ts < ? AND workload.key = ?
+                ORDER BY series.ts
+                """,
+                [.int(from), .int(to), .text(key)]
+            ) { row in out.append((row.int(0), row.int(1), row.int(2), row.int(3), row.int(4))) }
+        }
+        return out
+    }
+
+    public func workloadExists(_ key: String) -> Bool {
+        var found = false
+        read { db in
+            try db.run("SELECT 1 FROM workload WHERE key = ?", [.text(key)]) { _ in found = true }
+        }
+        return found
+    }
+
+    /// Coverage inputs for a span: measured totals by rule, and the system's CPU-seconds and memory.
+    /// Totals by rule for a span. Rule 0 is the whole machine over the same ticks.
+    public func coverage(from: Int64, to: Int64) -> (byRule: [Int: (cpuMs: Int64, writtenKB: Int64, memMBSeconds: Int64)], minutes: Int) {
+        var byRule: [Int: (cpuMs: Int64, writtenKB: Int64, memMBSeconds: Int64)] = [:]
+        var minutes = 0
+        read { db in
+            try db.run(
+                """
+                SELECT rule, sum(cpu_ms), sum(written_kb), sum(mem_mb_seconds), count(*)
+                FROM rule_1m
+                WHERE ts >= ? AND ts < ?
+                GROUP BY rule
+                """,
+                [.int(from), .int(to)]
+            ) { row in
+                byRule[Int(row.int(0))] = (row.int(1), row.int(2), row.int(3))
+                if row.int(0) == 0 { minutes = Int(row.int(4)) }
+            }
+        }
+        return (byRule, minutes)
     }
 
     public func fileBytes() -> UInt64 {
