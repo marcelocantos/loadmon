@@ -189,7 +189,8 @@ extension DaemonAPI {
                 "blocked_count": view.blockedCount,
             ]
             if let tree = view.tree {
-                let excerpt = CensusExcerpt.largest(tree, limit: Overview.census, maxDepth: Overview.censusDepth)
+                let excerpt = CensusExcerpt.largest(tree, limit: Overview.census, maxDepth: Overview.censusDepth,
+                                                    home: daemon.options.home)
                 census["base"] = excerpt.base
                 census["largest"] = excerpt.rows.map {
                     ["path": $0.path, "bytes": NSNumber(value: $0.bytes), "depth": $0.depth,
@@ -242,12 +243,43 @@ public enum CensusExcerpt {
         public var bytesPerSec: Double
     }
 
-    public static func largest(_ root: OccupancyNode, limit: Int, maxDepth: Int) -> (base: String, rows: [Row]) {
+    /// `home`: start at the owner's home folder when the tree has it, under any firmlink prefix
+    /// (`/System/Volumes/Data/Users/me` for `/Users/me`); otherwise at the end of the spine.
+    public static func largest(_ root: OccupancyNode, limit: Int, maxDepth: Int, home: String? = nil) -> (base: String, rows: [Row]) {
+        var base = root
+        if let home, let found = find(root, suffix: home) {
+            base = found
+        } else {
+            base = spine(root)
+        }
+        return (base.path, rank(base, limit: limit, maxDepth: maxDepth))
+    }
+
+    /// The Data volume's firmlink: the walk may see `/Users/me` as `/System/Volumes/Data/Users/me`.
+    static let dataVolume = "/System/Volumes/Data"
+
+    static func find(_ root: OccupancyNode, suffix home: String) -> OccupancyNode? {
+        let targets = [home, dataVolume + home]
+        var node = root
+        while !targets.contains(node.path) {
+            guard let next = node.children.first(where: { child in
+                targets.contains { $0 == child.path || $0.hasPrefix(child.path + "/") }
+            }) else { return nil }
+            node = next
+        }
+        return node
+    }
+
+    static func spine(_ root: OccupancyNode) -> OccupancyNode {
         var base = root
         while let heaviest = base.children.max(by: { $0.bytes < $1.bytes }), base.bytes > 0,
               Double(heaviest.bytes) >= spineShare * Double(base.bytes) {
             base = heaviest
         }
+        return base
+    }
+
+    static func rank(_ base: OccupancyNode, limit: Int, maxDepth: Int) -> [Row] {
         var rows: [Row] = []
         var stack: [(OccupancyNode, Int)] = [(base, 0)]
         while let (node, depth) = stack.popLast() {
@@ -255,6 +287,6 @@ public enum CensusExcerpt {
             if depth > 0 { rows.append(Row(path: node.path, bytes: node.bytes, depth: depth, bytesPerSec: node.bytesPerSec)) }
             if depth < maxDepth { for child in node.children { stack.append((child, depth + 1)) } }
         }
-        return (base.path, Array(rows.sorted { $0.bytes == $1.bytes ? $0.path < $1.path : $0.bytes > $1.bytes }.prefix(limit)))
+        return Array(rows.sorted { $0.bytes == $1.bytes ? $0.path < $1.path : $0.bytes > $1.bytes }.prefix(limit))
     }
 }

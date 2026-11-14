@@ -1344,9 +1344,10 @@ strings cut at 400 characters (titles at 80). Sections:
   alerts); `projects` with a standing retained-space alert; and `census`
   (scanning, measured_at, partial, blocked_count, `base`, and the `largest`
   20 directories within 4 levels below `base` by size alone, ancestors
-  included, none hidden). `base` is where the spine from the volume root
-  ends: the walk descends while one child holds 90% of its parent, here
-  `/System/Volumes/Data/Users/<owner>`.
+  included, none hidden). `base` is the owner's home folder (under the
+  Data volume's firmlink when the walk sees it there), or, without one,
+  where the spine from the volume root ends: the walk descends while one
+  child holds 90% of its parent.
 - `coverage`: the headline shares of section 13.5's coverage.
 
 A section with nothing to say carries `unavailable` and a reason; the others

@@ -451,6 +451,16 @@ private func touch(_ path: String) {
     let depths: [Int] = rows.map { $0.depth }
     #expect(paths == ["/S/Users/me/b", "/S/Users/me/a", "/S/Users/me/a/x", "/S/Users/me/a/y", "/S/Users/me/b/z"])
     #expect(depths == [1, 1, 2, 2, 2])
+    // With the home folder named, the excerpt starts there even when it holds less than the spine's share,
+    // under the Data volume's firmlink.
+    let data = node("/", 200, [node("/System", 190, [node("/System/Volumes", 190, [node("/System/Volumes/Data", 190, [
+        node("/System/Volumes/Data/Users", 120, [node("/System/Volumes/Data/Users/me", 120, [node("/System/Volumes/Data/Users/me/work", 80)])]),
+        node("/System/Volumes/Data/Applications", 70),
+    ])])])])
+    let homeExcerpt = CensusExcerpt.largest(data, limit: 5, maxDepth: 2, home: "/Users/me")
+    #expect(homeExcerpt.base == "/System/Volumes/Data/Users/me")
+    #expect(homeExcerpt.rows.first?.path == "/System/Volumes/Data/Users/me/work")
+    #expect(CensusExcerpt.largest(data, limit: 5, maxDepth: 2, home: "/Users/other").base == "/System/Volumes/Data")
     #expect(CensusExcerpt.largest(tree, limit: 20, maxDepth: 3).rows.contains { $0.path == "/S/Users/me/b/z/deep" })
     #expect(!CensusExcerpt.largest(tree, limit: 20, maxDepth: 3).rows.contains { $0.path == "/S/Users/me/b/z/deep/deeper" })
 }
