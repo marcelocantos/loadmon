@@ -438,15 +438,19 @@ private func touch(_ path: String) {
         OccupancyNode(path: path, bytes: UInt64(size * Double(gib)), share: 0, bytesPerSec: 0, children: children)
     }
     // The popover hides /a/x under /b, which is heavier; the excerpt shows both.
-    let tree = node("/", 100, [
-        node("/a", 40, [node("/a/x", 30), node("/a/y", 10)]),
-        node("/b", 50, [node("/b/z", 5, [node("/b/z/deep", 4, [node("/b/z/deep/deeper", 3)])])]),
+    let home = node("/S/Users/me", 100, [
+        node("/S/Users/me/a", 40, [node("/S/Users/me/a/x", 30), node("/S/Users/me/a/y", 10)]),
+        node("/S/Users/me/b", 50, [node("/S/Users/me/b/z", 5, [node("/S/Users/me/b/z/deep", 4, [node("/S/Users/me/b/z/deep/deeper", 3)])])]),
     ])
-    let rows: [CensusExcerpt.Row] = CensusExcerpt.largest(tree, limit: 5, maxDepth: 3)
+    // The spine down to the home folder holds nearly everything: ranking it would list only ancestors.
+    let tree = node("/", 104, [node("/S", 102, [node("/S/Users", 101, [home]), node("/S/x", 1)]), node("/y", 2)])
+    let excerpt = CensusExcerpt.largest(tree, limit: 5, maxDepth: 3)
+    #expect(excerpt.base == "/S/Users/me")
+    let rows: [CensusExcerpt.Row] = excerpt.rows
     let paths: [String] = rows.map { $0.path }
     let depths: [Int] = rows.map { $0.depth }
-    #expect(paths == ["/b", "/a", "/a/x", "/a/y", "/b/z"])
+    #expect(paths == ["/S/Users/me/b", "/S/Users/me/a", "/S/Users/me/a/x", "/S/Users/me/a/y", "/S/Users/me/b/z"])
     #expect(depths == [1, 1, 2, 2, 2])
-    #expect(CensusExcerpt.largest(tree, limit: 20, maxDepth: 3).contains { $0.path == "/b/z/deep" })
-    #expect(!CensusExcerpt.largest(tree, limit: 20, maxDepth: 3).contains { $0.path == "/b/z/deep/deeper" })
+    #expect(CensusExcerpt.largest(tree, limit: 20, maxDepth: 3).rows.contains { $0.path == "/S/Users/me/b/z/deep" })
+    #expect(!CensusExcerpt.largest(tree, limit: 20, maxDepth: 3).rows.contains { $0.path == "/S/Users/me/b/z/deep/deeper" })
 }

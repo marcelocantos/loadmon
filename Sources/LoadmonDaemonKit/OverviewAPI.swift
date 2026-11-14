@@ -14,7 +14,7 @@ extension DaemonAPI {
         public static let incidents = 40
         public static let locations = 16
         public static let census = 20
-        public static let censusDepth = 6
+        public static let censusDepth = 4
         public static let textLimit = 400
         public static let titleLimit = 80
     }
@@ -189,7 +189,9 @@ extension DaemonAPI {
                 "blocked_count": view.blockedCount,
             ]
             if let tree = view.tree {
-                census["largest"] = CensusExcerpt.largest(tree, limit: Overview.census, maxDepth: Overview.censusDepth).map {
+                let excerpt = CensusExcerpt.largest(tree, limit: Overview.census, maxDepth: Overview.censusDepth)
+                census["base"] = excerpt.base
+                census["largest"] = excerpt.rows.map {
                     ["path": $0.path, "bytes": NSNumber(value: $0.bytes), "depth": $0.depth,
                      "bytes_per_sec": $0.bytesPerSec] as [String: Any]
                 }
@@ -226,8 +228,13 @@ extension DaemonAPI {
 
 /// The census's largest directories, ranked by size alone (🎯T7.4). Unlike the popover's
 /// levels, no row is hidden because a heavier one covers it: ancestors and their children
-/// both appear, each with its depth, and the reader decides.
+/// both appear, each with its depth below `base`, and the reader decides. `base` is the end of
+/// the spine from the volume root down through any child holding `spineShare` of its parent
+/// (`/System/Volumes/Data/Users/<me>` on this host); ranking those would fill the list with
+/// one chain of ancestors.
 public enum CensusExcerpt {
+    public static let spineShare = 0.9
+
     public struct Row: Equatable, Sendable {
         public var path: String
         public var bytes: UInt64
@@ -235,14 +242,19 @@ public enum CensusExcerpt {
         public var bytesPerSec: Double
     }
 
-    public static func largest(_ root: OccupancyNode, limit: Int, maxDepth: Int) -> [Row] {
+    public static func largest(_ root: OccupancyNode, limit: Int, maxDepth: Int) -> (base: String, rows: [Row]) {
+        var base = root
+        while let heaviest = base.children.max(by: { $0.bytes < $1.bytes }), base.bytes > 0,
+              Double(heaviest.bytes) >= spineShare * Double(base.bytes) {
+            base = heaviest
+        }
         var rows: [Row] = []
-        var stack: [(OccupancyNode, Int)] = [(root, 0)]
+        var stack: [(OccupancyNode, Int)] = [(base, 0)]
         while let (node, depth) = stack.popLast() {
-            // The root is the volume itself: every row would sit under it.
+            // The base itself: every row sits under it.
             if depth > 0 { rows.append(Row(path: node.path, bytes: node.bytes, depth: depth, bytesPerSec: node.bytesPerSec)) }
             if depth < maxDepth { for child in node.children { stack.append((child, depth + 1)) } }
         }
-        return Array(rows.sorted { $0.bytes == $1.bytes ? $0.path < $1.path : $0.bytes > $1.bytes }.prefix(limit))
+        return (base.path, Array(rows.sorted { $0.bytes == $1.bytes ? $0.path < $1.path : $0.bytes > $1.bytes }.prefix(limit)))
     }
 }

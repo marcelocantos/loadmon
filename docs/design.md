@@ -1342,8 +1342,11 @@ strings cut at 400 characters (titles at 80). Sections:
   with its stable `id`, paths, size, low point, `last_changed_at`, clean hint
   and alert); `spyder` (reachable, idle unowned devices, unused runtimes,
   alerts); `projects` with a standing retained-space alert; and `census`
-  (scanning, measured_at, partial, blocked_count, and the `largest` 20
-  directories to depth 6 by size alone, ancestors included, none hidden).
+  (scanning, measured_at, partial, blocked_count, `base`, and the `largest`
+  20 directories within 4 levels below `base` by size alone, ancestors
+  included, none hidden). `base` is where the spine from the volume root
+  ends: the walk descends while one child holds 90% of its parent, here
+  `/System/Volumes/Data/Users/<owner>`.
 - `coverage`: the headline shares of section 13.5's coverage.
 
 A section with nothing to say carries `unavailable` and a reason; the others
