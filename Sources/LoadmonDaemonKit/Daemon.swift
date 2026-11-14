@@ -159,6 +159,7 @@ public final class Daemon: @unchecked Sendable {
             detail: false,
             tickSeconds: config.tickSeconds,
             foldSeconds: config.foldSeconds,
+            incidentsOpen: detector.openCount,
             mode: detector.mode,
             configError: configFile.error
         )
