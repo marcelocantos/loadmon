@@ -605,7 +605,16 @@ public struct SpyderInventory: Equatable, Sendable {
     }
 
     public static func parse(_ data: Data) throws -> SpyderInventory {
-        guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { throw ParseError.bad("not a JSON object") }
+        guard var object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { throw ParseError.bad("not a JSON object") }
+        // Spyder's REST verbs answer in MCP's shape: {"content": [{"type": "text", "text": "<json>"}]}.
+        if object["schema_version"] == nil, let content = object["content"] as? [[String: Any]],
+           let text = content.first(where: { $0["type"] as? String == "text" })?["text"] as? String {
+            if object["isError"] as? Bool == true { throw ParseError.bad("spyder reported an error: \(text.prefix(200))") }
+            guard let inner = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any] else {
+                throw ParseError.bad("content is not a JSON object")
+            }
+            object = inner
+        }
         guard let version = object["schema_version"] as? Int else { throw ParseError.bad("no schema_version") }
         guard version == schemaVersion else { throw ParseError.bad("schema_version \(version), expected \(schemaVersion)") }
         var devices: [Device] = []
@@ -653,7 +662,11 @@ public struct SpyderInventory: Equatable, Sendable {
         full.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         if let date = full.date(from: text) { return date.timeIntervalSince1970 }
         let plain = ISO8601DateFormatter()
-        return plain.date(from: text)?.timeIntervalSince1970
+        if let date = plain.date(from: text) { return date.timeIntervalSince1970 }
+        // More than three fractional digits (Go's RFC 3339): drop the fraction, keep the offset.
+        guard let dot = text.firstIndex(of: "."), let end = text[dot...].firstIndex(where: { !$0.isNumber && $0 != "." }) else { return nil }
+        let fraction = Double("0" + text[dot..<end]) ?? 0
+        return plain.date(from: String(text[..<dot]) + String(text[end...])).map { $0.timeIntervalSince1970 + fraction }
     }
 
     static func running(_ state: String) -> Bool {

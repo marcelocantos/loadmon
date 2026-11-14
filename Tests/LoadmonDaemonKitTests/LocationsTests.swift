@@ -224,6 +224,16 @@ private let inventory = #"""
     #expect(empty.alerts(now: now, config: SpyderConfig(), standing: standing).isEmpty)
 }
 
+@Test func spydersRestAnswerIsUnwrappedAndItsTimesParse() throws {
+    let inner = #"{"schema_version": 1, "generated_at": "2026-11-15T09:22:18.760297+11:00", "devices": [], "runtimes": []}"#
+    let wrapped = try JSONSerialization.data(withJSONObject: ["content": [["type": "text", "text": inner]]])
+    let parsed = try SpyderInventory.parse(wrapped)
+    let expected = try #require(SpyderInventory.time("2026-11-14T22:22:18Z"))
+    #expect(abs((parsed.generatedAt ?? 0) - expected - 0.760297) < 0.001)
+    let failed = try JSONSerialization.data(withJSONObject: ["content": [["type": "text", "text": "boom"]], "isError": true])
+    #expect(throws: SpyderInventory.ParseError.self) { try SpyderInventory.parse(failed) }
+}
+
 @Test func anInventoryOfAnotherSchemaIsRefused() {
     #expect(throws: SpyderInventory.ParseError.self) { try SpyderInventory.parse(Data(#"{"schema_version": 2}"#.utf8)) }
     #expect(throws: SpyderInventory.ParseError.self) { try SpyderInventory.parse(Data(#"{"devices": []}"#.utf8)) }
