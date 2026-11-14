@@ -116,6 +116,8 @@ public final class Daemon: @unchecked Sendable {
     private var thread: Thread?
     private var stopping = false
     private var volumeTotal: UInt64 = 0
+    private let resolver: ProjectResolver
+    static let seededKey = "profiles_seeded_until"
 
     public init(options: DaemonOptions) throws {
         self.options = options
@@ -132,10 +134,29 @@ public final class Daemon: @unchecked Sendable {
         self.dbQueue = dbQueue
         let system = SystemProbe()
         self.system = system
+        // Profiles (section 24): seeded once from the stored minutes, then learned live.
+        let resolver = ProjectResolver(home: options.home)
+        self.resolver = resolver
+        if database.meta(Daemon.seededKey) == nil {
+            let until = Int64(now)
+            try database.insertRuns(Daemon.seedRuns(database, resolver: resolver, until: until, config: config))
+            try database.setMeta(Daemon.seededKey, String(until))
+        }
         detector = Detector(
             configFile: configFile, development: options.development, home: options.home,
             dataDirectory: options.dataDirectory, ncpu: system.ncpu, ramBytes: ProcessInfo.processInfo.physicalMemory,
             tickSeconds: config.tickSeconds, stored: try database.loadIncidents(),
+            runs: database.loadRuns(perProject: config.profiles.historyRuns), resolver: resolver,
+            measure: { project in ProjectSize.bytes(project, resolver: resolver) },
+            persistRuns: { runs in
+                dbQueue.async {
+                    do {
+                        try database.insertRuns(runs)
+                    } catch {
+                        fputs("loadmon: runs: \(error)\n", stderr)
+                    }
+                }
+            },
             persist: { incidents, events in
                 guard !incidents.isEmpty || !events.isEmpty else { return }
                 dbQueue.async {
@@ -584,6 +605,21 @@ public final class Daemon: @unchecked Sendable {
             self.published.foldError = failure
             self.stateLock.unlock()
         }
+    }
+
+    /// Seed runs from the stored minutes before `until` (section 24.6).
+    static func seedRuns(_ database: Database, resolver: ProjectResolver, until: Int64, config: DaemonConfig) -> [ProjectRun] {
+        let projectOf = database.workloadCwds().compactMapValues { resolver.project(of: $0) }
+            .filter { config.scope.includes(ProjectKey.key($0.value)) }
+        return ProfileSeed.runs(database.seedMinutes(until: until), projectOf: projectOf, until: Double(until),
+                                config: config.profiles, writeWindow: config.rules.diskWriterSeconds)
+    }
+
+    /// Seeding again from the same stored rows, and whether it gives the runs stored at seeding.
+    public func reseedCheck() -> (until: Int64?, runs: [ProjectRun], stored: [ProjectRun]) {
+        guard let until = database.meta(Daemon.seededKey).flatMap({ Int64($0) }) else { return (nil, [], []) }
+        let runs = Daemon.seedRuns(database, resolver: resolver, until: until, config: configFile.config)
+        return (until, runs, database.loadRuns(perProject: Int.max, source: .seed))
     }
 
     private func runDetector(now: Double, batch: FoldBatch) {

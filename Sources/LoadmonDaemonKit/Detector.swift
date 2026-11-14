@@ -39,8 +39,27 @@ public final class Detector: @unchecked Sendable {
     private var ownerPending: [Send] = []
     private var ownerFailing = false
 
+    // Profiles (section 24).
+    public static let quietLogLimit = 100
+    private let resolver: ProjectResolver
+    private let measure: @Sendable (String) -> UInt64?
+    private let persistRuns: ([ProjectRun]) -> Void
+    /// Walks run here, one at a time: a large project takes seconds.
+    private let measureQueue = DispatchQueue(label: "com.marcelocantos.loadmon.measure", qos: .background)
+    private var profiles: ProfileBook
+    private var projectMembers: [String: [String]] = [:]
+    /// Each workload's project when last seen live, kept for an hour: a workload whose processes
+    /// all ended within one fold still has that fold's load counted toward its project's run.
+    private var lastProject: [String: (project: String, seen: Double)] = [:]
+    public static let lastProjectSeconds = 3600.0
+    private var quietNow: [PairKey: (since: Double, quiet: Quiet)] = [:]
+    private var quietLog: [(since: Double, quiet: Quiet)] = []
+
     public init(configFile: ConfigFile, development: Bool, home: String, dataDirectory: String, ncpu: Int,
                 ramBytes: UInt64, tickSeconds: Double, stored: (open: [Incident], lastResolved: [Incident], nextID: Int64),
+                runs: [ProjectRun] = [], resolver: ProjectResolver? = nil,
+                measure: @escaping @Sendable (String) -> UInt64? = { _ in nil },
+                persistRuns: @escaping ([ProjectRun]) -> Void = { _ in },
                 persist: @escaping ([Incident], [IncidentEvent]) -> Void) {
         self.configFile = configFile
         self.development = development
@@ -52,6 +71,10 @@ public final class Detector: @unchecked Sendable {
         log = NotifyLog(path: (dataDirectory as NSString).appendingPathComponent("notify.log"))
         book = IncidentBook(open: stored.open, lastResolved: stored.lastResolved, nextID: stored.nextID)
         caps = MessageCaps(configFile.config.notify)
+        self.resolver = resolver ?? ProjectResolver(home: home)
+        self.measure = measure
+        self.persistRuns = persistRuns
+        profiles = ProfileBook(runs: runs, historyRuns: configFile.config.profiles.historyRuns)
     }
 
     public var mode: Mode { configFile.config.effectiveMode(development: development) }
@@ -84,6 +107,16 @@ public final class Detector: @unchecked Sendable {
         let config = configFile.config
         let systemCPUNs = UInt64(max(0, batch.ruleMinutes.first { $0.rule == 0 }?.cpuMs ?? 0)) * 1_000_000
         let point = FoldPoint(ts: now, seconds: seconds, systemCPUNs: systemCPUNs, workloads: batch.detection)
+        // Projects (section 24.1). Resolving reads the disk, so it happens before the lock.
+        var projectOf: [String: String] = [:]
+        if config.profiles.enabled {
+            // Scope covers projects too: a test daemon must not walk the owner's repositories.
+            for (key, cwds) in batch.cwds {
+                if let project = resolver.project(of: cwds), config.scope.includes(ProjectKey.key(project)) {
+                    projectOf[key] = project
+                }
+            }
+        }
 
         lock.lock()
         caps.update(config.notify)
@@ -122,10 +155,56 @@ public final class Detector: @unchecked Sendable {
         }
         goneSince = goneSince.filter { live.contains($0.key) }
 
+        // Profiles: this fold's load by project, then each workload's view of its project.
+        let pc = config.profiles
+        var activity: [String: WorkloadFold] = [:]
+        var members: [String: [String]] = [:]
+        for (key, project) in projectOf.sorted(by: { $0.key < $1.key }) {
+            members[project, default: []].append(key)
+            guard let load = batch.detection[key] else { continue }
+            var sum = activity[project] ?? WorkloadFold()
+            sum.cpuNs &+= load.cpuNs
+            sum.memBytes &+= load.memBytes
+            sum.writtenBytes &+= load.writtenBytes
+            sum.procs += load.procs
+            activity[project] = sum
+        }
+        for (key, project) in projectOf { lastProject[key] = (project, now) }
+        lastProject = lastProject.filter { now - $0.value.seen < Detector.lastProjectSeconds }
+        for (key, load) in batch.detection where projectOf[key] == nil {
+            guard let project = lastProject[key]?.project, pc.enabled else { continue }
+            var sum = activity[project] ?? WorkloadFold()
+            sum.cpuNs &+= load.cpuNs
+            sum.memBytes &+= load.memBytes
+            sum.writtenBytes &+= load.writtenBytes
+            sum.procs += load.procs
+            activity[project] = sum
+        }
+        projectMembers = members
+        let profileStep = pc.enabled ? profiles.observe(now: now, seconds: seconds, activity: activity, config: pc,
+                                                                 writeWindow: config.rules.diskWriterSeconds) : ProfileBook.Step()
+        var views: [String: ProfileView] = [:]
+        for (key, project) in projectOf {
+            views[key] = ProfileView(project: project, members: members[project] ?? [key],
+                                     envelope: profiles.envelope(project, config: pc),
+                                     runSeconds: profiles.active[project].map { now - $0.started })
+        }
+        let alerts = pc.enabled ? profiles.alerts.values.sorted { $0.project < $1.project } : []
+
         let input = RuleInput(now: now, samples: samples, folds: folds, kinds: batch.liveKinds, drivers: drivers,
                               ncpu: ncpu, ramBytes: ramBytes, tickSeconds: tickSeconds, rules: config.rules,
-                              scope: config.scope, dev: config.dev, levelSince: levelSince)
-        let evaluation = Rules.evaluate(input)
+                              scope: config.scope, dev: config.dev, levelSince: levelSince,
+                              profiles: views, profileConfig: pc, alerts: alerts)
+        var evaluation = Rules.evaluate(input)
+        // A project incident stands while its alert does, and clears when the alert is gone.
+        let alertKeys = Set(alerts.map(\.key))
+        var projectKeys = alertKeys
+        for incident in book.open.values where incident.rule == .diskRetained {
+            guard let key = incident.workload else { continue }
+            projectKeys.insert(key)
+            if !alertKeys.contains(key) { evaluation.clears.insert(incident.pair) }
+        }
+        noteQuiet(evaluation.quiet, now: now)
         system = evaluation.system
         if evaluation.system.level == .ok {
             levelSince = nil
@@ -134,7 +213,7 @@ public final class Detector: @unchecked Sendable {
         }
         loaded = evaluation.loaded
         let threadsNow = threads
-        var step = book.step(now: now, evaluation: evaluation, live: live, tellable: { key in
+        var step = book.step(now: now, evaluation: evaluation, live: live.union(projectKeys), tellable: { key in
             Detector.tellable(key, threads: threadsNow, config: config)
         }, rules: config.rules)
 
@@ -150,15 +229,93 @@ public final class Detector: @unchecked Sendable {
         var events = step.events
         for message in step.messages {
             guard let incident = byID[message.incidentID] ?? book.incident(message.incidentID) else { continue }
-            if let key = incident.workload, titles[key] == nil { titles[key] = title(key) }
+            if let key = incident.workload, titles[key] == nil {
+                titles[key] = key.hasPrefix(ProjectKey.prefix) ? ProjectKey.name(String(key.dropFirst(ProjectKey.prefix.count))) : title(key)
+            }
             events += deliver(message, incident: incident, now: now, config: config)
         }
         let toPoll = pollCandidates(now: now)
         lock.unlock()
 
         persist(step.changed, events)
+        if !profileStep.completed.isEmpty { persistRuns(profileStep.completed) }
+        for project in profileStep.measure { startMeasure(project) }
         for send in retries { sendQueue.async { [weak self] in self?.run(send) } }
         for key in toPoll { poll(key, config: config) }
+    }
+
+    // MARK: Profiles (section 24)
+
+    /// Logs each pair the moment a profile starts keeping it quiet. Called under `lock`.
+    private func noteQuiet(_ quiet: [Quiet], now: Double) {
+        var next: [PairKey: (since: Double, quiet: Quiet)] = [:]
+        for q in quiet {
+            if let have = quietNow[q.pair] {
+                next[q.pair] = (have.since, q)
+                continue
+            }
+            next[q.pair] = (now, q)
+            quietLog.append((now, q))
+            log.append(["ts": now, "quiet": true, "rule": q.rule.rawValue, "workload": q.workload, "project": q.project,
+                        "measure": q.measure, "value": q.value, "limit": q.limit, "runs": NSNumber(value: q.runs)])
+        }
+        if quietLog.count > Detector.quietLogLimit { quietLog.removeFirst(quietLog.count - Detector.quietLogLimit) }
+        quietNow = next
+    }
+
+    /// Walks a project on `measureQueue` and hands the size to the book.
+    private func startMeasure(_ project: String) {
+        measureQueue.async { [weak self] in
+            guard let self else { return }
+            let started = Date().timeIntervalSince1970
+            let bytes = self.measure(project)
+            let took = Date().timeIntervalSince1970 - started
+            fputs("loadmon: measured \(project): \(bytes.map { Format.bytes($0) } ?? "failed") in \(String(format: "%.1f", took)) s\n", stderr)
+            let config = self.configFile.config.profiles
+            self.lock.lock()
+            let step = self.profiles.measured(project, bytes: bytes, startedAt: started, config: config)
+            self.lock.unlock()
+            if !step.completed.isEmpty { self.persistRuns(step.completed) }
+            for next in step.measure { self.startMeasure(next) }
+        }
+    }
+
+    public struct ProjectSnapshot: Sendable {
+        public var project: String
+        public var workloads: [String]
+        public var envelope: Envelope?
+        public var runs: [ProjectRun]
+        public var active: RunState?
+        public var settling: ProjectRun?
+        public var size: ProfileBook.Measured?
+        public var alert: RetainedAlert?
+        public var writtenHourBytes: UInt64
+    }
+
+    public struct ProfilesSnapshot: Sendable {
+        public var config: ProfileConfig
+        public var projects: [ProjectSnapshot]
+        /// Pairs a profile keeps quiet now, and since when.
+        public var quiet: [(since: Double, quiet: Quiet)]
+        /// The latest pairs to go quiet, oldest first.
+        public var quietLog: [(since: Double, quiet: Quiet)]
+    }
+
+    public func profilesSnapshot() -> ProfilesSnapshot {
+        let config = configFile.config.profiles
+        lock.lock()
+        defer { lock.unlock() }
+        let names = Set(profiles.projects).union(projectMembers.keys).sorted()
+        let projects = names.map { project in
+            ProjectSnapshot(project: project, workloads: projectMembers[project] ?? [],
+                            envelope: profiles.envelope(project, config: config),
+                            runs: profiles.runs[project] ?? [], active: profiles.active[project],
+                            settling: profiles.settling[project], size: profiles.sizes[project],
+                            alert: profiles.alerts[project], writtenHourBytes: profiles.writtenHour(project))
+        }
+        return ProfilesSnapshot(config: config, projects: projects,
+                                quiet: quietNow.values.sorted { ($0.since, $0.quiet.workload) < ($1.since, $1.quiet.workload) },
+                                quietLog: quietLog)
     }
 
     // MARK: Ack and escalate (section 10.3)

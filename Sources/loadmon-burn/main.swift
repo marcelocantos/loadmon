@@ -19,6 +19,7 @@ let usage = """
       --setsid           start a new session first, away from any terminal
       --zombie S         start one child that exits at once and is not reaped for S seconds
       --hold S           stay alive, idle, for S seconds after the load (default 0)
+      --delay S          stay idle for S seconds before the load, so a monitor sees the process first
     Prints "ready <pid>" once load has started.
     """
 
@@ -39,6 +40,7 @@ let children = Int(value("--children") ?? 0)
 let childSeconds = value("--child-seconds") ?? 0.2
 let zombieSeconds = value("--zombie")
 let hold = value("--hold") ?? 0
+let delay = value("--delay") ?? 0
 
 if args.contains("--setsid") { _ = setsid() }
 
@@ -85,6 +87,8 @@ if let zombieSeconds {
     waitpid(zombie, &status, 0)
     exit(0)
 }
+
+if delay > 0 { Thread.sleep(forTimeInterval: delay) }
 
 var held: UnsafeMutableRawPointer?
 if memMiB > 0 {

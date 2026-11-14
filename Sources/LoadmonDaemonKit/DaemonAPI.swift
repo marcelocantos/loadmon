@@ -63,6 +63,7 @@ public struct DaemonAPI {
         default:
             if let reply = workloadRoute(path: path, query: query, now: now) { return reply }
             if let reply = incidentRoute(path: path, query: query, now: now) { return reply }
+            if let reply = profileRoute(path: path, query: query) { return reply }
             return processRoute(path: path, query: query, snap: snap, now: now)
         }
     }
@@ -163,6 +164,8 @@ public struct DaemonAPI {
                 "/v1/incidents/{id}",
                 "POST /v1/incidents/{id}/ack {for_seconds, reason}",
                 "POST /v1/incidents/{id}/escalate {reason}",
+                "/v1/profiles?project=",
+                "/v1/profiles/seed",
                 "/v1/directories",
                 "/v1/directories/growth",
                 "/v1/directories/problems",

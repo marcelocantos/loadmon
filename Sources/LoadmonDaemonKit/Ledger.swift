@@ -333,6 +333,11 @@ public struct FoldBatch: Sendable {
     public var detection: [String: WorkloadFold] = [:]
     /// Live workloads and their kinds.
     public var liveKinds: [String: String] = [:]
+    /// The working directories of the live processes of each live workload, with how many
+    /// processes sit in each: what a workload's project is found from (section 24.1). Every live
+    /// workload, not only those that moved this fold: an idle editor still belongs to its project,
+    /// and a rule judging its earlier writes needs that. Not stored.
+    public var cwds: [String: [String: Int]] = [:]
     /// Live workloads whose anchor lives or that hold a process named in `agent_executables`:
     /// their driver is `active` (section 7.5).
     public var agentLive: Set<String> = []
@@ -709,6 +714,9 @@ public final class Ledger {
             if let ended = state.endedAt, state.live == 0, let id = state.dbID {
                 batch.workloadsEnded.append((id, Int64(ended)))
             }
+        }
+        for entry in entries.values where batch.liveKinds[entry.workload] != nil && !entry.facts.cwd.isEmpty {
+            batch.cwds[entry.workload, default: [:]][entry.facts.cwd, default: 0] += 1
         }
         for (rule, acc) in ruleMinute.sorted(by: { $0.key < $1.key }) {
             batch.ruleMinutes.append(RuleMinuteRow(

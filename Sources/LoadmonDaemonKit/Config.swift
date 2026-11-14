@@ -95,6 +95,7 @@ public struct DaemonConfig: Equatable, Sendable {
     public var attribution = AttributionConfig()
     public var rules = RuleConfig()
     public var notify = NotifyConfig()
+    public var profiles = ProfileConfig()
     public var neverTouch = ["loginwindow", "Dock", "Finder", "WindowServer", "SystemUIServer", "ControlCenter",
                              "Terminal", "iTerm2", "Ghostty", "tmux", "sshd", "launchd", "supervisord"]
     public var suspendAfterSeconds: Double = 120
@@ -203,6 +204,33 @@ public struct DaemonConfig: Equatable, Sendable {
             config.notify.perHour = Int(perHour)
             config.notify.ownerInfoPerHour = Int(ownerPerHour)
         }
+        if let profiles = try reader.object("profiles") {
+            var p = config.profiles
+            if let enabled = try profiles.bool("enabled") { p.enabled = enabled }
+            try profiles.number("margin", &p.margin)
+            var minRuns = Double(p.minRuns)
+            var historyRuns = Double(p.historyRuns)
+            var creepRuns = Double(p.creepRuns)
+            try profiles.number("min_runs", &minRuns)
+            try profiles.number("history_runs", &historyRuns)
+            try profiles.number("creep_runs", &creepRuns)
+            p.minRuns = Int(minRuns)
+            p.historyRuns = Int(historyRuns)
+            p.creepRuns = Int(creepRuns)
+            try profiles.number("run_min_cores", &p.runMinCores)
+            try profiles.number("run_min_written_mib", &p.runMinWrittenMiBPerMinute)
+            try profiles.number("run_quiet_seconds", &p.runQuietSeconds)
+            try profiles.number("retained_min_gib", &p.retainedMinGiB)
+            try profiles.number("creep_min_gib", &p.creepMinGiB)
+            try profiles.number("floor_gib", &p.floorGiB)
+            try profiles.number("measure_reuse_seconds", &p.measureReuseSeconds)
+            try profiles.number("remeasure_seconds", &p.remeasureSeconds)
+            guard p.margin >= 1 else { throw ConfigError.bad("profiles.margin") }
+            guard p.minRuns >= 1, p.historyRuns >= p.minRuns else { throw ConfigError.bad("profiles.history_runs") }
+            guard p.creepRuns >= 2 else { throw ConfigError.bad("profiles.creep_runs") }
+            guard p.runMinCores > 0 || p.runMinWrittenMiBPerMinute > 0 else { throw ConfigError.bad("profiles.run_min_cores") }
+            config.profiles = p
+        }
         config.notify.t3Path = expandTilde(config.notify.t3Path, home: home)
         config.notify.blurterPath = expandTilde(config.notify.blurterPath, home: home)
         if let actions = try reader.object("actions") {
@@ -272,6 +300,12 @@ public struct DaemonConfig: Equatable, Sendable {
                 guard let text = item as? String else { throw ConfigError.bad(name(key)) }
                 return text
             }
+        }
+
+        func bool(_ key: String) throws -> Bool? {
+            guard let value = value(key) else { return nil }
+            guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else { throw ConfigError.bad(name(key)) }
+            return number.boolValue
         }
 
         func object(_ key: String) throws -> Reader? {

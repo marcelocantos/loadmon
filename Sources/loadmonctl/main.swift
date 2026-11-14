@@ -44,6 +44,7 @@ let usage = """
       selfcheck [--minutes 10]            measure Loadmon's own cost against its gates; exit 1 on a failure
       ack <id> --for 30m --reason TEXT    the load is needed for a while; exit 3 unknown
       escalate <id> --reason TEXT         the only fix is destructive: hand it to the owner; exit 3 unknown
+      profiles [--project PATH]           each project's usual runs, and what its profile keeps quiet
 
     Durations take s, m or h. Exit 4 when the daemon does not answer.
     --help-agent explains incidents and what to do about one.
@@ -467,6 +468,46 @@ case "escalate":
         printJSON(object)
     } else {
         print("Incident \(id) is with the owner. Loadmon has taken no action; leave the processes as they are.")
+    }
+    exit(Exit.ok)
+
+case "profiles":
+    let project = take("--project")
+    let response = get("/v1/profiles" + (project.map { "?project=" + segment($0) } ?? ""))
+    if response.status == 404 { fail("no profile for \(project ?? "")", Exit.unknown) }
+    guard response.status == 200, let object = response.object else { fail("\(response.status) \(response.text.prefix(200))", Exit.fail) }
+    if json {
+        printJSON(object)
+        exit(Exit.ok)
+    }
+    let projects = object["projects"] as? [[String: Any]] ?? []
+    let window = Int(number(object["write_window_seconds"]) / 60)
+    if projects.isEmpty { print("no projects yet") }
+    for p in projects {
+        let envelope = p["envelope"] as? [String: Any]
+        let runs = Int(number(envelope?["runs"]))
+        let trained = (p["trained"] as? Bool) == true
+        print("\(p["name"] as? String ?? "") · \(p["project"] as? String ?? "") · \(runs) runs\(trained ? "" : " (learning)")")
+        if let e = envelope {
+            print("  usual peak: \(bytes(e["peak_written_window_bytes"])) written in \(window) min · \(String(format: "%.1f", number(e["peak_cores"]))) cores · "
+                + "\(bytes(e["peak_mem_bytes"])) memory · longest run \(Int(number(e["longest_seconds"]) / 60)) min · "
+                + "keeps up to \(bytes(e["peak_retained_bytes"])) (\(Int(number(e["measured_runs"]))) measured)")
+        }
+        if let size = p["size"] as? [String: Any] { print("  size: \(bytes(size["bytes"])) at \(clock(size["measured_at"]))") }
+        if let run = p["running"] as? [String: Any] {
+            print("  running since \(clock(run["started"])): \(bytes(run["written_bytes"])) written, peak \(bytes(run["peak_written_window_bytes"])) in \(window) min")
+        }
+        if let alert = p["alert"] as? [String: Any] { print("  ALERT: \(alert["finding"] as? String ?? "")") }
+        if let members = p["workloads"] as? [String], !members.isEmpty { print("  workloads now: " + members.joined(separator: ", ")) }
+    }
+    let quiet = object["quiet"] as? [[String: Any]] ?? []
+    if !quiet.isEmpty {
+        print("")
+        print("Kept quiet now:")
+        for q in quiet {
+            print("  \(q["rule"] as? String ?? "") on \(q["workload"] as? String ?? "") since \(clock(q["since"])): "
+                + "\(q["measure"] as? String ?? "") \(String(format: "%.3g", number(q["value"]))) within \(String(format: "%.3g", number(q["limit"])))")
+        }
     }
     exit(Exit.ok)
 

@@ -26,6 +26,8 @@ public enum RuleName: String, Sendable, CaseIterable {
     case memPressure = "mem_pressure"
     case memGrowth = "mem_growth"
     case diskWriter = "disk_writer"
+    /// A project kept space after its runs (section 24.4). Its workload is `project:<path>`.
+    case diskRetained = "disk_retained"
     case unattributed
 
     /// The dimension heaviest processes are ranked by in the evidence.
@@ -33,7 +35,7 @@ public enum RuleName: String, Sendable, CaseIterable {
         switch self {
         case .orphan, .cpuContention, .cpuRunaway, .unattributed: return .cpu
         case .memPressure, .memGrowth: return .mem
-        case .diskWriter: return .written
+        case .diskWriter, .diskRetained: return .written
         }
     }
 }
@@ -131,11 +133,17 @@ public struct RuleInput: Sendable {
     public var dev: DevConfig
     /// When the overall level last became something other than `ok`, if it is not `ok` now.
     public var levelSince: Double?
+    /// Each workload's project and that project's envelope (section 24). Absent: no profile.
+    public var profiles: [String: ProfileView]
+    public var profileConfig: ProfileConfig
+    /// Standing retained-space alerts, one finding each.
+    public var alerts: [RetainedAlert]
 
     public init(now: Double, samples: [SysPoint], folds: [FoldPoint], kinds: [String: String],
                 drivers: [String: DriverState], ncpu: Int, ramBytes: UInt64, tickSeconds: Double,
                 rules: RuleConfig, scope: ScopeConfig = ScopeConfig(), dev: DevConfig = DevConfig(),
-                levelSince: Double? = nil) {
+                levelSince: Double? = nil, profiles: [String: ProfileView] = [:],
+                profileConfig: ProfileConfig = ProfileConfig(), alerts: [RetainedAlert] = []) {
         self.now = now
         self.samples = samples
         self.folds = folds
@@ -148,7 +156,41 @@ public struct RuleInput: Sendable {
         self.scope = scope
         self.dev = dev
         self.levelSince = levelSince
+        self.profiles = profiles
+        self.profileConfig = profileConfig
+        self.alerts = alerts
     }
+}
+
+/// A workload's project as the rules see it.
+public struct ProfileView: Equatable, Sendable {
+    public var project: String
+    /// Every live workload in the project, this one included.
+    public var members: [String]
+    public var envelope: Envelope?
+    /// How long the project's current run has lasted, if one is going.
+    public var runSeconds: Double?
+
+    public init(project: String, members: [String], envelope: Envelope?, runSeconds: Double?) {
+        self.project = project
+        self.members = members
+        self.envelope = envelope
+        self.runSeconds = runSeconds
+    }
+}
+
+/// A finding a profile kept quiet, and the numbers that decided it.
+public struct Quiet: Equatable, Sendable {
+    public var workload: String
+    public var rule: RuleName
+    public var project: String
+    /// `written_bytes` (over `disk_writer`'s window), `cores`, `mem_bytes` or `run_seconds`.
+    public var measure: String
+    public var value: Double
+    public var limit: Double
+    public var runs: Int
+
+    public var pair: PairKey { PairKey(workload: workload, rule: rule) }
 }
 
 public enum Level: String, Sendable {
@@ -226,10 +268,15 @@ public struct Evaluation: Sendable {
     public var clears: Set<PairKey>
     /// Workloads that meet a rule's load condition (orphan's load half), whose driver is worth polling.
     public var loaded: Set<String>
+    /// Findings a project profile kept quiet. Their pairs are in `clears`.
+    public var quiet: [Quiet] = []
 }
 
 public enum Rules {
     static let gib = 1024.0 * 1024 * 1024
+    /// The rules a profile can quiet: the ones about a burst's size. `orphan` (cleanup) and
+    /// `mem_pressure` (the machine's own state) are never quieted.
+    public static let profiled: Set<RuleName> = [.diskWriter, .cpuContention, .cpuRunaway, .memGrowth]
 
     public static func evaluate(_ input: RuleInput) -> Evaluation {
         let system = systemState(input)
@@ -269,6 +316,64 @@ public enum Rules {
         let largest = keys.max { memNow($0) == memNow($1) ? $0 > $1 : memNow($0) < memNow($1) }
         let freeDrop = freeFall(input.samples, since: now - r.diskWriterSeconds)
 
+        // Profiles (section 24.3): a burst inside its project's envelope stays quiet, unless the
+        // disk is below the floor.
+        let pc = input.profileConfig
+        let belowFloor = system.disk == .critical || (system.freeBytes > 0 && Double(system.freeBytes) < pc.floorGiB * gib)
+        var quiet: [Quiet] = []
+        func emit(_ finding: Finding) {
+            guard pc.enabled, Rules.profiled.contains(finding.rule), let key = finding.workload,
+                  let view = input.profiles[key], let envelope = view.envelope, envelope.runs >= pc.minRuns
+            else {
+                findings.append(finding)
+                return
+            }
+            let members = view.members.isEmpty ? [key] : view.members
+            var checks: [(measure: String, value: Double, limit: Double)] = []
+            switch finding.rule {
+            case .diskWriter:
+                // The envelope's write peak is over windows as long as this rule's.
+                let wrote = members.reduce(UInt64(0)) { $0 &+ written($1, writerFolds) }
+                checks.append(("written_bytes", Double(wrote), Double(envelope.peakWrittenHourBytes) * pc.margin))
+            case .cpuContention:
+                let ns = members.reduce(UInt64(0)) { $0 &+ cpuNs($1, busyFolds) }
+                checks.append(("cores", Double(ns) / 1e9 / r.cpuBusySeconds, envelope.peakCores * pc.margin))
+            case .cpuRunaway:
+                let runFolds = folds(r.runawaySeconds)
+                let ns = members.reduce(UInt64(0)) { $0 &+ cpuNs($1, runFolds) }
+                checks.append(("cores", Double(ns) / 1e9 / r.runawaySeconds, envelope.peakCores * pc.margin))
+                checks.append(("run_seconds", view.runSeconds ?? r.runawaySeconds, envelope.longestSeconds * pc.margin))
+            case .memGrowth:
+                let mem = members.reduce(UInt64(0)) { $0 &+ memNow($1) }
+                checks.append(("mem_bytes", Double(mem), Double(envelope.peakMemBytes) * pc.margin))
+            default:
+                break
+            }
+            let name = ProjectKey.name(view.project)
+            var out = finding
+            out.evidence.numbers["profile_runs"] = Double(envelope.runs)
+            for check in checks {
+                out.evidence.numbers["profile_\(check.measure)"] = check.value
+                out.evidence.numbers["profile_\(check.measure)_limit"] = check.limit
+            }
+            if let over = checks.first(where: { $0.value > $0.limit }) {
+                out.evidence.finding += " That is above project \(name)'s usual: \(Rules.describe(over.measure, over.value, window: r.diskWriterSeconds)) "
+                    + "against at most \(Rules.describe(over.measure, over.limit, window: r.diskWriterSeconds)) over its last \(envelope.runs) runs."
+                findings.append(out)
+                return
+            }
+            if belowFloor {
+                out.evidence.finding += " This is within project \(name)'s usual, but the disk has less than "
+                    + "\(Format.bytes(UInt64(pc.floorGiB * gib))) free, so its profile does not apply."
+                findings.append(out)
+                return
+            }
+            let deciding = checks.first ?? ("none", 0, 0)
+            quiet.append(Quiet(workload: key, rule: finding.rule, project: view.project, measure: deciding.measure,
+                               value: deciding.value, limit: deciding.limit, runs: envelope.runs))
+            clears.insert(finding.pair)
+        }
+
         for key in keys {
             // orphan
             let idleFolds = folds(r.orphanIdleSeconds)
@@ -295,7 +400,7 @@ public enum Rules {
             if system.cpu == .busy, busyTotal > 0, Double(busyNs) >= r.contentionShare * Double(busyTotal) {
                 let share = Double(busyNs) / Double(busyTotal)
                 let cores = Double(busyNs) / 1e9 / r.cpuBusySeconds
-                findings.append(Finding(
+                emit(Finding(
                     workload: key, rule: .cpuContention, severity: .warn,
                     evidence: Evidence(
                         window: r.cpuBusySeconds,
@@ -315,7 +420,7 @@ public enum Rules {
             }
             if runaway {
                 let cores = Double(cpuNs(key, runFolds)) / 1e9 / r.runawaySeconds
-                findings.append(Finding(
+                emit(Finding(
                     workload: key, rule: .cpuRunaway, severity: .warn,
                     evidence: Evidence(
                         window: r.runawaySeconds,
@@ -349,7 +454,7 @@ public enum Rules {
             if let first = series.first, let last = series.last, covered(growthFolds, r.memGrowthSeconds) {
                 let steady = zip(series, series.dropFirst()).allSatisfy { Double($1) >= (1 - r.memGrowthMaxDrop) * Double($0) }
                 if steady, Double(last) - Double(first) >= r.memGrowthRiseGiB * gib, Double(last) >= r.memGrowthMinGiB * gib {
-                    findings.append(Finding(
+                    emit(Finding(
                         workload: key, rule: .memGrowth, severity: .warn,
                         evidence: Evidence(
                             window: r.memGrowthSeconds,
@@ -374,7 +479,7 @@ public enum Rules {
                 let rate = system.hoursToFull.map { _ in freeDrop / (r.diskWriterSeconds / 3600) }
                 var text = "This workload wrote \(Format.bytes(wrote)) in the last \(Format.duration(r.diskWriterSeconds)); the disk has \(Format.bytes(system.freeBytes)) free"
                 if let rate, rate > 0 { text += " and is filling at \(Format.bytes(UInt64(rate))) per hour" }
-                findings.append(Finding(
+                emit(Finding(
                     workload: key, rule: .diskWriter, severity: system.disk == .critical ? .critical : .warn,
                     evidence: Evidence(
                         window: r.diskWriterSeconds,
@@ -388,9 +493,23 @@ public enum Rules {
             }
         }
 
-        // unattributed: the machine is under pressure and no workload explains it.
+        // disk_retained: one finding per standing alert (section 24.4).
+        for alert in input.alerts where input.scope.includes(alert.key) {
+            findings.append(Finding(
+                workload: alert.key, rule: .diskRetained, severity: .warn,
+                evidence: Evidence(
+                    window: 0, finding: alert.finding,
+                    numbers: ["retained_bytes": Double(alert.retainedBytes), "size_bytes": Double(alert.sizeBytes),
+                              "baseline_bytes": Double(alert.baselineBytes), "limit_bytes": Double(alert.limitBytes),
+                              "runs": Double(alert.runs), "free_bytes": Double(system.freeBytes)]
+                )
+            ))
+        }
+
+        // unattributed: the machine is under pressure and no workload explains it. A burst a
+        // profile judged normal counts as explained.
         let unattributedPair = PairKey(workload: nil, rule: .unattributed)
-        if !scoped, findings.isEmpty, system.level != .ok, let since = input.levelSince, now - since >= r.unattributedSeconds {
+        if !scoped, findings.isEmpty, quiet.isEmpty, system.level != .ok, let since = input.levelSince, now - since >= r.unattributedSeconds {
             findings.append(Finding(
                 workload: nil, rule: .unattributed, severity: .info,
                 evidence: Evidence(
@@ -403,7 +522,18 @@ public enum Rules {
         } else {
             clears.insert(unattributedPair)
         }
-        return Evaluation(system: system, findings: findings, clears: clears, loaded: loaded)
+        return Evaluation(system: system, findings: findings, clears: clears, loaded: loaded, quiet: quiet)
+    }
+
+    /// A profile measure, formatted for a message.
+    static func describe(_ measure: String, _ value: Double, window: Double) -> String {
+        switch measure {
+        case "written_bytes": return "\(Format.bytes(UInt64(max(0, value)))) in \(Format.duration(window))"
+        case "cores": return "\(Format.cores(value)) cores"
+        case "mem_bytes": return Format.bytes(UInt64(max(0, value)))
+        case "run_seconds": return "a run of \(Format.duration(value))"
+        default: return String(value)
+        }
     }
 
     /// Section 9.1, from the stored-resolution samples.

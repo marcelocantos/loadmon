@@ -48,7 +48,9 @@ private final class Journey {
 
     /// `failT3`: the T3 command fails every call (poll and send); the owner stub still works.
     /// `thread`: the one T3 thread this journey's daemon may consider (its `scope.only`).
-    init(config: [String: Any], thread: String = threadID(0), failT3: Bool = false) throws {
+    /// `scope`: further `scope.only` globs, such as a test project's key. `{root}` stands for
+    /// this journey's directory as the kernel reports it, so parallel journeys stay apart.
+    init(config: [String: Any], thread: String = threadID(0), failT3: Bool = false, scope: [String] = []) throws {
         root = FileManager.default.temporaryDirectory.appendingPathComponent("loadmon-journey-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         port = freePort()
@@ -94,7 +96,11 @@ private final class Journey {
         var timing: [String: Any] = ["tick_seconds": 1, "fold_seconds": 5]
         for (key, value) in config["timing"] as? [String: Any] ?? [:] { timing[key] = value }
         full["timing"] = timing
-        full["scope"] = ["only": ["t3:\(thread)"]]
+        let real = realpath(root.path, nil).map { pointer -> String in
+            defer { free(pointer) }
+            return String(cString: pointer)
+        } ?? root.path
+        full["scope"] = ["only": ["t3:\(thread)"] + scope.map { $0.replacingOccurrences(of: "{root}", with: real) }]
         full["notify"] = ["t3_path": t3.path, "blurter_path": stub.path, "commands": ["test": [stub.path, "{id}"]]]
         let data = try JSONSerialization.data(withJSONObject: full, options: [.sortedKeys])
         try data.write(to: root.appendingPathComponent("config.json"))
@@ -192,10 +198,11 @@ private func waitUntil(_ seconds: Double, _ condition: () -> Bool) -> Bool {
     return condition()
 }
 
-private func burn(_ arguments: [String], environment: [String: String]) throws -> Process {
+private func burn(_ arguments: [String], environment: [String: String], in directory: URL? = nil) throws -> Process {
     let process = Process()
     process.executableURL = binary("loadmon-burn")
     process.arguments = arguments
+    if let directory { process.currentDirectoryURL = directory }
     process.environment = ProcessInfo.processInfo.environment.merging(environment) { $1 }
     process.standardOutput = FileHandle.nullDevice
     try process.run()
@@ -421,4 +428,156 @@ func journeyAnUndeliverableNoticeGoesToTheOwner() throws {
         (journey.object("/v1/incidents/\(id)")?["events"] as? [[String: Any]] ?? []).filter { $0["kind"] as? String == "send_failed" }.count == 2
     }, "events: \(events)")
     #expect(journey.get("/health")?.contains("owner_send=failing") == false)
+}
+
+// MARK: Profiles (section 22)
+
+/// A directory that is a git repository's main working tree, as the kernel reports cwds.
+private func testRepository(_ journey: Journey) throws -> URL {
+    let repo = journey.root.appendingPathComponent("repo")
+    try FileManager.default.createDirectory(at: repo.appendingPathComponent(".git"), withIntermediateDirectories: true)
+    // realpath, not resolvingSymlinksInPath: the kernel reports /private/var/..., and Foundation drops /private.
+    guard let real = realpath(repo.path, nil) else { return repo }
+    defer { free(real) }
+    return URL(fileURLWithPath: String(cString: real), isDirectory: true)
+}
+
+private func project(_ journey: Journey, _ path: String) -> [String: Any]? {
+    let projects = journey.object("/v1/profiles")?["projects"] as? [[String: Any]] ?? []
+    return projects.first { $0["project"] as? String == path }
+}
+
+private func runs(_ journey: Journey, _ path: String) -> [[String: Any]] {
+    project(journey, path)?["runs"] as? [[String: Any]] ?? []
+}
+
+private func incidents(_ journey: Journey, _ key: String, _ rule: String) -> [[String: Any]] {
+    journey.incidents(all: true).filter { $0["workload"] as? String == key && $0["rule"] as? String == rule }
+}
+
+/// Journey 6: a project learns its runs. A burst the size of its last one stays quiet; the same
+/// burst with the disk below the floor fires.
+@Test(.enabled(if: enabled), .timeLimit(.minutes(5)))
+func journeyAProjectsUsualBurstStaysQuietUnlessTheDiskIsLow() throws {
+    let thread = threadID(6)
+    let key = "t3:\(thread)"
+    let window = 20
+    func config(disk: String) -> [String: Any] {
+        [
+            "mode": "notify",
+            "rules": ["disk_writer": ["seconds": window, "min_gib": 0.05, "written_gib": 1000],
+                      "clear_after_seconds": 3, "cooldown_seconds": 0, "grace_seconds": 600],
+            "dev": ["force_disk_state": disk],
+            // One run trains the profile; a burst within twice its peak is usual. The floor is
+            // far above this host's free space only when the test asks for it.
+            "profiles": ["min_runs": 1, "margin": 2, "run_quiet_seconds": 8, "run_min_cores": 50,
+                         "run_min_written_mib": 60, "measure_reuse_seconds": 0, "retained_min_gib": 100],
+        ]
+    }
+    let journey = try Journey(config: config(disk: "low"), thread: thread, scope: ["project:{root}/*"])
+    defer { journey.stop() }
+    let repo = try testRepository(journey)
+    try journey.start()
+    let environment = ["T3CODE_THREAD_ID": thread]
+    // disk_writer's share clause needs a whole window of history first.
+    Thread.sleep(forTimeInterval: Double(window) + 6)
+
+    // First burst: no profile yet, so disk_writer fires and the thread is told.
+    let first = try burn(["--delay", "5", "--write", "400", "--hold", "12"], environment: environment, in: repo)
+    #expect(waitUntil(60) { !incidents(journey, key, "disk_writer").isEmpty }, "the first burst opened no disk_writer incident: workload \(journey.get("/v1/workloads/\(key)?window=120") ?? "none"); profiles \(journey.get("/v1/profiles") ?? ""); pressure \(journey.get("/v1/pressure") ?? ""); notify.log \(journey.notifyLog); burner exit \(first.isRunning ? "running" : String(first.terminationStatus)); daemon log \((try? String(contentsOf: journey.root.appendingPathComponent("daemon.log"), encoding: .utf8)) ?? "")")
+    first.waitUntilExit()
+    #expect(waitUntil(60) { journey.calls("thread send --json \(thread)").count == 1 }, "the first notice was not sent")
+    // The run ends after its quiet spell and is filed with its sizes; the incident clears.
+    #expect(waitUntil(60) { runs(journey, repo.path).count == 1 }, "the first run was not recorded: \(journey.get("/v1/profiles") ?? "")")
+    let learned = runs(journey, repo.path).first
+    #expect((learned?["peak_written_window_bytes"] as? NSNumber)?.doubleValue ?? 0 >= 300 * 1_048_576)
+    #expect(learned?["size_after_bytes"] is NSNumber)
+    #expect(project(journey, repo.path)?["trained"] as? Bool == true)
+    #expect(waitUntil(60) { journey.incidents(all: false).isEmpty }, "the first incident did not resolve")
+
+    // Second burst, the same size: within the envelope, so quiet. No incident, no message, and
+    // the decision is readable on /v1/profiles and in notify.log.
+    let second = try burn(["--delay", "5", "--write", "400", "--hold", "12"], environment: environment, in: repo)
+    #expect(waitUntil(60) {
+        let log = journey.object("/v1/profiles")?["quiet_log"] as? [[String: Any]] ?? []
+        return log.contains { $0["workload"] as? String == key && $0["rule"] as? String == "disk_writer" }
+    }, "the usual burst was not recorded as quiet: \(journey.get("/v1/profiles") ?? "")")
+    second.waitUntilExit()
+    #expect(waitUntil(60) { runs(journey, repo.path).count == 2 }, "the second run was not recorded: \(journey.get("/v1/profiles") ?? "")")
+    #expect(incidents(journey, key, "disk_writer").count == 1, "the usual burst opened an incident")
+    #expect(journey.calls("thread send --json \(thread)").count == 1, "the usual burst sent a message")
+    #expect(journey.notifyLog.contains("\"quiet\":true"))
+    let shown = try journey.ctl(["profiles"])
+    #expect(shown.status == 0)
+    #expect(shown.output.contains("repo · \(repo.path) · 2 runs"))
+
+    // The disk is now critical, so below the floor: the same burst fires, and says why the
+    // profile did not apply.
+    let critical = try JSONSerialization.data(withJSONObject: { () -> [String: Any] in
+        var c = config(disk: "critical")
+        c["timing"] = ["tick_seconds": 1, "fold_seconds": 5]
+        c["scope"] = (try? JSONSerialization.jsonObject(with: Data(contentsOf: journey.root.appendingPathComponent("config.json")))
+            as? [String: Any])?["scope"]
+        c["notify"] = (try? JSONSerialization.jsonObject(with: Data(contentsOf: journey.root.appendingPathComponent("config.json")))
+            as? [String: Any])?["notify"]
+        return c
+    }(), options: [.sortedKeys])
+    try critical.write(to: journey.root.appendingPathComponent("config.json"))
+    let third = try burn(["--delay", "5", "--write", "400", "--hold", "12"], environment: environment, in: repo)
+    defer { if third.isRunning { third.terminate() } }
+    var fired: [String: Any]?
+    #expect(waitUntil(60) {
+        fired = incidents(journey, key, "disk_writer").first { ($0["id"] as? NSNumber)?.intValue ?? 0 > 1 }
+        return fired != nil
+    }, "a burst with the disk below the floor opened no incident")
+    let id = (fired?["id"] as? NSNumber)?.intValue ?? 0
+    let detail = journey.object("/v1/incidents/\(id)")
+    let finding = (detail?["evidence"] as? [String: Any])?["finding"] as? String ?? ""
+    #expect(finding.contains("its profile does not apply"), "finding: \(finding)")
+    #expect(detail?["severity"] as? String == "critical")
+}
+
+/// Journey 7: a run that leaves space behind in its project is the owner's to decide; the
+/// incident resolves when the space is freed.
+@Test(.enabled(if: enabled), .timeLimit(.minutes(5)))
+func journeySpaceAProjectKeepsAfterARunGoesToTheOwner() throws {
+    let thread = threadID(7)
+    let journey = try Journey(config: [
+        "mode": "notify",
+        "rules": ["clear_after_seconds": 3, "cpu_busy_seconds": 100_000],
+        "profiles": ["run_quiet_seconds": 8, "run_min_cores": 0.3, "run_min_written_mib": 100_000,
+                     "measure_reuse_seconds": 0, "retained_min_gib": 0.05, "remeasure_seconds": 3],
+    ], thread: thread, scope: ["project:{root}/*"])
+    defer { journey.stop() }
+    let repo = try testRepository(journey)
+    try journey.start()
+    let projectKey = "project:\(repo.path)"
+
+    let burner = try burn(["--cpu", "2", "--seconds", "12"], environment: ["T3CODE_THREAD_ID": thread], in: repo)
+    defer { if burner.isRunning { burner.terminate() } }
+    // Once the size before the run is known, the run leaves 160 MiB behind.
+    #expect(waitUntil(60) {
+        (project(journey, repo.path)?["running"] as? [String: Any])?["size_before_bytes"] is NSNumber
+    }, "the run never started or was never measured: \(journey.get("/v1/profiles") ?? "")")
+    let output = repo.appendingPathComponent("build-output.bin")
+    try Data(repeating: 7, count: 160 << 20).write(to: output)
+    burner.waitUntilExit()
+
+    var incident: [String: Any]?
+    #expect(waitUntil(90) {
+        incident = journey.incidents(all: false).first { $0["workload"] as? String == projectKey }
+        return incident != nil
+    }, "no incident for the space kept: \(journey.get("/v1/profiles") ?? "")")
+    #expect(incident?["rule"] as? String == "disk_retained")
+    #expect(incident?["driver"] as? String == "owner")
+    #expect(waitUntil(30) { journey.calls("send --app loadmon --severity info").contains { $0.contains("disk_retained on repo") } },
+            "the owner was not told: \(journey.stubText)")
+    let told = journey.calls("send --app loadmon --severity info").first { $0.contains("disk_retained on repo") } ?? ""
+    #expect(told.contains("Project repo kept 160 MiB more on disk after its run ended"))
+
+    // Freed: the next measurement clears the alert, the incident resolves, and the owner gets an ok.
+    try FileManager.default.removeItem(at: output)
+    #expect(waitUntil(60) { journey.incidents(all: false).isEmpty }, "the incident did not resolve after the space was freed")
+    #expect(waitUntil(30) { journey.calls("send --app loadmon --severity ok").contains { $0.contains("Resolved: disk_retained on repo") } },
+            "the owner got no ok")
 }

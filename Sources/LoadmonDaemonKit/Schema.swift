@@ -6,7 +6,7 @@ import Foundation
 /// Forward-only migrations. Each step runs once, in its own transaction.
 /// Never edit a step that has shipped; add the next one.
 enum Schema {
-    static let steps: [String] = [stepOne, stepTwo, stepThree]
+    static let steps: [String] = [stepOne, stepTwo, stepThree, stepFour]
 
     static var version: Int { steps.count }
 
@@ -194,5 +194,24 @@ enum Schema {
           detail      TEXT    NOT NULL
         );
         CREATE INDEX incident_event_by_incident ON incident_event (incident_id, id);
+        """
+
+    /// Profiles (section 24): one row per completed run of a project. Sizes are null for
+    /// seed runs and when a walk failed.
+    private static let stepFour = """
+        CREATE TABLE project_run (
+          id                   INTEGER PRIMARY KEY,
+          project              TEXT    NOT NULL,
+          source               TEXT    NOT NULL CHECK (source IN ('seed', 'live')),
+          started              INTEGER NOT NULL,
+          ended                INTEGER NOT NULL,
+          written_kb           INTEGER NOT NULL,
+          peak_written_hour_kb INTEGER NOT NULL,
+          peak_cores           REAL    NOT NULL,
+          peak_mem_mb          INTEGER NOT NULL,
+          size_before_kb       INTEGER,
+          size_after_kb        INTEGER
+        );
+        CREATE INDEX project_run_by_project ON project_run (project, ended);
         """
 }

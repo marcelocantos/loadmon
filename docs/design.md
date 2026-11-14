@@ -802,6 +802,10 @@ development run can shorten it (section 18).
 | `mem_growth` | footprint rose at least 8 GiB across the last 30 minute rows, no row fell more than 10% below the one before, and it now holds at least 16 GiB | footprint below 16 GiB or fell 10% | warn |
 | `disk_writer` | disk state is `low` or `critical`, and the workload wrote at least 50% of all attributed bytes and at least 1 GiB in the last 60 minutes, with 60 minutes of history; or it wrote at least 20 GiB in 60 minutes while free space fell at least 10 GiB | condition false | warn, or critical when disk is critical |
 
+Section 24 adds `disk_retained`, whose workload is a project, and lets a
+project's profile keep `disk_writer`, `cpu_contention`, `cpu_runaway` and
+`mem_growth` quiet for a burst that is normal for that project.
+
 One rule has no workload:
 
 | Rule | Fires when | Severity |
@@ -1535,6 +1539,12 @@ good configuration and is reported on `/health` as `config=bad`.
     "per_hour": 20,
     "owner_info_per_hour": 10
   },
+  "profiles": {
+    "enabled": true, "margin": 1.25, "min_runs": 3, "history_runs": 20,
+    "run_min_cores": 1.0, "run_min_written_mib": 64, "run_quiet_seconds": 600,
+    "retained_min_gib": 5, "creep_runs": 3, "creep_min_gib": 5, "floor_gib": 60,
+    "measure_reuse_seconds": 900, "remeasure_seconds": 3600
+  },
   "actions": {
     "never_touch": ["loginwindow", "Dock", "Finder", "WindowServer", "SystemUIServer", "ControlCenter",
                     "Terminal", "iTerm2", "Ghostty", "tmux", "sshd", "launchd", "supervisord"],
@@ -1888,6 +1898,36 @@ Add a dated line here whenever the build departs from this document or a
   journeys sharing a workload opened incidents for each other's burners.
   The journeys start daemons with up to 60 seconds to come up: a host at a
   load average of 500 (another session's Go build) took more than 20.
+- 2026-11-15, 🎯T2.10: project profiles (section 24) were added after
+  phase 5, at the owner's request, from incident 8 (`disk_writer` on the
+  Stock Car Racing thread, 12.2 GiB in an hour, normal for that project).
+  They are built in observe mode and change what the observe log records.
+- 2026-11-15, 🎯T2.10: a run's write peak is over windows as long as
+  `disk_writer`'s (60 minutes by default), not a fixed hour, so the rule
+  compares like with like; journeys shorten both.
+- 2026-11-15, 🎯T2.10: the first walk used the URL resource API and took
+  19.9 s for mnemo's 849 MiB. It is `fts` with `lstat` now: 0.35 s for
+  mnemo, 4.5 s wall and 2.4 s system CPU for Stock Car Racing and its
+  worktree (225 GiB allocated, clones counted in full).
+- 2026-11-15, 🎯T2.10: seeding the copy of the production database gave
+  14 runs over 9 hours; Stock Car Racing had 5, peaking at 19.7 GiB in
+  60 minutes, so incident 8 would have been quiet. Recomputing from the
+  same rows matched the stored seed runs.
+- 2026-11-15, 🎯T2.10: `scope` applies to project keys. A test daemon whose
+  scope was its thread alone walked the owner's repositories and delayed
+  its own test project's measurement behind them.
+- 2026-11-15, 🎯T2.10: `loadmon-burn --delay S` waits before its load.
+  A 400 MiB write that finished before the daemon's first one-second tick
+  saw the process was not attributed, so a journey burst sometimes vanished.
+- 2026-11-15, 🎯T2.10: a workload's project comes from every live
+  workload's processes, not only those that moved in the fold (an idle
+  editor still belongs to its project), and is remembered for an hour, so a
+  workload that started and ended within one fold still counts toward its
+  project's run. Both were found by the journeys on a host at a load
+  average of 50, where ticks lag.
+- 2026-11-15, 🎯T2.10, deployed: walks run at background QoS. The first
+  live walk, of golang/go (4.6 GiB) at a load average of 50, took 67 s of
+  wall time.
 
 ## 22. Owner gates
 
@@ -1938,3 +1978,101 @@ Not verified; verify when the phase arrives and log the result.
 13. `sqlift` (the owner's SQLite migration tool) was not adopted, because
     it would add a C++ dependency to a Swift package. If the owner prefers
     it, section 8's migration paragraph changes and nothing else.
+14. Space a project keeps outside its tree (Xcode DerivedData, `~/.gradle`,
+    Unity's global cache) is not in its size, so `disk_retained` cannot see
+    it. The volume's free space still drives `disk_writer` and the floor.
+15. Runs in progress and the quiet log live in memory: a restart drops a
+    run that was going, and its next busy fold starts a new one.
+16. APFS clones are counted in full by the walk, so a project's size is
+    larger than its unique bytes. What is judged is the change across a
+    run, which clones affect only when a run makes or removes them.
+
+## 24. Project profiles (🎯T2.10)
+
+Some projects routinely balloon during heavy runs (Stock Car Racing: Unity
+editors, Xcode build services and Gradle at once). That is fine when the run
+cleans up after itself. Profiles judge a burst against what the project
+usually does, and judge what a run leaves behind instead of how fast it
+writes. Configuration is the `profiles` object of section 18.
+
+### 24.1 Projects
+
+A project is the main working tree of a git repository. A process's cwd maps
+to it by walking up to the first directory with `.git`: a directory there is
+the project; a `.git` file (`gitdir: <repo>/.git/worktrees/<name>`, or
+`.../modules/<name>` for a submodule) belongs to `<repo>`. The walk stops at
+the home directory and skips system paths. A workload's project is the one
+with the most of its live processes; ties go to the lower path. So every
+thread and worktree of one repository shares one profile. Its key is
+`project:<path>`, and `scope` applies to it.
+
+### 24.2 Runs and the envelope
+
+A fold is busy for a project when its workloads together use at least
+`run_min_cores` or write at least `run_min_written_mib` a minute. A run lasts
+from the first busy fold to the last one before `run_quiet_seconds` of quiet.
+It records its length, bytes written, the most written in any `disk_writer`
+window, peak cores, peak memory, and the project's size before it and after
+its quiet spell. A size measured within `measure_reuse_seconds` stands in for
+the size before.
+
+The size is the allocated bytes of the project's tree and its linked
+worktrees on the same volume, walked with `fts` on a background queue, one
+walk at a time.
+
+The envelope is the peaks over the latest `history_runs` runs. A profile is
+trained once it has `min_runs` runs.
+
+### 24.3 Quieting
+
+For `disk_writer`, `cpu_contention`, `cpu_runaway` and `mem_growth`, when the
+rule fires for a workload whose project's profile is trained, the project's
+value (all its live workloads summed) is compared with `margin` times the
+envelope's peak (for `cpu_runaway`, the run's length too):
+
+- within, and the main volume has at least `floor_gib` free and is not
+  `critical`: no finding. The pair counts as cleared, and the decision is a
+  `quiet` entry on `/v1/profiles` and a `"quiet": true` line in `notify.log`
+  when it begins;
+- above: the finding stands, and its text says by how much;
+- within, but under the floor: the finding stands, and says the profile
+  does not apply.
+
+`orphan` and `mem_pressure` are never quieted. A quieted burst counts as
+explained for `unattributed`.
+
+### 24.4 What stays: `disk_retained`
+
+When a measured run completes, it is flagged if it kept at least
+`retained_min_gib`, and more than `margin` times the most any of its earlier
+measured runs kept (once there are `min_runs` of them). It is also flagged when
+the size after each of the last `creep_runs` runs was higher than after the run
+before, and the project has grown `creep_min_gib` since before the first.
+
+A flag stands as one `disk_retained` finding (severity `warn`) on
+`project:<path>`. The incident's driver is the owner: freeing the space means
+deleting files. While it stands the project is walked every
+`remeasure_seconds`. When a walk shows the size back under the baseline plus
+half the threshold, the flag goes, and the incident clears as usual.
+
+### 24.5 The floor
+
+`floor_gib` (60) is absolute. However normal a burst is for its project,
+it is judged by the plain rules when the volume is that full.
+
+### 24.6 Seeding
+
+At the first start with this schema, runs are rebuilt from the stored
+`wl_1m` rows and the stored processes' cwds, replaying the run logic minute by
+minute. They have no sizes. The cut-off is kept in `meta`
+(`profiles_seeded_until`); live runs follow it. The replay is pure, so
+`/v1/profiles/seed` recomputes it from the same rows and reports whether it
+matches the stored seed runs.
+
+### 24.7 Reading it
+
+`GET /v1/profiles[?project=<path>]`: each project's envelope, limits, latest
+runs, run in progress, last size and alert, plus the pairs kept quiet now and
+the latest to go quiet. `loadmonctl profiles` prints the same. Incident
+evidence carries `profile_*` numbers when a profile was consulted.
+

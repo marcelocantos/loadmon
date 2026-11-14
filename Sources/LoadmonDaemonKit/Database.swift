@@ -662,6 +662,112 @@ public final class Database: @unchecked Sendable {
         return incident
     }
 
+    // MARK: Profiles (section 24)
+
+    public func meta(_ key: String) -> String? {
+        writeLock.lock()
+        defer { writeLock.unlock() }
+        var value: String?
+        try? writer.run("SELECT value FROM meta WHERE key = ?", [.text(key)]) { row in value = row.text(0) }
+        return value
+    }
+
+    public func setMeta(_ key: String, _ value: String) throws {
+        writeLock.lock()
+        defer { writeLock.unlock() }
+        try writer.run("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                       [.text(key), .text(value)])
+    }
+
+    public func insertRuns(_ runs: [ProjectRun]) throws {
+        guard !runs.isEmpty else { return }
+        writeLock.lock()
+        defer { writeLock.unlock() }
+        try writer.transaction {
+            for run in runs {
+                try writer.run(
+                    """
+                    INSERT INTO project_run (project, source, started, ended, written_kb, peak_written_hour_kb,
+                                             peak_cores, peak_mem_mb, size_before_kb, size_after_kb)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    [.text(run.project), .text(run.source.rawValue), .integer(Int64(run.started.rounded(.down))),
+                     .integer(Int64(run.ended.rounded(.down))), .int(run.writtenBytes >> 10),
+                     .int(run.peakWrittenHourBytes >> 10), .double(run.peakCores), .int(run.peakMemBytes >> 20),
+                     .optionalInt(run.sizeBefore.map { $0 >> 10 }), .optionalInt(run.sizeAfter.map { $0 >> 10 })]
+                )
+            }
+        }
+    }
+
+    /// The latest `perProject` runs of each project, oldest first; `source` limits them to seed or live runs.
+    public func loadRuns(perProject: Int, source: ProjectRun.Source? = nil) -> [ProjectRun] {
+        var out: [ProjectRun] = []
+        read { db in
+            try db.run(
+                """
+                SELECT project, source, started, ended, written_kb, peak_written_hour_kb, peak_cores, peak_mem_mb,
+                       size_before_kb, size_after_kb
+                FROM (SELECT *, row_number() OVER (PARTITION BY project ORDER BY ended DESC, id DESC) AS n
+                      FROM project_run WHERE ? IS NULL OR source = ?)
+                WHERE n <= ?
+                ORDER BY ended, id
+                """,
+                [source.map { .text($0.rawValue) } ?? .null, source.map { .text($0.rawValue) } ?? .null, .int(perProject)]
+            ) { row in
+                func kb(_ column: Int32) -> UInt64 { UInt64(max(0, row.int(column))) << 10 }
+                out.append(ProjectRun(
+                    project: row.text(0), source: ProjectRun.Source(rawValue: row.text(1)) ?? .live,
+                    started: Double(row.int(2)), ended: Double(row.int(3)), writtenBytes: kb(4),
+                    peakWrittenHourBytes: kb(5), peakCores: row.double(6), peakMemBytes: UInt64(max(0, row.int(7))) << 20,
+                    sizeBefore: row.isNull(8) ? nil : kb(8), sizeAfter: row.isNull(9) ? nil : kb(9)
+                ))
+            }
+        }
+        return out
+    }
+
+    /// Every stored workload minute before `until`, for seeding.
+    public func seedMinutes(until: Int64) -> [ProfileSeed.Minute] {
+        var out: [ProfileSeed.Minute] = []
+        read { db in
+            try db.run(
+                """
+                SELECT series.ts, workload.key, series.cpu_ms, series.mem_mb, series.written_kb, series.procs
+                FROM wl_1m AS series
+                JOIN workload ON workload.id = series.workload_id
+                WHERE series.ts < ?
+                ORDER BY series.ts, workload.key
+                """,
+                [.int(until)]
+            ) { row in
+                out.append(ProfileSeed.Minute(
+                    ts: Double(row.int(0)), workload: row.text(1),
+                    fold: WorkloadFold(cpuNs: UInt64(max(0, row.int(2))) * 1_000_000, memBytes: UInt64(max(0, row.int(3))) << 20,
+                                       writtenBytes: UInt64(max(0, row.int(4))) << 10, procs: Int(row.int(5)))
+                ))
+            }
+        }
+        return out
+    }
+
+    /// The working directories of each workload's stored processes, with how many sat in each.
+    public func workloadCwds() -> [String: [String: Int]] {
+        var out: [String: [String: Int]] = [:]
+        read { db in
+            try db.run(
+                """
+                SELECT workload.key, text_value.value, count(*)
+                FROM proc
+                JOIN workload ON workload.id = proc.workload_id
+                JOIN text_value ON text_value.id = proc.cwd_id
+                GROUP BY workload.key, text_value.value
+                """
+            ) { row in out[row.text(0), default: [:]][row.text(1)] = Int(row.int(2)) }
+        }
+        return out
+    }
+
     private func read(_ body: (SQLiteDB) throws -> Void) {
         readLock.lock()
         defer { readLock.unlock() }
