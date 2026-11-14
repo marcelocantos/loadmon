@@ -149,7 +149,14 @@ struct OSVolumeFS: VolumeFS {
         VolumeMount.containing(path)?.id
     }
 
+    /// The walk runs on a thread that never returns, so its autorelease pool never drains on
+    /// its own. Without a pool per directory, every URL and resource value of ten million files
+    /// stayed alive after the walk: 11 GB on this host.
     func readDir(_ path: String) -> [VolumeEntry]? {
+        autoreleasepool { readDirInPool(path) }
+    }
+
+    private func readDirInPool(_ path: String) -> [VolumeEntry]? {
         let url = URL(fileURLWithPath: path, isDirectory: true)
         let keys: [URLResourceKey] = [.isSymbolicLinkKey, .isDirectoryKey, .totalFileAllocatedSizeKey, .fileSizeKey]
         let items: [URL]
