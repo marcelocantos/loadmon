@@ -45,6 +45,8 @@ public struct DaemonAPI {
             return LoadmonAPI.jsonOK(healthJSON(snap, now: now))
         case "/v1/overview":
             return overview(query: query, now: now)
+        case "/v1/paths/in-use":
+            return pathsInUse(query: query, now: now)
         case "/v1/latest":
             return latest(snap)
         case "/v1/samples":
@@ -103,6 +105,36 @@ public struct DaemonAPI {
         if snap.configError != nil { line += " config=bad" }
         if snap.ownerSendFailing { line += " owner_send=failing" }
         return line + "\n"
+    }
+
+    /// `/v1/paths/in-use?path=DIR` (🎯T7.7): what to check before deleting a tree.
+    func pathsInUse(query: [String: String], now: Double) -> APIReply {
+        guard let raw = query["path"]?.removingPercentEncoding, raw.hasPrefix("/"), raw != "/" else {
+            return LoadmonAPI.badRequest("path must be an absolute directory other than /")
+        }
+        // The kernel reports real paths (/private/var, not /var), so compare against the real one.
+        var resolved = raw
+        if let real = realpath(raw, nil) {
+            resolved = String(cString: real)
+            free(real)
+        }
+        let found = daemon.pathUsers(resolved)
+        return LoadmonAPI.jsonOK([
+            "path": raw,
+            "resolved": resolved,
+            "checked_at": now,
+            "in_use": !found.users.isEmpty,
+            "processes": found.users.prefix(200).map { user -> [String: Any] in
+                ["pid": Int(user.pid), "name": user.name, "workload": user.workload,
+                 "cwd": user.cwd.map { $0 as Any } ?? NSNull(), "exe": user.exe,
+                 "matched": [user.cwdMatch ? "cwd" : nil, user.exeMatch ? "exe" : nil].compactMap { $0 }]
+            },
+            "count": found.users.count,
+            "checked_processes": found.checked,
+            "unreadable_processes": found.unreadable,
+            "covers": "working directories (read now) and executables of the processes Loadmon sees; not open files, "
+                + "mapped libraries, or processes whose cwd the kernel would not give (unreadable_processes)",
+        ])
     }
 
     /// `/v1/health`: the `/health` line's facts as JSON (🎯T7.5).
@@ -187,6 +219,7 @@ public struct DaemonAPI {
                 "/health",
                 "/v1/health",
                 "/v1/overview?window=",
+                "/v1/paths/in-use?path=",
                 "/v1/latest",
                 "/v1/samples",
                 "/v1/graph",

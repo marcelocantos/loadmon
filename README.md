@@ -98,6 +98,7 @@ Every request must carry `Host: 127.0.0.1:<port>` or `localhost:<port>`. A POST 
 | GET | `/v1/coverage?window=` | For CPU, memory and writes, the share of the machine that belongs to workloads of each attribution rule, the unobserved share, and `agent_share_of_measured`. |
 | GET | `/v1/pressure` | The machine's CPU, memory and disk state (with free space, its fill rate in bytes per hour and hours to full), the overall `level` (`ok`, `busy`, `critical`) and one line of advice. Agents may check it before heavy work. |
 | GET | `/v1/overview?window=` | One bounded reply (under 64 KiB) for a host watcher: health, pressure, top workloads with free-space accounting, open incidents, locations, spyder, project alerts, a census excerpt by size, and coverage. Each section carries its own `unavailable` reason. |
+| GET | `/v1/paths/in-use?path=DIR` | Live processes whose working directory (read now) or executable lies under DIR, to check before deleting a tree. Not open files or mapped libraries. |
 | GET | `/v1/health` | The `/health` line as JSON: state and stale reason, config and owner-send status, mode, schema, install time and the census state. |
 | GET | `/v1/incidents?state=open\|all&workload=&limit=` | Incidents, newest first: rule, severity, state, driver, timestamps and evidence. |
 | GET | `/v1/incidents/{id}` | One incident with its evidence (the finding, its numbers and the five heaviest processes) and its events. |

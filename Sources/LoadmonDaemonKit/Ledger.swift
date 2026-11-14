@@ -986,6 +986,11 @@ public final class Ledger {
         return out
     }
 
+    /// Every live process: pid, name, workload, executable, and the cwd as last read (🎯T7.7).
+    public func liveProcesses() -> [(pid: Int32, name: String, workload: String, exe: String, cwd: String, cwdReadAt: Double)] {
+        entries.values.filter { !$0.zombie }.map { ($0.id.pid, $0.displayName, $0.workload, $0.facts.exe, $0.facts.cwd, $0.cwdReadAt) }
+    }
+
     /// The workload of a pid the ledger has not seen yet: attribute it and its unseen ancestors now,
     /// the same way a tick would, without adding them to the table.
     public func resolve(pid: Int32, source: ProcessSource) -> String? {

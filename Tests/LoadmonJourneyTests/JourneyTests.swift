@@ -631,6 +631,19 @@ func journeySpaceKeptInAProjectsLocationOutsideItsTreeGoesToTheOwner() throws {
 
     let burner = try burn(["--cpu", "2", "--seconds", "12"], environment: ["T3CODE_THREAD_ID": thread], in: repo)
     defer { if burner.isRunning { burner.terminate() } }
+    // 🎯T7.7: the burner works in the repository, so the repository is in use, under either spelling of the path.
+    for spelling in [repo.path, journey.root.appendingPathComponent("repo").path] {
+        let encoded = spelling.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: "/-_."))) ?? spelling
+        var inUse: [String: Any]?
+        // The ledger sees the burner at its next tick.
+        #expect(waitUntil(15) {
+            inUse = journey.object("/v1/paths/in-use?path=\(encoded)")
+            let users = inUse?["processes"] as? [[String: Any]] ?? []
+            return users.contains { ($0["pid"] as? NSNumber)?.int32Value == burner.processIdentifier && ($0["matched"] as? [String]) == ["cwd"] }
+        }, "\(spelling): \(inUse ?? [:])")
+    }
+    let unused = journey.object("/v1/paths/in-use?path=\(derived.path)")
+    #expect(unused?["in_use"] as? Bool == false, "\(unused ?? [:])")
     #expect(waitUntil(60) {
         (project(journey, repo.path)?["running"] as? [String: Any])?["size_before_bytes"] is NSNumber
     }, "the run never started or was never measured: \(journey.get("/v1/profiles") ?? "")")

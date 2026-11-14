@@ -306,6 +306,39 @@ public final class Daemon: @unchecked Sendable {
         return ledger.workloadRing(key)
     }
 
+    public struct PathUser: Sendable {
+        public var pid: Int32
+        public var name: String
+        public var workload: String
+        public var cwd: String?
+        public var exe: String
+        public var cwdMatch: Bool
+        public var exeMatch: Bool
+    }
+
+    /// The live processes whose working directory or executable lies under `path` (🎯T7.7). The
+    /// cwd is read from the kernel now, not from the ledger's last read; `unreadable` counts
+    /// processes whose cwd the kernel would not give (another user's, or gone).
+    public func pathUsers(_ path: String) -> (users: [PathUser], checked: Int, unreadable: Int) {
+        ledgerLock.lock()
+        let live = ledger.liveProcesses()
+        ledgerLock.unlock()
+        let root = path.hasSuffix("/") && path.count > 1 ? String(path.dropLast()) : path
+        func under(_ candidate: String) -> Bool { !candidate.isEmpty && CandidateRoot.covers(root, candidate) }
+        var users: [PathUser] = []
+        var unreadable = 0
+        for process in live {
+            let cwd = probe.cwd(process.pid)
+            if cwd == nil { unreadable += 1 }
+            let cwdMatch = cwd.map(under) ?? false
+            let exeMatch = under(process.exe)
+            guard cwdMatch || exeMatch else { continue }
+            users.append(PathUser(pid: process.pid, name: process.name, workload: process.workload, cwd: cwd, exe: process.exe,
+                                  cwdMatch: cwdMatch, exeMatch: exeMatch))
+        }
+        return (users.sorted { $0.pid < $1.pid }, live.count, unreadable)
+    }
+
     public func resolve(pid: Int32) -> String? {
         ledgerLock.lock()
         defer { ledgerLock.unlock() }

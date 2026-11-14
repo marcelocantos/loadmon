@@ -1357,6 +1357,18 @@ idle devices; simctl's "unavailable" state is not reported separately).
 `last_changed_at` is when FSEvents last reported a directory under the
 location; `/v1/profiles` gives each project's `last_run_ended`.
 
+### 13.10 Paths in use (🎯T7.7)
+
+`GET /v1/paths/in-use?path=DIR` lists the live processes whose working
+directory or executable lies under DIR, before a cleanup deletes it. The
+path is resolved with `realpath` (the kernel reports `/private/var`), each
+live process's cwd is read from the kernel at the request, and its
+executable comes from the ledger. The reply gives `in_use`, the processes
+(pid, name, workload, cwd, exe, `matched`: `cwd` and/or `exe`),
+`checked_processes` and `unreadable_processes` (cwds the kernel would not
+give: another user's, or gone). It does not cover open files or mapped
+libraries; `lsof` stays the authority for those.
+
 ## 14. `loadmonctl`
 
 A thin client of the API on `127.0.0.1:18746` (`--addr` overrides).
