@@ -800,7 +800,7 @@ development run can shorten it (section 18).
 | `cpu_runaway` | the workload averaged at least 2 cores in every one of the last 120 minutes | condition false | warn |
 | `mem_pressure` | memory state is `warn` or `critical`, and the workload has the largest footprint and holds at least 10% of `ram` | condition false | warn, or critical when memory is critical |
 | `mem_growth` | footprint rose at least 8 GiB across the last 30 minute rows, no row fell more than 10% below the one before, and it now holds at least 16 GiB | footprint below 16 GiB or fell 10% | warn |
-| `disk_writer` | disk state is `low` or `critical`, and the workload wrote at least 50% of all attributed bytes in the last 60 minutes; or it wrote at least 20 GiB in 60 minutes while free space fell at least 10 GiB | condition false | warn, or critical when disk is critical |
+| `disk_writer` | disk state is `low` or `critical`, and the workload wrote at least 50% of all attributed bytes and at least 1 GiB in the last 60 minutes, with 60 minutes of history; or it wrote at least 20 GiB in 60 minutes while free space fell at least 10 GiB | condition false | warn, or critical when disk is critical |
 
 One rule has no workload:
 
@@ -1524,7 +1524,7 @@ good configuration and is reported on `/health` as `config=bad`.
     "cpu_runaway": {"cores": 2, "seconds": 7200},
     "mem_pressure": {"min_ram_share": 0.10},
     "mem_growth": {"rise_gib": 8, "seconds": 1800, "min_gib": 16},
-    "disk_writer": {"share": 0.5, "written_gib": 20, "free_drop_gib": 10, "seconds": 3600},
+    "disk_writer": {"share": 0.5, "min_gib": 1, "written_gib": 20, "free_drop_gib": 10, "seconds": 3600},
     "unattributed_seconds": 900
   },
   "notify": {
@@ -1853,6 +1853,11 @@ Add a dated line here whenever the build departs from this document or a
   states need the pressure level at or above the threshold in every sample of
   their window. The `disk_writer` volume clause (20 GiB written while free
   space fell 10 GiB) fires whatever the disk state.
+- 2026-11-14, phase 4, found on the deployed daemon: `disk_writer` opened on
+  `svc:mnemo` for 29 MiB, half of the few minutes of writes a restarted
+  daemon had attributed, while the disk was filling at 27 GiB per hour from
+  writers it cannot see. The share clause now needs a whole window of history
+  and at least `min_gib` (1 GiB) written.
 - 2026-11-14, phase 4: driver state exists only for agent kinds (`t3`,
   `claude`, `owner`, `agent`). Apps and services have no driver, so `orphan`
   never fires for them.

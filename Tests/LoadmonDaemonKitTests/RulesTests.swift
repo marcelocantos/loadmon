@@ -156,6 +156,12 @@ private func rules(_ evaluation: Evaluation, _ key: String?) -> [RuleName] {
     #expect(critical.system.disk == .critical)
     #expect(critical.findings.first { $0.rule == .diskWriter }?.severity == .critical)
 
+    // A small writer, or too little history, is not named however large its share.
+    let trickle = folds(60) { _ in [thread: WorkloadFold(writtenBytes: 1 << 20)] }
+    #expect(rules(Rules.evaluate(input(samples: samples(3600, free: 50 * gib), folds: trickle, kinds: kinds)), thread).isEmpty)
+    let recent = folds(5) { _ in [thread: WorkloadFold(writtenBytes: gib)] }
+    #expect(rules(Rules.evaluate(input(samples: samples(3600, free: 50 * gib), folds: recent, kinds: kinds)), thread).isEmpty)
+
     // Plenty free, but 24 GiB written while free space fell 12 GiB.
     let heavy = folds(60) { _ in [thread: WorkloadFold(writtenBytes: 410 << 20)] }
     let falling = samples(3600) { ts in UInt64(400 * Double(gib) - (ts - (now - 3600)) / 3600 * 12 * Double(gib)) }

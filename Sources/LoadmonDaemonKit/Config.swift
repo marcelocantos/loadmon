@@ -39,6 +39,8 @@ public struct RuleConfig: Equatable, Sendable {
     public var diskWriterWrittenGiB: Double = 20
     public var diskWriterFreeDropGiB: Double = 10
     public var diskWriterSeconds: Double = 3600
+    /// The least a workload must have written in the window to be named by the share clause.
+    public var diskWriterMinGiB: Double = 1
     public var unattributedSeconds: Double = 900
     /// Longest an ack may last: `orphan` gets the long one.
     public var maxAckOrphanSeconds: Double = 8 * 3600
@@ -176,6 +178,7 @@ public struct DaemonConfig: Equatable, Sendable {
                 try o.number("written_gib", &r.diskWriterWrittenGiB)
                 try o.number("free_drop_gib", &r.diskWriterFreeDropGiB)
                 try o.number("seconds", &r.diskWriterSeconds)
+                try o.number("min_gib", &r.diskWriterMinGiB)
             }
             config.rules = r
         }

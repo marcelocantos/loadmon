@@ -365,7 +365,10 @@ public enum Rules {
 
             // disk_writer
             let wrote = written(key, writerFolds)
-            let shareFires = system.disk != .ok && writtenTotal > 0 && Double(wrote) >= r.diskWriterShare * Double(writtenTotal)
+            // The share clause needs a whole window of history and a material amount: half of a few
+            // minutes' attributed writes is not what fills a disk.
+            let shareFires = system.disk != .ok && writtenTotal > 0 && covered(writerFolds, r.diskWriterSeconds)
+                && Double(wrote) >= r.diskWriterShare * Double(writtenTotal) && Double(wrote) >= r.diskWriterMinGiB * gib
             let volumeFires = Double(wrote) >= r.diskWriterWrittenGiB * gib && freeDrop >= r.diskWriterFreeDropGiB * gib
             if (shareFires || volumeFires) && wrote > 0 {
                 let rate = system.hoursToFull.map { _ in freeDrop / (r.diskWriterSeconds / 3600) }
