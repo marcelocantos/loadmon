@@ -190,15 +190,22 @@ extension DaemonAPI {
                 "partial": view.partial,
                 "blocked_count": view.blockedCount,
             ]
-            if let tree = view.tree {
-                // What fills is the volume (temporary copies under /private/tmp filled it on 26 Oct), so
-                // the volume's root is the default base; `census_base=home` starts at the home folder.
+            // What fills is the volume (temporary copies under /private/tmp filled it on 26 Oct), so the
+            // volume's root is the default base; `census_base=home` starts at the home folder. The rows
+            // come from the whole census, ranked once per walk: the tree below is pruned to 60% a level.
+            let wanted = censusBase == "home" ? OccupancyTree.dataVolume + daemon.options.home : OccupancyTree.dataVolume
+            if let rows = view.largest[wanted] {
+                census["base"] = wanted
+                census["largest"] = rows.prefix(Overview.census).map {
+                    ["path": $0.path, "bytes": NSNumber(value: $0.bytes), "depth": $0.depth] as [String: Any]
+                }
+            } else if let tree = view.tree {
                 let excerpt = CensusExcerpt.largest(tree, limit: Overview.census, maxDepth: Overview.censusDepth,
                                                     base: censusBase == "home" ? daemon.options.home : CensusExcerpt.dataVolume)
                 census["base"] = excerpt.base
+                census["pruned"] = true
                 census["largest"] = excerpt.rows.map {
-                    ["path": $0.path, "bytes": NSNumber(value: $0.bytes), "depth": $0.depth,
-                     "bytes_per_sec": $0.bytesPerSec] as [String: Any]
+                    ["path": $0.path, "bytes": NSNumber(value: $0.bytes), "depth": $0.depth] as [String: Any]
                 }
             } else {
                 census["largest"] = [] as [Any]

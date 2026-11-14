@@ -855,6 +855,41 @@ public enum DirectoryRanker {
         return best
     }
 
+    /// The largest directories within `depth` levels below each base, by size alone, from the
+    /// whole census: nothing is pruned or hidden (🎯T7.4). A base the census lacks is left out.
+    public static func largest(_ observations: [DirectoryObservation], bases: [String], depth maxDepth: Int,
+                               limit: Int) -> [String: [DirectoryLargest]] {
+        let root = Node()
+        for observation in observations where observation.bytes > 0 {
+            insert(observation, into: root)
+        }
+        bubble(root)
+        var out: [String: [DirectoryLargest]] = [:]
+        for base in bases {
+            var node = root
+            var found = true
+            for part in base.split(separator: "/").map(String.init) {
+                guard let next = node.children[part] else {
+                    found = false
+                    break
+                }
+                node = next
+            }
+            guard found else { continue }
+            var rows: [DirectoryLargest] = []
+            var stack: [(path: String, node: Node, depth: Int)] = [(base == "/" ? "" : base, node, 0)]
+            while let (path, current, depth) = stack.popLast() {
+                if depth > 0 { rows.append(DirectoryLargest(path: path, bytes: current.subtree, depth: depth)) }
+                guard depth < maxDepth else { continue }
+                for (name, child) in current.children where child.subtree > 0 {
+                    stack.append((path + "/" + name, child, depth + 1))
+                }
+            }
+            out[base] = Array(rows.sorted { $0.bytes == $1.bytes ? $0.path < $1.path : $0.bytes > $1.bytes }.prefix(limit))
+        }
+        return out
+    }
+
     private final class Node {
         var selfBytes: UInt64 = 0
         var subtree: UInt64 = 0

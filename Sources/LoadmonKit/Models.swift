@@ -170,7 +170,23 @@ public struct OccupancyNode: Equatable, Sendable {
     }
 }
 
+/// One row of a census excerpt ranked by size alone.
+public struct DirectoryLargest: Equatable, Sendable {
+    public var path: String
+    public var bytes: UInt64
+    /// Levels below the excerpt's base.
+    public var depth: Int
+
+    public init(path: String, bytes: UInt64, depth: Int) {
+        self.path = path
+        self.bytes = bytes
+        self.depth = depth
+    }
+}
+
 public struct OccupancyView: Equatable, Sendable {
+    /// The largest directories below each base, unpruned, computed once per walk.
+    public var largest: [String: [DirectoryLargest]] = [:]
     public var scanning: Bool
     public var measuredAt: Double?
     public var partial: Bool

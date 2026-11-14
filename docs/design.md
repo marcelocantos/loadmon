@@ -1348,6 +1348,9 @@ strings cut at 400 characters (titles at 80). Sections:
   (`/System/Volumes/Data`), because what fills is the volume: on 26 Oct it
   was 530 GiB of `/private/tmp/savecompat-*` copies, outside the home
   folder. `census_base=home` starts at the owner's home folder instead.
+  The rows come from the whole census, ranked once per walk: the census
+  tree the popover uses keeps only the children covering 60% of each
+  level, which would drop `/private` beside `/Users`.
   When the tree has neither, the base is where the spine from the volume
   root ends: the walk descends while one child holds 90% of its parent.
 - `coverage`: the headline shares of section 13.5's coverage.

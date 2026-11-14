@@ -366,3 +366,27 @@ import Testing
 private func covers(_ ages: [Double], from start: Int, through end: Int, by step: Int) -> Bool {
     stride(from: start, through: end, by: step).allSatisfy { ages.contains(Double($0)) }
 }
+
+@Test func theLargestDirectoriesComeFromTheWholeCensusUnpruned() {
+    let gib: UInt64 = 1 << 30
+    // /Users holds 80% of the volume, so the 60% pruned tree drops /private; the excerpt keeps it.
+    let observations = [
+        DirectoryObservation(directory: "/System/Volumes/Data/Users/me/work/repo", bytes: 700 * gib),
+        DirectoryObservation(directory: "/System/Volumes/Data/Users/me/Library", bytes: 100 * gib),
+        DirectoryObservation(directory: "/System/Volumes/Data/private/tmp/savecompat-a", bytes: 150 * gib),
+        DirectoryObservation(directory: "/System/Volumes/Data/Applications", bytes: 50 * gib),
+    ]
+    let pruned = DirectoryRanker.problems(observations, cutoff: DirectoryRanker.problemCutoff)
+    func paths(_ node: DirectoryProblem) -> [String] { [node.path] + node.children.flatMap(paths) }
+    #expect(!paths(pruned).contains("/System/Volumes/Data/private"))
+    let base = "/System/Volumes/Data"
+    let largest = DirectoryRanker.largest(observations, bases: [base, base + "/Users/me", "/nowhere"], depth: 3, limit: 20)
+    #expect(largest["/nowhere"] == nil)
+    let volume = largest[base] ?? []
+    let savecompat = volume.first { $0.path == "/System/Volumes/Data/private/tmp/savecompat-a" }
+    #expect(savecompat?.depth == 3 && savecompat?.bytes == 150 * gib)
+    #expect(volume.first?.path == "/System/Volumes/Data/Users")
+    #expect(volume.contains { $0.path == "/System/Volumes/Data/Users/me/work" && $0.depth == 3 })
+    #expect(!volume.contains { $0.path == "/System/Volumes/Data/Users/me/work/repo" })
+    #expect(largest[base + "/Users/me"]?.first?.path == "/System/Volumes/Data/Users/me/work")
+}

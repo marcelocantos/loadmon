@@ -189,6 +189,12 @@ struct OSVolumeFS: VolumeFS {
 /// Census and I/O rates for the directory tree. The walk and the rate stamp
 /// both happen on the server, away from whoever is drawing the tree.
 public final class OccupancyTree: @unchecked Sendable {
+    /// The overview's census excerpts (🎯T7.4): the Data volume's root and the home folder.
+    public static let excerptDepth = 4
+    public static let excerptRows = 20
+    public static let dataVolume = "/System/Volumes/Data"
+    public var excerptBases: [String] = [dataVolume, dataVolume + NSHomeDirectory()]
+
     private let lock = NSLock()
     private var growth: [DirectoryObservation] = []
     private var window: Double = 0
@@ -232,6 +238,8 @@ public final class OccupancyTree: @unchecked Sendable {
             growth: growth,
             window: window
         )
+        let largest = DirectoryRanker.largest(census.observations, bases: excerptBases, depth: OccupancyTree.excerptDepth,
+                                              limit: OccupancyTree.excerptRows)
         lock.lock()
         measuredAt = at
         partial = census.blockedCount > 0
@@ -246,6 +254,7 @@ public final class OccupancyTree: @unchecked Sendable {
             windowSeconds: window,
             tree: ranked
         )
+        published.largest = largest
         lock.unlock()
     }
 
