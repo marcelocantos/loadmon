@@ -5,7 +5,7 @@ import Darwin
 import Foundation
 
 /// Running outbound commands, the T3 driver poll, and `notify.log`. Section 11 of docs/design.md.
-/// In phase 4 nothing is sent: every message is a `dry_run` line in `notify.log`.
+/// Every message, sent or not, is also a line in `notify.log`; in observe mode it is `dry_run`.
 
 public struct CommandResult: Sendable {
     public var status: Int32

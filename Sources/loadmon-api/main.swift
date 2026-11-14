@@ -98,7 +98,7 @@ if !CommandLine.arguments.contains("--no-disk-walk") {
 let walking = walker != nil
 
 let api = DaemonAPI(daemon: daemon, disk: { walking ? occupancy.view() : nil })
-let server = LoadmonServer { method, target in api.reply(method: method, target: target) }
+let server = LoadmonServer(request: { request in api.reply(request) })
 let port: UInt16
 do {
     port = try server.start(host: address.host, port: address.port)

@@ -44,6 +44,48 @@ import Testing
     #expect((missing as? HTTPURLResponse)?.statusCode == 404)
 }
 
+@Test func requestsAreRefusedUnlessTheyNameThisListenerAndPostsCarryTheirHeaders() {
+    let port: UInt16 = 18746
+    func request(_ method: String, _ headers: [String: String]) -> HTTPRequest {
+        HTTPRequest(method: method, target: "/v1/incidents/1/ack", headers: headers)
+    }
+    let host = ["host": "127.0.0.1:18746"]
+    #expect(LoadmonServer.refusal(request("GET", host), port: port) == nil)
+    #expect(LoadmonServer.refusal(request("GET", ["host": "localhost:18746"]), port: port) == nil)
+    #expect(LoadmonServer.refusal(request("GET", [:]), port: port)?.status == 403)
+    #expect(LoadmonServer.refusal(request("GET", ["host": "evil.example:18746"]), port: port)?.status == 403)
+    #expect(LoadmonServer.refusal(request("GET", ["host": "127.0.0.1:9"]), port: port)?.status == 403)
+    let post = host.merging(["x-loadmon": "1", "content-type": "application/json; charset=utf-8"]) { $1 }
+    #expect(LoadmonServer.refusal(request("POST", post), port: port) == nil)
+    #expect(LoadmonServer.refusal(request("POST", post.merging(["origin": "http://127.0.0.1:18746"]) { $1 }), port: port)?.status == 403)
+    #expect(LoadmonServer.refusal(request("POST", post.filter { $0.key != "x-loadmon" }), port: port)?.status == 403)
+    #expect(LoadmonServer.refusal(request("POST", post.merging(["content-type": "text/plain"]) { $1 }), port: port)?.status == 415)
+}
+
+@Test func serverReadsAPostBodyAndRefusesAnOversizedOne() async throws {
+    let server = LoadmonServer(request: { request in
+        LoadmonAPI.text("\(request.method) \(String(decoding: request.body, as: UTF8.self))\n")
+    })
+    let port = try server.start(host: "127.0.0.1", port: 0)
+    defer { server.stop() }
+    let session = URLSession(configuration: .ephemeral)
+    func post(_ body: Data, headers: [String: String]) async throws -> (Int, String) {
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/x")!)
+        request.httpMethod = "POST"
+        request.httpBody = body
+        for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
+        let (data, response) = try await session.data(for: request)
+        return ((response as? HTTPURLResponse)?.statusCode ?? 0, String(decoding: data, as: UTF8.self))
+    }
+    let good = ["Content-Type": "application/json", "X-Loadmon": "1"]
+    let body = Data(#"{"reason":"needed"}"#.utf8)
+    let ok = try await post(body, headers: good)
+    #expect(ok.0 == 200)
+    #expect(ok.1 == #"POST {"reason":"needed"}"# + "\n")
+    #expect(try await post(body, headers: ["Content-Type": "application/json"]).0 == 403)
+    #expect(try await post(Data(repeating: 0x20, count: LoadmonServer.bodyLimit + 1), headers: good).0 == 413)
+}
+
 @Test func targetsAreParsedOrRefused() {
     #expect(LoadmonAPI.parseTarget("/v1/samples?from=1&to=2")?.query == ["from": "1", "to": "2"])
     #expect(LoadmonAPI.parseTarget("/v1//x") == nil)

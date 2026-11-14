@@ -1866,6 +1866,28 @@ Add a dated line here whenever the build departs from this document or a
 - 2026-11-14, phase 4: a config naming `notify` or `act` is refused in this
   phase: the daemon keeps the last good configuration (or the defaults),
   runs in `observe`, and `/health` shows `config=bad`.
+- 2026-11-14, phase 5: `notify` is available; `act` is still refused. The
+  caps of section 10.4 are applied in every mode, so the observe log shows
+  what `notify` would send; a capped message is a `notify.log` line with
+  `capped` and a `capped` event. Cap counts live in memory and start again
+  at a restart.
+- 2026-11-14, phase 5: a real send records its event when the command
+  finishes, with its status and output; a failed one records `send_failed`
+  per attempt. A driver message that fails twice goes to the owner as
+  `info` with the driver text as its body and the key suffix
+  `/undelivered`. When the overall cap trips, the owner's one message has the
+  key suffix `/capped`. Neither counts against the owner `info` cap.
+- 2026-11-14, phase 5: request safety (section 13.1) is enforced in the
+  listener for every route, GET included: a request without a `Host` naming
+  the listener is a 403. A body over 4 KiB is a 413, a chunked body a 411,
+  and a POST with the wrong content type a 415.
+- 2026-11-14, phase 5: `timing.retry_seconds` (development runs only) sets
+  the driver retry delay so the journeys can prove the fallback in seconds.
+- 2026-11-14, phase 5: every journey has its own thread id and its own
+  `scope.only`. Each test daemon sees every process on the machine, so
+  journeys sharing a workload opened incidents for each other's burners.
+  The journeys start daemons with up to 60 seconds to come up: a host at a
+  load average of 500 (another session's Go build) took more than 20.
 
 ## 22. Owner gates
 

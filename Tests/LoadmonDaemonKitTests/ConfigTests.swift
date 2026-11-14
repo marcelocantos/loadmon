@@ -17,8 +17,8 @@ private func parse(_ json: String, development: Bool = false) throws -> DaemonCo
     #expect(config.tickSeconds == Defaults.tickSeconds)
 }
 
-@Test func thisBuildRefusesEveryModeButObserve() {
-    #expect(throws: DaemonConfig.ConfigError.self) { try parse(#"{"mode": "notify"}"#) }
+@Test func thisBuildRunsObserveAndNotifyButNotAct() throws {
+    #expect(try parse(#"{"mode": "notify"}"#).mode == .notify)
     #expect(throws: DaemonConfig.ConfigError.self) { try parse(#"{"mode": "act"}"#) }
     #expect(throws: DaemonConfig.ConfigError.self) { try parse(#"{"mode": "loud"}"#) }
 }
@@ -26,21 +26,24 @@ private func parse(_ json: String, development: Bool = false) throws -> DaemonCo
 @Test func aDevelopmentRunStaysInObserveWithoutScopeOnly() {
     var config = DaemonConfig()
     config.mode = .notify
-    // Phase 4: notify is not available at all.
-    #expect(config.effectiveMode(development: false) == .observe)
-    config.mode = .observe
-    config.scope.only = ["owner:test:*"]
+    #expect(config.effectiveMode(development: false) == .notify)
     #expect(config.effectiveMode(development: true) == .observe)
+    config.scope.only = ["owner:test:*"]
+    #expect(config.effectiveMode(development: true) == .notify)
+    config.mode = .act
+    #expect(config.effectiveMode(development: false) == .observe)
 }
 
 @Test func timingAndDevAreHonouredOnlyInADevelopmentRun() throws {
-    let json = #"{"timing": {"tick_seconds": 1, "fold_seconds": 5}, "dev": {"force_memory_state": "critical"}}"#
+    let json = #"{"timing": {"tick_seconds": 1, "fold_seconds": 5, "retry_seconds": 2}, "dev": {"force_memory_state": "critical"}}"#
     let live = try parse(json)
+    #expect(live.retrySeconds == Defaults.sendRetrySeconds)
     #expect(live.tickSeconds == Defaults.tickSeconds)
     #expect(live.foldSeconds == Defaults.foldSeconds)
     #expect(live.dev.forceMemoryState == nil)
     let dev = try parse(json, development: true)
     #expect(dev.tickSeconds == 1)
+    #expect(dev.retrySeconds == 2)
     #expect(dev.foldSeconds == 5)
     #expect(dev.dev.forceMemoryState == "critical")
 }

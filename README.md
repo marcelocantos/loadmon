@@ -44,9 +44,9 @@ Every process belongs to one workload: whatever drives it. The daemon reads thre
 
 Each minute the daemon checks every workload against six rules: an orphan (its agent is idle or gone but its processes still use CPU or memory), CPU contention, a CPU runaway, memory pressure, memory growth, and a disk writer while the disk is low. A seventh, `unattributed`, fires when the machine stays busy and no workload explains it. A rule that fires opens an incident. The incident is noticed, then reminded once, then escalated to the owner, and it resolves once its rule has been clear for five minutes or the workload ends. A driver can ack it (the load is needed) or escalate it (the only fix would destroy work).
 
-This build runs in `observe` mode only: nothing is sent and no process is touched. Each message that would be sent is a line in `notify.log` in the data directory. `config.json` there holds the thresholds; docs/design.md section 18 lists them.
+The mode is set by `"mode"` in `config.json` in the data directory, which also holds the thresholds (docs/design.md section 18 lists them). The default, `observe`, sends nothing and touches no process. In `notify` mode the notice and reminder go to the driver (`t3 thread send` for a T3 thread, or a configured command), and owner messages and escalations go to `blurter send`. `act` is not in this build. Every message, sent or not, is a line in `notify.log` in the data directory. Caps hold each workload to six driver messages a day, all workloads to twenty an hour, and the owner's `info` and `ok` messages to ten an hour; a capped message is recorded and not sent. A driver message that fails is retried once a minute later and then goes to the owner.
 
-`loadmonctl` is the command-line client, installed to `~/.local/bin` by `make supervise`: `status`, `pressure` (exit 0 ok, 1 busy, 2 critical), `me`, `workloads`, `workload <key>`, `incidents`, `incident <id>` and `selfcheck`. `loadmonctl --help-agent` explains incidents to an agent.
+`loadmonctl` is the command-line client, installed to `~/.local/bin` by `make supervise`: `status`, `pressure` (exit 0 ok, 1 busy, 2 critical), `me`, `workloads`, `workload <key>`, `incidents`, `incident <id>`, `ack <id> --for 30m --reason TEXT`, `escalate <id> --reason TEXT` and `selfcheck`. `loadmonctl --help-agent` explains incidents to an agent.
 
 ## Process history
 
@@ -72,9 +72,11 @@ The older root helper `loadmond` and its `metrics.sqlite` are no longer read. If
 
 Run a development build beside the installed one with `--data-dir` and another port, for example `.build/release/loadmon-api --addr 127.0.0.1:18747 --data-dir /tmp/loadmon-dev --no-disk-walk`. Never point a second daemon at the live data directory.
 
+Every request must carry `Host: 127.0.0.1:<port>` or `localhost:<port>`. A POST must also send `Content-Type: application/json` and `X-Loadmon: 1`, no `Origin`, and at most 4 KiB of body. The server sends no CORS headers.
+
 | Method | Path | Body |
 | --- | --- | --- |
-| GET | `/health` | One plain-text line: `ok`, `stale` or `empty`, then the latest CPU, GPU, network and disk percentages, the age of the sample, `writer=user`, memory used, the schema version, when the running binary was installed, the rows written by the last write, the pressure level, open incidents and the mode. `config=bad` is appended while `config.json` is invalid. `stale` means no sample for fifteen seconds or no database write for ten minutes. |
+| GET | `/health` | One plain-text line: `ok`, `stale` or `empty`, then the latest CPU, GPU, network and disk percentages, the age of the sample, `writer=user`, memory used, the schema version, when the running binary was installed, the rows written by the last write, the pressure level, open incidents and the mode. `config=bad` is appended while `config.json` is invalid, and `owner_send=failing` while an owner message has failed and not yet gone through. `stale` means no sample for fifteen seconds or no database write for ten minutes. |
 | GET | `/v1` | The route list. |
 | GET | `/v1/latest` | Latest system sample, process ranking, and directory ranking. |
 | GET | `/v1/samples?from=&to=&limit=` | System samples with `from < ts <= to`, in Unix seconds. The default window is the last hour. `limit` defaults to 720 and stops at 4096. Rows are oldest first. `next_from` is set when more rows remain; pass it back as `from`. |
@@ -93,6 +95,8 @@ Run a development build beside the installed one with `--data-dir` and another p
 | GET | `/v1/pressure` | The machine's CPU, memory and disk state, the overall `level` (`ok`, `busy`, `critical`) and one line of advice. Agents may check it before heavy work. |
 | GET | `/v1/incidents?state=open\|all&workload=&limit=` | Incidents, newest first: rule, severity, state, driver, timestamps and evidence. |
 | GET | `/v1/incidents/{id}` | One incident with its evidence (the finding, its numbers and the five heaviest processes) and its events. |
+| POST | `/v1/incidents/{id}/ack` | Body `{"for_seconds": 1800, "reason": "..."}`. The load is needed: the incident does not advance until then (at most 8 hours for `orphan`, 1 hour otherwise). Returns the incident. |
+| POST | `/v1/incidents/{id}/escalate` | Body `{"reason": "..."}`. Tells the owner; applies nothing. A second call sends nothing. Returns the incident. |
 | GET | `/v1/directories` | Recent directory I/O. Empty until the incremental disk tree lands. |
 | GET | `/v1/directories/problems?cutoff=&depth=&path=&hidden=` | Trees that hold the bytes on disk. At each directory, children are ordered by stored subtree bytes and kept until they cover `cutoff` of that level. `cutoff` defaults to `0.6`. `depth=1` is that directory alone, with `child_count` and no children. `depth=2` adds its children and not theirs. `path` selects the directory; without `depth` that is the directory plus one level of children. `hidden=1` returns the children that sit above a heavier directory. `measure` is `directory_bytes` (allocated file bytes). `bytes_per_sec` on a node is recent I/O under that tree. `measured` is false until the server has finished a census. `scanning` is true while a walk is in progress. `partial` means some directories could not be read. Absent `depth` and `path` returns the whole cutoff tree. |
 | GET | `/v1/directories/growth?cutoff=` | The same cut applied to recent file I/O, for a tree that is growing quickly even when it is not yet large. Until the incremental disk tree lands this is an empty window (`window_seconds` 0). |

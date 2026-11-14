@@ -422,17 +422,64 @@ public enum LoadmonAPI {
     }
 }
 
+/// One HTTP request as the server read it. Header names are lowercased.
+public struct HTTPRequest: Sendable {
+    public var method: String
+    public var target: String
+    public var headers: [String: String]
+    public var body: Data
+
+    public init(method: String, target: String, headers: [String: String] = [:], body: Data = Data()) {
+        self.method = method
+        self.target = target
+        self.headers = headers
+        self.body = body
+    }
+}
+
 /// One loopback HTTP listener. Each connection is answered on its own queue item.
+/// Request safety (section 13.1 of docs/design.md) is enforced here, before the handler runs:
+/// the Host header must name this listener, and a POST must carry JSON, `X-Loadmon: 1`,
+/// no `Origin`, and at most 4 KiB of body.
 public final class LoadmonServer: @unchecked Sendable {
-    public typealias Handler = (_ method: String, _ target: String) -> APIReply
+    public typealias Handler = (_ request: HTTPRequest) -> APIReply
+    public static let bodyLimit = 4096
+    public static let headerLimit = 8192
     private let handler: Handler
     private let state = NSLock()
     private var stopFlag = false
     private var listenFD: Int32 = -1
+    private var boundPort: UInt16 = 0
     private var thread: Thread?
 
-    public init(handler: @escaping Handler) {
+    public init(request handler: @escaping Handler) {
         self.handler = handler
+    }
+
+    /// A GET-only handler that sees only the method and target.
+    public convenience init(handler: @escaping (_ method: String, _ target: String) -> APIReply) {
+        self.init(request: { handler($0.method, $0.target) })
+    }
+
+    /// Why a request is refused before it reaches the handler, or nil.
+    public static func refusal(_ request: HTTPRequest, port: UInt16) -> APIReply? {
+        let host = request.headers["host"] ?? ""
+        guard host == "127.0.0.1:\(port)" || host == "localhost:\(port)" else {
+            return refuse(403, "bad host")
+        }
+        guard request.method == "POST" else { return nil }
+        guard request.headers["origin"] == nil else { return refuse(403, "cross-origin request") }
+        guard request.headers["x-loadmon"] == "1" else { return refuse(403, "missing X-Loadmon: 1") }
+        let type = request.headers["content-type"]?.split(separator: ";").first.map {
+            $0.trimmingCharacters(in: .whitespaces).lowercased()
+        }
+        guard type == "application/json" else { return refuse(415, "content type must be application/json") }
+        return nil
+    }
+
+    private static func refuse(_ status: Int, _ message: String) -> APIReply {
+        let body = (try? JSONSerialization.data(withJSONObject: ["error": message], options: [.sortedKeys])) ?? Data()
+        return APIReply(status: status, contentType: "application/json; charset=utf-8", body: body + Data("\n".utf8))
     }
 
     deinit { stop() }
@@ -487,6 +534,7 @@ public final class LoadmonServer: @unchecked Sendable {
         state.lock()
         stopFlag = false
         listenFD = fd
+        boundPort = chosen
         state.unlock()
         let thread = Thread { [weak self] in self?.serve(fd) }
         thread.name = "loadmon-api"
@@ -550,10 +598,14 @@ public final class LoadmonServer: @unchecked Sendable {
 
     private func answer(_ fd: Int32) {
         let reply: APIReply
-        if let request = readRequest(fd) {
-            reply = handler(request.method, request.target)
-        } else {
-            reply = APIReply(status: 400, contentType: "application/json; charset=utf-8", body: Data("{\"error\":\"bad request\"}\n".utf8))
+        switch readRequest(fd) {
+        case let .success(request):
+            state.lock()
+            let port = boundPort
+            state.unlock()
+            reply = LoadmonServer.refusal(request, port: port) ?? handler(request)
+        case let .failure(refused):
+            reply = refused.reply
         }
         let bytes = LoadmonAPI.bytes(reply)
         bytes.withUnsafeBytes { raw in
@@ -567,26 +619,62 @@ public final class LoadmonServer: @unchecked Sendable {
         }
     }
 
-    private func readRequest(_ fd: Int32) -> (method: String, target: String)? {
+    struct Refused: Error {
+        var reply: APIReply
+    }
+
+    private func readRequest(_ fd: Int32) -> Result<HTTPRequest, Refused> {
+        let badRequest = Refused(reply: LoadmonServer.refuse(400, "bad request"))
         var buffer = Data()
         var chunk = [UInt8](repeating: 0, count: 1024)
         let marker = Data("\r\n\r\n".utf8)
-        while buffer.count < 8192 {
+        func fill() -> Bool {
             let n = chunk.withUnsafeMutableBytes { raw -> Int in
                 guard let base = raw.baseAddress else { return -1 }
                 return read(fd, base, raw.count)
             }
-            if n <= 0 { break }
+            if n <= 0 { return false }
             buffer.append(contentsOf: chunk.prefix(n))
-            if buffer.range(of: marker) != nil { break }
+            return true
         }
-        guard let headerEnd = buffer.range(of: marker) else { return nil }
-        let header = buffer.subdata(in: 0..<headerEnd.lowerBound)
-        guard let text = String(data: header, encoding: .utf8),
-              let line = text.split(separator: "\r\n", omittingEmptySubsequences: false).first
-        else { return nil }
+        while buffer.count < LoadmonServer.headerLimit, buffer.range(of: marker) == nil {
+            if !fill() { break }
+        }
+        guard let headerEnd = buffer.range(of: marker),
+              let text = String(data: buffer.subdata(in: 0..<headerEnd.lowerBound), encoding: .utf8)
+        else { return .failure(badRequest) }
+        let lines = text.split(separator: "\r\n", omittingEmptySubsequences: false)
+        guard let line = lines.first else { return .failure(badRequest) }
         let parts = line.split(separator: " ", omittingEmptySubsequences: true)
-        guard parts.count >= 2 else { return nil }
-        return (String(parts[0]), String(parts[1]))
+        guard parts.count >= 2 else { return .failure(badRequest) }
+        var headers: [String: String] = [:]
+        for header in lines.dropFirst() {
+            guard let colon = header.firstIndex(of: ":") else { return .failure(badRequest) }
+            let name = header[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+            let value = header[header.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            // A repeated Host or Content-Length is ambiguous; refuse it.
+            if headers[name] != nil, name == "host" || name == "content-length" { return .failure(badRequest) }
+            headers[name] = value
+        }
+        if headers["transfer-encoding"] != nil {
+            return .failure(Refused(reply: LoadmonServer.refuse(411, "chunked bodies are not accepted")))
+        }
+        var length = 0
+        if let raw = headers["content-length"] {
+            guard let value = Int(raw), value >= 0 else { return .failure(badRequest) }
+            length = value
+        }
+        guard length <= LoadmonServer.bodyLimit else {
+            return .failure(Refused(reply: LoadmonServer.refuse(413, "body over 4 KiB")))
+        }
+        var body = buffer.subdata(in: headerEnd.upperBound..<buffer.count)
+        while body.count < length {
+            let before = buffer.count
+            if !fill() { break }
+            body.append(buffer.subdata(in: before..<buffer.count))
+        }
+        guard body.count >= length else { return .failure(badRequest) }
+        return .success(HTTPRequest(method: String(parts[0]), target: String(parts[1]), headers: headers,
+                                    body: body.prefix(length)))
     }
 }

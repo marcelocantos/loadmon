@@ -70,4 +70,36 @@ extension DaemonAPI {
             "incidents": rows.prefix(limit).map { IncidentJSON.incident($0, events: nil) },
         ])
     }
+
+    /// `POST /v1/incidents/{id}/ack` and `…/escalate` (section 13.6). The server has already
+    /// checked Host, Origin, X-Loadmon, the content type and the size.
+    func incidentPost(path: String, body: Data, now: Double) -> APIReply? {
+        let parts = path.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 5, parts[0] == "", parts[1] == "v1", parts[2] == "incidents" else { return nil }
+        let verb = parts[4]
+        guard verb == "ack" || verb == "escalate" else { return nil }
+        guard let id = Int64(parts[3]), id > 0, String(id) == parts[3] else { return LoadmonAPI.badRequest("bad incident id") }
+        guard let object = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else {
+            return LoadmonAPI.badRequest("body must be a JSON object")
+        }
+        guard let reason = object["reason"] as? String else { return LoadmonAPI.badRequest("reason is required") }
+        let result: Result<Incident, IncidentError>
+        if verb == "ack" {
+            guard let number = object["for_seconds"] as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+                  number.doubleValue.isFinite, number.doubleValue > 0
+            else { return LoadmonAPI.badRequest("for_seconds must be a positive number") }
+            result = daemon.detector.ack(id: id, forSeconds: number.doubleValue, reason: reason, now: now)
+        } else {
+            result = daemon.detector.escalate(id: id, reason: reason, now: now)
+        }
+        switch result {
+        case let .success(incident):
+            return LoadmonAPI.jsonOK(IncidentJSON.incident(incident, events: nil))
+        case .failure(.unknown):
+            return LoadmonAPI.notFound()
+        case let .failure(error):
+            return APIReply(status: error == .resolved ? 409 : 400, contentType: "application/json; charset=utf-8",
+                            body: Data((IncidentJSON.text(["error": error.description]) + "\n").utf8))
+        }
+    }
 }

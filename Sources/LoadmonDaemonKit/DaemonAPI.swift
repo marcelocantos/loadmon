@@ -22,6 +22,14 @@ public struct DaemonAPI {
         self.disk = disk
     }
 
+    public func reply(_ request: HTTPRequest, now: Double = Date().timeIntervalSince1970) -> APIReply {
+        if request.method == "POST" {
+            guard let parsed = LoadmonAPI.parseTarget(request.target) else { return LoadmonAPI.badRequest("bad request") }
+            return incidentPost(path: parsed.path, body: request.body, now: now) ?? LoadmonAPI.notFound()
+        }
+        return reply(method: request.method, target: request.target, now: now)
+    }
+
     public func reply(method: String, target: String, now: Double = Date().timeIntervalSince1970) -> APIReply {
         guard method == "GET" else { return LoadmonAPI.notAllowed() }
         guard let parsed = LoadmonAPI.parseTarget(target) else { return LoadmonAPI.badRequest("bad request") }
@@ -78,6 +86,7 @@ public struct DaemonAPI {
             snap.level.rawValue, snap.incidentsOpen, snap.mode.rawValue
         )
         if snap.configError != nil { line += " config=bad" }
+        if snap.ownerSendFailing { line += " owner_send=failing" }
         return line + "\n"
     }
 
@@ -152,6 +161,8 @@ public struct DaemonAPI {
                 "/v1/pressure",
                 "/v1/incidents?state=open|all&workload=&limit=",
                 "/v1/incidents/{id}",
+                "POST /v1/incidents/{id}/ack {for_seconds, reason}",
+                "POST /v1/incidents/{id}/escalate {reason}",
                 "/v1/directories",
                 "/v1/directories/growth",
                 "/v1/directories/problems",

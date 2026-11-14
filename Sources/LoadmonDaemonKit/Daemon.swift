@@ -18,6 +18,10 @@ public enum Defaults {
     public static let detailNetPercent = 50.0
     /// No fold for this many fold periods means the writer is broken.
     public static let staleFolds: Int64 = 2
+    public static let sendRetrySeconds = 60.0
+    public static let sendTimeoutSeconds = 30.0
+    /// A failed owner message is retried at this many following evaluations.
+    public static let ownerRetries = 3
 }
 
 /// The system figures of the latest tick, and what they were measured on.
@@ -53,6 +57,7 @@ public struct DaemonSnapshot: Sendable {
     public var incidentsOpen = 0
     public var mode: Mode = .observe
     public var configError: String?
+    public var ownerSendFailing = false
 }
 
 public struct DaemonOptions: Sendable {
@@ -598,6 +603,7 @@ public final class Daemon: @unchecked Sendable {
         published.incidentsOpen = detector.openCount
         published.mode = detector.mode
         published.configError = configFile.error
+        published.ownerSendFailing = detector.ownerSendFailing
         stateLock.unlock()
     }
 

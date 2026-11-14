@@ -42,6 +42,8 @@ let usage = """
       incidents [--all]                   open incidents (or all)
       incident <id>                       one incident with evidence and events; exit 3 unknown
       selfcheck [--minutes 10]            measure Loadmon's own cost against its gates; exit 1 on a failure
+      ack <id> --for 30m --reason TEXT    the load is needed for a while; exit 3 unknown
+      escalate <id> --reason TEXT         the only fix is destructive: hand it to the owner; exit 3 unknown
 
     Durations take s, m or h. Exit 4 when the daemon does not answer.
     --help-agent explains incidents and what to do about one.
@@ -178,6 +180,39 @@ func get(_ path: String) -> Response {
     _ = done.wait(timeout: .now() + 15)
     guard let result else { fail("the daemon at \(base) does not answer", Exit.unreachable) }
     return result
+}
+
+/// POST a JSON body with the headers the daemon requires (section 13.1).
+func post(_ path: String, _ body: [String: Any]) -> Response {
+    guard let url = URL(string: base + path), let data = try? JSONSerialization.data(withJSONObject: body) else {
+        fail("bad request \(path)")
+    }
+    var request = URLRequest(url: url)
+    request.httpMethod = "POST"
+    request.httpBody = data
+    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    request.setValue("1", forHTTPHeaderField: "X-Loadmon")
+    let done = DispatchSemaphore(value: 0)
+    var result: Response?
+    session.dataTask(with: request) { data, response, _ in
+        if let response = response as? HTTPURLResponse {
+            result = Response(status: response.statusCode, data: data ?? Data())
+        }
+        done.signal()
+    }.resume()
+    _ = done.wait(timeout: .now() + 15)
+    guard let result else { fail("the daemon at \(base) does not answer", Exit.unreachable) }
+    return result
+}
+
+/// The reply to ack or escalate: the incident, or an exit.
+func incidentReply(_ response: Response, id: Int) -> [String: Any] {
+    if response.status == 404 { fail("no incident \(id)", Exit.unknown) }
+    guard response.status == 200, let object = response.object else {
+        let message = response.object?["error"] as? String ?? String(response.text.prefix(200))
+        fail("incident \(id): \(message)", Exit.fail)
+    }
+    return object
 }
 
 func getObject(_ path: String) -> [String: Any] {
@@ -406,6 +441,32 @@ case "incident":
                 .map { "\($0.key)=\($0.value)" }.joined(separator: " ")
             print("\(clock(event["ts"]))  \(pad(event["kind"] as? String ?? "", 10))\(detail)")
         }
+    }
+    exit(Exit.ok)
+
+case "ack":
+    guard let forText = take("--for"), let seconds = duration(forText) else { fail("ack needs --for, such as 30m") }
+    guard let reason = take("--reason") else { fail("ack needs --reason") }
+    guard let raw = arguments.first, let id = Int(raw), id > 0 else { fail("ack needs an incident id") }
+    let object = incidentReply(post("/v1/incidents/\(id)/ack", ["for_seconds": seconds, "reason": reason]), id: id)
+    if json {
+        printJSON(object)
+    } else {
+        print("Incident \(id) acked until \(clock(object["acked_until"])).")
+        if (object["acked_until"] as? NSNumber).map({ $0.doubleValue - Date().timeIntervalSince1970 < seconds - 1 }) == true {
+            print("That is the longest ack this rule allows. Ack again then if the load is still needed.")
+        }
+    }
+    exit(Exit.ok)
+
+case "escalate":
+    guard let reason = take("--reason") else { fail("escalate needs --reason") }
+    guard let raw = arguments.first, let id = Int(raw), id > 0 else { fail("escalate needs an incident id") }
+    let object = incidentReply(post("/v1/incidents/\(id)/escalate", ["reason": reason]), id: id)
+    if json {
+        printJSON(object)
+    } else {
+        print("Incident \(id) is with the owner. Loadmon has taken no action; leave the processes as they are.")
     }
     exit(Exit.ok)
 

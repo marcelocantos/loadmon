@@ -4,7 +4,8 @@
 import Foundation
 
 /// Runs the rules and the incident state machine at each fold, keeps the history they need,
-/// polls T3 for driver state, and logs (in observe mode) what would be sent.
+/// polls T3 for driver state, applies the caps, and sends (in notify mode) or logs (in
+/// observe mode) each message. Every message, sent or not, is a line in `notify.log`.
 public final class Detector: @unchecked Sendable {
     public static let pollSeconds = 60.0
     public static let pollTimeout = 20.0
@@ -19,6 +20,8 @@ public final class Detector: @unchecked Sendable {
     private let persist: ([Incident], [IncidentEvent]) -> Void
     private let lock = NSLock()
     private let pollQueue = DispatchQueue(label: "com.marcelocantos.loadmon.t3poll", qos: .utility)
+    /// Sends run here, one at a time, never under `lock`: a command may take 30 seconds.
+    private let sendQueue = DispatchQueue(label: "com.marcelocantos.loadmon.send", qos: .utility)
 
     private var book: IncidentBook
     private var samples: [SysPoint] = []
@@ -31,6 +34,10 @@ public final class Detector: @unchecked Sendable {
     private var polling = Set<String>()
     private var titles: [String: String] = [:]
     private var tickSeconds: Double
+    private var caps: MessageCaps
+    /// Owner messages that failed, retried at the next evaluations (section 11.1).
+    private var ownerPending: [Send] = []
+    private var ownerFailing = false
 
     public init(configFile: ConfigFile, development: Bool, home: String, dataDirectory: String, ncpu: Int,
                 ramBytes: UInt64, tickSeconds: Double, stored: (open: [Incident], lastResolved: [Incident], nextID: Int64),
@@ -44,6 +51,7 @@ public final class Detector: @unchecked Sendable {
         self.persist = persist
         log = NotifyLog(path: (dataDirectory as NSString).appendingPathComponent("notify.log"))
         book = IncidentBook(open: stored.open, lastResolved: stored.lastResolved, nextID: stored.nextID)
+        caps = MessageCaps(configFile.config.notify)
     }
 
     public var mode: Mode { configFile.config.effectiveMode(development: development) }
@@ -78,6 +86,9 @@ public final class Detector: @unchecked Sendable {
         let point = FoldPoint(ts: now, seconds: seconds, systemCPUNs: systemCPUNs, workloads: batch.detection)
 
         lock.lock()
+        caps.update(config.notify)
+        let retries = ownerPending
+        ownerPending = []
         folds.append(point)
         let horizon = now - config.rules.longestWindow - 2 * seconds
         if let first = folds.first, first.ts < horizon { folds.removeFirst(folds.prefix { $0.ts < horizon }.count) }
@@ -140,13 +151,48 @@ public final class Detector: @unchecked Sendable {
         for message in step.messages {
             guard let incident = byID[message.incidentID] ?? book.incident(message.incidentID) else { continue }
             if let key = incident.workload, titles[key] == nil { titles[key] = title(key) }
-            events.append(deliver(message, incident: incident, now: now, config: config))
+            events += deliver(message, incident: incident, now: now, config: config)
         }
         let toPoll = pollCandidates(now: now)
         lock.unlock()
 
         persist(step.changed, events)
+        for send in retries { sendQueue.async { [weak self] in self?.run(send) } }
         for key in toPoll { poll(key, config: config) }
+    }
+
+    // MARK: Ack and escalate (section 10.3)
+
+    public func ack(id: Int64, forSeconds: Double, reason: String, now: Double) -> Result<Incident, IncidentError> {
+        let config = configFile.config
+        return apply(now: now, config: config) { book in
+            try book.ack(id: id, forSeconds: forSeconds, reason: reason, now: now, rules: config.rules)
+        }
+    }
+
+    public func escalate(id: Int64, reason: String, now: Double) -> Result<Incident, IncidentError> {
+        apply(now: now, config: configFile.config) { book in try book.escalate(id: id, reason: reason, now: now) }
+    }
+
+    private func apply(now: Double, config: DaemonConfig,
+                       _ change: (inout IncidentBook) throws -> IncidentStep) -> Result<Incident, IncidentError> {
+        lock.lock()
+        let step: IncidentStep
+        do {
+            step = try change(&book)
+        } catch {
+            lock.unlock()
+            return .failure(error as? IncidentError ?? .unknown)
+        }
+        guard let incident = step.changed.first else {
+            lock.unlock()
+            return .failure(.unknown)
+        }
+        var events = step.events
+        for message in step.messages { events += deliver(message, incident: incident, now: now, config: config) }
+        lock.unlock()
+        persist(step.changed, events)
+        return .success(incident)
     }
 
     static func tellable(_ key: String, threads: [String: (thread: T3Thread?, polledAt: Double, idleSince: Double?)],
@@ -162,48 +208,143 @@ public final class Detector: @unchecked Sendable {
         return false
     }
 
-    /// In phase 4 every message is a dry run: a line in notify.log and an event.
-    private func deliver(_ message: Outgoing, incident: Incident, now: Double, config: DaemonConfig) -> IncidentEvent {
+    /// One outbound command (section 11.1).
+    struct Send: Sendable {
+        var incidentID: Int64
+        var rule: RuleName
+        var workload: String?
+        var kind: MessageKind
+        /// `t3`, `command` or `owner`.
+        var adapter: String
+        var argv: [String]
+        var stdin: String
+        var eventKind: EventKind
+        var attempt = 1
+        /// For a driver message: what goes to the owner if both attempts fail.
+        var fallback: [Send] = []
+    }
+
+    /// Caps, then send or log. Called under `lock`. Returns the events known now; a real
+    /// send records its own event when it finishes.
+    private func deliver(_ message: Outgoing, incident: Incident, now: Double, config: DaemonConfig) -> [IncidentEvent] {
+        var events: [IncidentEvent] = []
+        let admitted = caps.admit(message.kind, workload: incident.workload, now: now)
+        if admitted.tripped {
+            let body = "More than \(caps.perHour) agent notices and reminders went out in an hour. Loadmon has stopped "
+                + "sending them for an hour; incidents still open, and problems still reach you.\n"
+            events += dispatch(ownerSend(incident, kind: .info, subject: "Loadmon has paused agent messages for an hour",
+                                         body: body, keySuffix: "/capped", config: config), now: now, config: config)
+        }
+        if case let .capped(cap) = admitted.decision {
+            log.append(["ts": now, "dry_run": mode == .observe, "incident": NSNumber(value: incident.id),
+                        "rule": incident.rule.rawValue, "workload": incident.workload.map { $0 as Any } ?? NSNull(),
+                        "kind": message.kind.rawValue, "capped": cap])
+            events.append(IncidentEvent(incidentID: incident.id, ts: now, kind: .capped,
+                                        detail: ["message": .string(message.kind.rawValue), "cap": .string(cap)]))
+            return events
+        }
+        return events + dispatch(compose(message, incident: incident, now: now, config: config), now: now, config: config)
+    }
+
+    private func compose(_ message: Outgoing, incident: Incident, now: Double, config: DaemonConfig) -> Send {
         let key = incident.workload ?? ""
         let thread = threads[key]?.thread
         let context = MessageText.Context(incident: incident, system: system, workloadTitle: titles[key] ?? thread?.title ?? "",
                                           threadLink: thread?.link, now: now)
-        var line: [String: Any] = [
-            "ts": now,
-            "dry_run": true,
-            "incident": NSNumber(value: incident.id),
-            "rule": incident.rule.rawValue,
-            "workload": incident.workload.map { $0 as Any } ?? NSNull(),
-            "kind": message.kind.rawValue,
-        ]
-        let adapter: String
-        let eventKind: EventKind
         if message.toOwner {
-            adapter = "owner"
-            eventKind = .owner
             let owner = MessageText.owner(context, kind: message.kind, reason: message.reason)
-            line["argv"] = [config.notify.blurterPath, "send", "--app", "loadmon", "--severity", message.kind.rawValue,
-                            "--subject", owner.subject, "--body", "-", "--key", MessageText.ownerKey(incident, suffix: message.keySuffix),
-                            "--link", "http://127.0.0.1:\(LoadmonPorts.live)/v1/incidents/\(incident.id)"]
-            line["message"] = owner.body
-        } else {
-            eventKind = message.kind == .reminder ? .remind : .notify
-            let text = message.kind == .reminder ? MessageText.reminder(context) : MessageText.notice(context)
-            if key.hasPrefix("t3:") {
-                adapter = "t3"
-                line["argv"] = [config.notify.t3Path, "thread", "send", "--json", String(key.dropFirst(3)), "-"]
-            } else {
-                adapter = "command"
-                let sub = key.dropFirst("owner:".count).split(separator: ":").first.map(String.init) ?? ""
-                let id = key.split(separator: ":").dropFirst(2).joined(separator: ":")
-                line["argv"] = (config.notify.commands[sub] ?? []).map { $0 == "{id}" ? id : $0 }
-            }
-            line["message"] = text
+            return ownerSend(incident, kind: message.kind, subject: owner.subject, body: owner.body,
+                             keySuffix: message.keySuffix, config: config)
         }
-        line["adapter"] = adapter
-        log.append(line)
-        return IncidentEvent(incidentID: incident.id, ts: now, kind: eventKind,
-                             detail: ["adapter": .string(adapter), "dry_run": .bool(true), "message": .string(message.kind.rawValue)])
+        let text = message.kind == .reminder ? MessageText.reminder(context) : MessageText.notice(context)
+        let adapter: String
+        let argv: [String]
+        if key.hasPrefix("t3:") {
+            adapter = "t3"
+            argv = [config.notify.t3Path, "thread", "send", "--json", String(key.dropFirst(3)), "-"]
+        } else {
+            adapter = "command"
+            let sub = key.dropFirst("owner:".count).split(separator: ":").first.map(String.init) ?? ""
+            let id = key.split(separator: ":").dropFirst(2).joined(separator: ":")
+            argv = (config.notify.commands[sub] ?? []).map { $0 == "{id}" ? id : $0 }
+        }
+        // Undeliverable: the same content goes to the owner (section 11.1).
+        let fallback = ownerSend(incident, kind: .info,
+                                 subject: MessageText.clean("Could not reach the agent: \(incident.rule.rawValue) on \(key)", limit: 200),
+                                 body: text, keySuffix: "/undelivered", config: config)
+        return Send(incidentID: incident.id, rule: incident.rule, workload: incident.workload, kind: message.kind,
+                    adapter: adapter, argv: argv, stdin: text, eventKind: message.kind == .reminder ? .remind : .notify,
+                    fallback: [fallback])
+    }
+
+    private func ownerSend(_ incident: Incident, kind: MessageKind, subject: String, body: String, keySuffix: String,
+                           config: DaemonConfig) -> Send {
+        let argv = [config.notify.blurterPath, "send", "--app", "loadmon", "--severity", kind.rawValue,
+                    "--subject", subject, "--body", "-", "--key", MessageText.ownerKey(incident, suffix: keySuffix),
+                    "--link", "http://127.0.0.1:\(LoadmonPorts.live)/v1/incidents/\(incident.id)"]
+        return Send(incidentID: incident.id, rule: incident.rule, workload: incident.workload, kind: kind,
+                    adapter: "owner", argv: argv, stdin: body, eventKind: .owner)
+    }
+
+    /// Logs the message and, in notify mode, queues the send. Called under `lock`.
+    private func dispatch(_ send: Send, now: Double, config: DaemonConfig) -> [IncidentEvent] {
+        let dryRun = mode == .observe
+        log.append(["ts": now, "dry_run": dryRun, "incident": NSNumber(value: send.incidentID), "rule": send.rule.rawValue,
+                    "workload": send.workload.map { $0 as Any } ?? NSNull(), "kind": send.kind.rawValue,
+                    "adapter": send.adapter, "argv": send.argv, "message": send.stdin])
+        guard !dryRun else {
+            return [IncidentEvent(incidentID: send.incidentID, ts: now, kind: send.eventKind,
+                                  detail: ["adapter": .string(send.adapter), "dry_run": .bool(true),
+                                           "message": .string(send.kind.rawValue)])]
+        }
+        let retry = config.retrySeconds
+        sendQueue.async { [weak self] in self?.run(send, retrySeconds: retry) }
+        return []
+    }
+
+    /// Runs one send on `sendQueue` and records how it went.
+    private func run(_ send: Send, retrySeconds: Double = Defaults.sendRetrySeconds) {
+        let result = CommandRunner.run(send.argv, stdin: send.stdin, timeout: Defaults.sendTimeoutSeconds, home: home)
+        let now = Date().timeIntervalSince1970
+        let ok = result.status == 0 && !result.timedOut
+        var detail: [String: DetailValue] = [
+            "adapter": .string(send.adapter), "dry_run": .bool(false), "message": .string(send.kind.rawValue),
+            "status": .number(Double(result.status)), "attempt": .number(Double(send.attempt)),
+        ]
+        if !result.stdout.isEmpty { detail["stdout"] = .string(result.stdout) }
+        if !result.stderr.isEmpty { detail["stderr"] = .string(result.stderr) }
+        if result.timedOut { detail["timed_out"] = .bool(true) }
+        persist([], [IncidentEvent(incidentID: send.incidentID, ts: now, kind: ok ? send.eventKind : .sendFailed, detail: detail)])
+        if send.adapter == "owner" {
+            lock.lock()
+            if ok {
+                ownerFailing = false
+            } else {
+                ownerFailing = true
+                if send.attempt <= Defaults.ownerRetries {
+                    var again = send
+                    again.attempt += 1
+                    ownerPending.append(again)
+                }
+            }
+            lock.unlock()
+            return
+        }
+        guard !ok else { return }
+        if send.attempt == 1 {
+            var again = send
+            again.attempt = 2
+            sendQueue.asyncAfter(deadline: .now() + retrySeconds) { [weak self] in self?.run(again, retrySeconds: retrySeconds) }
+        } else {
+            for fallback in send.fallback { run(fallback) }
+        }
+    }
+
+    /// An owner message has failed and not yet gone through (`owner_send=failing` on /health).
+    public var ownerSendFailing: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return ownerFailing
     }
 
     /// T3 workloads worth asking about: under load, or with an unresolved incident. At most once a minute.

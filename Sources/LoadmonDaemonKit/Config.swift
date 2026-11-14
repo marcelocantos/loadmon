@@ -101,12 +101,14 @@ public struct DaemonConfig: Equatable, Sendable {
     public var suspendMaxSeconds: Double = 3600
     public var tickSeconds = Defaults.tickSeconds
     public var foldSeconds = Defaults.foldSeconds
+    /// How long a driver adapter waits before its one retry (section 11.1).
+    public var retrySeconds = Defaults.sendRetrySeconds
     public var dev = DevConfig()
 
     public init() {}
 
-    /// Modes this build will run. Phase 4 runs only `observe` (section 20.4).
-    public static let availableModes: Set<Mode> = [.observe]
+    /// Modes this build will run. Phase 5 adds `notify` (section 20.5); `act` arrives in phase 6.
+    public static let availableModes: Set<Mode> = [.observe, .notify]
 
     /// The mode the daemon actually runs in. A development run is held to `observe`
     /// unless `scope.only` limits it to test workloads (section 9.4).
@@ -215,6 +217,8 @@ public struct DaemonConfig: Equatable, Sendable {
                 try timing.number("fold_seconds", &fold)
                 guard config.tickSeconds >= 0.5, fold >= config.tickSeconds else { throw ConfigError.bad("timing") }
                 config.foldSeconds = Int64(fold)
+                try timing.number("retry_seconds", &config.retrySeconds)
+                guard config.retrySeconds >= 0 else { throw ConfigError.bad("timing.retry_seconds") }
             }
             if let dev = try reader.object("dev") {
                 config.dev.forceMemoryState = try dev.string("force_memory_state")
