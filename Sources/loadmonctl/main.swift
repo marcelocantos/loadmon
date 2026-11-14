@@ -532,10 +532,12 @@ case "locations":
         for c in list {
             let gained = c["gained_bytes"] is NSNull || c["gained_bytes"] == nil ? "" : " · gained \(bytes(c["gained_bytes"]))"
             let covered = (c["covered"] as? String).map { " · covered by \($0)" } ?? ""
-            print("\(c["root"] as? String ?? "") · \(Int(number(c["busy_folds"]))) busy, \(Int(number(c["idle_folds"]))) idle folds\(gained)\(covered)")
+            print("\(c["root"] as? String ?? "") · changed in \(Int(number(c["changed_folds"]))) folds\(gained)\(covered)")
             for p in c["projects"] as? [[String: Any]] ?? [] {
                 let writers = (p["writers"] as? [[String: Any]] ?? []).prefix(4).map { "\($0["executable"] as? String ?? "")×\(Int(number($0["samples"])))" }
-                print("  \(p["project"] as? String ?? ""): \(Int(number(p["runs"]))) runs" + (writers.isEmpty ? "" : " · writers " + writers.joined(separator: ", ")))
+                let mark = (p["listed"] as? Bool) == true ? "" : " (not listed)"
+                print("  \(p["project"] as? String ?? ""): \(Int(number(p["runs"]))) runs, \(Int(number(p["active_folds"]))) folds during them"
+                    + (writers.isEmpty ? "" : " · writers " + writers.joined(separator: ", ")) + mark)
             }
         }
         exit(Exit.ok)

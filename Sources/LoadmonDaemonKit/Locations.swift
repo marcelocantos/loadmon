@@ -418,6 +418,20 @@ public struct CandidateProject: Equatable, Sendable, Codable {
     /// Executables seen with a file under the root open for writing, and how many times.
     public var writers: [String: Int] = [:]
     public var lastSeen: Double = 0
+    /// Folds in which FSEvents reported the root while this project was in a run.
+    public var activeFolds = 0
+
+    public init() {}
+
+    enum CodingKeys: String, CodingKey { case runs, writers, lastSeen, activeFolds }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        runs = try c.decodeIfPresent([Double].self, forKey: .runs) ?? []
+        writers = try c.decodeIfPresent([String: Int].self, forKey: .writers) ?? [:]
+        lastSeen = try c.decodeIfPresent(Double.self, forKey: .lastSeen) ?? 0
+        activeFolds = try c.decodeIfPresent(Int.self, forKey: .activeFolds) ?? 0
+    }
 }
 
 public struct Candidate: Equatable, Sendable, Codable {
@@ -427,6 +441,8 @@ public struct Candidate: Equatable, Sendable, Codable {
     /// Folds in which the root changed while some project was running, and while none was.
     public var busyFolds = 0
     public var idleFolds = 0
+    /// Folds in which FSEvents reported the root at all.
+    public var changedFolds = 0
     public var projects: [String: CandidateProject] = [:]
     public var firstBytes: UInt64?
     public var firstBytesAt: Double?
@@ -470,7 +486,11 @@ public struct CandidateBook: Sendable, Codable {
             candidate.lastSeen = now
             if active.isEmpty { candidate.idleFolds += 1 } else { candidate.busyFolds += 1 }
             if changed.contains(root) {
-                for (project, started) in active { CandidateBook.credit(&candidate, project, run: started, now: now) }
+                candidate.changedFolds += 1
+                for (project, started) in active {
+                    CandidateBook.credit(&candidate, project, run: started, now: now)
+                    candidate.projects[project]?.activeFolds += 1
+                }
             }
             roots[root] = candidate
         }
@@ -495,13 +515,18 @@ public struct CandidateBook: Sendable, Codable {
         candidate.projects[project] = entry
     }
 
-    /// Worth a curator's look: some project's runs touched it `candidateMinRuns` times, and it is
-    /// not mostly changed while nothing runs, unless a project's process was caught writing there.
+    /// Worth a curator's look for `project`: its runs touched the root `candidateMinRuns` times,
+    /// and either one of its processes was caught writing there, or at least half the times the
+    /// root changed were during its runs. Something runs nearly all the time on a busy machine,
+    /// so "changed while something ran" says little; "changed while this project ran" does.
+    public static func qualifies(_ candidate: Candidate, project: String, config: LocationConfig) -> Bool {
+        guard let entry = candidate.projects[project], entry.runs.count >= config.candidateMinRuns else { return false }
+        if !entry.writers.isEmpty { return true }
+        return 2 * entry.activeFolds >= candidate.changedFolds
+    }
+
     public static func qualifies(_ candidate: Candidate, config: LocationConfig) -> Bool {
-        let often = candidate.projects.values.filter { $0.runs.count >= config.candidateMinRuns }
-        guard !often.isEmpty else { return false }
-        if often.contains(where: { !$0.writers.isEmpty }) { return true }
-        return candidate.idleFolds <= candidate.busyFolds
+        candidate.projects.keys.contains { qualifies(candidate, project: $0, config: config) }
     }
 
     public func listed(config: LocationConfig) -> [Candidate] {

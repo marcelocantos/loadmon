@@ -129,15 +129,19 @@ private let goCache = LocationEntry(name: "go-build-cache", tool: "go", path: "~
     var book = CandidateBook()
     let cache = "/Users/me/Library/Caches/go-build"
     let spotlight = "/Users/me/Library/Metadata/CoreSpotlight"
-    // Two runs of engine touch the cache; Spotlight changes in those folds too, but far more while idle.
+    // Two runs of engine touch the cache; Spotlight changes in those folds too, but far more otherwise.
     book.fold(now: t0, changed: [cache, spotlight], writes: [], active: [engine: t0 - 60])
     book.fold(now: t0 + 60, changed: [cache], writes: [], active: [engine: t0 - 60])
     book.fold(now: t0 + 600, changed: [cache, spotlight], writes: [], active: [engine: t0 + 500])
-    for i in 0..<5 { book.fold(now: t0 + 1000 + Double(i) * 60, changed: [spotlight], writes: [], active: [:]) }
+    for i in 0..<3 { book.fold(now: t0 + 1000 + Double(i) * 60, changed: [spotlight], writes: [], active: [:]) }
+    // Another project running does not make Spotlight's churn engine's.
+    for i in 0..<2 { book.fold(now: t0 + 1200 + Double(i) * 60, changed: [spotlight], writes: [], active: [racing: t0 + 1150]) }
     #expect(book.roots[cache]?.projects[engine]?.runs.count == 2)
     #expect(book.roots[cache]?.busyFolds == 3)
     #expect(book.listed(config: config).map(\.root) == [cache])
-    #expect(book.roots[spotlight]?.idleFolds == 5)
+    #expect(book.roots[spotlight]?.idleFolds == 3)
+    #expect(book.roots[spotlight]?.changedFolds == 7 && book.roots[spotlight]?.projects[engine]?.activeFolds == 2)
+    #expect(!CandidateBook.qualifies(book.roots[spotlight]!, project: engine, config: config))
     // A process caught writing there is strong evidence, whatever else changes it.
     book.fold(now: t0 + 2000, changed: [], writes: [CandidateBook.Write(project: racing, root: spotlight, writer: "mds")],
               active: [racing: t0 + 1900])
@@ -146,6 +150,8 @@ private let goCache = LocationEntry(name: "go-build-cache", tool: "go", path: "~
     #expect(book.listed(config: config).map(\.root) == [cache, spotlight])
     #expect(book.roots[spotlight]?.projects[racing]?.writers == ["mds": 2])
     #expect(book.roots[spotlight]?.projects[engine]?.writers.isEmpty == true)
+    #expect(CandidateBook.qualifies(book.roots[spotlight]!, project: racing, config: config))
+    #expect(!CandidateBook.qualifies(book.roots[spotlight]!, project: engine, config: config))
     book.measured(cache, bytes: 3 * gib, at: t0 + 100)
     book.measured(cache, bytes: 5 * gib, at: t0 + 200)
     #expect(book.roots[cache]?.gained == Int64(2 * gib))

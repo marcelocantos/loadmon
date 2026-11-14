@@ -2206,9 +2206,13 @@ tool's folder: three components under `~/Library` (four under
 A root changed in a fold counts, for every project in a run then, toward
 that run (FSEvents cannot say which). A write seen through open files
 counts for its own project only and records the executable. A root is
-listed once some project's runs touched it `candidate_min_runs` times and
-it changed no more often with nothing running than with something
-running, unless a process was caught writing there. Listed roots not
+listed for a project once that project's runs touched it
+`candidate_min_runs` times and either one of its processes was caught
+writing there, or at least half the folds in which the root changed fell
+during its runs. Something runs nearly all the time on this machine, so
+"changed while anything ran" separates nothing; agent state such as
+`~/.claude` changes in every fold, which is never mostly during one
+project's runs. Listed roots not
 covered by the spec are walked every `candidate_measure_seconds`, at most
 `candidate_measure_limit` a pass, so each shows what it gained. The book is
 saved in `meta` hourly and at stop, and keeps at most 2,000 roots.

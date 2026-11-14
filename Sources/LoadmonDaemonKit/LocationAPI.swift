@@ -58,14 +58,15 @@ extension DaemonAPI {
                         "root": c.root, "listed": view.listed,
                         "covered": view.covered.map { $0 as Any } ?? NSNull(),
                         "first_seen": c.firstSeen, "last_seen": c.lastSeen,
-                        "busy_folds": c.busyFolds, "idle_folds": c.idleFolds,
+                        "busy_folds": c.busyFolds, "idle_folds": c.idleFolds, "changed_folds": c.changedFolds,
                         "first_bytes": c.firstBytes.map { NSNumber(value: $0) as Any } ?? NSNull(),
                         "first_bytes_at": c.firstBytesAt.map { $0 as Any } ?? NSNull(),
                         "last_bytes": c.lastBytes.map { NSNumber(value: $0) as Any } ?? NSNull(),
                         "last_bytes_at": c.lastBytesAt.map { $0 as Any } ?? NSNull(),
                         "gained_bytes": c.gained.map { NSNumber(value: $0) as Any } ?? NSNull(),
                         "projects": c.projects.sorted { $0.key < $1.key }.map { name, p -> [String: Any] in
-                            ["project": name, "runs": p.runs.count, "last_seen": p.lastSeen,
+                            ["project": name, "runs": p.runs.count, "last_seen": p.lastSeen, "active_folds": p.activeFolds,
+                             "listed": CandidateBook.qualifies(c, project: name, config: daemon.configFile.config.locations),
                              "writers": p.writers.sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }
                                 .map { ["executable": $0.key, "samples": $0.value] }]
                         },
