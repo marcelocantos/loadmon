@@ -176,9 +176,17 @@ private func rules(_ evaluation: Evaluation, _ key: String?) -> [RuleName] {
     let state = Rules.systemState(input(samples: points, folds: [], kinds: [:]))
     #expect(state.disk == .low)
     #expect(abs((state.hoursToFull ?? 0) - 10) < 0.2)
+    #expect(abs((state.fillBytesPerHour ?? 0) - 10 * Double(gib)) < 0.01 * Double(gib))
+    #expect(state.projectionSeconds == 3600)
     // A projection from ten minutes is noise.
     let short = Array(points.suffix(120))
     #expect(Rules.systemState(input(samples: short, folds: [], kinds: [:])).hoursToFull == nil)
+    #expect(Rules.systemState(input(samples: short, folds: [], kinds: [:])).fillBytesPerHour == nil)
+    // Rising free space: no time to full, but a known (negative) rate, so "not falling" is not "no data".
+    let rising = samples(3600) { ts in UInt64(100 * Double(gib) + (ts - (now - 3600)) / 3600 * 5 * Double(gib)) }
+    let up = Rules.systemState(input(samples: rising, folds: [], kinds: [:]))
+    #expect(up.hoursToFull == nil)
+    #expect(abs((up.fillBytesPerHour ?? 0) + 5 * Double(gib)) < 0.01 * Double(gib))
 }
 
 @Test func unattributedOnlyWhenNoWorkloadExplainsAPersistentLevel() {

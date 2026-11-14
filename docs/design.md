@@ -1218,11 +1218,23 @@ updates them each tick.
 ```json
 {"level": "busy", "cpu": {"state": "busy", "percent": 91.0},
  "memory": {"state": "ok", "percent": 64.2, "pressure": 1, "swap_bytes": 35548000000},
- "disk": {"state": "ok", "free_bytes": 312000000000, "hours_to_full": null},
+ "disk": {"state": "ok", "free_bytes": 312000000000, "hours_to_full": null,
+          "fill_bytes_per_hour": -2100000000, "projection_seconds": 3600},
  "advice": "Defer heavy work if you can: CPU has been above 85% for 5 minutes."}
 ```
 
-Agents may call this before starting heavy work.
+Agents may call this before starting heavy work. `fill_bytes_per_hour` is the
+slope of the least-squares line through free space over the projection
+window, positive when free space falls and negative when it rises; it is null
+only when the samples span less than half the window. `hours_to_full` is
+null whenever free space is not falling. Both come from the samples loaded
+from `sys_5s` at start, so a restart does not blank them.
+
+`GET /v1/health` gives the `/health` line's facts as JSON: `state` (`ok`,
+`stale`, `empty`), `stale_reason`, `sample_age_seconds`, `last_write_at`,
+`writer`, `pid`, `started`, `installed`, `schema`, `mode`, `level`,
+`incidents_open`, `config_ok`, `config_error`, `owner_send_ok`, and `census`
+(`scanning`, `measured_at`). `/health` stays as it is.
 
 ### 13.5 Workloads
 
@@ -1273,6 +1285,7 @@ daemon probes that pid and its parent chain at once and attributes them
 {"id": 42, "workload": "t3:7506a10e-3d28-4a8b-9d57-e6599b2561d7", "rule": "orphan",
  "severity": "warn", "state": "notified", "driver": "agent",
  "opened": 1794626000, "resolved": null, "acked_until": null,
+ "owner_told": false, "owner_delivered": false, "owner_delivered_at": null,
  "evidence": {"window": 600, "finding": "The thread has been idle for 25 min ...",
               "numbers": {"cpu_cores": 1.4, "mem_bytes": 6657199308, "driver_idle_seconds": 1500},
               "processes": [{"id": "<ProcessKey>", "pid": 5123, "name": "node", "cpu_cores": 1.1,
@@ -1281,6 +1294,11 @@ daemon probes that pid and its parent chain at once and attributes them
             {"ts": 1794626001, "kind": "notify", "detail": {"adapter": "t3", "dry_run": true}}],
  "actions": [{"pid": 5123, "name": "node", "action": "suspend", "outstanding": true}]}
 ```
+
+`owner_told` means loadmon decided to tell the owner; in observe mode that
+is a dry run. `owner_delivered` is true, and `owner_delivered_at` set, only
+once an owner message really went through: an `owner` event with `dry_run`
+false (a failed send is `send_failed`).
 
 `POST /v1/incidents/{id}/ack` body `{"for_seconds": 1800, "reason": "..."}` (phase 5)
 `POST /v1/incidents/{id}/escalate` body `{"reason": "..."}` (phase 5)
@@ -1941,6 +1959,9 @@ Add a dated line here whenever the build departs from this document or a
   `~/.config/loadmon/locations.json`, tracked by yadm, so a curator's pass
   is a yadm commit. Location and spyder alerts are saved in `meta` and
   stand again after a restart; project alerts are still not saved.
+
+- 2026-11-15, 🎯T4: a profile set aside because the disk is projected full
+  now says so; it said "less than 60 GiB free" with 186 GiB free.
 
 ## 22. Owner gates
 

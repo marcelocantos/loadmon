@@ -241,7 +241,11 @@ func journeyDetectAndResolveInObserveMode() throws {
     }, "no cpu_runaway incident for \(key); workloads: \(journey.get("/v1/workloads?window=60&limit=5") ?? "")")
     let id = (incident?["id"] as? NSNumber)?.intValue ?? 0
     #expect(incident?["driver"] as? String == "agent")
+    #expect(incident?["owner_delivered"] as? Bool == false)
     #expect(journey.get("/health")?.contains("incidents=1 mode=observe") == true)
+    let health = journey.object("/v1/health")
+    #expect(health?["state"] as? String == "ok" && health?["mode"] as? String == "observe")
+    #expect(health?["config_ok"] as? Bool == true && health?["owner_send_ok"] as? Bool == true)
 
     // loadmonctl sees it, with its evidence.
     let listed = try journey.ctl(["incidents"])
@@ -578,6 +582,10 @@ func journeySpaceAProjectKeepsAfterARunGoesToTheOwner() throws {
             "the owner was not told: \(journey.stubText)")
     let told = journey.calls("send --app loadmon --severity info").first { $0.contains("disk_retained on repo") } ?? ""
     #expect(told.contains("Project repo kept 160 MiB more on disk after its run ended"))
+    // The send went through, so the incident says so (🎯T7.3).
+    #expect(waitUntil(15) {
+        journey.incidents(all: false).first { $0["workload"] as? String == projectKey }?["owner_delivered"] as? Bool == true
+    }, "owner_delivered never became true: \(journey.incidents(all: false))")
 
     // Freed: the next measurement clears the alert, the incident resolves, and the owner gets an ok.
     try FileManager.default.removeItem(at: output)

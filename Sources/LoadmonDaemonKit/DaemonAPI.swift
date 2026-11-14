@@ -41,6 +41,8 @@ public struct DaemonAPI {
             return LoadmonAPI.text(DaemonAPI.healthLine(snap, schema: daemon.database.schemaVersion, now: now))
         case "/v1":
             return LoadmonAPI.jsonOK(catalog())
+        case "/v1/health":
+            return LoadmonAPI.jsonOK(healthJSON(snap, now: now))
         case "/v1/latest":
             return latest(snap)
         case "/v1/samples":
@@ -71,13 +73,22 @@ public struct DaemonAPI {
 
     // MARK: Health and status
 
+    /// Why the daemon is not fresh, or nil when it is. Shared by `/health` and `/v1/health`.
+    static func staleReason(_ snap: DaemonSnapshot, now: Double) -> String? {
+        guard let at = snap.tickAt else { return "no samples yet" }
+        let foldLimit = Double(Defaults.staleFolds * snap.foldSeconds * Int64(Defaults.foldsPerWrite)) + snap.tickSeconds
+        let lastWrite = snap.lastFoldAt ?? snap.started
+        if now - at > 3 * snap.tickSeconds { return "the last sample is \(Int(now - at)) s old" }
+        if let error = snap.foldError { return "the last write failed: \(error)" }
+        if now - lastWrite > foldLimit { return "nothing was written for \(Int(now - lastWrite)) s" }
+        return nil
+    }
+
     /// One line under 512 bytes. The first seven fields keep the format Sentinel reads.
     public static func healthLine(_ snap: DaemonSnapshot, schema: Int, now: Double) -> String {
         guard let tick = snap.tick, let at = snap.tickAt else { return "empty loadmon no samples\n" }
         let age = max(0, Int((now - at).rounded(.down)))
-        let foldLimit = Double(Defaults.staleFolds * snap.foldSeconds * Int64(Defaults.foldsPerWrite)) + snap.tickSeconds
-        let lastWrite = snap.lastFoldAt ?? snap.started
-        let fresh = now - at <= 3 * snap.tickSeconds && now - lastWrite <= foldLimit && snap.foldError == nil
+        let fresh = staleReason(snap, now: now) == nil
         let installed = snap.installed.map { iso($0) } ?? "unknown"
         let sample = tick.sample
         var line = String(
@@ -90,6 +101,32 @@ public struct DaemonAPI {
         if snap.configError != nil { line += " config=bad" }
         if snap.ownerSendFailing { line += " owner_send=failing" }
         return line + "\n"
+    }
+
+    /// `/v1/health`: the `/health` line's facts as JSON (🎯T7.5).
+    func healthJSON(_ snap: DaemonSnapshot, now: Double) -> [String: Any] {
+        let reason = DaemonAPI.staleReason(snap, now: now)
+        let state = snap.tickAt == nil ? "empty" : (reason == nil ? "ok" : "stale")
+        let census = disk()
+        return [
+            "state": state,
+            "stale_reason": (snap.tickAt == nil ? nil : reason).map { $0 as Any } ?? NSNull(),
+            "sample_age_seconds": snap.tickAt.map { max(0, now - $0) as Any } ?? NSNull(),
+            "last_write_at": snap.lastFoldAt.map { $0 as Any } ?? NSNull(),
+            "writer": "user",
+            "pid": Int(getpid()),
+            "started": snap.started,
+            "installed": snap.installed.map { DaemonAPI.iso($0) as Any } ?? NSNull(),
+            "schema": daemon.database.schemaVersion,
+            "mode": snap.mode.rawValue,
+            "level": snap.level.rawValue,
+            "incidents_open": snap.incidentsOpen,
+            "config_ok": snap.configError == nil,
+            "config_error": snap.configError.map { $0 as Any } ?? NSNull(),
+            "owner_send_ok": !snap.ownerSendFailing,
+            "census": ["scanning": census?.scanning ?? false,
+                       "measured_at": census?.measuredAt.map { $0 as Any } ?? NSNull()] as [String: Any],
+        ]
     }
 
     private func status(query: [String: String], snap: DaemonSnapshot, now: Double) -> APIReply {
@@ -146,6 +183,7 @@ public struct DaemonAPI {
             "source": "five-second samples",
             "routes": [
                 "/health",
+                "/v1/health",
                 "/v1/latest",
                 "/v1/samples",
                 "/v1/graph",

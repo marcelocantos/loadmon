@@ -66,7 +66,8 @@ public enum IncidentJSON {
         return out
     }
 
-    public static func incident(_ i: Incident, events: [IncidentEvent]?) -> [String: Any] {
+    /// `delivered`: when an owner message for it first went through (a real send that exited 0).
+    public static func incident(_ i: Incident, events: [IncidentEvent]?, delivered: Double? = nil) -> [String: Any] {
         func time(_ value: Double?) -> Any { value.map { $0 as Any } ?? NSNull() }
         var body: [String: Any] = [
             "id": NSNumber(value: i.id),
@@ -83,6 +84,9 @@ public enum IncidentJSON {
             "acked_until": time(i.ackedUntil),
             "ack_count": i.ackCount,
             "owner_told": i.ownerTold,
+            // owner_told means loadmon decided to tell the owner; in observe mode nothing is sent.
+            "owner_delivered": delivered != nil,
+            "owner_delivered_at": time(delivered),
             "suspend_used": i.suspendUsed,
             "evidence": evidence(i),
             "actions": [] as [Any],

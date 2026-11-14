@@ -17,7 +17,9 @@ extension DaemonAPI {
             "memory": ["state": state.memory.rawValue, "percent": state.memPercent, "pressure": state.memPressure,
                        "swap_bytes": NSNumber(value: state.swapBytes)] as [String: Any],
             "disk": ["state": state.disk.rawValue, "free_bytes": NSNumber(value: state.freeBytes),
-                     "hours_to_full": state.hoursToFull.map { $0 as Any } ?? NSNull()] as [String: Any],
+                     "hours_to_full": state.hoursToFull.map { $0 as Any } ?? NSNull(),
+                     "fill_bytes_per_hour": state.fillBytesPerHour.map { $0 as Any } ?? NSNull(),
+                     "projection_seconds": state.projectionSeconds] as [String: Any],
             "advice": state.advice,
         ])
     }
@@ -30,7 +32,8 @@ extension DaemonAPI {
         guard let id = Int64(rest), id > 0, String(id) == rest else { return LoadmonAPI.badRequest("bad incident id") }
         let live = daemon.detector.live(id)
         guard let incident = live ?? daemon.database.storedIncident(id) else { return LoadmonAPI.notFound() }
-        return LoadmonAPI.jsonOK(IncidentJSON.incident(incident, events: daemon.database.incidentEvents(id)))
+        return LoadmonAPI.jsonOK(IncidentJSON.incident(incident, events: daemon.database.incidentEvents(id),
+                                                       delivered: daemon.database.ownerDeliveries([id])[id]))
     }
 
     private func incidents(query: [String: String]) -> APIReply {
@@ -64,10 +67,11 @@ extension DaemonAPI {
             }
         }
         let rows = byID.values.sorted { $0.id > $1.id }
+        let delivered = daemon.database.ownerDeliveries(rows.prefix(limit).map(\.id))
         return LoadmonAPI.jsonOK([
             "state": state,
             "truncated": rows.count > limit,
-            "incidents": rows.prefix(limit).map { IncidentJSON.incident($0, events: nil) },
+            "incidents": rows.prefix(limit).map { IncidentJSON.incident($0, events: nil, delivered: delivered[$0.id]) },
         ])
     }
 

@@ -115,3 +115,22 @@ private func sample(_ ts: Int64, cpu: Double = 10) -> SysSample {
     // Older than seven days: nothing.
     #expect(columns.first! == nil)
 }
+
+@Test func ownerDeliveryCountsOnlyARealSend() throws {
+    let (db, root) = try tempDatabase()
+    defer { try? FileManager.default.removeItem(at: root) }
+    func incident(_ id: Int64) -> Incident {
+        Incident(id: id, workload: "t3:x", rule: .diskWriter, severity: .warn, state: .notified, driver: .owner, opened: 100,
+                 notifiedAt: 100, evidence: Evidence(window: 60, finding: "f", numbers: [:]))
+    }
+    try db.saveIncidents([incident(1), incident(2), incident(3)], events: [
+        // Observe mode: a dry run.
+        IncidentEvent(incidentID: 1, ts: 110, kind: .owner, detail: ["adapter": .string("owner"), "dry_run": .bool(true)]),
+        // Notify mode: a send that failed, then one that went through.
+        IncidentEvent(incidentID: 2, ts: 120, kind: .sendFailed, detail: ["adapter": .string("owner"), "dry_run": .bool(false)]),
+        IncidentEvent(incidentID: 2, ts: 130, kind: .owner, detail: ["adapter": .string("owner"), "dry_run": .bool(false), "status": .number(0)]),
+        IncidentEvent(incidentID: 2, ts: 140, kind: .owner, detail: ["adapter": .string("owner"), "dry_run": .bool(false), "status": .number(0)]),
+    ])
+    #expect(db.ownerDeliveries([1, 2, 3]) == [2: 130])
+    #expect(db.ownerDeliveries([]) == [:])
+}

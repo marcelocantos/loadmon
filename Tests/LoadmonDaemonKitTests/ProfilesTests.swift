@@ -145,9 +145,11 @@ private func hour(_ load: [String: WorkloadFold], count: Int = 60) -> [FoldPoint
     }
 }
 
-private func samples(free: UInt64) -> [SysPoint] {
+/// `fallingGiBPerHour`: free space ends at `free`, having fallen this fast over the hour.
+private func samples(free: UInt64, fallingGiBPerHour: Double = 0) -> [SysPoint] {
     stride(from: now - 3600, through: now, by: 5).map { ts in
-        SysPoint(ts: ts, cpu: 30, mem: 50, memPressure: 1, swapBytes: 0, diskFreeBytes: free)
+        let extra = UInt64(fallingGiBPerHour * Double(gib) * (now - ts) / 3600)
+        return SysPoint(ts: ts, cpu: 30, mem: 50, memPressure: 1, swapBytes: 0, diskFreeBytes: free + extra)
     }
 }
 
@@ -161,14 +163,14 @@ private func envelope(runs: Int, peakHourGiB: Double, peakCores: Double = 12, lo
 
 /// Incident 8 of 2026-11-14: `disk_writer` on the Stock Car Racing thread, 12.2 GiB written in an
 /// hour, with 278 GiB free and a disk the 24-hour projection called low.
-private func incidentEight(free: UInt64 = 278 * gib, envelope: Envelope?, forceDisk: String = "low",
+private func incidentEight(free: UInt64 = 278 * gib, fallingGiBPerHour: Double = 0, envelope: Envelope?, forceDisk: String? = "low",
                            profileConfig: ProfileConfig = ProfileConfig()) -> Evaluation {
     let perFold = UInt64(12.2 * Double(gib)) / 60
     var dev = DevConfig()
     dev.forceDiskState = forceDisk
     let views = envelope.map { [thread: ProfileView(project: repo, members: [thread], envelope: $0, runSeconds: 3000)] } ?? [:]
     return Rules.evaluate(RuleInput(
-        now: now, samples: samples(free: free), folds: hour([thread: WorkloadFold(cpuNs: UInt64(2 * step * 1e9), writtenBytes: perFold)]),
+        now: now, samples: samples(free: free, fallingGiBPerHour: fallingGiBPerHour), folds: hour([thread: WorkloadFold(cpuNs: UInt64(2 * step * 1e9), writtenBytes: perFold)]),
         kinds: [thread: "t3"], drivers: [:], ncpu: 16, ramBytes: 128 * gib, tickSeconds: 5, rules: RuleConfig(),
         dev: dev, profiles: views, profileConfig: profileConfig
     ))
@@ -219,8 +221,14 @@ private func incidentEight(free: UInt64 = 278 * gib, envelope: Envelope?, forceD
     let near = incidentEight(free: 50 * gib, envelope: envelope(runs: 10, peakHourGiB: 40))
     let finding = try #require(near.findings.first)
     #expect(finding.rule == .diskWriter)
-    #expect(finding.evidence.finding.contains("its profile does not apply"))
+    #expect(finding.evidence.finding.contains("but the disk has less than 60.0 GiB free, so its profile does not apply"))
     #expect(near.quiet.isEmpty)
+    // Plenty free, but projected to fill within 3 hours: it says that, not the floor (🎯T4, incident 14).
+    let projected = incidentEight(free: 186 * gib, fallingGiBPerHour: 100, envelope: envelope(runs: 10, peakHourGiB: 40), forceDisk: nil)
+    let projectedText = try #require(projected.findings.first { $0.rule == .diskWriter }).evidence.finding
+    #expect(projectedText.contains("but the disk is projected to fill within 111 min"))
+    #expect(!projectedText.contains("less than 60.0 GiB free"))
+    #expect(projected.quiet.isEmpty)
     // A critical disk is under the floor whatever the free space says.
     let critical = incidentEight(free: 200 * gib, envelope: envelope(runs: 10, peakHourGiB: 40), forceDisk: "critical")
     #expect(critical.findings.first?.severity == .critical)

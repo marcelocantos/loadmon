@@ -629,6 +629,25 @@ public final class Database: @unchecked Sendable {
         return out
     }
 
+    /// For each incident, when an owner message first went through: an `owner` event that was
+    /// a real send (a dry run in observe mode records `dry_run: true`; a failed send is `send_failed`).
+    public func ownerDeliveries(_ ids: [Int64]) -> [Int64: Double] {
+        guard !ids.isEmpty else { return [:] }
+        var out: [Int64: Double] = [:]
+        let marks = Array(repeating: "?", count: ids.count).joined(separator: ",")
+        read { db in
+            try db.run(
+                """
+                SELECT incident_id, MIN(ts) FROM incident_event
+                WHERE kind = 'owner' AND json_extract(detail, '$.dry_run') = 0 AND incident_id IN (\(marks))
+                GROUP BY incident_id
+                """,
+                ids.map { .integer($0) }
+            ) { row in out[row.int(0)] = Double(row.int(1)) }
+        }
+        return out
+    }
+
     public func incidentEvents(_ id: Int64) -> [IncidentEvent] {
         var out: [IncidentEvent] = []
         read { db in
