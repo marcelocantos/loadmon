@@ -1812,6 +1812,13 @@ Add a dated line here whenever the build departs from this document or a
 - 2026-11-14, phase 3: workload rates divide by the part of the window the
   daemon has been running, not by the whole window.
 - 2026-11-14, phase 3: T3 and Claude session ids are lower-cased in keys.
+- 2026-11-14, measured on the deployed daemon over 20 minutes after its
+  disk walk: daemon 0.57% of one core, 2.44 MiB/h logical writes (the
+  physical-write counter reads 0 because the kernel flushes the WAL on
+  nobody's account, so the gate uses `ri_logical_writes`), 57 MiB resident
+  (323 MiB just after the walk), table growth 11 MiB/day; app 0.17% of one
+  core. Before the autorelease fix the walk left 11 GB resident, and before
+  five-minute write batches the writes were 6.8 MiB/h.
 - 2026-11-14: second review pass. Changed: matching in section 6.4 happens
   after all measurement, and a vanished process's unmatched credit travels
   with it; one transition table for both driver kinds, with actions decided
