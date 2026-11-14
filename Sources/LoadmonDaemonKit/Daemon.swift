@@ -9,6 +9,9 @@ import LoadmonKit
 public enum Defaults {
     public static let tickSeconds = 5.0
     public static let foldSeconds: Int64 = 60
+    /// Minute folds are written to the database this many at a time, in one transaction.
+    /// Writing every minute rewrote the same tail pages each time: 6.8 MiB an hour.
+    public static let foldsPerWrite = 5
     public static let hourSeconds: Int64 = 3600
     public static let graphSeconds = TimeScale.distantAge
     public static let detailRequestSeconds = 10.0
@@ -88,6 +91,8 @@ public final class Daemon: @unchecked Sendable {
     private var history: [GraphPoint] = []
     private var graphCache: (at: Double, columns: Int, series: [String: [Double?]])?
     private var buffered: [SysSample] = []
+    /// Folded minutes not yet written.
+    private var unwritten: [(samples: [SysSample], batch: FoldBatch)] = []
     private var currentMinute: Int64?
     private var currentHour: Int64?
     private var detailRequestedAt = 0.0
@@ -152,14 +157,15 @@ public final class Daemon: @unchecked Sendable {
         netPump = nil
         ledgerLock.lock()
         if let minute = currentMinute {
-            let batch = ledger.fold(minute: minute)
-            let samples = buffered
+            unwritten.append((buffered, ledger.fold(minute: minute)))
             buffered = []
-            dbQueue.sync {
-                _ = try? database.writeMinute(samples: samples, batch: batch)
-            }
         }
         ledgerLock.unlock()
+        let pending = unwritten
+        unwritten = []
+        dbQueue.sync {
+            _ = try? database.writeMinutes(pending)
+        }
         dbQueue.sync { database.close() }
     }
 
@@ -501,11 +507,15 @@ public final class Daemon: @unchecked Sendable {
         let hour = Int64(now) / Defaults.hourSeconds
         let runHourly = currentHour.map { $0 != hour } ?? false
         currentHour = hour
+        unwritten.append((samples, batch))
+        guard unwritten.count >= Defaults.foldsPerWrite || runHourly else { return }
+        let pending = unwritten
+        unwritten = []
         dbQueue.async { [weak self, database] in
             var rows = 0
             var failure: String?
             do {
-                rows = try database.writeMinute(samples: samples, batch: batch)
+                rows = try database.writeMinutes(pending)
                 if runHourly { try database.hourly(now: Int64(now)) }
             } catch {
                 failure = "\(error)"

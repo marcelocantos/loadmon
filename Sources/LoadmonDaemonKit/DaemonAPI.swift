@@ -62,7 +62,7 @@ public struct DaemonAPI {
     public static func healthLine(_ snap: DaemonSnapshot, schema: Int, now: Double) -> String {
         guard let tick = snap.tick, let at = snap.tickAt else { return "empty loadmon no samples\n" }
         let age = max(0, Int((now - at).rounded(.down)))
-        let foldLimit = Double(Defaults.staleFolds * Defaults.foldSeconds) + Defaults.tickSeconds
+        let foldLimit = Double(Defaults.staleFolds * Defaults.foldSeconds * Int64(Defaults.foldsPerWrite)) + Defaults.tickSeconds
         let lastWrite = snap.lastFoldAt ?? snap.started
         let fresh = now - at <= 3 * Defaults.tickSeconds && now - lastWrite <= foldLimit && snap.foldError == nil
         let installed = snap.installed.map { iso($0) } ?? "unknown"

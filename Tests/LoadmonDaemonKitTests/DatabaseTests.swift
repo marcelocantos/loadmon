@@ -101,8 +101,8 @@ private func sample(_ ts: Int64, cpu: Double = 10) -> SysSample {
     #expect(line.contains("rows=42"))
     #expect(line.hasSuffix("\n"))
     #expect(line.utf8.count < 512)
-    // No fold for two fold periods is a broken writer.
-    snap.lastFoldAt = 1000 - 200
+    // No database write for two write periods is a broken writer.
+    snap.lastFoldAt = 1000 - 700
     #expect(DaemonAPI.healthLine(snap, schema: 1, now: 1002).hasPrefix("stale "))
 }
 

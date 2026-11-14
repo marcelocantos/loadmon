@@ -115,114 +115,128 @@ public final class Database: @unchecked Sendable {
         return seed
     }
 
-    /// One transaction per minute. Returns the number of rows written.
+    /// One minute in its own transaction. Returns the number of rows written.
     @discardableResult
     public func writeMinute(samples: [SysSample], batch: FoldBatch) throws -> Int {
+        try writeMinutes([(samples, batch)])
+    }
+
+    /// Several minutes in one transaction, so the tail pages of each table are written once.
+    @discardableResult
+    public func writeMinutes(_ minutes: [(samples: [SysSample], batch: FoldBatch)]) throws -> Int {
         writeLock.lock()
         defer { writeLock.unlock() }
         return try writer.transaction {
             var rows = 0
-            for sample in samples {
-                try writer.run(
-                    """
-                    INSERT INTO sys_5s (ts, cpu, gpu, net, disk_io, mem, mem_pressure, swap_bytes, disk_free_bytes, net_bytes, disk_bytes)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT (ts) DO NOTHING
-                    """,
-                    [.int(sample.ts), .double(sample.cpu), .double(sample.gpu), .double(sample.net), .double(sample.diskIO),
-                     .double(sample.mem), .int(sample.memPressure), .int(sample.swapBytes), .int(sample.diskFreeBytes),
-                     .int(sample.netBytes), .int(sample.diskBytes)]
-                )
-                rows += 1
-            }
-            if !samples.isEmpty {
-                try writer.run(
-                    """
-                    INSERT INTO sys_1m (ts, cpu_avg, cpu_max, gpu_avg, gpu_max, net_avg, net_max, disk_io_avg, disk_io_max,
-                                        mem_avg, mem_max, mem_pressure_max, swap_bytes_max, disk_free_bytes_min, net_bytes, disk_bytes)
-                    SELECT ?, avg(cpu), max(cpu), avg(gpu), max(gpu), avg(net), max(net), avg(disk_io), max(disk_io),
-                           avg(mem), max(mem), max(mem_pressure), max(swap_bytes), min(disk_free_bytes), sum(net_bytes), sum(disk_bytes)
-                    FROM sys_5s
-                    WHERE ts >= ? AND ts < ?
-                    HAVING count(*) > 0
-                    ON CONFLICT (ts) DO NOTHING
-                    """,
-                    [.int(batch.minute), .int(batch.minute), .int(batch.minute + 60)]
-                )
-                rows += writer.changes
-            }
-            for workload in batch.workloads {
-                try writer.run(
-                    """
-                    INSERT INTO workload (id, key, kind, rule, title, first_seen, last_seen)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT (key) DO NOTHING
-                    """,
-                    [.int(workload.id), .text(workload.key), .text(workload.kind), .int(workload.rule),
-                     .text(workload.title), .int(workload.firstSeen), .int(workload.firstSeen)]
-                )
-                rows += 1
-            }
-            for proc in batch.procs {
-                try writer.run(
-                    """
-                    INSERT INTO proc (id, pid, start_us, parent_id, workload_id, uid, name_id, exe_id, cwd_id, first_seen)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT (pid, start_us) DO NOTHING
-                    """,
-                    [.int(proc.id), .int(proc.proc.pid), .int(proc.proc.startUs), .optionalInt(proc.parentID),
-                     .int(proc.workloadID), .int(proc.uid), .int(try textID(proc.name)), .int(try textID(proc.exe)),
-                     .int(try textID(proc.cwd)), .int(proc.firstSeen)]
-                )
-                rows += 1
-            }
-            for minute in batch.minutes {
-                try writer.run(
-                    """
-                    INSERT INTO proc_1m (ts, proc_id, cpu_ms, reaped_ms, cpu_peak, mem_mb, read_kb, written_kb, gpu_ms, net_kb)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT (ts, proc_id) DO NOTHING
-                    """,
-                    [.int(batch.minute), .int(minute.procID), .int(minute.cpuMs), .int(minute.reapedMs), .int(minute.cpuPeak),
-                     .int(minute.memMB), .int(minute.readKB), .int(minute.writtenKB), .int(minute.gpuMs), .int(minute.netKB)]
-                )
-                rows += 1
-            }
-            for row in batch.workloadMinutes {
-                try writer.run(
-                    """
-                    INSERT INTO wl_1m (ts, workload_id, cpu_ms, cpu_peak, mem_mb, read_kb, written_kb, gpu_ms, net_kb, procs)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT (ts, workload_id) DO NOTHING
-                    """,
-                    [.int(batch.minute), .int(row.workloadID), .int(row.cpuMs), .int(row.cpuPeak), .int(row.memMB),
-                     .int(row.readKB), .int(row.writtenKB), .int(row.gpuMs), .int(row.netKB), .int(row.procs)]
-                )
-                rows += 1
-            }
-            for row in batch.ruleMinutes {
-                try writer.run(
-                    """
-                    INSERT INTO rule_1m (ts, rule, cpu_ms, written_kb, mem_mb_seconds)
-                    VALUES (?, ?, ?, ?, ?)
-                    ON CONFLICT (ts, rule) DO NOTHING
-                    """,
-                    [.int(batch.minute), .int(row.rule), .int(row.cpuMs), .int(row.writtenKB), .int(row.memMBSeconds)]
-                )
-                rows += 1
-            }
-            for seen in batch.workloadsSeen {
-                try writer.run("UPDATE workload SET last_seen = ?, ended = NULL WHERE id = ?", [.int(seen.at), .int(seen.id)])
-            }
-            for ended in batch.workloadsEnded {
-                try writer.run("UPDATE workload SET ended = ? WHERE id = ? AND ended IS NULL", [.int(ended.at), .int(ended.id)])
-            }
-            for ended in batch.ended {
-                try writer.run("UPDATE proc SET ended = ? WHERE id = ? AND ended IS NULL", [.int(ended.at), .int(ended.id)])
-                rows += writer.changes
+            for minute in minutes {
+                rows += try writeMinuteRows(samples: minute.samples, batch: minute.batch)
             }
             return rows
         }
+    }
+
+    private func writeMinuteRows(samples: [SysSample], batch: FoldBatch) throws -> Int {
+        var rows = 0
+        for sample in samples {
+            try writer.run(
+                """
+                INSERT INTO sys_5s (ts, cpu, gpu, net, disk_io, mem, mem_pressure, swap_bytes, disk_free_bytes, net_bytes, disk_bytes)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (ts) DO NOTHING
+                """,
+                [.int(sample.ts), .double(sample.cpu), .double(sample.gpu), .double(sample.net), .double(sample.diskIO),
+                 .double(sample.mem), .int(sample.memPressure), .int(sample.swapBytes), .int(sample.diskFreeBytes),
+                 .int(sample.netBytes), .int(sample.diskBytes)]
+            )
+            rows += 1
+        }
+        if !samples.isEmpty {
+            try writer.run(
+                """
+                INSERT INTO sys_1m (ts, cpu_avg, cpu_max, gpu_avg, gpu_max, net_avg, net_max, disk_io_avg, disk_io_max,
+                                    mem_avg, mem_max, mem_pressure_max, swap_bytes_max, disk_free_bytes_min, net_bytes, disk_bytes)
+                SELECT ?, avg(cpu), max(cpu), avg(gpu), max(gpu), avg(net), max(net), avg(disk_io), max(disk_io),
+                       avg(mem), max(mem), max(mem_pressure), max(swap_bytes), min(disk_free_bytes), sum(net_bytes), sum(disk_bytes)
+                FROM sys_5s
+                WHERE ts >= ? AND ts < ?
+                HAVING count(*) > 0
+                ON CONFLICT (ts) DO NOTHING
+                """,
+                [.int(batch.minute), .int(batch.minute), .int(batch.minute + 60)]
+            )
+            rows += writer.changes
+        }
+        for workload in batch.workloads {
+            try writer.run(
+                """
+                INSERT INTO workload (id, key, kind, rule, title, first_seen, last_seen)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (key) DO NOTHING
+                """,
+                [.int(workload.id), .text(workload.key), .text(workload.kind), .int(workload.rule),
+                 .text(workload.title), .int(workload.firstSeen), .int(workload.firstSeen)]
+            )
+            rows += 1
+        }
+        for proc in batch.procs {
+            try writer.run(
+                """
+                INSERT INTO proc (id, pid, start_us, parent_id, workload_id, uid, name_id, exe_id, cwd_id, first_seen)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (pid, start_us) DO NOTHING
+                """,
+                [.int(proc.id), .int(proc.proc.pid), .int(proc.proc.startUs), .optionalInt(proc.parentID),
+                 .int(proc.workloadID), .int(proc.uid), .int(try textID(proc.name)), .int(try textID(proc.exe)),
+                 .int(try textID(proc.cwd)), .int(proc.firstSeen)]
+            )
+            rows += 1
+        }
+        for minute in batch.minutes {
+            try writer.run(
+                """
+                INSERT INTO proc_1m (ts, proc_id, cpu_ms, reaped_ms, cpu_peak, mem_mb, read_kb, written_kb, gpu_ms, net_kb)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (ts, proc_id) DO NOTHING
+                """,
+                [.int(batch.minute), .int(minute.procID), .int(minute.cpuMs), .int(minute.reapedMs), .int(minute.cpuPeak),
+                 .int(minute.memMB), .int(minute.readKB), .int(minute.writtenKB), .int(minute.gpuMs), .int(minute.netKB)]
+            )
+            rows += 1
+        }
+        for row in batch.workloadMinutes {
+            try writer.run(
+                """
+                INSERT INTO wl_1m (ts, workload_id, cpu_ms, cpu_peak, mem_mb, read_kb, written_kb, gpu_ms, net_kb, procs)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (ts, workload_id) DO NOTHING
+                """,
+                [.int(batch.minute), .int(row.workloadID), .int(row.cpuMs), .int(row.cpuPeak), .int(row.memMB),
+                 .int(row.readKB), .int(row.writtenKB), .int(row.gpuMs), .int(row.netKB), .int(row.procs)]
+            )
+            rows += 1
+        }
+        for row in batch.ruleMinutes {
+            try writer.run(
+                """
+                INSERT INTO rule_1m (ts, rule, cpu_ms, written_kb, mem_mb_seconds)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT (ts, rule) DO NOTHING
+                """,
+                [.int(batch.minute), .int(row.rule), .int(row.cpuMs), .int(row.writtenKB), .int(row.memMBSeconds)]
+            )
+            rows += 1
+        }
+        for seen in batch.workloadsSeen {
+            try writer.run("UPDATE workload SET last_seen = ?, ended = NULL WHERE id = ?", [.int(seen.at), .int(seen.id)])
+        }
+        for ended in batch.workloadsEnded {
+            try writer.run("UPDATE workload SET ended = ? WHERE id = ? AND ended IS NULL", [.int(ended.at), .int(ended.id)])
+        }
+        for ended in batch.ended {
+            try writer.run("UPDATE proc SET ended = ? WHERE id = ? AND ended IS NULL", [.int(ended.at), .int(ended.id)])
+            rows += writer.changes
+        }
+        return rows
     }
 
     /// Id of a stored string, adding it if new. Call inside the writer's transaction.
