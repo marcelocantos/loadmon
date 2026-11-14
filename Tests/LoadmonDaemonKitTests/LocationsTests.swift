@@ -168,25 +168,29 @@ private let inventory = #"""
   {"kind": "ios_simulator", "id": "AC7C", "name": "iPad Pro 13-inch (M4)", "state": "Shutdown", "bytes": 3600000000,
    "owner": {"kind": "none"}, "created_by_spyder": true, "created_for": {"owner": "yw2", "project": "/Users/me/work/yw2"},
    "last_used_at": 1790000000},
-  {"kind": "ios_simulator", "id": "BOOT", "name": "busy", "state": "Booted", "bytes": 9000000000, "owner": {"kind": "none"}},
+  {"kind": "ios_simulator", "id": "CLAIM", "name": "mine", "state": "shutdown", "bytes": 9000000000,
+   "owner": {"kind": "claim", "owner": "marcelo"}, "last_used_at": null},
+  {"kind": "ios_simulator", "id": "BOOT", "name": "busy", "state": "booted", "bytes": 9000000000, "owner": {"kind": "none"}},
   {"kind": "ios_simulator", "id": "LEASE", "name": "leased", "state": "Shutdown", "bytes": 9000000000,
    "owner": {"kind": "lease", "owner": "racing", "lease_id": "l1"}, "last_used_at": 1700000000},
   {"kind": "ios_simulator", "id": "FRESH", "name": "fresh", "state": "Shutdown", "bytes": 9000000000,
    "owner": {"kind": "none"}, "last_used_at": "2026-11-14T00:00:00Z"},
   {"kind": "android_avd", "id": "Pixel_9", "name": "Pixel_9", "state": "stopped", "bytes": 2000000000,
-   "owner": {"kind": "none"}, "last_used_source": "mtime"}
+   "owner": {"kind": "none"}, "last_leased_by": {"owner": "rc", "project": "/Users/me/work/racing"}, "last_used_source": "mtime"}
  ],
  "runtimes": [
   {"kind": "ios_runtime", "id": "rt-18.2", "version": "18.2", "bytes": 8000000000, "deletable": true, "used_by": {"count": 0, "ids": []}},
   {"kind": "ios_runtime", "id": "rt-18.6", "version": "18.6", "bytes": 9000000000, "deletable": true, "used_by": {"count": 3}},
   {"kind": "android_system_image", "id": "android-35", "version": "35", "bytes": 4000000000, "deletable": false,
-   "used_by": {"count": 0}}
+   "used_by": {"count": 0}},
+  {"kind": "android_system_image", "id": "android-37.1", "version": "37.1", "bytes": 8760000000, "deletable": true,
+   "used_by": {"count": 0}, "keep": "newest"}
  ]}
 """#
 
 @Test func spydersInventoryNamesIdleUnownedDevicesAndUnusedRuntimes() throws {
     let parsed = try SpyderInventory.parse(Data(inventory.utf8))
-    #expect(parsed.devices.count == 6 && parsed.runtimes.count == 3)
+    #expect(parsed.devices.count == 7 && parsed.runtimes.count == 4 && parsed.errors.isEmpty)
     let now = try #require(SpyderInventory.time("2026-11-15T09:00:00Z"))
     #expect(parsed.generatedAt == now)
     var config = SpyderConfig()
@@ -198,7 +202,8 @@ private let inventory = #"""
     let devices = try #require(alerts[LocationKey.spyderDevices])
     #expect(devices.key == "location:spyder-devices" && devices.runs == 3 && devices.sizeBytes == 9_100_000_000)
     #expect(devices.finding.contains("spyder sim prune --unowned --idle 7d"))
-    #expect(devices.finding.contains("yw2 (3.4 GiB)"))
+    #expect(devices.finding.contains("yw2 (3.4 GiB), racing (1.9 GiB)"))
+    #expect(devices.finding.contains("spyder sim claim"))
     let runtimes = try #require(alerts[LocationKey.spyderRuntimes])
     #expect(runtimes.finding.contains("18.2") && runtimes.finding.contains("spyder sim prune-runtimes"))
     // Above half the threshold, a standing alert stays; a new one would not open.
@@ -206,6 +211,17 @@ private let inventory = #"""
     #expect(parsed.alerts(now: now, config: config, standing: [:])[LocationKey.spyderDevices] == nil)
     #expect(parsed.alerts(now: now, config: config, standing: alerts)[LocationKey.spyderDevices] != nil)
     #expect(parsed.alerts(now: now, config: config, standing: alerts)[LocationKey.spyderDevices]?.since == now)
+}
+
+@Test func anIncompleteInventoryNeverClearsAnAlert() throws {
+    let now = try #require(SpyderInventory.time("2026-11-15T09:00:00Z"))
+    let full = try SpyderInventory.parse(Data(inventory.utf8))
+    let standing = full.alerts(now: now, config: SpyderConfig(), standing: [:])
+    let partial = try SpyderInventory.parse(Data(#"{"schema_version": 1, "devices": [], "runtimes": [], "errors": ["simctl timed out"]}"#.utf8))
+    #expect(partial.errors == ["simctl timed out"])
+    #expect(Set(partial.alerts(now: now, config: SpyderConfig(), standing: standing).keys) == Set(standing.keys))
+    let empty = try SpyderInventory.parse(Data(#"{"schema_version": 1, "devices": [], "runtimes": []}"#.utf8))
+    #expect(empty.alerts(now: now, config: SpyderConfig(), standing: standing).isEmpty)
 }
 
 @Test func anInventoryOfAnotherSchemaIsRefused() {

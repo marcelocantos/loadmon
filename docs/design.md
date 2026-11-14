@@ -2184,9 +2184,15 @@ alerts:
   <n>d`, which lists them without deleting; deleting needs `--yes --as
   <owner>`.
 - `location:spyder-runtimes`: deletable runtimes and system images nothing
-  uses, at least `min_gib`, with `spyder sim prune-runtimes`.
+  uses and spyder does not `keep` (it keeps the newest image of each
+  platform), at least `min_gib`, with `spyder sim prune-runtimes`. Only
+  what the quoted command would free is counted.
 
-A standing alert clears below half `min_gib`. When spyder does not answer,
+A device marked `spyder sim claim` has `owner.kind` `claim`, so it is not
+unowned; the message says so. Devices are put down to the project spyder
+made them for, else the last to lease them (`last_leased_by`). A standing
+alert clears below half `min_gib`, but never on an inventory that reports
+`errors`: an incomplete list cannot show the space is gone. When spyder does not answer,
 or answers with another schema, the state is unknown, not zero: alerts
 that stand keep standing. Loadmon never deletes a simulator; whether a
 prune runs without asking is the owner's.

@@ -569,7 +569,11 @@ public struct SpyderInventory: Equatable, Sendable {
         public var project: String?
         public var createdBySpyder: Bool
         public var createdForProject: String?
+        public var lastLeasedByProject: String?
         public var lastUsedAt: Double?
+
+        /// The project to name for it: the one it was made for, else the last to lease it.
+        public var blamedProject: String? { createdForProject ?? lastLeasedByProject }
     }
 
     public struct Runtime: Equatable, Sendable {
@@ -579,11 +583,15 @@ public struct SpyderInventory: Equatable, Sendable {
         public var bytes: UInt64?
         public var deletable: Bool
         public var usedBy: Int
+        /// Why spyder will not prune it (`newest`: the newest image of its platform), or nil.
+        public var keep: String?
     }
 
     public var generatedAt: Double?
     public var devices: [Device]
     public var runtimes: [Runtime]
+    /// Spyder could not read everything: the lists are a lower bound.
+    public var errors: [String] = []
 
     public static let schemaVersion = 1
 
@@ -605,11 +613,13 @@ public struct SpyderInventory: Equatable, Sendable {
             guard let id = raw["id"] as? String else { continue }
             let owner = raw["owner"] as? [String: Any] ?? [:]
             let createdFor = raw["created_for"] as? [String: Any] ?? [:]
+            let leased = raw["last_leased_by"] as? [String: Any] ?? [:]
             devices.append(Device(kind: raw["kind"] as? String ?? "", id: id, name: raw["name"] as? String ?? id,
                                   state: raw["state"] as? String ?? "", bytes: bytes(raw["bytes"]),
                                   ownerKind: owner["kind"] as? String ?? "none", owner: owner["owner"] as? String,
                                   project: owner["project"] as? String, createdBySpyder: raw["created_by_spyder"] as? Bool ?? false,
-                                  createdForProject: createdFor["project"] as? String, lastUsedAt: time(raw["last_used_at"])))
+                                  createdForProject: createdFor["project"] as? String,
+                                  lastLeasedByProject: leased["project"] as? String, lastUsedAt: time(raw["last_used_at"])))
         }
         var runtimes: [Runtime] = []
         for raw in (object["runtimes"] as? [[String: Any]]) ?? [] {
@@ -617,9 +627,17 @@ public struct SpyderInventory: Equatable, Sendable {
             let used = raw["used_by"] as? [String: Any] ?? [:]
             runtimes.append(Runtime(kind: raw["kind"] as? String ?? "", id: id, version: raw["version"] as? String ?? "",
                                     bytes: bytes(raw["bytes"]), deletable: raw["deletable"] as? Bool ?? false,
-                                    usedBy: used["count"] as? Int ?? (used["ids"] as? [Any])?.count ?? 0))
+                                    usedBy: used["count"] as? Int ?? (used["ids"] as? [Any])?.count ?? 0,
+                                    keep: raw["keep"] as? String))
         }
-        return SpyderInventory(generatedAt: time(object["generated_at"]), devices: devices, runtimes: runtimes)
+        var errors: [String] = []
+        for item in (object["errors"] as? [Any]) ?? [] {
+            if let text = item as? String { errors.append(text) } else if let o = item as? [String: Any] {
+                errors.append((o["message"] as? String) ?? (o["error"] as? String) ?? "\(o)")
+            }
+        }
+        if let one = object["errors"] as? String { errors.append(one) }
+        return SpyderInventory(generatedAt: time(object["generated_at"]), devices: devices, runtimes: runtimes, errors: errors)
     }
 
     static func bytes(_ value: Any?) -> UInt64? {
@@ -650,9 +668,11 @@ public struct SpyderInventory: Equatable, Sendable {
         }
     }
 
-    public var unusedRuntimes: [Runtime] { runtimes.filter { $0.usedBy == 0 && $0.deletable } }
+    /// What `spyder sim prune-runtimes` would delete: deletable, used by nothing, not kept.
+    public var unusedRuntimes: [Runtime] { runtimes.filter { $0.usedBy == 0 && $0.deletable && $0.keep == nil } }
 
-    /// The two spyder alerts. A standing alert clears only below half its threshold.
+    /// The two spyder alerts. A standing alert clears only below half its threshold, and never
+    /// on an inventory with errors: an incomplete list cannot show the space is gone.
     public func alerts(now: Double, config: SpyderConfig, standing: [String: RetainedAlert]) -> [String: RetainedAlert] {
         var out: [String: RetainedAlert] = [:]
         let limit = UInt64(config.minGiB * ProfileConfig.gib)
@@ -666,11 +686,12 @@ public struct SpyderInventory: Equatable, Sendable {
                 + "\(idle.count == 1 ? "has" : "have") been idle for more than \(Int(config.idleDays.rounded())) days and "
                 + "\(idle.count == 1 ? "holds" : "hold") \(Format.bytes(idleBytes))."
             var byProject: [String: UInt64] = [:]
-            for device in idle { if let project = device.createdForProject { byProject[project, default: 0] &+= device.bytes ?? 0 } }
+            for device in idle { if let project = device.blamedProject { byProject[project, default: 0] &+= device.bytes ?? 0 } }
             if !byProject.isEmpty {
                 let names = byProject.sorted { $0.value > $1.value }.prefix(5).map { "\(ProjectKey.name($0.key)) (\(Format.bytes($0.value)))" }
-                text += " Spyder made some of them for: \(names.joined(separator: ", "))."
+                text += " Some were made for or last leased by: \(names.joined(separator: ", "))."
             }
+            text += " To keep one, mark it with `spyder sim claim <udid> --as <owner>`."
             text += " `spyder sim prune --unowned --idle \(days)` lists them without deleting anything; "
                 + "add `--yes --as <owner>` to delete them."
             out[devicesKey] = RetainedAlert(project: "", kind: .spyder, since: standing[devicesKey]?.since ?? now, baselineBytes: 0,
@@ -690,6 +711,7 @@ public struct SpyderInventory: Equatable, Sendable {
                                              sizeBytes: unusedBytes, retainedBytes: Int64(clamping: unusedBytes), limitBytes: limit,
                                              runs: unused.count, finding: text, key: LocationKey.key(runtimesKey))
         }
+        if !errors.isEmpty { for (key, alert) in standing where out[key] == nil { out[key] = alert } }
         return out
     }
 }
