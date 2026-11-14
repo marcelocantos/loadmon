@@ -459,8 +459,10 @@ public struct Candidate: Equatable, Sendable, Codable {
 /// changed it, so a change while projects run counts for each of them; a write seen through a
 /// process's open files counts for its project alone and names the writer.
 public struct CandidateBook: Sendable, Codable {
-    public static let rootLimit = 2000
+    public static let rootLimit = 1000
     public static let runLimit = 50
+    /// A root nothing has touched for this long is dropped.
+    public static let staleSeconds = 7 * 86400.0
 
     public private(set) var roots: [String: Candidate] = [:]
 
@@ -501,6 +503,7 @@ public struct CandidateBook: Sendable, Codable {
             candidate.projects[write.project]?.lastSeen = now
             roots[write.root] = candidate
         }
+        roots = roots.filter { now - $0.value.lastSeen < CandidateBook.staleSeconds }
         if roots.count > CandidateBook.rootLimit {
             let drop = roots.values.sorted { $0.lastSeen < $1.lastSeen }.prefix(roots.count - CandidateBook.rootLimit)
             for candidate in drop { roots.removeValue(forKey: candidate.root) }

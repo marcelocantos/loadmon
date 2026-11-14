@@ -23,7 +23,10 @@ public struct LocationContext: Sendable {
 /// one at a time. The detector reads `alerts()` at each fold.
 public final class LocationMonitor: @unchecked Sendable {
     public static let resolveSeconds = 3600.0
+    /// The location book is small and saved hourly; the candidate book (up to about 1 MB) every six
+    /// hours, so it stays a small part of the write budget (section 25.5).
     public static let saveSeconds = 3600.0
+    public static let candidateSaveSeconds = 21600.0
     public static let commandTimeout = 15.0
     public static let fetchTimeout = 15.0
     static let stateKey = "locations_state"
@@ -82,6 +85,7 @@ public final class LocationMonitor: @unchecked Sendable {
     private var watch: DirectoryWatch?
     private var lastRuns: [RunSpan] = []
     private var savedAt: Double
+    private var candidatesSavedAt: Double
     private var droppedEvents = 0
 
     public init(configFile: ConfigFile, home: String, dataDirectory: String, resolver: ProjectResolver,
@@ -104,6 +108,7 @@ public final class LocationMonitor: @unchecked Sendable {
         self.load = load
         self.save = save
         savedAt = Date().timeIntervalSince1970
+        candidatesSavedAt = savedAt
         let decoder = JSONDecoder()
         if let text = load(LocationMonitor.stateKey), let saved = try? decoder.decode(Saved.self, from: Data(text.utf8)) {
             book = LocationBook(states: saved.states)
@@ -196,11 +201,13 @@ public final class LocationMonitor: @unchecked Sendable {
             jobs.append { [weak self] in self?.pollSpyder(url, config: spyderConfig) }
         }
         let persist = now - savedAt >= LocationMonitor.saveSeconds
+        let persistCandidates = now - candidatesSavedAt >= LocationMonitor.candidateSaveSeconds
         if persist { savedAt = now }
+        if persistCandidates { candidatesSavedAt = now }
         lock.unlock()
 
         for job in jobs { queue.async(execute: job) }
-        if persist { saveState() }
+        if persist || persistCandidates { saveState(candidates: persistCandidates) }
     }
 
     /// Standing alerts for the rules: shared locations that grew, and spyder's.
@@ -219,10 +226,10 @@ public final class LocationMonitor: @unchecked Sendable {
     }
 
     /// Writes the books to the database now (also called at stop).
-    public func saveState() {
+    public func saveState(candidates includeCandidates: Bool = true) {
         lock.lock()
         let saved = Saved(states: book.states, alerts: book.alerts, spyderAlerts: spyderAlerts)
-        let candidateData = try? JSONEncoder().encode(candidates)
+        let candidateData = includeCandidates ? try? JSONEncoder().encode(candidates) : nil
         lock.unlock()
         if let data = try? JSONEncoder().encode(saved) { save(LocationMonitor.stateKey, String(decoding: data, as: UTF8.self)) }
         if let data = candidateData { save(LocationMonitor.candidatesKey, String(decoding: data, as: UTF8.self)) }

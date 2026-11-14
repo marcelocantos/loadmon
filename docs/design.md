@@ -2221,7 +2221,8 @@ during its runs. Something runs nearly all the time on this machine, so
 project's runs. Listed roots not
 covered by the spec are walked every `candidate_measure_seconds`, at most
 `candidate_measure_limit` a pass, so each shows what it gained. The book is
-saved in `meta` hourly and at stop, and keeps at most 2,000 roots.
+saved in `meta` every six hours and at stop (it can reach about 1 MB), and
+keeps at most 1,000 roots, dropping any untouched for seven days.
 
 ### 25.6 The curator
 
