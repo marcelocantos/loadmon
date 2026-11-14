@@ -190,7 +190,7 @@ struct OSVolumeFS: VolumeFS {
 /// both happen on the server, away from whoever is drawing the tree.
 public final class OccupancyTree: @unchecked Sendable {
     /// The overview's census excerpts (🎯T7.4): the Data volume's root and the home folder.
-    public static let excerptDepth = 4
+    public static let excerptDepth = 6
     public static let excerptRows = 20
     public static let dataVolume = "/System/Volumes/Data"
     public var excerptBases: [String] = [dataVolume, dataVolume + NSHomeDirectory()]

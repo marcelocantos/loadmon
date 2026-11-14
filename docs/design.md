@@ -1343,7 +1343,8 @@ strings cut at 400 characters (titles at 80). Sections:
   and alert); `spyder` (reachable, idle unowned devices, unused runtimes,
   alerts); `projects` with a standing retained-space alert; and `census`
   (scanning, measured_at, partial, blocked_count, `base`, and the `largest`
-  20 directories within 4 levels below `base` by size alone, ancestors
+  20 directories within 6 levels below `base` by size alone (so
+  `~/work/github.com/<org>/<repo>` is in reach from the volume root), ancestors
   included, none hidden). `base` is the Data volume's root
   (`/System/Volumes/Data`), because what fills is the volume: on 26 Oct it
   was 530 GiB of `/private/tmp/savecompat-*` copies, outside the home
