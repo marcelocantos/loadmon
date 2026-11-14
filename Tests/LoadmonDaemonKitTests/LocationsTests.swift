@@ -457,10 +457,15 @@ private func touch(_ path: String) {
         node("/System/Volumes/Data/Users", 120, [node("/System/Volumes/Data/Users/me", 120, [node("/System/Volumes/Data/Users/me/work", 80)])]),
         node("/System/Volumes/Data/Applications", 70),
     ])])])])
-    let homeExcerpt = CensusExcerpt.largest(data, limit: 5, maxDepth: 2, home: "/Users/me")
+    let homeExcerpt = CensusExcerpt.largest(data, limit: 5, maxDepth: 2, base: "/Users/me")
     #expect(homeExcerpt.base == "/System/Volumes/Data/Users/me")
     #expect(homeExcerpt.rows.first?.path == "/System/Volumes/Data/Users/me/work")
-    #expect(CensusExcerpt.largest(data, limit: 5, maxDepth: 2, home: "/Users/other").base == "/System/Volumes/Data")
+    #expect(CensusExcerpt.largest(data, limit: 5, maxDepth: 2, base: "/Users/other").base == "/System/Volumes/Data")
+    // The volume's root, the overview's default: Applications sits beside Users, outside the home folder.
+    let volume = CensusExcerpt.largest(data, limit: 5, maxDepth: 3, base: CensusExcerpt.dataVolume)
+    #expect(volume.base == "/System/Volumes/Data")
+    #expect(volume.rows.map { $0.path }.contains("/System/Volumes/Data/Applications"))
+    #expect(volume.rows.first { $0.path == "/System/Volumes/Data/Users/me/work" }?.depth == 3)
     #expect(CensusExcerpt.largest(tree, limit: 20, maxDepth: 3).rows.contains { $0.path == "/S/Users/me/b/z/deep" })
     #expect(!CensusExcerpt.largest(tree, limit: 20, maxDepth: 3).rows.contains { $0.path == "/S/Users/me/b/z/deep/deeper" })
 }

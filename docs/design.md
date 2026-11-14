@@ -1325,7 +1325,7 @@ after cleaning (section 11.2).
 
 ### 13.9 Overview (🎯T7.4)
 
-`GET /v1/overview?window=3600` (60 to 3600 s) answers what a host watcher asks
+`GET /v1/overview?window=3600&census_base=volume|home` (60 to 3600 s) answers what a host watcher asks
 each tick, in one reply bounded well under 64 KiB: fixed top-N lists and
 strings cut at 400 characters (titles at 80). Sections:
 
@@ -1344,10 +1344,12 @@ strings cut at 400 characters (titles at 80). Sections:
   alerts); `projects` with a standing retained-space alert; and `census`
   (scanning, measured_at, partial, blocked_count, `base`, and the `largest`
   20 directories within 4 levels below `base` by size alone, ancestors
-  included, none hidden). `base` is the owner's home folder (under the
-  Data volume's firmlink when the walk sees it there), or, without one,
-  where the spine from the volume root ends: the walk descends while one
-  child holds 90% of its parent.
+  included, none hidden). `base` is the Data volume's root
+  (`/System/Volumes/Data`), because what fills is the volume: on 26 Oct it
+  was 530 GiB of `/private/tmp/savecompat-*` copies, outside the home
+  folder. `census_base=home` starts at the owner's home folder instead.
+  When the tree has neither, the base is where the spine from the volume
+  root ends: the walk descends while one child holds 90% of its parent.
 - `coverage`: the headline shares of section 13.5's coverage.
 
 A section with nothing to say carries `unavailable` and a reason; the others

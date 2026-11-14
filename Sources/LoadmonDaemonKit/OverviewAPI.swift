@@ -27,6 +27,8 @@ extension DaemonAPI {
             }
             window = value
         }
+        let censusBase = query["census_base"] ?? "volume"
+        guard ["volume", "home"].contains(censusBase) else { return LoadmonAPI.badRequest("bad census_base: volume or home") }
         let snap = daemon.snapshot()
         let computed = totals(window: window, now: now)
         let accounting = freeAccounting(seconds: computed.seconds, rows: computed.rows, now: now)
@@ -37,7 +39,7 @@ extension DaemonAPI {
             "pressure": pressureJSON(),
             "workloads": overviewWorkloads(computed, window: window, now: now, accounting: accounting),
             "incidents": overviewIncidents(),
-            "disk": overviewDisk(accounting: accounting),
+            "disk": overviewDisk(accounting: accounting, censusBase: censusBase),
             "coverage": overviewCoverage(window: window, now: now),
         ])
     }
@@ -114,7 +116,7 @@ extension DaemonAPI {
         ]
     }
 
-    private func overviewDisk(accounting: FreeAccounting?) -> [String: Any] {
+    private func overviewDisk(accounting: FreeAccounting?, censusBase: String) -> [String: Any] {
         var out: [String: Any] = [:]
         let state = daemon.detector.pressure
         out["state"] = state.disk.rawValue
@@ -189,8 +191,10 @@ extension DaemonAPI {
                 "blocked_count": view.blockedCount,
             ]
             if let tree = view.tree {
+                // What fills is the volume (temporary copies under /private/tmp filled it on 26 Oct), so
+                // the volume's root is the default base; `census_base=home` starts at the home folder.
                 let excerpt = CensusExcerpt.largest(tree, limit: Overview.census, maxDepth: Overview.censusDepth,
-                                                    home: daemon.options.home)
+                                                    base: censusBase == "home" ? daemon.options.home : CensusExcerpt.dataVolume)
                 census["base"] = excerpt.base
                 census["largest"] = excerpt.rows.map {
                     ["path": $0.path, "bytes": NSNumber(value: $0.bytes), "depth": $0.depth,
@@ -243,11 +247,11 @@ public enum CensusExcerpt {
         public var bytesPerSec: Double
     }
 
-    /// `home`: start at the owner's home folder when the tree has it, under any firmlink prefix
+    /// `base`: start at this directory when the tree has it, under any firmlink prefix
     /// (`/System/Volumes/Data/Users/me` for `/Users/me`); otherwise at the end of the spine.
-    public static func largest(_ root: OccupancyNode, limit: Int, maxDepth: Int, home: String? = nil) -> (base: String, rows: [Row]) {
+    public static func largest(_ root: OccupancyNode, limit: Int, maxDepth: Int, base wanted: String? = nil) -> (base: String, rows: [Row]) {
         var base = root
-        if let home, let found = find(root, suffix: home) {
+        if let wanted, let found = find(root, suffix: wanted) {
             base = found
         } else {
             base = spine(root)
@@ -256,10 +260,10 @@ public enum CensusExcerpt {
     }
 
     /// The Data volume's firmlink: the walk may see `/Users/me` as `/System/Volumes/Data/Users/me`.
-    static let dataVolume = "/System/Volumes/Data"
+    public static let dataVolume = "/System/Volumes/Data"
 
-    static func find(_ root: OccupancyNode, suffix home: String) -> OccupancyNode? {
-        let targets = [home, dataVolume + home]
+    static func find(_ root: OccupancyNode, suffix path: String) -> OccupancyNode? {
+        let targets = path.hasPrefix(dataVolume) ? [path] : [path, dataVolume + path]
         var node = root
         while !targets.contains(node.path) {
             guard let next = node.children.first(where: { child in
