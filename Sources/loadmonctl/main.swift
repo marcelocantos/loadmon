@@ -233,6 +233,41 @@ func incidentRows(_ incidents: [[String: Any]]) {
     }
 }
 
+/// The menu-bar app's pid, by process name.
+func appProcess() -> pid_t? {
+    let count = proc_listallpids(nil, 0)
+    guard count > 0 else { return nil }
+    var pids = [pid_t](repeating: 0, count: Int(count) * 2)
+    let filled = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.size))
+    guard filled > 0 else { return nil }
+    for pid in pids.prefix(Int(filled)) where pid > 0 {
+        var name = [CChar](repeating: 0, count: 64)
+        guard proc_name(pid, &name, UInt32(name.count)) > 0 else { continue }
+        if String(cString: name) == "Loadmon", getuid() == processUID(pid) { return pid }
+    }
+    return nil
+}
+
+func processUID(_ pid: pid_t) -> uid_t? {
+    var info = proc_bsdshortinfo()
+    let size = Int32(MemoryLayout<proc_bsdshortinfo>.size)
+    guard proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, &info, size) == size else { return nil }
+    return info.pbsi_uid
+}
+
+/// User plus system CPU of a process, in nanoseconds.
+func cpuNs(_ pid: pid_t) -> UInt64? {
+    var usage = rusage_info_v4()
+    let ok = withUnsafeMutablePointer(to: &usage) { pointer in
+        pointer.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(pid, RUSAGE_INFO_V4, $0) }
+    }
+    guard ok == 0 else { return nil }
+    var timebase = mach_timebase_info_data_t()
+    mach_timebase_info(&timebase)
+    let ticks = usage.ri_user_time &+ usage.ri_system_time
+    return ticks * UInt64(timebase.numer) / UInt64(timebase.denom)
+}
+
 // MARK: Commands
 
 guard !arguments.isEmpty else { fail("no command") }
@@ -381,6 +416,10 @@ case "selfcheck":
     if (first["disk"] as? [String: Any])?["scanning"] as? Bool == true {
         fputs("loadmonctl: the disk walk is running; the gates are measured after it finishes\n", stderr)
     }
+    // The app's own CPU, read from the kernel: its workload is whatever launched it (a T3 thread,
+    // a terminal), so no workload key names it.
+    let appPid = appProcess()
+    let appStart = appPid.flatMap(cpuNs)
     let started = Date()
     if !json { print("measuring for \(Int(minutes)) minutes…") }
     Thread.sleep(forTimeInterval: minutes * 60)
@@ -392,9 +431,12 @@ case "selfcheck":
     let written = (number(b["logical_written_bytes"]) - number(a["logical_written_bytes"])) / Double(1 << 20) / seconds * 3600
     let resident = number(b["resident_bytes"]) / Double(1 << 20)
     let growth = (number(b["database_bytes"]) - number(a["database_bytes"])) / Double(1 << 20) / seconds * 86_400
-    let apps = getObject("/v1/workloads?window=\(Int(seconds))&limit=500")["workloads"] as? [[String: Any]] ?? []
-    let app = apps.first { $0["key"] as? String == "app:Loadmon" }
-    let appCPU = 100 * number(app?["cpu_cores"])
+    var appCPU = Double.infinity
+    if let appPid, let before = appStart, let after = cpuNs(appPid), after >= before {
+        appCPU = 100 * Double(after - before) / 1e9 / seconds
+    } else {
+        fputs("loadmonctl: the Loadmon app is not running, so its gate fails\n", stderr)
+    }
 
     func latency(_ path: String) -> Double {
         var times: [Double] = []
