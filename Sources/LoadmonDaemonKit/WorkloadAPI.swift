@@ -83,8 +83,10 @@ extension DaemonAPI {
         var acc: [String: Accumulated] = [:]
         var seconds: Double
         var storedSeconds = 0.0
-        func addStored(from: Double, to: Double) {
-            for row in daemon.database.workloadTotals(from: Int64(from), to: Int64(to)) {
+        func addStored(from: Double, to: Double, cached: Bool) {
+            let stored = cached ? daemon.storedWorkloadTotals(from: from, to: to)
+                : daemon.database.workloadTotals(from: Int64(from), to: Int64(to))
+            for row in stored {
                 var a = acc[row.key] ?? Accumulated(key: row.key, kind: row.kind, rule: row.rule, title: row.title)
                 a.cpuNs &+= UInt64(max(0, row.cpuMs)) * 1_000_000
                 a.peakCores = max(a.peakCores, Double(row.peak) / 1000)
@@ -115,13 +117,13 @@ extension DaemonAPI {
             }
             seconds = now - ringFrom
             if let span = storedSpan(requested: requested, now: now) {
-                addStored(from: span.from, to: span.to)
+                addStored(from: span.from, to: span.to, cached: true)
                 storedSeconds = span.to - span.from
                 seconds = now - span.from
             }
         } else {
             seconds = min(requested, now - Double(daemon.database.firstWorkloadMinute() ?? Int64(started)))
-            addStored(from: now - seconds, to: now)
+            addStored(from: now - seconds, to: now, cached: false)
             storedSeconds = seconds
         }
         seconds = max(daemon.tickSeconds, seconds)

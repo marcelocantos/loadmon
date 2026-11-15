@@ -49,6 +49,8 @@ public struct DaemonSnapshot: Sendable {
     public var tree: [ProcessNode]
     public var lastFoldAt: Double?
     public var lastFoldRows: Int
+    /// Process rows written since start: what `selfcheck`'s write allowance scales with (🎯T5).
+    public var processesRecorded = 0
     public var foldError: String?
     public var detail: Bool
     public var tickSeconds: Double = Defaults.tickSeconds
@@ -305,6 +307,29 @@ public final class Daemon: @unchecked Sendable {
         ledgerLock.lock()
         defer { ledgerLock.unlock() }
         return ledger.workloadRing(key)
+    }
+
+    public typealias StoredTotals = [(key: String, kind: String, rule: Int, title: String, cpuMs: Int64, peak: Int64, memMB: Int64,
+                                      readKB: Int64, writtenKB: Int64, gpuMs: Int64, netKB: Int64, procs: Int64)]
+    private let storedLock = NSLock()
+    private var storedCache: (from: Int64, to: Int64, rows: StoredTotals)?
+
+    /// Workload totals from rows stored before this daemon started (🎯T7.1). Those rows do not
+    /// change, so one query serves every request until the window's start moves to the next fold.
+    public func storedWorkloadTotals(from: Double, to: Double) -> StoredTotals {
+        let fold = Double(foldSeconds)
+        let key = (from: Int64((from / fold).rounded(.down) * fold), to: Int64(to))
+        storedLock.lock()
+        if let hit = storedCache, hit.from == key.from, hit.to == key.to {
+            storedLock.unlock()
+            return hit.rows
+        }
+        storedLock.unlock()
+        let rows = database.workloadTotals(from: key.from, to: key.to)
+        storedLock.lock()
+        storedCache = (key.from, key.to, rows)
+        storedLock.unlock()
+        return rows
     }
 
     public struct PathUser: Sendable {
@@ -665,6 +690,7 @@ public final class Daemon: @unchecked Sendable {
             if failure == nil {
                 self.published.lastFoldAt = Date().timeIntervalSince1970
                 self.published.lastFoldRows = rows
+                self.published.processesRecorded += pending.reduce(0) { $0 + $1.batch.procs.count }
             }
             self.published.foldError = failure
             self.stateLock.unlock()

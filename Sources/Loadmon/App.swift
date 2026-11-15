@@ -77,7 +77,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         popover.behavior = .transient
         popover.animates = true
         popover.contentSize = NSSize(width: Panel.width, height: Panel.base)
-        popover.contentViewController = NSHostingController(rootView: Dashboard(model: model))
+        // The dashboard view exists only while the popover is open (🎯T5): a hidden hosting view
+        // still re-evaluated the whole SwiftUI tree on every status update.
         popover.delegate = self
         self.popover = popover
 
@@ -94,6 +95,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     func popoverDidClose(_ notification: Notification) {
         model.setDetail(false)
+        popover?.contentViewController = nil
     }
 
     @objc private func click() {
@@ -117,13 +119,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         NSApp.activate()
         model.setDetail(true)
+        if popover.contentViewController == nil {
+            popover.contentViewController = NSHostingController(rootView: Dashboard(model: model))
+        }
+        popover.contentSize = NSSize(width: Panel.width, height: Panel.height(focused: model.focus != nil))
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         model.refreshHistory()
     }
 
     private func redraw() {
         let values = model.values
-        popover?.contentSize = NSSize(width: Panel.width, height: Panel.height(focused: model.focus != nil))
+        if let popover, popover.isShown {
+            popover.contentSize = NSSize(width: Panel.width, height: Panel.height(focused: model.focus != nil))
+        }
         statusItem?.button?.image = MeterImage.make(values: values, offline: model.daemonDown)
         let text = model.daemonDown
             ? "Loadmon daemon is not running"

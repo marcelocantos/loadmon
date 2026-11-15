@@ -199,6 +199,7 @@ public struct DaemonAPI {
             me["logical_written_bytes"] = NSNumber(value: logical)
         }
         me["database_bytes"] = NSNumber(value: daemon.database.fileBytes())
+        me["processes_recorded"] = snap.processesRecorded
         body["self"] = me
         if let view = disk() {
             body["disk"] = ["scanning": view.scanning, "measured_at": view.measuredAt ?? NSNull()] as [String: Any]

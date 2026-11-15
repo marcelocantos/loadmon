@@ -24,6 +24,10 @@ enum Gate {
     static let appCPUPercent = 0.3
     static let residentMiB = 150.0
     static let writtenMiBPerHour = 5.0
+    /// Each new process the daemon records costs about this much: its row, its minute rows and
+    /// index entries in the WAL (0.6 KiB, measured on a copy of the live database on 2026-11-15),
+    /// written again by the checkpoint. Writes follow process churn, so the gate allows for it.
+    static let writtenKiBPerNewProcess = 1.2
     static let workloadsP95Ms = 20.0
     static let graphP95Ms = 10.0
     static let latencySamples = 40
@@ -165,18 +169,26 @@ let session: URLSession = {
 struct Response {
     var status: Int
     var data: Data
+    /// The daemon's CPU time for the reply (`X-Loadmon-CPU-Ms`), when it sent one.
+    var cpuMs: Double? = nil
     var object: [String: Any]? { (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] }
     var text: String { String(decoding: data, as: UTF8.self) }
 }
 
 /// GET a path; exits 4 when the daemon does not answer.
+func loadAverage() -> Double {
+    var loads = [Double](repeating: 0, count: 3)
+    return getloadavg(&loads, 3) == 3 ? loads[0] : 0
+}
+
 func get(_ path: String) -> Response {
     guard let url = URL(string: base + path) else { fail("bad path \(path)") }
     let done = DispatchSemaphore(value: 0)
     var result: Response?
     session.dataTask(with: URLRequest(url: url)) { data, response, _ in
         if let response = response as? HTTPURLResponse {
-            result = Response(status: response.statusCode, data: data ?? Data())
+            result = Response(status: response.statusCode, data: data ?? Data(),
+                              cpuMs: (response.value(forHTTPHeaderField: "X-Loadmon-CPU-Ms")).flatMap(Double.init))
         }
         done.signal()
     }.resume()
@@ -610,32 +622,46 @@ case "selfcheck":
         fputs("loadmonctl: the Loadmon app is not running, so its gate fails\n", stderr)
     }
 
-    func latency(_ path: String) -> Double {
-        var times: [Double] = []
+    /// The p95 of the daemon's own CPU time per reply (the gate), and of the wall time (information).
+    func latency(_ path: String) -> (cpu: Double, wall: Double) {
+        var cpu: [Double] = []
+        var wall: [Double] = []
         for _ in 0..<Gate.latencySamples {
             let t0 = Date()
-            _ = get(path)
-            times.append(Date().timeIntervalSince(t0) * 1000)
+            let response = get(path)
+            wall.append(Date().timeIntervalSince(t0) * 1000)
+            cpu.append(response.cpuMs ?? .infinity)
         }
-        times.sort()
-        return times[min(times.count - 1, Int(Double(times.count) * 0.95))]
+        func p95(_ values: [Double]) -> Double {
+            let sorted = values.sorted()
+            return sorted[min(sorted.count - 1, Int(Double(sorted.count) * 0.95))]
+        }
+        return (p95(cpu), p95(wall))
     }
-    let workloadsMs = latency("/v1/workloads?window=900")
-    let graphMs = latency("/v1/graph")
+    let workloadsLatency = latency("/v1/workloads?window=900")
+    let graphLatency = latency("/v1/graph")
+    let workloadsMs = workloadsLatency.cpu
+    let graphMs = graphLatency.cpu
 
+    let processes = (number(b["processes_recorded"]) - number(a["processes_recorded"])) / seconds * 3600
+    let writtenLimit = Gate.writtenMiBPerHour + max(0, processes) * Gate.writtenKiBPerNewProcess / 1024
     let gates: [(String, Double, Double, String)] = [
         ("daemon_cpu_percent", cpu, Gate.daemonCPUPercent, "% of one core"),
         ("app_cpu_percent", appCPU, Gate.appCPUPercent, "% of one core"),
         ("daemon_resident_mib", resident, Gate.residentMiB, "MiB"),
-        ("daemon_written_mib_per_hour", written, Gate.writtenMiBPerHour, "MiB/h"),
-        ("workloads_p95_ms", workloadsMs, Gate.workloadsP95Ms, "ms"),
-        ("graph_p95_ms", graphMs, Gate.graphP95Ms, "ms"),
+        ("daemon_written_mib_per_hour", written, writtenLimit, "MiB/h"),
+        ("workloads_cpu_p95_ms", workloadsMs, Gate.workloadsP95Ms, "ms of the daemon's CPU"),
+        ("graph_cpu_p95_ms", graphMs, Gate.graphP95Ms, "ms of the daemon's CPU"),
     ]
     let passed = gates.allSatisfy { $0.1 <= $0.2 }
     if json {
         var out: [String: Any] = ["seconds": seconds, "passed": passed,
                                   "database_growth_mib_per_day": growth]
         out["gates"] = gates.map { ["name": $0.0, "value": $0.1, "limit": $0.2, "pass": $0.1 <= $0.2] as [String: Any] }
+        out["workloads_wall_p95_ms"] = workloadsLatency.wall
+        out["graph_wall_p95_ms"] = graphLatency.wall
+        out["load_average"] = loadAverage()
+        out["new_processes_per_hour"] = processes
         printJSON(out)
     } else {
         for gate in gates {
@@ -643,6 +669,11 @@ case "selfcheck":
                          gate.1, gate.3, gate.2))
         }
         print(String(format: "info database growth %.1f MiB/day over %.0f s (the gate is over a week)", growth, seconds))
+        print(String(format: "info %.0f new processes an hour recorded: the write gate is %.1f MiB/h plus %.1f KiB each",
+                     processes, Gate.writtenMiBPerHour, Gate.writtenKiBPerNewProcess))
+        print(String(format: "info wall-clock p95: workloads %.1f ms, graph %.1f ms, at a load average of %.1f "
+                     + "(the gates use the daemon's CPU time, which waiting to be scheduled does not inflate)",
+                     workloadsLatency.wall, graphLatency.wall, loadAverage()))
     }
     exit(passed ? Exit.ok : Exit.fail)
 

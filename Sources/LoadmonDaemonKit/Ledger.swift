@@ -189,6 +189,8 @@ final class WorkloadState {
     var endedAt: Double?
     var minute = WorkloadMinute()
     var storedMemMB: Int64?
+    /// When `last_seen` was last written, or nil to write it at the next notable minute (🎯T5).
+    var seenWrittenAt: Double?
     var ring: [WorkloadPoint] = []
     var current = WorkloadPoint(ts: 0)
 
@@ -359,6 +361,8 @@ public struct LedgerSeed: Sendable {
 public enum LedgerLimits {
     public static let pendingSeconds = 60.0
     public static let ringSeconds = 3600.0
+    /// A live workload's `last_seen` is written at most this often (🎯T5).
+    public static let seenWriteSeconds = 3600.0
     public static let ringMemStepBytes: UInt64 = 1 << 20
     public static let cwdRefreshSeconds = 60.0
     public static let factTicks = 3
@@ -712,10 +716,17 @@ public final class Ledger {
                     netKB: Int64(acc.netBytes >> 10),
                     procs: Int64(acc.procs)
                 ))
-                batch.workloadsSeen.append((id, Int64(state.lastSeen)))
+                // Nothing queries last_seen to the minute, and rewriting it each minute dirtied about
+                // 15 pages a batch; once an hour is enough. It is written at once after an end was
+                // stored, because the same update clears `ended` for a workload that came back.
+                if state.seenWrittenAt.map({ state.lastSeen - $0 >= LedgerLimits.seenWriteSeconds }) ?? true {
+                    batch.workloadsSeen.append((id, Int64(state.lastSeen)))
+                    state.seenWrittenAt = state.lastSeen
+                }
             }
             if let ended = state.endedAt, state.live == 0, let id = state.dbID {
                 batch.workloadsEnded.append((id, Int64(ended)))
+                state.seenWrittenAt = nil
             }
         }
         for entry in entries.values where batch.liveKinds[entry.workload] != nil {

@@ -8,6 +8,8 @@ public struct APIReply: Equatable, Sendable {
     public var status: Int
     public var contentType: String
     public var body: Data
+    /// CPU time the handling thread spent on this reply, sent as `X-Loadmon-CPU-Ms` (🎯T5).
+    public var cpuMs: Double?
 
     public init(status: Int, contentType: String, body: Data) {
         self.status = status
@@ -86,6 +88,7 @@ public enum LoadmonAPI {
         head += "Connection: close\r\n"
         head += "Cache-Control: no-store\r\n"
         if reply.status == 405 { head += "Allow: GET\r\n" }
+        if let cpu = reply.cpuMs { head += String(format: "X-Loadmon-CPU-Ms: %.3f\r\n", cpu) }
         head += "\r\n"
         var data = Data(head.utf8)
         data.append(reply.body)
@@ -597,13 +600,17 @@ public final class LoadmonServer: @unchecked Sendable {
     }
 
     private func answer(_ fd: Int32) {
-        let reply: APIReply
+        var reply: APIReply
         switch readRequest(fd) {
         case let .success(request):
             state.lock()
             let port = boundPort
             state.unlock()
+            // This thread's CPU clock, not the wall clock: on a saturated machine the wall clock
+            // mostly measures the wait to be scheduled, which is not this code's cost.
+            let start = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
             reply = LoadmonServer.refusal(request, port: port) ?? handler(request)
+            reply.cpuMs = Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) &- start) / 1e6
         case let .failure(refused):
             reply = refused.reply
         }
