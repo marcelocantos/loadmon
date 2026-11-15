@@ -538,8 +538,9 @@ public struct CandidateBook: Sendable, Codable {
 
     /// Listed roots whose size is due, the most-run first.
     public func toMeasure(now: Double, config: LocationConfig, excluding: (String) -> Bool) -> [String] {
+        // The cheap test first: matching a root against every location and ignore is the costly part.
         listed(config: config)
-            .filter { !excluding($0.root) && now - ($0.lastBytesAt ?? -Double.infinity) >= config.candidateMeasureSeconds }
+            .filter { now - ($0.lastBytesAt ?? -Double.infinity) >= config.candidateMeasureSeconds && !excluding($0.root) }
             .sorted { ($0.projects.values.map(\.runs.count).max() ?? 0) > ($1.projects.values.map(\.runs.count).max() ?? 0) }
             .prefix(config.candidateMeasureLimit)
             .map(\.root)

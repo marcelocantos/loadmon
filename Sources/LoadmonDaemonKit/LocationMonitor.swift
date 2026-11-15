@@ -91,6 +91,8 @@ public final class LocationMonitor: @unchecked Sendable {
     /// CPU spent in `fold` since start, and how many folds: the cost of watching (🎯T5).
     private var foldCPUNs: UInt64 = 0
     private var foldCount = 0
+    private var candidateScanAt = -Double.infinity
+    public static let candidateScanSeconds = 600.0
     /// Matching changes to locations, reading open files, resolving roots (🎯T5).
     private var stageNs: [UInt64] = [0, 0, 0]
     private var stageDirs = 0
@@ -226,9 +228,13 @@ public final class LocationMonitor: @unchecked Sendable {
                   inFlight.insert(entry.key).inserted else { continue }
             jobs.append { [weak self] in self?.measureLocation(entry, paths: target.paths) }
         }
-        let covered = coveredRoots()
-        for path in candidates.toMeasure(now: now, config: lc, excluding: covered) where inFlight.insert("candidate:" + path).inserted {
-            jobs.append { [weak self] in self?.measureCandidate(path) }
+        // Which candidates to walk changes slowly; scanning them all each fold cost about 60 ms (🎯T5).
+        if now - candidateScanAt >= LocationMonitor.candidateScanSeconds {
+            candidateScanAt = now
+            let covered = coveredRoots()
+            for path in candidates.toMeasure(now: now, config: lc, excluding: covered) where inFlight.insert("candidate:" + path).inserted {
+                jobs.append { [weak self] in self?.measureCandidate(path) }
+            }
         }
         let spyderKeys = [LocationKey.spyderDevices, LocationKey.spyderRuntimes].map(LocationKey.key)
         if lc.spyder.enabled, spyderKeys.contains(where: scope.includes),
