@@ -1767,10 +1767,10 @@ after the startup disk walk has finished (`disk.scanning` false).
 | Daemon CPU, popover closed, 10 minutes | at most 1.0% of one core |
 | App CPU, popover closed, 10 minutes | at most 0.3% of one core (from phase 2) |
 | Daemon resident memory | at most 150 MiB before phase 8, 300 MiB after |
-| Daemon bytes written | at most 5 MiB per hour, excluding the daily tree save |
+| Daemon bytes written | at most 5 MiB per hour plus 1.2 KiB per new process recorded, excluding the daily tree save (🎯T5) |
 | Database growth | at most 15 MiB per day over the first week |
-| `GET /v1/workloads?window=900` | 95th percentile under 20 ms |
-| `GET /v1/graph` | 95th percentile under 10 ms |
+| `GET /v1/workloads?window=900` | 95th percentile of the daemon's CPU time per reply under 20 ms |
+| `GET /v1/graph` | 95th percentile of the daemon's CPU time per reply under 10 ms |
 
 Record each measured value in the target's attestation.
 
@@ -2033,6 +2033,21 @@ Add a dated line here whenever the build departs from this document or a
 - 2026-11-15, 🎯T6: the streaming `nettop -L 0 -s 1` cost about 1.46 cores
   under a load average near 30, whatever its interval; one `nettop -L 1`
   per tick costs 18 ms, so detail costs 0.36% of a core.
+
+- 2026-11-15, 🎯T5: the gates were measured under the owner's usual load
+  (load average 20 to 145, 3,000 to 9,000 new processes an hour). Causes,
+  each measured: (a) `proc`'s unique index ordered by pid put every new
+  row on a random page; schema 5 orders it by start time (9.69 → 0.78 MiB
+  of WAL an hour of inserts, on a copy of the live database). (b) Each new
+  process still costs about 0.6 KiB of WAL, written again at checkpoint,
+  so the write gate allows 1.2 KiB per new process recorded on top of
+  5 MiB/h. (c) `last_seen` was rewritten every minute and is now written
+  hourly. (d) The latency gates timed the wall clock from the client,
+  which on a saturated machine measures the wait to be scheduled; they
+  now use the handling thread's CPU time (`X-Loadmon-CPU-Ms`), with wall
+  time reported. (e) The app's hidden popover view was re-evaluated on
+  every status update; it now exists only while the popover is open
+  (0.52% → 0.18% of a core with the popover closed, at load 60 to 106).
 
 ## 22. Owner gates
 
