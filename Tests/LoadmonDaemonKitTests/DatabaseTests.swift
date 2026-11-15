@@ -134,3 +134,42 @@ private func sample(_ ts: Int64, cpu: Double = 10) -> SysSample {
     #expect(db.ownerDeliveries([1, 2, 3]) == [2: 130])
     #expect(db.ownerDeliveries([]) == [:])
 }
+
+@Test func schemaFiveRebuildsProcWithAnAppendOrderedIndex() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("loadmon-db-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let path = root.appendingPathComponent("loadmon.sqlite").path
+    // A schema-4 database with a parent and a child process, as the deployed daemon left it.
+    do {
+        let old = try SQLiteDB(path: path)
+        try old.exec("PRAGMA journal_mode = WAL")
+        try old.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID")
+        for step in Schema.steps.prefix(4) { try old.exec(step) }
+        try old.exec("""
+            INSERT INTO meta VALUES ('schema_version', '4');
+            INSERT INTO text_value VALUES (1, 'a');
+            INSERT INTO workload (id, key, kind, rule, title, first_seen, last_seen) VALUES (3, 'svc:a', 'svc', 8, 'a', 60, 70);
+            INSERT INTO proc VALUES (7, 900, 99, NULL, 3, 501, 1, 1, 1, 60, NULL);
+            INSERT INTO proc VALUES (8, 12, 100, 7, 3, 501, 1, 1, 1, 61, 70);
+            """)
+        old.close()
+    }
+    let db = try Database(path: path)
+    defer { db.close() }
+    #expect(db.storedProc(ProcID(pid: 900, startUs: 99)) != nil)
+    #expect(db.storedProc(ProcID(pid: 12, startUs: 100)) != nil)
+    let seed = try db.seed()
+    #expect(seed.openProcs[ProcID(pid: 900, startUs: 99)] == 7 && seed.nextProcID == 9)
+    let check = try SQLiteDB(path: path, readOnly: true)
+    defer { check.close() }
+    var sql = ""
+    try check.run("SELECT sql FROM sqlite_master WHERE name = 'proc'") { row in sql = row.text(0) }
+    #expect(sql.contains("UNIQUE (start_us, pid)"))
+    var version = ""
+    try check.run("SELECT value FROM meta WHERE key = 'schema_version'") { row in version = row.text(0) }
+    #expect(version == "5")
+    var parent: Int64 = 0
+    try check.run("SELECT parent_id FROM proc WHERE id = 8") { row in parent = row.int(0) }
+    #expect(parent == 7)
+}

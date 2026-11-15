@@ -183,7 +183,7 @@ public final class Database: @unchecked Sendable {
                 """
                 INSERT INTO proc (id, pid, start_us, parent_id, workload_id, uid, name_id, exe_id, cwd_id, first_seen)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT (pid, start_us) DO NOTHING
+                ON CONFLICT (start_us, pid) DO NOTHING
                 """,
                 [.int(proc.id), .int(proc.proc.pid), .int(proc.proc.startUs), .optionalInt(proc.parentID),
                  .int(proc.workloadID), .int(proc.uid), .int(try textID(proc.name)), .int(try textID(proc.exe)),
