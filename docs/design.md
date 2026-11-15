@@ -13,18 +13,21 @@ that agents answer to.
   Code thread, a Jevons agent, a standalone agent session, an app, a service.
 - Loadmon measures load across CPU, GPU, memory, disk I/O, disk occupancy and
   network, per process and per workload, and keeps a history.
-- When a workload's load is excessive, Loadmon tells the workload's
-  **driver** (for a T3 thread, the thread itself) once, with evidence and a
-  way to query more.
-- If nothing changes, Loadmon may throttle the workload reversibly. It tells
-  the owner when the remedy would be destructive, when the driver did not
-  respond, or when there is no driver to tell.
-- The menu bar and graph remain, as the place the owner audits what happened.
+- When a workload's load is excessive, Loadmon opens an **incident** with
+  evidence, publishes it through the API, and hints Sentinel that something
+  changed (section 11).
+- Loadmon tells no one else and acts on nothing. Sentinel is the first-line
+  responder: it decides who is told, including a workload's driving thread,
+  and what is done. The owner is the second line. (Decided 2026-11-15; until
+  then Loadmon had its own notifier and planned throttling, removed in
+  schema 6.)
+- The menu bar and graph remain as a curiosity. Nothing new is built on them;
+  the API serves Sentinel.
 
 Non-goals:
 
-- No language model inside Loadmon. Detection is rules; messages are
-  templates. The driver agent does the investigating, by querying the API.
+- No language model inside Loadmon. Detection is rules. Sentinel does the
+  investigating, by querying the API.
 - Loadmon never terminates a process and never deletes or modifies a file
   outside its own data directory.
 - No remote access. The API stays on loopback.
@@ -211,8 +214,7 @@ return values, with no clock, file or process access.
 | `Schema`, `Database` | no | SQLite file, migrations, batched writes, retention. |
 | `Rules` | yes | System state and findings (section 9). |
 | `Incidents` | yes, fake clock | Lifecycle state machine (section 10). |
-| `Notify` | no | Adapters that run `t3`, `blurter`, or a configured command (section 11). |
-| `Actions` | no | Background, suspend, resume, with the journal (section 12). |
+| `SentinelEvents` | no | Hints to Sentinel through `sen event` (section 11). |
 | `Subtrees` | yes | Heavy-subtree list (section 15). |
 | `DiskTree` | mostly | Incremental occupancy tree (section 16). |
 | `API` | handlers pure given a snapshot | Routes (section 13). |
@@ -223,9 +225,8 @@ an immutable snapshot swapped under a lock each tick; a request never waits
 for the sampler or the database writer.
 
 Data directory: `~/Library/Application Support/Loadmon/`, overridable with
-`--data-dir`. Files: `loadmon.sqlite` (+ WAL), `config.json`, `notify.log`
-(JSON lines, rotated at 10 MiB, one previous file kept), `actions.journal`
-(section 12).
+`--data-dir`. Files: `loadmon.sqlite` (+ WAL) and `config.json`. A
+`notify.log` left by an earlier build is no longer written.
 
 ### 5.4 Root probe (phase 9 only)
 
@@ -453,7 +454,7 @@ clients, and at most 150 MiB resident before the disk tree (section 16) and
 
 ### 7.1 Model
 
-A **workload** is the unit that is blamed, notified and throttled. Every
+A **workload** is the unit that load is attributed to. Every
 process in the table belongs to exactly one. A workload has:
 
 - `key`: `<kind>:<id>`, unique and stable (grammar in 7.2).
@@ -464,10 +465,9 @@ process in the table belongs to exactly one. A workload has:
   creation and never replaced. It may exit while the workload lives on.
 - `title`: for display. For `t3` the thread title, fetched lazily (7.5);
   otherwise derived from the names.
-- `driver`: what can be told about it (section 11). A `t3` workload's driver
-  is the thread; an `owner:<sub>:…` workload's driver is the command
-  configured for `<sub>`, if any. Every other workload has the owner as its
-  driver.
+- `driver`: who drives it. A `t3` workload's driver is the thread, whose
+  state (7.5) the `orphan` rule reads. Loadmon does not message drivers;
+  Sentinel does.
 
 Load the daemon cannot measure is the **unobserved** remainder: system
 total minus the sum over measured processes, per metric.
@@ -694,37 +694,23 @@ CREATE TABLE wl_1m (
   PRIMARY KEY (ts, workload_id)
 ) WITHOUT ROWID;
 
-CREATE TABLE incident (
-  id              INTEGER PRIMARY KEY,
-  workload        TEXT,                -- the workload key; NULL for the unattributed rule
-  rule            TEXT    NOT NULL,
-  severity        TEXT    NOT NULL CHECK (severity IN ('info', 'warn', 'critical')),
-  state           TEXT    NOT NULL CHECK (state IN ('notified', 'reminded', 'escalated', 'resolved')),
-  prior_state     TEXT    CHECK (prior_state IN ('notified', 'reminded', 'escalated')),  -- set while resolved
-  driver          TEXT    NOT NULL CHECK (driver IN ('agent', 'owner')),
-  opened          INTEGER NOT NULL,
-  notified_at     INTEGER NOT NULL,
-  reminded_at     INTEGER,
-  escalated_at    INTEGER,
-  resolved        INTEGER,
-  acked_until     INTEGER,
-  ack_count       INTEGER NOT NULL DEFAULT 0,
-  owner_told      INTEGER NOT NULL DEFAULT 0 CHECK (owner_told IN (0, 1)),
-  owner_problem   INTEGER NOT NULL DEFAULT 0 CHECK (owner_problem IN (0, 1)),
-  agent_escalated INTEGER NOT NULL DEFAULT 0 CHECK (agent_escalated IN (0, 1)),
-  suspend_used    INTEGER NOT NULL DEFAULT 0 CHECK (suspend_used IN (0, 1)),
-  clear_since     INTEGER,
-  evidence        TEXT    NOT NULL    -- JSON, section 13.6
+CREATE TABLE incident (          -- schema 6
+  id          INTEGER PRIMARY KEY,
+  workload    TEXT,                -- the workload key; NULL for the unattributed rule
+  rule        TEXT    NOT NULL,
+  severity    TEXT    NOT NULL CHECK (severity IN ('info', 'warn', 'critical')),
+  state       TEXT    NOT NULL CHECK (state IN ('open', 'resolved')),
+  opened      INTEGER NOT NULL,
+  resolved    INTEGER,
+  clear_since INTEGER,
+  evidence    TEXT    NOT NULL     -- JSON, section 13.6
 );
 
 CREATE TABLE incident_event (
   id          INTEGER PRIMARY KEY,
   incident_id INTEGER NOT NULL REFERENCES incident(id),
   ts          INTEGER NOT NULL,
-  kind        TEXT    NOT NULL CHECK (kind IN (
-                'opened', 'reopened', 'severity', 'notify', 'remind', 'owner',
-                'ack', 'escalate', 'action', 'undo', 'resume', 'resolve',
-                'capped', 'send_failed')),
+  kind        TEXT    NOT NULL CHECK (kind IN ('opened', 'reopened', 'severity', 'resolve')),
   detail      TEXT    NOT NULL    -- JSON
 );
 ```
@@ -828,308 +814,74 @@ evaluator runs at each fold.
 - `config.scope.exempt`: key globs. Matching workloads are never evaluated.
 - `config.scope.only`: key globs. When non-empty, only matching workloads
   are evaluated, and `unattributed` is off.
-- A development run (section 2, item 5) is forced to `observe` mode unless
-  `scope.only` is non-empty. This is what stops a test daemon with
-  shortened thresholds from messaging or suspending real work. Journeys set
-  `scope.only` to `["owner:test:*", "t3:00000000-*"]`.
+- A development run (section 2, item 5) hints Sentinel only when its config
+  names `sen_path`, so a test daemon with shortened thresholds never reaches
+  the real Sentinel. Journeys point `sen_path` at a stub and set `scope.only`
+  to their own test workloads.
 
 ## 10. Incidents
 
-### 10.1 Identity and driver
+### 10.1 Identity
 
 At most one unresolved incident per `(workload, rule)`. A finding for a pair
-that has one updates its evidence and severity (a change of severity is an
-event).
-
-`driver` is fixed when the incident opens: `agent` when the workload has an
-agent driver that can be told (a `t3` thread that is neither `archived` nor
-`settled`, or a configured command); otherwise `owner`. If the T3 poll is
-`unknown` at that moment, treat the thread as tellable; a failed send then
-falls back to the owner (section 11.1).
+that has one refreshes its evidence; a change of severity is an event.
+`unattributed` and the system rules have no workload.
 
 ### 10.2 Transitions
 
-`grace` = 10 minutes, `clear_after` = 5 minutes, `cooldown` = 60 minutes.
+`clear_after` = 5 minutes, `cooldown` = 60 minutes.
 
-- "Fires" means the rule's fire condition (section 9.2) holds at this
-  evaluation.
-- "Cleared" means the rule's clear condition has held for `clear_after`.
-- A rule can be doing neither (an `orphan` whose driver is active again but
-  whose load remains). Timers do not pause then; a step whose time has
-  passed happens at the first evaluation where the rule fires.
-
-| From | When | To | Effect |
+| From | When | To | Event |
 |---|---|---|---|
-| none | fires, and the pair's last incident resolved more than `cooldown` ago or never existed | `notified` | send the notice |
-| none | fires, and the pair's last incident resolved within `cooldown` | that incident, in its `prior_state` | reopen: send nothing already sent; timers keep their original timestamps; in `act` mode re-apply `background` if the state is `escalated` |
-| `notified` | fires, not acked, `grace` since `notified_at` | `reminded` | send the reminder |
-| `reminded` | fires, not acked, `grace` since `reminded_at` | `escalated` | tell the owner (`info`); in `act` mode apply `background` |
-| `notified` or `reminded` | severity is `critical` | `escalated` | tell the owner (`problem`); in `act` mode apply section 12.1 |
-| `escalated` | severity becomes `critical`, and no owner `problem` has been sent for this incident | `escalated` | tell the owner (`problem`); in `act` mode apply section 12.1 |
-| any unresolved, no suspend outstanding | cleared | `resolved` | undo `background`; if `owner_told`, send the owner an `ok` |
-| any unresolved | workload ended | `resolved` | same |
+| none | fires, and the pair's last incident resolved more than `cooldown` ago or never existed | `open` | `opened` |
+| none | fires, and the pair's last incident resolved within `cooldown` | that incident, `open` again | `reopened` (the id is kept, so a flapping rule is one incident) |
+| `open` | fires with another severity | `open` | `severity` |
+| `open` | the rule's clear condition has held for `clear_after` without a break | `resolved` | `resolve` (`why: cleared`) |
+| `open` | the workload ended | `resolved` | `resolve` (`why: workload ended`) |
 
-Owner-driver incidents (apps, services, agent sessions with no channel, and
-`unattributed`) use the same table with these differences:
+A rule can be doing neither (an `orphan` whose driver is active again but
+whose load remains); the incident then stays open and its clear timer
+restarts.
 
-- The notice goes to the owner: `problem` when critical, else `info`.
-- No reminder is sent; the state still advances, silently.
-- On reaching `escalated` the owner is told again only if the severity is
-  `critical` and the first message was `info`.
+Schema 6 (2026-11-15) replaced the earlier `notified`, `reminded` and
+`escalated` states with `open`. Those states existed only to drive the
+notifier, which is gone; so are acks, escalation, message caps and modes.
 
-Actions depend on the workload's kind, not on who the driver is (section
-12): an agent-kind workload with the owner as driver is still throttled; an
-app or service never is.
+## 11. Events to Sentinel
 
-While a suspend is outstanding an incident cannot resolve: stopping the work
-removes the finding, so its absence proves nothing. After the suspend is
-undone (section 12), clearing works normally.
-
-### 10.3 Ack and escalate
-
-- `ack(for_seconds, reason)`: sets `acked_until = now + min(for_seconds, max_ack)`,
-  where `max_ack` is 8 hours for `orphan` and 1 hour for the others. While
-  acked, the incident does not advance. A `critical` severity overrides an
-  ack. The third ack of one incident also tells the owner (`info`).
-- `escalate(reason)`: moves to `escalated` and tells the owner (`problem`)
-  with the reason. The call itself applies **no action**, in any mode. It is
-  idempotent: a second call records an event and sends nothing. This is the
-  agent's path when the only fix is destructive. If the incident later
-  becomes `critical`, section 12.1 applies as for any other incident; the
-  owner already has a `problem`, so none is sent again.
-
-### 10.4 Caps
-
-Driver messages:
-
-- Per incident: the notice, the reminder, and at most one actions message
-  per action type (section 11.3). Nothing else.
-- Per workload: at most 6 notices and reminders per 24 hours.
-- Overall: at most 20 notices and reminders per hour. On the twenty-first,
-  the notifier stops sending them for an hour and tells the owner once.
-- Actions messages are exempt from the per-workload and overall caps: a
-  driver must always be told when its processes were throttled.
-
-Owner messages: `problem` is never capped (blurter de-duplicates by key).
-`info` and `ok` together are capped at 10 per hour.
-
-A message that would exceed a cap is recorded as a `capped` event and not
-sent.
-
-### 10.5 Modes
-
-`config.mode`:
-
-- `observe` (default): the state machine runs as above, but every send is
-  replaced by a line in `notify.log` with `"dry_run": true` and the exact
-  message, and no action is taken or journalled. Nothing leaves the daemon
-  and no process is touched.
-- `notify`: messages are sent. No actions.
-- `act`: messages and actions.
-
-## 11. Notification
-
-### 11.1 Adapters
+Loadmon tells Sentinel that something changed and nothing more. It runs
 
 ```
-protocol Notifier {
-    func send(_ message: Message, to target: Target) -> SendResult
-}
+sen event --source loadmon --kind <kind> --id <id>
 ```
 
-| Adapter | Used for | Command |
+| Kind | Id | When |
 |---|---|---|
-| T3 | `t3:` workloads whose thread is neither `archived` nor `settled` | `<t3_path> thread send --json <thread id> -`, message on stdin |
-| Command | `owner:<sub>:<id>` workloads with an entry `config.notify.commands[<sub>]` | the configured argv, with the single element `{id}` replaced by `<id>`, message on stdin |
-| Owner | owner-driver incidents and every escalation | `<blurter_path> send --app loadmon --severity <problem\|info\|ok> --subject <one line> --body - --key "<owner key>" --link "http://127.0.0.1:18746/v1/incidents/<id>"` |
+| `incident.opened` | the incident id | an incident opens or reopens |
+| `incident.changed` | the incident id | its severity changes |
+| `incident.closed` | the incident id | it resolves |
+| `disk.level` | `ok`, `low` or `critical` | the disk state of section 9.1 changes; the level at start is not a change |
 
-Owner keys. blurter de-duplicates on `--key`, so distinct things get
-distinct keys: the incident's own condition uses
-`<workload key>/<rule>/<incident id>` for its `info`, `problem` and closing
-`ok`; an agent's escalation appends `/agent`; an automatic resume appends
-`/resume`; "the load is in protected processes" appends `/protected`.
-
-Rules for running a command:
-
-- An argv array, never a shell string. `~` in a configured path is expanded
-  once at config load.
-- An id passed as an argument is already validated (section 7.2) and so
-  cannot begin with `-`.
-- A 30-second timeout; stdin closed after the message; stdout and stderr
-  captured to the event, truncated to 2 KiB; environment reduced to `HOME`,
-  `PATH`, `USER`.
-- Driver adapters: on failure retry once after 60 seconds, then send the
-  same content through the owner adapter and record `send_failed`.
-- Owner adapter: on failure record `send_failed`, retry at each of the next
-  three evaluations, and show `owner_send=failing` on `/health` until one
-  succeeds.
-
-### 11.2 Text safety
-
-A message is a fixed template with fields. Field values that come from
-processes or callers (names, paths, an agent's `reason`) have control
-characters and newlines removed and are cut to 120 characters (500 for
-`reason`). Numbers are formatted by Loadmon.
-
-### 11.3 The driver messages
-
-Notice:
-
-```
-[loadmon] This workload's processes are creating excess load on this machine.
-
-Incident {id} · rule {rule} · open since {HH:MM} ({duration})
-{finding}
-Machine now: CPU {cpu}% · memory {mem}%, pressure {normal|warn|critical}, swap {swap} · disk free {free}
-
-Heaviest processes in this workload over the last {window}:
-  pid {pid}  {name}  {cores} cores  {mem}  {written} written  {cwd}
-  (up to five rows)
-
-See more:
-  loadmonctl workload {key}
-  loadmonctl incident {id}
-
-What to do:
-1. If this load is not needed, stop it. Typical causes are a dev server,
-   watcher, simulator or test run left behind.
-2. If it is needed, say so and for how long:
-   loadmonctl ack {id} --for 30m --reason "<why>"
-3. If the only fix would delete data or uncommitted work, do not do it. Run:
-   loadmonctl escalate {id} --reason "<what would be lost>"
-
-This is sent once, with one reminder if nothing changes. Loadmon never
-kills processes or deletes files.
-```
-
-`{finding}` per rule, for example:
-
-- `orphan`: `The thread has been idle for 25 min but its processes still use 1.4 cores and 6.2 GiB.`
-- `cpu_contention`: `The machine has been at 93% CPU for 5 min and this workload is using 71% of it (11.4 cores).`
-- `mem_growth`: `Memory in this workload grew from 9.1 GiB to 21.4 GiB in 30 min.`
-- `disk_writer`: `This workload wrote 41 GiB in the last hour; the disk has 48 GiB free and is filling at 38 GiB per hour.`
-
-Reminder: first line `[loadmon] Reminder: incident {id} is unchanged.`,
-then the current finding and the same three options.
-
-Actions message, sent once per action type when it is applied: first line
-`[loadmon] Incident {id}: Loadmon has {lowered the priority of|suspended}
-these processes.`, then the pid and name of each, then
-`Undo with: loadmonctl resume {id}`, then what the owner has been told.
-
-The owner message carries the finding, the workload key and title, the T3
-thread link when there is one, what Loadmon has already done, and what it
-is not allowed to do.
+- A hint, not a message. It carries no incident content; Sentinel reads
+  `/v1/overview` or `/v1/incidents/{id}` for the facts. A refresh of evidence
+  alone is not a hint: it happens every fold.
+- `disk.level` uses the levels of `/v1/pressure` (`ok`, `low`, `critical`),
+  so the hint and the facts Sentinel then reads use the same words.
+- Fire and forget. A 2-second timeout, no retry, and no queue beyond 16
+  hints waiting behind a slow `sen`. A missing `sen`, a Sentinel that is not
+  running, a non-zero exit or a timeout drops the hint. Sentinel catches up
+  from the overview at its start and on its own polling tick.
+- An argv array, never a shell string; environment reduced to `HOME`,
+  `PATH` and `USER`. Root never runs it.
+- `sen_path` (default `~/.local/bin/sen`; empty disables) names the binary.
+  A development run sends nothing unless its config names one.
+- `/v1/health` counts hints `sent` and `dropped` under `sentinel_hints`.
 
 ## 12. Actions
 
-Only in `act` mode, only for incidents on workloads of an **agent kind**
-(`t3`, `claude`, `owner`, `agent`). Apps and services are never acted on.
-
-Two actions exist, both reversible:
-
-| Action | Do | Undo |
-|---|---|---|
-| `background` | `/usr/sbin/taskpolicy -b -p <pid>` | `/usr/sbin/taskpolicy -B -p <pid>` |
-| `suspend` | `kill(pid, SIGSTOP)` | `kill(pid, SIGCONT)` |
-
-### 12.1 When
-
-Actions depend on the workload's kind and the incident's state, not on
-whether the driver is an agent or the owner.
-
-- An incident `escalated` with a non-critical severity: `background`.
-  `background` is part of being `escalated` in `act` mode: it is re-applied
-  after startup recovery and when a resolved incident reopens as
-  `escalated`.
-- An incident `escalated` with `critical` severity: `background` at once;
-  if it is still critical 2 minutes after that and `suspend_used` is 0:
-  `suspend`.
-- An agent's `escalate` call by itself: nothing.
-
-### 12.2 Which processes
-
-Candidates: the workload's live processes owned by the daemon's uid.
-
-**Protected**, never acted on:
-
-- the workload's anchor, while it lives;
-- every process in the workload that matches
-  `config.attribution.agent_executables` (so a restarted provider process
-  is protected too);
-- every recorded ancestor of those;
-- the daemon, and any process matching `config.actions.never_touch`
-  (default: `loginwindow`, `Dock`, `Finder`, `WindowServer`,
-  `SystemUIServer`, `ControlCenter`, `Terminal`, `iTerm2`, `Ghostty`,
-  `tmux`, `sshd`, `launchd`, `supervisord`);
-- for `suspend` only: any process whose process group is the foreground
-  group of its controlling terminal. A shell treats a stopped foreground
-  job as suspended, and continuing it later does not hand the terminal
-  back.
-
-`background` applies to every unprotected candidate, and is re-applied at
-each tick to processes that joined the workload since, until it is undone.
-
-`suspend` works on **unprotected subtrees**: an unprotected candidate whose
-recorded parent is protected, absent, or outside the workload is a subtree
-root; the subtree is it and all its unprotected descendants in the
-workload. Rank subtrees by their total in the incident's dimension over the
-last 5 minutes (CPU: own plus reaped; memory: footprint; disk: written
-bytes). Suspend whole subtrees, heaviest first, parent before children,
-until at least 80% of the unprotected total is covered. If there is no
-unprotected candidate, do nothing and tell the owner (`problem`) that the
-load is in protected processes.
-
-### 12.3 Lifetime
-
-- `background` is undone when the incident resolves, on resume, and on
-  daemon shutdown.
-- `suspend` is undone on `POST /v1/incidents/{id}/resume`, when the
-  workload's driver or the owner asks; automatically after 60 minutes, with
-  an owner `problem` ("resumed after 60 minutes; a decision is needed"); and
-  on daemon shutdown. The suspend actions message tells the driver about
-  the 60-minute limit.
-- Any undo of a suspend sets `suspend_used`, including an undo done by
-  startup recovery or by `loadmonctl recover`. An incident suspends at most
-  once. If it is critical again afterwards it stays `escalated` with the
-  owner already told.
-
-### 12.4 Journal
-
-`actions.journal` in the data directory is the source of truth for what
-Loadmon has changed. It is a plain append-only file of JSON lines
-`{"ts", "incident", "pid", "start_us", "action", "op": "do"|"undo"}`. The
-daemon holds an exclusive `flock` on it for as long as it runs.
-
-The replay code (read the journal, undo what is outstanding) lives in
-`LoadmonKit`, because both the daemon and `loadmonctl recover` use it. It
-needs only `kill`, `/usr/sbin/taskpolicy` and the start-time check.
-
-Invariants, each with a test:
-
-1. The action type is a two-case enum. The action and replay code contain
-   no call that sends a signal other than `SIGSTOP` and `SIGCONT`, and no
-   call that removes, truncates or writes a file other than the journal.
-2. Before each do or undo: re-read the pid's start time and skip on
-   mismatch.
-3. Append the `do` line and `fsync` before acting. Append `undo` after
-   undoing.
-4. **Startup recovery runs first**, before the config or the database is
-   opened: take the lock, replay the journal, remember which incidents had
-   a suspend undone, truncate the journal. A daemon that fails later in
-   startup has therefore already released everything. Once the database is
-   open, set `suspend_used` on the remembered incidents and record an
-   `undo` event on each; then re-apply `background` where section 12.1
-   says it belongs.
-5. On `SIGTERM` and `SIGINT` the first thing the daemon does is undo every
-   outstanding suspend, then every background, then the rest of shutdown.
-   It must finish within the supervisor's 10-second stop wait (fact F17).
-6. `loadmonctl recover` performs the same replay without the daemon, for
-   the case where the daemon cannot start. It refuses to run when it cannot
-   take the lock (a daemon is alive). It leaves a marker line in the
-   journal naming the incidents it resumed, which the daemon's next startup
-   recovery reads for step 4.
-7. `observe` and `notify` modes never write the journal.
+None. Loadmon never kills, suspends or deprioritises a process. Throttling
+was planned here (phase 6) and is now Sentinel's, within the authority the
+owner gives it.
 
 ## 13. API
 
@@ -1175,15 +927,14 @@ fields keep their order and meaning (`writer` is always `user`); new fields
 are appended as their phase lands:
 
 ```
-ok cpu=51.3 gpu=0.0 net=0.0 disk=3.9 age=0s writer=user mem=64.2 schema=1 installed=2026-11-14T03:12:55Z rows=231 level=ok incidents=0 mode=observe
+ok cpu=51.3 gpu=0.0 net=0.0 disk=3.9 age=0s writer=user mem=64.2 schema=6 installed=2026-11-14T03:12:55Z rows=231 level=ok incidents=0
 ```
 
 `mem`, `schema`, `installed`, `rows` arrive in phase 1; `level`,
-`incidents`, `mode` in phase 4. `installed` is the modification time of the
+`incidents` in phase 4 (`mode` went with the notifier in schema 6). `installed` is the modification time of the
 running executable, read once at startup. `rows` is the number of rows in
 the last fold's transaction; when no fold has committed for two fold
-periods the first word is `stale`. `config=bad` or `owner_send=failing` is
-appended while true.
+periods the first word is `stale`. `config=bad` is appended while true.
 
 ### 13.3 Graph and status (for the app)
 
@@ -1204,7 +955,7 @@ updates them each tick.
 
 ```json
 {"ts": 1794626000, "cpu": 51.3, "gpu": 0.0, "net": 0.0, "disk_io": 3.9, "mem": 64.2, "disk_used": 71.0,
- "level": "ok", "incidents_open": 0, "mode": "observe", "api": 2,
+ "level": "ok", "incidents_open": 0, "api": 2,
  "self": {"cpu_ns": 0, "written_bytes": 0, "resident_bytes": 0, "started": 1794620000},
  "disk": {"scanning": false, "walks": 1, "nodes": 0}}
 ```
@@ -1232,9 +983,9 @@ from `sys_5s` at start, so a restart does not blank them.
 
 `GET /v1/health` gives the `/health` line's facts as JSON: `state` (`ok`,
 `stale`, `empty`), `stale_reason`, `sample_age_seconds`, `last_write_at`,
-`writer`, `pid`, `started`, `installed`, `schema`, `mode`, `level`,
-`incidents_open`, `config_ok`, `config_error`, `owner_send_ok`, and `census`
-(`scanning`, `measured_at`). `/health` stays as it is.
+`writer`, `pid`, `started`, `installed`, `schema`, `level`,
+`incidents_open`, `config_ok`, `config_error`, `sentinel_hints` (`sent`,
+`dropped`), and `census` (`scanning`, `measured_at`). `/health` stays as it is.
 
 ### 13.5 Workloads
 
@@ -1294,28 +1045,18 @@ assigned, and it is negative when writes exceed the fall.
 
 ```json
 {"id": 42, "workload": "t3:7506a10e-3d28-4a8b-9d57-e6599b2561d7", "rule": "orphan",
- "severity": "warn", "state": "notified", "driver": "agent",
- "opened": 1794626000, "resolved": null, "acked_until": null,
- "owner_told": false, "owner_delivered": false, "owner_delivered_at": null,
+ "severity": "warn", "state": "open",
+ "opened": 1794626000, "resolved": null,
  "evidence": {"window": 600, "finding": "The thread has been idle for 25 min ...",
               "numbers": {"cpu_cores": 1.4, "mem_bytes": 6657199308, "driver_idle_seconds": 1500},
               "processes": [{"id": "<ProcessKey>", "pid": 5123, "name": "node", "cpu_cores": 1.1,
                              "mem_bytes": 2100000000, "written_bytes": 0, "cwd": "/Users/x/work/app"}]},
- "events": [{"ts": 1794626000, "kind": "opened", "detail": {}},
-            {"ts": 1794626001, "kind": "notify", "detail": {"adapter": "t3", "dry_run": true}}],
- "actions": [{"pid": 5123, "name": "node", "action": "suspend", "outstanding": true}]}
+ "events": [{"ts": 1794626000, "kind": "opened", "detail": {"severity": "warn"}}]}
 ```
 
-`owner_told` means loadmon decided to tell the owner; in observe mode that
-is a dry run. `owner_delivered` is true, and `owner_delivered_at` set, only
-once an owner message really went through: an `owner` event with `dry_run`
-false (a failed send is `send_failed`).
-
-`POST /v1/incidents/{id}/ack` body `{"for_seconds": 1800, "reason": "..."}` (phase 5)
-`POST /v1/incidents/{id}/escalate` body `{"reason": "..."}` (phase 5)
-`POST /v1/incidents/{id}/resume` body `{}` (phase 6)
-Each returns the incident object. `reason` is required, 1 to 500 characters
-after cleaning (section 11.2).
+`state` is `open` or `resolved`. Event kinds: `opened`, `reopened`,
+`severity`, `resolve`. There are no POST routes: Loadmon takes no
+instructions about incidents.
 
 ### 13.7 Subtrees and disk
 
@@ -1335,8 +1076,7 @@ strings cut at 400 characters (titles at 80). Sections:
   `by_mem` and `by_written` over the window (restart-proof, section 13.5),
   `system` and `unobserved` totals, and the free-space accounting `disk`.
 - `incidents`: every open incident (at most 40, with `truncated`): id, rule,
-  severity, state, driver, workload, opened, the finding, `owner_told` and
-  `owner_delivered`.
+  severity, state, workload, opened and the finding.
 - `disk`: state, free bytes, fill rate, hours to full, projection window,
   the accounting and its sentence as `text`; `locations` (largest 16, each
   with its stable `id`, paths, size, low point, `last_changed_at`, clean hint
@@ -1396,14 +1136,11 @@ Durations accept `s`, `m`, `h`.
 | `loadmonctl incidents [--all]` | table | 0 | 4 |
 | `loadmonctl incident <id>` | one incident with evidence and events | 0, 3 unknown | 4 |
 | `loadmonctl selfcheck [--minutes 10]` | measures the gates of section 19.4 from the API and prints pass or fail per gate | 0 pass, 1 fail | 4 (a first version in phase 1 lives in the test target) |
-| `loadmonctl ack <id> --for 30m --reason TEXT` | ack | 0 | 5 |
-| `loadmonctl escalate <id> --reason TEXT` | escalate to the owner | 0 | 5 |
-| `loadmonctl resume <id>` | undo actions | 0 | 6 |
-| `loadmonctl recover` | replay `actions.journal` without the daemon (section 12.4) | 0 | 6 |
 
 Exit 4 when the daemon is unreachable. `--help-agent` explains, in under 40
-lines, what an incident is, the three responses, and that Loadmon never
-kills or deletes.
+lines, what an incident is, that Loadmon only records it, and that it never
+kills or deletes. (`ack`, `escalate`, `resume` and `recover` went with the
+notifier and actions in schema 6.)
 
 ## 15. Heavy subtrees
 
@@ -1594,14 +1331,14 @@ good configuration and is reported on `/health` as `config=bad`.
 
 ```json
 {
-  "mode": "observe",
+  "t3_path": "~/.t3/bin/t3",
+  "sen_path": "~/.local/bin/sen",
   "scope": {"only": [], "exempt": []},
   "attribution": {
     "agent_executables": ["claude", "codex", "grok"],
     "transparent_parents": ["supervisord"]
   },
   "rules": {
-    "grace_seconds": 600,
     "clear_after_seconds": 300,
     "cooldown_seconds": 3600,
     "cpu_busy_percent": 85,
@@ -1616,14 +1353,6 @@ good configuration and is reported on `/health` as `config=bad`.
     "disk_writer": {"share": 0.5, "min_gib": 1, "written_gib": 20, "free_drop_gib": 10, "seconds": 3600},
     "unattributed_seconds": 900
   },
-  "notify": {
-    "t3_path": "~/.t3/bin/t3",
-    "blurter_path": "/opt/homebrew/bin/blurter",
-    "commands": {},
-    "per_workload_per_day": 6,
-    "per_hour": 20,
-    "owner_info_per_hour": 10
-  },
   "profiles": {
     "enabled": true, "margin": 1.25, "min_runs": 3, "history_runs": 20,
     "run_min_cores": 1.0, "run_min_written_mib": 64, "run_quiet_seconds": 600,
@@ -1636,12 +1365,6 @@ good configuration and is reported on `/health` as `config=bad`.
     "candidate_measure_seconds": 21600, "candidate_measure_limit": 20, "sample_processes": 400,
     "spyder": {"enabled": true, "url": "http://127.0.0.1:3030/api/v1/sim_inventory",
                "poll_seconds": 3600, "idle_days": 7, "min_gib": 5}
-  },
-  "actions": {
-    "never_touch": ["loginwindow", "Dock", "Finder", "WindowServer", "SystemUIServer", "ControlCenter",
-                    "Terminal", "iTerm2", "Ghostty", "tmux", "sshd", "launchd", "supervisord"],
-    "suspend_after_seconds": 120,
-    "suspend_max_seconds": 3600
   },
   "timing": {"tick_seconds": 5, "fold_seconds": 60},
   "dev": {"force_memory_state": null, "force_disk_state": null}
@@ -1716,7 +1439,7 @@ Each spawns `loadmon-burn` and reads it through the real `Probe` and
 Start the built `loadmon-api` on a free port with a temporary data
 directory, `--no-disk-walk` (except journey 5), `timing` of 1-second ticks
 and 5-second folds, and `scope.only` as in section 9.4. `t3_path` and
-`blurter_path` point at a stub that appends its argv and stdin to a file;
+`sen_path` point at a stub that appends its argv and stdin to a file;
 for `thread show --json` the stub prints
 `{"thread":{"status":"idle","activeRunId":null,"archived":false,"settled":false,"title":"journey","link":""}}`.
 Each journey names its rule and thresholds in its config.
@@ -1726,35 +1449,21 @@ Each journey names its rule and thresholds in its config.
    `T3CODE_THREAD_ID=00000000-0000-4000-8000-000000000001`. An incident for
    that workload appears on `GET /v1/incidents`. Stop the burner; the
    incident becomes `resolved`.
-2. **Observe sends nothing** (phase 4). Same, mode `observe`. The stubs
-   receive nothing and `notify.log` has the would-be notice.
-3. **Notify, ack, remind** (phase 5). Mode `notify`, `grace` 15 seconds.
-   The stub receives exactly one notice containing the workload key, the
-   incident id and the three commands. `loadmonctl ack` stops the reminder.
-   In a second run without an ack the stub receives exactly one reminder,
-   then the owner stub receives one escalation. Run 60 seconds longer to
-   prove no third driver message. (The per-workload and overall caps are
-   proved by unit tests.)
-4. **Suspend and resume** (phase 6). Mode `act`;
-   `dev.force_memory_state` is `"critical"`; `mem_pressure.min_ram_share`
-   is 0.001; `notify.commands.test` is the stub, so the driver is an agent.
-   Start `loadmon-burn --setsid --mem 256 --children 2 --child-seconds 600`
-   stamped `LOADMON_OWNER=test:j4`; the burner is the anchor. The children's
-   state becomes stopped (`ps -o state` shows `T`); the anchor's does not;
-   the stub receives the notice and one actions message per action type.
-   `loadmonctl resume` continues the children and the incident does not
-   suspend again. Then three more runs, each from a fresh start: send the
-   daemon `SIGTERM` while suspended, and the children continue; `SIGKILL`
-   the daemon and start it again, and the children continue and
-   `suspend_used` is set; `SIGKILL` the daemon and run `loadmonctl recover`,
-   and the children continue.
+   Sentinel receives `incident.opened <id>` and, after the burner stops,
+   `incident.closed <id>`. A POST to the incident is refused (405).
+2. **Only Sentinel is told** (section 11). The stub sees nothing but
+   read-only `thread show` polls and `sen event` hints.
+3. **Disk level** (section 11). Two folds at the real level, then
+   `dev.force_disk_state` is changed in the config: exactly one
+   `disk.level` hint follows, and none while the level holds.
+4. (Removed: suspend and resume went with phase 6.)
 5. **Disk** (phase 8). `--disk-root` on a temporary directory. Write 2 GiB
    under it; within 2 minutes `/v1/directories/growth` includes that
    directory. Restart the daemon; `/v1/ui/status` shows `disk.walks`
    unchanged at 1 and the tree still answers.
 
 Journeys use the real kernel, the real daemon binary and the real API. Only
-the outbound commands are stubs; the real T3 delivery is gate G3.
+the outbound commands are stubs. The real `sen event` is Sentinel's (🎯T17.5).
 
 ### 19.4 Performance gates
 
@@ -1776,9 +1485,8 @@ Record each measured value in the target's attestation.
 
 ### 19.5 What tests cannot decide
 
-Whether an agent acts sensibly on the message, and whether the thresholds
-are right for this owner. The observe-mode week (gate G2) is the evidence
-for both; review `notify.log` with the owner before `notify` mode.
+Whether the thresholds are right for this owner, and whether Sentinel acts
+sensibly on what Loadmon publishes. Both are judged from Sentinel's side.
 
 ## 20. Phases
 
@@ -1830,30 +1538,22 @@ attribution source, and that is the owner's decision.
 
 ### 20.4 Phase 4: detection in observe mode (🎯T2.4)
 
-Sections 9 and 10 (the state machine, including ack and escalate as pure
-functions), the GET routes of 13.4 and 13.6, and the `loadmonctl` commands
-marked phase 4. The daemon refuses any mode but `observe` in this phase.
-T3 driver-state polling is live (it is read-only). Journeys 1 and 2.
+Sections 9 and 10, the GET routes of 13.4 and 13.6, and the `loadmonctl`
+commands marked phase 4. T3 driver-state polling is live (it is read-only).
+Journeys 1 and 2.
 
-### 20.5 Phase 5: notification (🎯T2.5)
+### 20.5 Phase 5: hints to Sentinel (🎯T2.5)
 
-Section 11, the caps, the two POST routes and `loadmonctl ack` and
-`escalate`. Journey 3.
-
-**Gate G2.** A week of `observe` log, reviewed with the owner; tune
-thresholds from it.
-**Gate G3.** With the owner's go-ahead, one real `t3 thread send` into a
-scratch thread created for the purpose, to confirm delivery and see what
-the agent does with the message. Then the owner sets `mode` to `notify`.
+Built first as a notifier (driver notices, a reminder, owner escalation
+through blurter, caps, ack and escalate, modes) and run only in `observe`.
+On 2026-11-15 the owner made Sentinel the first-line responder; the notifier
+was removed (schema 6) and replaced by the hints of section 11. Journeys 1
+to 3. Gates G2 and G3 (a week of observe log; one live `t3 thread send`)
+lapsed with it.
 
 ### 20.6 Phase 6: actions (🎯T2.6)
 
-Section 12, `POST …/resume`, `loadmonctl resume` and `recover`. First
-verify that `taskpolicy -b -p` changes another process of the same user
-and that `-B -p` reverses it, and measure the effect; if it does not work,
-drop `background` and record that in section 21. Journey 4.
-
-**Gate G4.** Only the owner sets `mode` to `act`.
+Set aside on 2026-11-15: acting on processes is Sentinel's (section 12).
 
 ### 20.7 Phase 7: views (🎯T2.7)
 
@@ -2048,15 +1748,27 @@ Add a dated line here whenever the build departs from this document or a
   time reported. (e) The app's hidden popover view was re-evaluated on
   every status update; it now exists only while the popover is open
   (0.52% → 0.18% of a core with the popover closed, at load 60 to 106).
+- 2026-11-15, Sentinel is the first-line responder: the owner decided that
+  Loadmon only publishes incidents and Sentinel decides who is told and
+  what is done. Removed: the notifier (driver notices, reminders, owner
+  escalation through blurter, caps, `notify.log`), `ack` and `escalate`
+  (routes and commands), `mode`, the planned actions of phase 6, and
+  `owner_told`/`owner_delivered`. Schema 6 rebuilds `incident` and
+  `incident_event` without the notifier's columns and drops its events
+  (every one was a dry run). Added: hints to Sentinel through
+  `sen event` (section 11, Sentinel 🎯T17.5). The contract Sentinel
+  proposed said `disk.level` ids were `ok|warn|critical`; Loadmon's disk
+  levels are `ok|low|critical`, as `/v1/pressure` reports them, so the
+  hint uses those.
 
 ## 22. Owner gates
 
 | Gate | Step | Why it is the owner's |
 |---|---|---|
 | G1 | Decide whether attribution coverage is good enough | It decides whether to continue |
-| G2 | Review a week of observe-mode messages | Thresholds are a preference |
-| G3 | First real message into a T3 thread; set `mode` to `notify` | It starts agent turns and spends tokens |
-| G4 | Set `mode` to `act` | It lets Loadmon stop processes |
+| G2 | (Lapsed 2026-11-15 with the notifier.) | |
+| G3 | (Lapsed 2026-11-15 with the notifier.) | |
+| G4 | (Lapsed 2026-11-15 with actions.) | |
 | G5 | Remove the stale `loadmond` and install the probe | Needs sudo |
 | G6 | Adopt `LOADMON_OWNER` in Jevons and Grokbot; have Sentinel read `/v1/incidents`; tell agents about `loadmonctl pressure` in the global `AGENTS.md` | Other repos and the owner's instructions |
 
@@ -2160,8 +1872,8 @@ envelope's peak (for `cpu_runaway`, the run's length too):
 
 - within, and the main volume has at least `floor_gib` free and is not
   `critical`: no finding. The pair counts as cleared, and the decision is a
-  `quiet` entry on `/v1/profiles` and a `"quiet": true` line in `notify.log`
-  when it begins;
+  `quiet` entry on `/v1/profiles` and a `loadmon: quiet` line in the daemon's
+  log when it begins;
 - above: the finding stands, and its text says by how much;
 - within, but under the floor: the finding stands, and says the profile
   does not apply.

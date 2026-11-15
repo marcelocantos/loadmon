@@ -116,23 +116,40 @@ private func sample(_ ts: Int64, cpu: Double = 10) -> SysSample {
     #expect(columns.first! == nil)
 }
 
-@Test func ownerDeliveryCountsOnlyARealSend() throws {
-    let (db, root) = try tempDatabase()
+@Test func schemaSixKeepsIncidentsAndDropsTheNotifier() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("loadmon-db-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: root) }
-    func incident(_ id: Int64) -> Incident {
-        Incident(id: id, workload: "t3:x", rule: .diskWriter, severity: .warn, state: .notified, driver: .owner, opened: 100,
-                 notifiedAt: 100, evidence: Evidence(window: 60, finding: "f", numbers: [:]))
+    let path = root.appendingPathComponent("loadmon.sqlite").path
+    // A schema-5 database with an escalated incident, a resolved one, and notifier events.
+    do {
+        let old = try SQLiteDB(path: path)
+        try old.exec("PRAGMA journal_mode = WAL")
+        try old.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID")
+        for step in Schema.steps.prefix(5) { try old.exec(step) }
+        try old.exec("""
+            INSERT INTO meta VALUES ('schema_version', '5');
+            INSERT INTO incident (id, workload, rule, severity, state, prior_state, driver, opened, notified_at, evidence)
+              VALUES (1, 'svc:a', 'cpu_runaway', 'warn', 'escalated', NULL, 'owner', 100, 100, '{"finding":"f","window":60}');
+            INSERT INTO incident (id, workload, rule, severity, state, prior_state, driver, opened, notified_at, resolved, evidence)
+              VALUES (2, 'svc:b', 'orphan', 'info', 'resolved', 'notified', 'agent', 200, 200, 300, '{"finding":"g","window":60}');
+            INSERT INTO incident_event (incident_id, ts, kind, detail) VALUES
+              (1, 100, 'opened', '{}'), (1, 100, 'owner', '{"dry_run":true}'), (1, 160, 'severity', '{}'),
+              (2, 200, 'opened', '{}'), (2, 200, 'notify', '{}'), (2, 250, 'ack', '{}'), (2, 300, 'resolve', '{}');
+            """)
+        old.close()
     }
-    try db.saveIncidents([incident(1), incident(2), incident(3)], events: [
-        // Observe mode: a dry run.
-        IncidentEvent(incidentID: 1, ts: 110, kind: .owner, detail: ["adapter": .string("owner"), "dry_run": .bool(true)]),
-        // Notify mode: a send that failed, then one that went through.
-        IncidentEvent(incidentID: 2, ts: 120, kind: .sendFailed, detail: ["adapter": .string("owner"), "dry_run": .bool(false)]),
-        IncidentEvent(incidentID: 2, ts: 130, kind: .owner, detail: ["adapter": .string("owner"), "dry_run": .bool(false), "status": .number(0)]),
-        IncidentEvent(incidentID: 2, ts: 140, kind: .owner, detail: ["adapter": .string("owner"), "dry_run": .bool(false), "status": .number(0)]),
-    ])
-    #expect(db.ownerDeliveries([1, 2, 3]) == [2: 130])
-    #expect(db.ownerDeliveries([]) == [:])
+    let db = try Database(path: path)
+    defer { db.close() }
+    let stored = try db.loadIncidents()
+    #expect(stored.open.map(\.id) == [1])
+    #expect(stored.open.first?.state == .open)
+    #expect(stored.open.first?.evidence.finding == "f")
+    #expect(stored.lastResolved.map(\.id) == [2])
+    #expect(stored.lastResolved.first?.resolved == 300)
+    #expect(stored.nextID == 3)
+    #expect(db.incidentEvents(1).map(\.kind) == [.opened, .severity])
+    #expect(db.incidentEvents(2).map(\.kind) == [.opened, .resolve])
 }
 
 @Test func schemaFiveRebuildsProcWithAnAppendOrderedIndex() throws {
@@ -168,7 +185,7 @@ private func sample(_ ts: Int64, cpu: Double = 10) -> SysSample {
     #expect(sql.contains("UNIQUE (start_us, pid)"))
     var version = ""
     try check.run("SELECT value FROM meta WHERE key = 'schema_version'") { row in version = row.text(0) }
-    #expect(version == "5")
+    #expect(version == String(Schema.version))
     var parent: Int64 = 0
     try check.run("SELECT parent_id FROM proc WHERE id = 8") { row in parent = row.int(0) }
     #expect(parent == 7)

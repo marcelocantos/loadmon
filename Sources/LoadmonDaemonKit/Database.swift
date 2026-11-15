@@ -548,11 +548,7 @@ public final class Database: @unchecked Sendable {
 
     // MARK: Incidents
 
-    private static let incidentColumns = """
-        id, workload, rule, severity, state, prior_state, driver, opened, notified_at, reminded_at,
-        escalated_at, resolved, acked_until, ack_count, owner_told, owner_problem, agent_escalated,
-        suspend_used, clear_since, evidence
-        """
+    private static let incidentColumns = "id, workload, rule, severity, state, opened, resolved, clear_since, evidence"
 
     /// Incidents and their events, in one transaction.
     public func saveIncidents(_ incidents: [Incident], events: [IncidentEvent]) throws {
@@ -565,23 +561,14 @@ public final class Database: @unchecked Sendable {
                 try writer.run(
                     """
                     INSERT INTO incident (\(Database.incidentColumns))
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT (id) DO UPDATE SET
-                      severity = excluded.severity, state = excluded.state, prior_state = excluded.prior_state,
-                      reminded_at = excluded.reminded_at, escalated_at = excluded.escalated_at,
-                      resolved = excluded.resolved, acked_until = excluded.acked_until,
-                      ack_count = excluded.ack_count, owner_told = excluded.owner_told,
-                      owner_problem = excluded.owner_problem, agent_escalated = excluded.agent_escalated,
-                      suspend_used = excluded.suspend_used, clear_since = excluded.clear_since,
-                      evidence = excluded.evidence
+                      severity = excluded.severity, state = excluded.state, resolved = excluded.resolved,
+                      clear_since = excluded.clear_since, evidence = excluded.evidence
                     """,
                     [
                         .integer(i.id), i.workload.map { .text($0) } ?? .null, .text(i.rule.rawValue),
-                        .text(i.severity.rawValue), .text(i.state.rawValue),
-                        i.priorState.map { .text($0.rawValue) } ?? .null, .text(i.driver.rawValue),
-                        time(i.opened), time(i.notifiedAt), time(i.remindedAt), time(i.escalatedAt),
-                        time(i.resolved), time(i.ackedUntil), .int(i.ackCount), .int(i.ownerTold ? 1 : 0),
-                        .int(i.ownerProblem ? 1 : 0), .int(i.agentEscalated ? 1 : 0), .int(i.suspendUsed ? 1 : 0),
+                        .text(i.severity.rawValue), .text(i.state.rawValue), time(i.opened), time(i.resolved),
                         time(i.clearSince), .text(IncidentJSON.text(IncidentJSON.evidence(i))),
                     ]
                 )
@@ -648,25 +635,6 @@ public final class Database: @unchecked Sendable {
         return out
     }
 
-    /// For each incident, when an owner message first went through: an `owner` event that was
-    /// a real send (a dry run in observe mode records `dry_run: true`; a failed send is `send_failed`).
-    public func ownerDeliveries(_ ids: [Int64]) -> [Int64: Double] {
-        guard !ids.isEmpty else { return [:] }
-        var out: [Int64: Double] = [:]
-        let marks = Array(repeating: "?", count: ids.count).joined(separator: ",")
-        read { db in
-            try db.run(
-                """
-                SELECT incident_id, MIN(ts) FROM incident_event
-                WHERE kind = 'owner' AND json_extract(detail, '$.dry_run') = 0 AND incident_id IN (\(marks))
-                GROUP BY incident_id
-                """,
-                ids.map { .integer($0) }
-            ) { row in out[row.int(0)] = Double(row.int(1)) }
-        }
-        return out
-    }
-
     public func incidentEvents(_ id: Int64) -> [IncidentEvent] {
         var out: [IncidentEvent] = []
         read { db in
@@ -682,20 +650,13 @@ public final class Database: @unchecked Sendable {
     private static func incident(_ row: Row) -> Incident? {
         guard let rule = RuleName(rawValue: row.text(2)),
               let severity = Severity(rawValue: row.text(3)),
-              let state = IncidentState(rawValue: row.text(4)),
-              let driver = DriverKind(rawValue: row.text(6))
+              let state = IncidentState(rawValue: row.text(4))
         else { return nil }
         func time(_ column: Int32) -> Double? { row.isNull(column) ? nil : Double(row.int(column)) }
-        let stored = IncidentJSON.parseEvidence(row.text(19))
-        var incident = Incident(
-            id: row.int(0), workload: row.isNull(1) ? nil : row.text(1), rule: rule, severity: severity,
-            state: state, priorState: row.isNull(5) ? nil : IncidentState(rawValue: row.text(5)), driver: driver,
-            opened: Double(row.int(7)), notifiedAt: Double(row.int(8)), remindedAt: time(9), escalatedAt: time(10),
-            resolved: time(11), ackedUntil: time(12), ackCount: Int(row.int(13)), ownerTold: row.int(14) != 0,
-            ownerProblem: row.int(15) != 0, suspendUsed: row.int(17) != 0, clearSince: time(18),
-            evidence: stored.evidence
-        )
-        incident.agentEscalated = row.int(16) != 0
+        let stored = IncidentJSON.parseEvidence(row.text(8))
+        var incident = Incident(id: row.int(0), workload: row.isNull(1) ? nil : row.text(1), rule: rule, severity: severity,
+                                state: state, opened: Double(row.int(5)), resolved: time(6), clearSince: time(7),
+                                evidence: stored.evidence)
         incident.processes = stored.processes
         return incident
     }

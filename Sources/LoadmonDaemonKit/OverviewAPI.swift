@@ -95,7 +95,6 @@ extension DaemonAPI {
 
     private func overviewIncidents() -> [String: Any] {
         let open = daemon.detector.openIncidents()
-        let delivered = daemon.database.ownerDeliveries(open.prefix(Overview.incidents).map(\.id))
         return [
             "open": open.count,
             "truncated": open.count > Overview.incidents,
@@ -105,12 +104,9 @@ extension DaemonAPI {
                     "rule": i.rule.rawValue,
                     "severity": i.severity.rawValue,
                     "state": i.state.rawValue,
-                    "driver": i.driver.rawValue,
                     "workload": i.workload.map { $0 as Any } ?? NSNull(),
                     "opened": i.opened,
                     "finding": DaemonAPI.cut(i.evidence.finding),
-                    "owner_told": i.ownerTold,
-                    "owner_delivered": delivered[i.id] != nil,
                 ]
             },
         ]

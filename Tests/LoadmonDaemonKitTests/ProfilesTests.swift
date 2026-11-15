@@ -374,7 +374,7 @@ private func run(_ book: inout ProfileBook, at t: Double, before: UInt64, after:
     defer { try? FileManager.default.removeItem(at: root) }
     let db = try Database(path: root.appendingPathComponent("loadmon.sqlite").path)
     defer { db.close() }
-    #expect(db.schemaVersion == 5)
+    #expect(db.schemaVersion == Schema.version)
     let runs = (0..<4).map { (i: Int) -> ProjectRun in
         let start = now + Double(i) * 1000
         let project = i == 3 ? "/w/other" : repo

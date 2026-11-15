@@ -6,7 +6,7 @@ import Foundation
 import Testing
 
 /// Journeys of docs/design.md section 19.3: the real daemon binary, the real kernel and the
-/// real API, with only the outbound commands stubbed. Run with `make journey`.
+/// real API, with only the outbound commands (T3's poll and `sen event`) stubbed. Run with `make journey`.
 
 private let enabled = ProcessInfo.processInfo.environment["LOADMON_JOURNEY"] == "1"
 /// Each journey's own thread: every test daemon sees every process on the machine, so two
@@ -46,11 +46,10 @@ private final class Journey {
     let stubLog: URL
     var daemon: Process?
 
-    /// `failT3`: the T3 command fails every call (poll and send); the owner stub still works.
     /// `thread`: the one T3 thread this journey's daemon may consider (its `scope.only`).
     /// `scope`: further `scope.only` globs, such as a test project's key. `{root}` stands for
     /// this journey's directory as the kernel reports it, so parallel journeys stay apart.
-    init(config: [String: Any], thread: String = threadID(0), failT3: Bool = false, scope: [String] = []) throws {
+    init(config: [String: Any], thread: String = threadID(0), scope: [String] = []) throws {
         root = FileManager.default.temporaryDirectory.appendingPathComponent("loadmon-journey-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         port = freePort()
@@ -76,22 +75,6 @@ private final class Journey {
             """
         try script.write(to: stub, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stub.path)
-        var t3 = stub
-        if failT3 {
-            t3 = root.appendingPathComponent("t3-failing")
-            let failing = """
-                #!/bin/sh
-                log='\(stubLog.path)'
-                printf 't3fail:' >> "$log"
-                for a in "$@"; do printf ' %s' "$a" >> "$log"; done
-                printf '\\n' >> "$log"
-                cat > /dev/null
-                echo 'no such thread' >&2
-                exit 1
-                """
-            try failing.write(to: t3, atomically: true, encoding: .utf8)
-            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: t3.path)
-        }
         var full = config
         var timing: [String: Any] = ["tick_seconds": 1, "fold_seconds": 5]
         for (key, value) in config["timing"] as? [String: Any] ?? [:] { timing[key] = value }
@@ -105,7 +88,9 @@ private final class Journey {
             locations["spec"] = spec.replacingOccurrences(of: "{root}", with: real)
             full["locations"] = locations
         }
-        full["notify"] = ["t3_path": t3.path, "blurter_path": stub.path, "commands": ["test": [stub.path, "{id}"]]]
+        // The stub stands in for both T3 and Sentinel's `sen`.
+        full["t3_path"] = stub.path
+        full["sen_path"] = stub.path
         let data = try JSONSerialization.data(withJSONObject: full, options: [.sortedKeys])
         try data.write(to: root.appendingPathComponent("config.json"))
     }
@@ -195,8 +180,18 @@ private final class Journey {
         return status
     }
 
+    /// The hints Sentinel was sent, as `kind id`.
+    var hints: [String] {
+        stubText.split(separator: "\n").compactMap { line -> String? in
+            let prefix = "argv: event --source loadmon --kind "
+            guard line.hasPrefix(prefix) else { return nil }
+            return line.dropFirst(prefix.count).replacingOccurrences(of: " --id ", with: " ")
+        }
+    }
+
+    var daemonLog: String { (try? String(contentsOf: root.appendingPathComponent("daemon.log"), encoding: .utf8)) ?? "" }
+
     var stubText: String { (try? String(contentsOf: stubLog, encoding: .utf8)) ?? "" }
-    var notifyLog: String { (try? String(contentsOf: root.appendingPathComponent("notify.log"), encoding: .utf8)) ?? "" }
 }
 
 private func waitUntil(_ seconds: Double, _ condition: () -> Bool) -> Bool {
@@ -219,13 +214,12 @@ private func burn(_ arguments: [String], environment: [String: String], in direc
     return process
 }
 
-/// Journeys 1 and 2: a stamped burner opens a `cpu_runaway` incident, in observe mode
-/// nothing is sent, and the incident resolves when the burner exits.
+/// Journeys 1 and 2: a stamped burner opens a `cpu_runaway` incident, Sentinel is hinted and
+/// no one else is told, and the incident resolves when the burner exits.
 @Test(.enabled(if: enabled), .timeLimit(.minutes(3)))
-func journeyDetectAndResolveInObserveMode() throws {
+func journeyDetectHintAndResolve() throws {
     let thread = threadID(1)
     let journey = try Journey(config: [
-        "mode": "observe",
         // 0.5 cores, not 2: on a host already at 100% the four burn threads get about one core.
         "rules": ["cpu_runaway": ["cores": 0.5, "seconds": 20], "clear_after_seconds": 5],
     ], thread: thread)
@@ -246,12 +240,17 @@ func journeyDetectAndResolveInObserveMode() throws {
         return incident != nil
     }, "no cpu_runaway incident for \(key); workloads: \(journey.get("/v1/workloads?window=60&limit=5") ?? "")")
     let id = (incident?["id"] as? NSNumber)?.intValue ?? 0
-    #expect(incident?["driver"] as? String == "agent")
-    #expect(incident?["owner_delivered"] as? Bool == false)
-    #expect(journey.get("/health")?.contains("incidents=1 mode=observe") == true)
+    #expect(incident?["state"] as? String == "open")
+    #expect(journey.get("/health")?.contains("incidents=1") == true)
     let health = journey.object("/v1/health")
-    #expect(health?["state"] as? String == "ok" && health?["mode"] as? String == "observe")
-    #expect(health?["config_ok"] as? Bool == true && health?["owner_send_ok"] as? Bool == true)
+    #expect(health?["state"] as? String == "ok" && health?["config_ok"] as? Bool == true)
+    #expect(waitUntil(15) { journey.hints.contains("incident.opened \(id)") }, "Sentinel was not hinted: \(journey.stubText)")
+    #expect(waitUntil(10) {
+        ((journey.object("/v1/health")?["sentinel_hints"] as? [String: Any])?["sent"] as? NSNumber)?.intValue ?? 0 >= 1
+    })
+    // The ack and escalate routes are gone: Loadmon takes no instructions about incidents.
+    #expect(journey.post("/v1/incidents/\(id)/ack", #"{"for_seconds": 60, "reason": "x"}"#,
+                         headers: ["Content-Type": "application/json", "X-Loadmon": "1"]) == 405)
 
     // loadmonctl sees it, with its evidence.
     let listed = try journey.ctl(["incidents"])
@@ -267,18 +266,13 @@ func journeyDetectAndResolveInObserveMode() throws {
     #expect(try journey.ctl(["workload", key]).status == 0)
     #expect(try journey.ctl(["incident", "99999"]).status == 3)
 
-    // Journey 2: observe sends nothing. The stub saw only read-only `thread show` polls, and
-    // notify.log holds the would-be notice.
-    // The driver poll is live (it is read-only): the stub must have been asked about the thread.
+    // Journey 2: Loadmon tells no one but Sentinel. The stub saw only read-only `thread show`
+    // polls (the driver poll is live: the stub must have been asked about the thread) and hints.
     #expect(waitUntil(20) { journey.stubText.contains("argv: thread show --json \(thread) --messages 0") },
             "T3 was never polled")
-    let log = journey.notifyLog
-    #expect(log.contains("\"dry_run\":true"))
-    #expect(log.contains("\"kind\":\"notice\""))
-    #expect(log.contains("Incident \(id) · rule cpu_runaway"))
-    #expect(log.contains("loadmonctl ack \(id)"))
     for line in journey.stubText.split(separator: "\n") where line.hasPrefix("argv:") {
-        #expect(line.hasPrefix("argv: thread show"), "a stub ran with \(line)")
+        #expect(line.hasPrefix("argv: thread show") || line.hasPrefix("argv: event --source loadmon --kind "),
+                "a stub ran with \(line)")
     }
 
     // Stop the burner: the workload ends and the incident resolves.
@@ -288,160 +282,26 @@ func journeyDetectAndResolveInObserveMode() throws {
         journey.incidents(all: true).first { ($0["id"] as? NSNumber)?.intValue == id }?["state"] as? String == "resolved"
     }, "incident \(id) did not resolve")
     #expect(journey.incidents(all: false).isEmpty)
+    #expect(waitUntil(15) { journey.hints.contains("incident.closed \(id)") }, "no closing hint: \(journey.hints)")
 }
 
-/// A development run without `scope.only` stays in observe mode, and a config asking for a
-/// mode this build does not have is reported as bad.
+/// A change of the disk level is a hint to Sentinel; a level that holds is not.
 @Test(.enabled(if: enabled), .timeLimit(.minutes(1)))
-func journeyAModeThisBuildLacksIsRefused() throws {
-    let unscoped = try Journey(config: ["mode": "notify"])
-    defer { unscoped.stop() }
-    // Journey sets scope.only; remove it to see the development guard.
-    let path = unscoped.root.appendingPathComponent("config.json")
+func journeyADiskLevelChangeHintsSentinel() throws {
+    let journey = try Journey(config: [:])
+    defer { journey.stop() }
+    try journey.start()
+    // Two folds at the real level, then force it low.
+    Thread.sleep(forTimeInterval: 12)
+    let path = journey.root.appendingPathComponent("config.json")
     var object = (try JSONSerialization.jsonObject(with: Data(contentsOf: path))) as? [String: Any] ?? [:]
-    object.removeValue(forKey: "scope")
+    let real = journey.object("/v1/pressure").flatMap { ($0["disk"] as? [String: Any])?["state"] as? String } ?? "ok"
+    let forced = real == "low" ? "critical" : "low"
+    object["dev"] = ["force_disk_state": forced]
     try JSONSerialization.data(withJSONObject: object).write(to: path)
-    try unscoped.start()
-    let health = unscoped.get("/health") ?? ""
-    #expect(health.contains("mode=observe"))
-    #expect(!health.contains("config=bad"))
-
-    let act = try Journey(config: ["mode": "act"])
-    defer { act.stop() }
-    try act.start()
-    let refused = act.get("/health") ?? ""
-    #expect(refused.contains("mode=observe"))
-    #expect(refused.contains("config=bad"))
-}
-
-/// The journeys of phase 5 share this config: `cpu_runaway` at 0.5 cores over 20 seconds, a
-/// 15-second grace, and no other rule able to fire within the run.
-private func notifyConfig(_ extra: [String: Any] = [:]) -> [String: Any] {
-    var config: [String: Any] = [
-        "mode": "notify",
-        "rules": ["cpu_runaway": ["cores": 0.5, "seconds": 20], "clear_after_seconds": 5, "grace_seconds": 15,
-                  "cpu_busy_seconds": 100_000],
-    ]
-    for (key, value) in extra { config[key] = value }
-    return config
-}
-
-private func openIncident(_ journey: Journey, _ key: String) -> Int {
-    var incident: [String: Any]?
-    #expect(waitUntil(90) {
-        incident = journey.incidents(all: false).first { $0["workload"] as? String == key && $0["rule"] as? String == "cpu_runaway" }
-        return incident != nil
-    }, "no cpu_runaway incident for \(key)")
-    return (incident?["id"] as? NSNumber)?.intValue ?? 0
-}
-
-private func threadSend(_ thread: String) -> String { "thread send --json \(thread) -" }
-
-/// Journey 3, first run: notify mode sends exactly one notice with the incident, the key and
-/// the three commands; an ack stops the reminder; escalate tells the owner and applies nothing.
-@Test(.enabled(if: enabled), .timeLimit(.minutes(4)))
-func journeyNotifyThenAckStopsTheReminder() throws {
-    let thread = threadID(3)
-    let journey = try Journey(config: notifyConfig(), thread: thread)
-    defer { journey.stop() }
-    try journey.start()
-    let key = "t3:\(thread)"
-    let burner = try burn(["--cpu", "4", "--seconds", "240"], environment: ["T3CODE_THREAD_ID": thread])
-    defer { if burner.isRunning { burner.terminate() } }
-    let id = openIncident(journey, key)
-    #expect(journey.get("/health")?.contains("mode=notify") == true)
-
-    #expect(waitUntil(20) { journey.calls(threadSend(thread)).count == 1 }, "no notice; stub: \(journey.stubText.suffix(2000))")
-    let notice = journey.calls(threadSend(thread)).first ?? ""
-    #expect(notice.contains("[loadmon] This workload's processes are creating excess load on this machine."))
-    #expect(notice.contains("Incident \(id) · rule cpu_runaway"))
-    #expect(notice.contains("loadmonctl workload \(key)"))
-    #expect(notice.contains("loadmonctl ack \(id) --for 30m"))
-    #expect(notice.contains("loadmonctl escalate \(id) --reason"))
-    #expect(journey.notifyLog.contains("\"dry_run\":false"))
-
-    // The POST rules of section 13.1, on the real listener.
-    let ack = "/v1/incidents/\(id)/ack"
-    let body = #"{"for_seconds": 1800, "reason": "x"}"#
-    #expect(journey.post(ack, body, headers: ["Content-Type": "application/json"]) == 403)
-    #expect(journey.post(ack, body, headers: ["Content-Type": "application/json", "X-Loadmon": "1",
-                                               "Origin": "http://example.com"]) == 403)
-    #expect(journey.post(ack, body, headers: ["Content-Type": "text/plain", "X-Loadmon": "1"]) == 415)
-
-    let acked = try journey.ctl(["ack", "\(id)", "--for", "30m", "--reason", "the journey needs this load", "--json"])
-    #expect(acked.status == 0)
-    #expect(acked.output.contains("acked_until"))
-    #expect(try journey.ctl(["ack", "99999", "--for", "1m", "--reason", "x"]).status == 3)
-    #expect(try journey.ctl(["ack", "\(id)", "--for", "1m", "--reason", "   "]).status == 1)
-
-    // Twice the grace: no reminder, still notified.
-    Thread.sleep(forTimeInterval: 35)
-    #expect(journey.calls(threadSend(thread)).count == 1, "a reminder went out despite the ack")
-    let state = journey.incidents(all: false).first { ($0["id"] as? NSNumber)?.intValue == id }?["state"] as? String
-    #expect(state == "notified")
-
-    // Escalate hands it to the owner with a problem keyed /agent, once.
-    #expect(try journey.ctl(["escalate", "\(id)", "--reason", "the fix would delete the journey's data"]).status == 0)
-    #expect(try journey.ctl(["escalate", "\(id)", "--reason", "again"]).status == 0)
-    #expect(waitUntil(10) { journey.calls("send --app loadmon --severity problem").count == 1 })
-    Thread.sleep(forTimeInterval: 2)
-    let problems = journey.calls("send --app loadmon --severity problem")
-    #expect(problems.count == 1)
-    #expect(problems.first?.contains("--key \(key)/cpu_runaway/\(id)/agent") == true)
-    #expect(problems.first?.contains("The agent says: the fix would delete the journey's data") == true)
-    #expect(burner.isRunning, "escalate must not touch the processes")
-}
-
-/// Journey 3, second run: without an ack the driver gets exactly one reminder, then the owner
-/// one escalation, and nothing more.
-@Test(.enabled(if: enabled), .timeLimit(.minutes(5)))
-func journeyNoAckRemindsOnceThenTellsTheOwner() throws {
-    let thread = threadID(4)
-    let journey = try Journey(config: notifyConfig(), thread: thread)
-    defer { journey.stop() }
-    try journey.start()
-    let key = "t3:\(thread)"
-    let burner = try burn(["--cpu", "4", "--seconds", "280"], environment: ["T3CODE_THREAD_ID": thread])
-    defer { if burner.isRunning { burner.terminate() } }
-    let id = openIncident(journey, key)
-    #expect(waitUntil(20) { journey.calls(threadSend(thread)).count == 1 }, "no notice")
-    #expect(waitUntil(40) { journey.calls(threadSend(thread)).count == 2 }, "no reminder")
-    #expect(journey.calls(threadSend(thread)).last?.contains("[loadmon] Reminder: incident \(id) is unchanged.") == true)
-    let escalation = "send --app loadmon --severity info"
-    #expect(waitUntil(40) { journey.calls(escalation).count == 1 }, "no escalation to the owner")
-    #expect(journey.calls(escalation).first?.contains("--key \(key)/cpu_runaway/\(id) ") == true)
-
-    Thread.sleep(forTimeInterval: 60)
-    #expect(journey.calls(threadSend(thread)).count == 2, "a third driver message went out")
-    #expect(journey.calls(escalation).count == 1)
-    #expect(journey.calls("send --app loadmon").count == 1)
-    #expect(journey.incidents(all: false).first { ($0["id"] as? NSNumber)?.intValue == id }?["state"] as? String == "escalated")
-}
-
-/// Section 11.1: a driver send that fails is retried once, then its content goes to the owner.
-@Test(.enabled(if: enabled), .timeLimit(.minutes(3)))
-func journeyAnUndeliverableNoticeGoesToTheOwner() throws {
-    let thread = threadID(5)
-    let journey = try Journey(config: notifyConfig(["timing": ["retry_seconds": 2]]), thread: thread, failT3: true)
-    defer { journey.stop() }
-    try journey.start()
-    let key = "t3:\(thread)"
-    let burner = try burn(["--cpu", "4", "--seconds", "150"], environment: ["T3CODE_THREAD_ID": thread])
-    defer { if burner.isRunning { burner.terminate() } }
-    let id = openIncident(journey, key)
-    let undelivered = "send --app loadmon --severity info"
-    #expect(waitUntil(30) { journey.calls(undelivered).contains { $0.contains("/undelivered") } },
-            "the owner never got the undelivered notice; stub: \(journey.stubText.suffix(2000))")
-    let sends = journey.stubText.split(separator: "\n").filter { $0.hasPrefix("t3fail: thread send") }
-    #expect(sends.count == 2, "expected one send and one retry, got \(sends.count)")
-    let owner = journey.calls(undelivered).first { $0.contains("/undelivered") } ?? ""
-    #expect(owner.contains("Incident \(id) · rule cpu_runaway"))
-    let detail = journey.object("/v1/incidents/\(id)")
-    let events = detail?["events"] as? [[String: Any]] ?? []
-    #expect(waitUntil(10) {
-        (journey.object("/v1/incidents/\(id)")?["events"] as? [[String: Any]] ?? []).filter { $0["kind"] as? String == "send_failed" }.count == 2
-    }, "events: \(events)")
-    #expect(journey.get("/health")?.contains("owner_send=failing") == false)
+    #expect(waitUntil(20) { journey.hints.contains("disk.level \(forced)") }, "no disk hint: \(journey.stubText)")
+    Thread.sleep(forTimeInterval: 12)
+    #expect(journey.hints.filter { $0.hasPrefix("disk.level") } == ["disk.level \(forced)"], "\(journey.hints)")
 }
 
 // MARK: Profiles (section 22)
@@ -478,9 +338,8 @@ func journeyAProjectsUsualBurstStaysQuietUnlessTheDiskIsLow() throws {
     let window = 20
     func config(disk: String) -> [String: Any] {
         [
-            "mode": "notify",
             "rules": ["disk_writer": ["seconds": window, "min_gib": 0.05, "written_gib": 1000],
-                      "clear_after_seconds": 3, "cooldown_seconds": 0, "grace_seconds": 600],
+                      "clear_after_seconds": 3, "cooldown_seconds": 0],
             "dev": ["force_disk_state": disk],
             // One run trains the profile; a burst within twice its peak is usual. The floor is
             // far above this host's free space only when the test asks for it.
@@ -496,11 +355,11 @@ func journeyAProjectsUsualBurstStaysQuietUnlessTheDiskIsLow() throws {
     // disk_writer's share clause needs a whole window of history first.
     Thread.sleep(forTimeInterval: Double(window) + 6)
 
-    // First burst: no profile yet, so disk_writer fires and the thread is told.
+    // First burst: no profile yet, so disk_writer fires and Sentinel is hinted.
     let first = try burn(["--delay", "5", "--write", "400", "--hold", "12"], environment: environment, in: repo)
-    #expect(waitUntil(60) { !incidents(journey, key, "disk_writer").isEmpty }, "the first burst opened no disk_writer incident: workload \(journey.get("/v1/workloads/\(key)?window=120") ?? "none"); profiles \(journey.get("/v1/profiles") ?? ""); pressure \(journey.get("/v1/pressure") ?? ""); notify.log \(journey.notifyLog); burner exit \(first.isRunning ? "running" : String(first.terminationStatus)); daemon log \((try? String(contentsOf: journey.root.appendingPathComponent("daemon.log"), encoding: .utf8)) ?? "")")
+    #expect(waitUntil(60) { !incidents(journey, key, "disk_writer").isEmpty }, "the first burst opened no disk_writer incident: workload \(journey.get("/v1/workloads/\(key)?window=120") ?? "none"); profiles \(journey.get("/v1/profiles") ?? ""); pressure \(journey.get("/v1/pressure") ?? ""); burner exit \(first.isRunning ? "running" : String(first.terminationStatus)); daemon log \((try? String(contentsOf: journey.root.appendingPathComponent("daemon.log"), encoding: .utf8)) ?? "")")
     first.waitUntilExit()
-    #expect(waitUntil(60) { journey.calls("thread send --json \(thread)").count == 1 }, "the first notice was not sent")
+    #expect(waitUntil(60) { journey.hints.filter { $0.hasPrefix("incident.opened") }.count == 1 }, "the first hint was not sent")
     // The run ends after its quiet spell and is filed with its sizes; the incident clears.
     #expect(waitUntil(60) { runs(journey, repo.path).count == 1 }, "the first run was not recorded: \(journey.get("/v1/profiles") ?? "")")
     let learned = runs(journey, repo.path).first
@@ -509,8 +368,8 @@ func journeyAProjectsUsualBurstStaysQuietUnlessTheDiskIsLow() throws {
     #expect(project(journey, repo.path)?["trained"] as? Bool == true)
     #expect(waitUntil(60) { journey.incidents(all: false).isEmpty }, "the first incident did not resolve")
 
-    // Second burst, the same size: within the envelope, so quiet. No incident, no message, and
-    // the decision is readable on /v1/profiles and in notify.log.
+    // Second burst, the same size: within the envelope, so quiet. No incident, no hint, and
+    // the decision is readable on /v1/profiles and in the daemon's log.
     let second = try burn(["--delay", "5", "--write", "400", "--hold", "12"], environment: environment, in: repo)
     #expect(waitUntil(60) {
         let log = journey.object("/v1/profiles")?["quiet_log"] as? [[String: Any]] ?? []
@@ -519,8 +378,8 @@ func journeyAProjectsUsualBurstStaysQuietUnlessTheDiskIsLow() throws {
     second.waitUntilExit()
     #expect(waitUntil(60) { runs(journey, repo.path).count == 2 }, "the second run was not recorded: \(journey.get("/v1/profiles") ?? "")")
     #expect(incidents(journey, key, "disk_writer").count == 1, "the usual burst opened an incident")
-    #expect(journey.calls("thread send --json \(thread)").count == 1, "the usual burst sent a message")
-    #expect(journey.notifyLog.contains("\"quiet\":true"))
+    #expect(journey.hints.filter { $0.hasPrefix("incident.opened") }.count == 1, "the usual burst sent a hint")
+    #expect(journey.daemonLog.contains("loadmon: quiet disk_writer on \(key)"))
     let shown = try journey.ctl(["profiles"])
     #expect(shown.status == 0)
     #expect(shown.output.contains("repo · \(repo.path) · 2 runs"))
@@ -532,8 +391,10 @@ func journeyAProjectsUsualBurstStaysQuietUnlessTheDiskIsLow() throws {
         c["timing"] = ["tick_seconds": 1, "fold_seconds": 5]
         c["scope"] = (try? JSONSerialization.jsonObject(with: Data(contentsOf: journey.root.appendingPathComponent("config.json")))
             as? [String: Any])?["scope"]
-        c["notify"] = (try? JSONSerialization.jsonObject(with: Data(contentsOf: journey.root.appendingPathComponent("config.json")))
-            as? [String: Any])?["notify"]
+        let current = (try? JSONSerialization.jsonObject(with: Data(contentsOf: journey.root.appendingPathComponent("config.json")))
+            as? [String: Any]) ?? [:]
+        c["t3_path"] = current["t3_path"]
+        c["sen_path"] = current["sen_path"]
         return c
     }(), options: [.sortedKeys])
     try critical.write(to: journey.root.appendingPathComponent("config.json"))
@@ -551,13 +412,12 @@ func journeyAProjectsUsualBurstStaysQuietUnlessTheDiskIsLow() throws {
     #expect(detail?["severity"] as? String == "critical")
 }
 
-/// Journey 7: a run that leaves space behind in its project is the owner's to decide; the
-/// incident resolves when the space is freed.
+/// Journey 7: a run that leaves space behind in its project opens an incident and hints
+/// Sentinel; the incident resolves when the space is freed.
 @Test(.enabled(if: enabled), .timeLimit(.minutes(5)))
-func journeySpaceAProjectKeepsAfterARunGoesToTheOwner() throws {
+func journeySpaceAProjectKeepsAfterARunIsAnIncident() throws {
     let thread = threadID(7)
     let journey = try Journey(config: [
-        "mode": "notify",
         "rules": ["clear_after_seconds": 3, "cpu_busy_seconds": 100_000],
         "profiles": ["run_quiet_seconds": 8, "run_min_cores": 0.3, "run_min_written_mib": 100_000,
                      "measure_reuse_seconds": 0, "retained_min_gib": 0.05, "remeasure_seconds": 3],
@@ -583,30 +443,23 @@ func journeySpaceAProjectKeepsAfterARunGoesToTheOwner() throws {
         return incident != nil
     }, "no incident for the space kept: \(journey.get("/v1/profiles") ?? "")")
     #expect(incident?["rule"] as? String == "disk_retained")
-    #expect(incident?["driver"] as? String == "owner")
-    #expect(waitUntil(30) { journey.calls("send --app loadmon --severity info").contains { $0.contains("disk_retained on repo") } },
-            "the owner was not told: \(journey.stubText)")
-    let told = journey.calls("send --app loadmon --severity info").first { $0.contains("disk_retained on repo") } ?? ""
-    #expect(told.contains("Project repo kept 160 MiB more on disk after its run ended"))
-    // The send went through, so the incident says so (🎯T7.3).
-    #expect(waitUntil(15) {
-        journey.incidents(all: false).first { $0["workload"] as? String == projectKey }?["owner_delivered"] as? Bool == true
-    }, "owner_delivered never became true: \(journey.incidents(all: false))")
+    let id = (incident?["id"] as? NSNumber)?.intValue ?? 0
+    let finding = ((incident?["evidence"] as? [String: Any])?["finding"] as? String) ?? ""
+    #expect(finding.contains("Project repo kept 160 MiB more on disk after its run ended"), "finding: \(finding)")
+    #expect(waitUntil(15) { journey.hints.contains("incident.opened \(id)") }, "Sentinel was not hinted: \(journey.hints)")
 
-    // Freed: the next measurement clears the alert, the incident resolves, and the owner gets an ok.
+    // Freed: the next measurement clears the alert and the incident resolves.
     try FileManager.default.removeItem(at: output)
     #expect(waitUntil(60) { journey.incidents(all: false).isEmpty }, "the incident did not resolve after the space was freed")
-    #expect(waitUntil(30) { journey.calls("send --app loadmon --severity ok").contains { $0.contains("Resolved: disk_retained on repo") } },
-            "the owner got no ok")
+    #expect(waitUntil(15) { journey.hints.contains("incident.closed \(id)") }, "no closing hint: \(journey.hints)")
 }
 
 /// Journey 8: a run that leaves space in its project's own location outside the tree (its
-/// DerivedData folder, named in the curator's spec) is counted, and the owner is told.
+/// DerivedData folder, named in the curator's spec) is counted, and Sentinel is hinted.
 @Test(.enabled(if: enabled), .timeLimit(.minutes(5)))
-func journeySpaceKeptInAProjectsLocationOutsideItsTreeGoesToTheOwner() throws {
+func journeySpaceKeptInAProjectsLocationOutsideItsTreeIsAnIncident() throws {
     let thread = threadID(8)
     let journey = try Journey(config: [
-        "mode": "notify",
         "rules": ["clear_after_seconds": 3, "cpu_busy_seconds": 100_000],
         "profiles": ["run_quiet_seconds": 8, "run_min_cores": 0.3, "run_min_written_mib": 100_000,
                      "measure_reuse_seconds": 0, "retained_min_gib": 0.05, "remeasure_seconds": 3],
@@ -659,11 +512,10 @@ func journeySpaceKeptInAProjectsLocationOutsideItsTreeGoesToTheOwner() throws {
         return incident != nil
     }, "no incident for the space kept: \(journey.get("/v1/profiles") ?? "")")
     #expect(incident?["rule"] as? String == "disk_retained")
-    #expect(incident?["driver"] as? String == "owner")
-    #expect(waitUntil(30) { journey.calls("send --app loadmon --severity info").contains { $0.contains("disk_retained on repo") } },
-            "the owner was not told: \(journey.stubText)")
-    let told = journey.calls("send --app loadmon --severity info").first { $0.contains("disk_retained on repo") } ?? ""
-    #expect(told.contains("Project repo kept 160 MiB more on disk after its run ended"))
+    let finding = ((incident?["evidence"] as? [String: Any])?["finding"] as? String) ?? ""
+    #expect(finding.contains("Project repo kept 160 MiB more on disk after its run ended"), "finding: \(finding)")
+    #expect(waitUntil(15) { journey.hints.contains("incident.opened \((incident?["id"] as? NSNumber)?.intValue ?? 0)") },
+            "Sentinel was not hinted: \(journey.hints)")
 
     try FileManager.default.removeItem(at: output)
     #expect(waitUntil(60) { journey.incidents(all: false).isEmpty }, "the incident did not resolve after the space was freed")
@@ -674,7 +526,7 @@ func journeySpaceKeptInAProjectsLocationOutsideItsTreeGoesToTheOwner() throws {
 @Test(.enabled(if: enabled), .timeLimit(.minutes(4)))
 func journeyAWorkloadsHourSurvivesARestart() throws {
     let thread = threadID(9)
-    let journey = try Journey(config: ["mode": "observe"], thread: thread)
+    let journey = try Journey(config: [:], thread: thread)
     defer { journey.stop() }
     try journey.start()
     let key = "t3:\(thread)"

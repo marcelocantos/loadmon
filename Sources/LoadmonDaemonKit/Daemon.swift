@@ -18,10 +18,6 @@ public enum Defaults {
     public static let detailNetPercent = 50.0
     /// No fold for this many fold periods means the writer is broken.
     public static let staleFolds: Int64 = 2
-    public static let sendRetrySeconds = 60.0
-    public static let sendTimeoutSeconds = 30.0
-    /// A failed owner message is retried at this many following evaluations.
-    public static let ownerRetries = 3
 }
 
 /// The system figures of the latest tick, and what they were measured on.
@@ -57,9 +53,10 @@ public struct DaemonSnapshot: Sendable {
     public var foldSeconds: Int64 = Defaults.foldSeconds
     public var level: Level = .ok
     public var incidentsOpen = 0
-    public var mode: Mode = .observe
     public var configError: String?
-    public var ownerSendFailing = false
+    /// Hints to Sentinel that went through, and those dropped (section 11).
+    public var hintsSent = 0
+    public var hintsDropped = 0
 }
 
 public struct DaemonOptions: Sendable {
@@ -166,7 +163,7 @@ public final class Daemon: @unchecked Sendable {
         self.locations = locations
         detector = Detector(
             configFile: configFile, development: options.development, home: options.home,
-            dataDirectory: options.dataDirectory, ncpu: system.ncpu, ramBytes: ProcessInfo.processInfo.physicalMemory,
+            ncpu: system.ncpu, ramBytes: ProcessInfo.processInfo.physicalMemory,
             tickSeconds: config.tickSeconds, stored: try database.loadIncidents(),
             runs: database.loadRuns(perProject: config.profiles.historyRuns), resolver: resolver,
             measure: { project in ProjectSize.bytes(project, resolver: resolver, extra: locations.projectRoots(project)) },
@@ -209,7 +206,6 @@ public final class Daemon: @unchecked Sendable {
             tickSeconds: config.tickSeconds,
             foldSeconds: config.foldSeconds,
             incidentsOpen: detector.openCount,
-            mode: detector.mode,
             configError: configFile.error
         )
         volumeTotal = HostProbe.volume(options.home)?.totalBytes ?? 0
@@ -715,7 +711,6 @@ public final class Daemon: @unchecked Sendable {
     private func runDetector(now: Double, batch: FoldBatch) {
         detector.fold(
             now: now, seconds: Double(foldSeconds), batch: batch,
-            title: { [weak self] key in self?.workloadView(key)?.title },
             processes: { [weak self] key, dimension, window in
                 self?.heaviest(workload: key, by: dimension, window: window, now: now) ?? []
             }
@@ -729,9 +724,10 @@ public final class Daemon: @unchecked Sendable {
         stateLock.lock()
         published.level = detector.pressure.level
         published.incidentsOpen = detector.openCount
-        published.mode = detector.mode
         published.configError = configFile.error
-        published.ownerSendFailing = detector.ownerSendFailing
+        let hints = detector.hintCounts
+        published.hintsSent = hints.sent
+        published.hintsDropped = hints.dropped
         stateLock.unlock()
     }
 
@@ -750,9 +746,9 @@ public final class Daemon: @unchecked Sendable {
         return rows.sorted { measure($0) == measure($1) ? $0.id < $1.id : measure($0) > measure($1) }
             .prefix(Detector.evidenceProcesses)
             .map { row in
-                EvidenceProcess(id: row.id.key.text, pid: row.id.pid, name: MessageText.clean(row.name),
+                EvidenceProcess(id: row.id.key.text, pid: row.id.pid, name: TextSafety.clean(row.name),
                                 cpuCores: Double(row.cpuNs &+ row.reapedNs) / 1e9 / seconds, memBytes: row.memMax,
-                                writtenBytes: row.writtenBytes, cwd: MessageText.clean(row.cwd))
+                                writtenBytes: row.writtenBytes, cwd: TextSafety.clean(row.cwd))
             }
     }
 

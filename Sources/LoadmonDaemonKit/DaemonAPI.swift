@@ -23,10 +23,6 @@ public struct DaemonAPI {
     }
 
     public func reply(_ request: HTTPRequest, now: Double = Date().timeIntervalSince1970) -> APIReply {
-        if request.method == "POST" {
-            guard let parsed = LoadmonAPI.parseTarget(request.target) else { return LoadmonAPI.badRequest("bad request") }
-            return incidentPost(path: parsed.path, body: request.body, now: now) ?? LoadmonAPI.notFound()
-        }
         return reply(method: request.method, target: request.target, now: now)
     }
 
@@ -96,14 +92,13 @@ public struct DaemonAPI {
         let installed = snap.installed.map { iso($0) } ?? "unknown"
         let sample = tick.sample
         var line = String(
-            format: "%@ cpu=%.1f gpu=%.1f net=%.1f disk=%.1f age=%ds writer=user mem=%.1f schema=%d installed=%@ rows=%d level=%@ incidents=%d mode=%@",
+            format: "%@ cpu=%.1f gpu=%.1f net=%.1f disk=%.1f age=%ds writer=user mem=%.1f schema=%d installed=%@ rows=%d level=%@ incidents=%d",
             fresh ? "ok" : "stale",
             sample.cpu, sample.gpu, sample.net, sample.diskIO, age,
             sample.mem, schema, installed, snap.lastFoldRows,
-            snap.level.rawValue, snap.incidentsOpen, snap.mode.rawValue
+            snap.level.rawValue, snap.incidentsOpen
         )
         if snap.configError != nil { line += " config=bad" }
-        if snap.ownerSendFailing { line += " owner_send=failing" }
         return line + "\n"
     }
 
@@ -152,12 +147,11 @@ public struct DaemonAPI {
             "started": snap.started,
             "installed": snap.installed.map { DaemonAPI.iso($0) as Any } ?? NSNull(),
             "schema": daemon.database.schemaVersion,
-            "mode": snap.mode.rawValue,
             "level": snap.level.rawValue,
             "incidents_open": snap.incidentsOpen,
             "config_ok": snap.configError == nil,
             "config_error": snap.configError.map { $0 as Any } ?? NSNull(),
-            "owner_send_ok": !snap.ownerSendFailing,
+            "sentinel_hints": ["sent": snap.hintsSent, "dropped": snap.hintsDropped],
             "census": ["scanning": census?.scanning ?? false,
                        "measured_at": census?.measuredAt.map { $0 as Any } ?? NSNull()] as [String: Any],
         ]
@@ -169,7 +163,7 @@ public struct DaemonAPI {
             if raw == "1" { daemon.requestDetail() }
         }
         var body: [String: Any] = ["api": DaemonAPI.apiVersion, "level": snap.level.rawValue,
-                                   "incidents_open": snap.incidentsOpen, "mode": snap.mode.rawValue]
+                                   "incidents_open": snap.incidentsOpen]
         if let problem = snap.configError { body["config_error"] = problem }
         if let tick = snap.tick, let at = snap.tickAt {
             let sample = tick.sample
@@ -239,8 +233,6 @@ public struct DaemonAPI {
                 "/v1/pressure",
                 "/v1/incidents?state=open|all&workload=&limit=",
                 "/v1/incidents/{id}",
-                "POST /v1/incidents/{id}/ack {for_seconds, reason}",
-                "POST /v1/incidents/{id}/escalate {reason}",
                 "/v1/profiles?project=",
                 "/v1/profiles/seed",
                 "/v1/locations",

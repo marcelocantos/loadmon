@@ -3,14 +3,8 @@
 
 import Foundation
 
-/// How far Loadmon may go when an incident opens. Section 10.5 of docs/design.md.
-public enum Mode: String, Sendable, CaseIterable {
-    case observe, notify, act
-}
-
 /// Thresholds of the rules in section 9.2. Every window is in seconds.
 public struct RuleConfig: Equatable, Sendable {
-    public var graceSeconds: Double = 600
     public var clearAfterSeconds: Double = 300
     public var cooldownSeconds: Double = 3600
     public var cpuBusyPercent: Double = 85
@@ -42,11 +36,6 @@ public struct RuleConfig: Equatable, Sendable {
     /// The least a workload must have written in the window to be named by the share clause.
     public var diskWriterMinGiB: Double = 1
     public var unattributedSeconds: Double = 900
-    /// Longest an ack may last: `orphan` gets the long one.
-    public var maxAckOrphanSeconds: Double = 8 * 3600
-    public var maxAckSeconds: Double = 3600
-    /// The third ack of one incident also tells the owner.
-    public var ackTellsOwnerAt = 3
 
     public init() {}
 
@@ -70,16 +59,6 @@ public struct ScopeConfig: Equatable, Sendable {
     }
 }
 
-public struct NotifyConfig: Equatable, Sendable {
-    public var t3Path = "~/.t3/bin/t3"
-    public var blurterPath = "/opt/homebrew/bin/blurter"
-    public var commands: [String: [String]] = [:]
-    public var perWorkloadPerDay = 6
-    public var perHour = 20
-    public var ownerInfoPerHour = 10
-    public init() {}
-}
-
 public struct DevConfig: Equatable, Sendable {
     /// `warn` or `critical`.
     public var forceMemoryState: String?
@@ -90,34 +69,29 @@ public struct DevConfig: Equatable, Sendable {
 
 /// `config.json` in the data directory. Section 18 of docs/design.md.
 public struct DaemonConfig: Equatable, Sendable {
-    public var mode: Mode = .observe
     public var scope = ScopeConfig()
     public var attribution = AttributionConfig()
     public var rules = RuleConfig()
-    public var notify = NotifyConfig()
+    /// Read for the `orphan` rule's driver state (section 7.5).
+    public var t3Path = "~/.t3/bin/t3"
+    /// Where hints to Sentinel go (section 11). Empty: none are sent. A development run
+    /// sends none unless its config names one.
+    public var senPath = "~/.local/bin/sen"
     public var profiles = ProfileConfig()
     public var locations = LocationConfig()
-    public var neverTouch = ["loginwindow", "Dock", "Finder", "WindowServer", "SystemUIServer", "ControlCenter",
-                             "Terminal", "iTerm2", "Ghostty", "tmux", "sshd", "launchd", "supervisord"]
-    public var suspendAfterSeconds: Double = 120
-    public var suspendMaxSeconds: Double = 3600
     public var tickSeconds = Defaults.tickSeconds
     public var foldSeconds = Defaults.foldSeconds
-    /// How long a driver adapter waits before its one retry (section 11.1).
-    public var retrySeconds = Defaults.sendRetrySeconds
     public var dev = DevConfig()
 
     public init() {}
 
-    /// Modes this build will run. Phase 5 adds `notify` (section 20.5); `act` arrives in phase 6.
-    public static let availableModes: Set<Mode> = [.observe, .notify]
-
-    /// The mode the daemon actually runs in. A development run is held to `observe`
-    /// unless `scope.only` limits it to test workloads (section 9.4).
-    public func effectiveMode(development: Bool) -> Mode {
-        guard DaemonConfig.availableModes.contains(mode) else { return .observe }
-        if development, scope.only.isEmpty { return .observe }
-        return mode
+    /// The defaults for a run: a development run sends Sentinel nothing unless told to.
+    public static func defaults(development: Bool, home: String) -> DaemonConfig {
+        var config = DaemonConfig()
+        if development { config.senPath = "" }
+        config.t3Path = expandTilde(config.t3Path, home: home)
+        config.senPath = expandTilde(config.senPath, home: home)
+        return config
     }
 
     public enum ConfigError: Error, CustomStringConvertible {
@@ -136,13 +110,10 @@ public struct DaemonConfig: Equatable, Sendable {
     /// `timing` and `dev` are honoured only in a development run.
     public static func parse(_ data: Data, development: Bool, home: String) throws -> DaemonConfig {
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw ConfigError.notAnObject }
-        var config = DaemonConfig()
+        var config = DaemonConfig.defaults(development: development, home: home)
         let reader = Reader(root)
-        if let raw = try reader.string("mode") {
-            guard let mode = Mode(rawValue: raw) else { throw ConfigError.bad("mode") }
-            guard availableModes.contains(mode) else { throw ConfigError.bad("mode (\(raw) is not available in this build)") }
-            config.mode = mode
-        }
+        if let path = try reader.string("t3_path") { config.t3Path = expandTilde(path, home: home) }
+        if let path = try reader.string("sen_path") { config.senPath = expandTilde(path, home: home) }
         if let scope = try reader.object("scope") {
             config.scope.only = try scope.strings("only") ?? []
             config.scope.exempt = try scope.strings("exempt") ?? []
@@ -153,7 +124,6 @@ public struct DaemonConfig: Equatable, Sendable {
         }
         if let rules = try reader.object("rules") {
             var r = config.rules
-            try rules.number("grace_seconds", &r.graceSeconds)
             try rules.number("clear_after_seconds", &r.clearAfterSeconds)
             try rules.number("cooldown_seconds", &r.cooldownSeconds)
             try rules.number("cpu_busy_percent", &r.cpuBusyPercent)
@@ -185,25 +155,6 @@ public struct DaemonConfig: Equatable, Sendable {
                 try o.number("min_gib", &r.diskWriterMinGiB)
             }
             config.rules = r
-        }
-        if let notify = try reader.object("notify") {
-            if let path = try notify.string("t3_path") { config.notify.t3Path = path }
-            if let path = try notify.string("blurter_path") { config.notify.blurterPath = path }
-            if let commands = try notify.object("commands") {
-                for key in commands.keys {
-                    guard let argv = try commands.strings(key), !argv.isEmpty else { throw ConfigError.bad("notify.commands.\(key)") }
-                    config.notify.commands[key] = argv.map { expandTilde($0, home: home) }
-                }
-            }
-            var perDay = Double(config.notify.perWorkloadPerDay)
-            var perHour = Double(config.notify.perHour)
-            var ownerPerHour = Double(config.notify.ownerInfoPerHour)
-            try notify.number("per_workload_per_day", &perDay)
-            try notify.number("per_hour", &perHour)
-            try notify.number("owner_info_per_hour", &ownerPerHour)
-            config.notify.perWorkloadPerDay = Int(perDay)
-            config.notify.perHour = Int(perHour)
-            config.notify.ownerInfoPerHour = Int(ownerPerHour)
         }
         if let profiles = try reader.object("profiles") {
             var p = config.profiles
@@ -268,13 +219,6 @@ public struct DaemonConfig: Equatable, Sendable {
             }
             config.locations = l
         }
-        config.notify.t3Path = expandTilde(config.notify.t3Path, home: home)
-        config.notify.blurterPath = expandTilde(config.notify.blurterPath, home: home)
-        if let actions = try reader.object("actions") {
-            if let names = try actions.strings("never_touch") { config.neverTouch = names }
-            try actions.number("suspend_after_seconds", &config.suspendAfterSeconds)
-            try actions.number("suspend_max_seconds", &config.suspendMaxSeconds)
-        }
         if development {
             if let timing = try reader.object("timing") {
                 try timing.number("tick_seconds", &config.tickSeconds)
@@ -282,8 +226,6 @@ public struct DaemonConfig: Equatable, Sendable {
                 try timing.number("fold_seconds", &fold)
                 guard config.tickSeconds >= 0.5, fold >= config.tickSeconds else { throw ConfigError.bad("timing") }
                 config.foldSeconds = Int64(fold)
-                try timing.number("retry_seconds", &config.retrySeconds)
-                guard config.retrySeconds >= 0 else { throw ConfigError.bad("timing.retry_seconds") }
             }
             if let dev = try reader.object("dev") {
                 config.dev.forceMemoryState = try dev.string("force_memory_state")
@@ -394,8 +336,7 @@ public final class ConfigFile: @unchecked Sendable {
         self.path = path
         self.development = development
         self.home = home
-        current = DaemonConfig()
-        current.notify.t3Path = DaemonConfig.expandTilde(current.notify.t3Path, home: home)
+        current = DaemonConfig.defaults(development: development, home: home)
         _ = reload()
     }
 
@@ -424,8 +365,7 @@ public final class ConfigFile: @unchecked Sendable {
             present = false
             stamp = nil
             problem = nil
-            var fresh = DaemonConfig()
-            fresh.notify.t3Path = DaemonConfig.expandTilde(fresh.notify.t3Path, home: home)
+            let fresh = DaemonConfig.defaults(development: development, home: home)
             let changed = fresh != current
             current = fresh
             return changed

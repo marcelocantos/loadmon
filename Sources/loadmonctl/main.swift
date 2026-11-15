@@ -47,8 +47,6 @@ let usage = """
       incidents [--all]                   open incidents (or all)
       incident <id>                       one incident with evidence and events; exit 3 unknown
       selfcheck [--minutes 10]            measure Loadmon's own cost against its gates; exit 1 on a failure
-      ack <id> --for 30m --reason TEXT    the load is needed for a while; exit 3 unknown
-      escalate <id> --reason TEXT         the only fix is destructive: hand it to the owner; exit 3 unknown
       profiles [--project PATH]           each project's usual runs, and what its profile keeps quiet
       locations [--candidates [--all] [--project PATH]]
                                           space kept outside project trees; --candidates: where runs write
@@ -68,20 +66,13 @@ let agentHelp = """
     `loadmonctl me` prints the workload you are running in. `loadmonctl workload <key>`
     shows its heaviest processes.
 
-    An incident is Loadmon telling a workload's driver that its processes are creating
-    excess load: for example a dev server or watcher left running after the work ended,
-    a runaway process, memory growth, or a disk filling up. The message names the
-    incident id, the rule, the evidence and the heaviest processes. You have three responses:
+    An incident is Loadmon recording that a workload's processes are creating excess load:
+    for example a dev server or watcher left running after the work ended, a runaway
+    process, memory growth, or a disk filling up. It names the rule, the evidence and the
+    heaviest processes, and resolves by itself once the load is gone.
 
-    1. The load is not needed: stop it (end the dev server, watcher, simulator or test run).
-       The incident resolves by itself once the load is gone.
-    2. The load is needed: say so and for how long.
-         loadmonctl ack <id> --for 30m --reason "<why>"
-    3. The only fix would delete data or uncommitted work: do not do it. Hand it to the owner.
-         loadmonctl escalate <id> --reason "<what would be lost>"
-
-    Loadmon never kills processes and never deletes files. It sends one notice and at most
-    one reminder; after that it tells the owner.
+    Loadmon only records incidents. It messages no one, never kills processes and never
+    deletes files. Sentinel reads them and decides who is told and what is done.
 
     `loadmonctl incident <id>` shows an incident's evidence and history.
     All commands accept --json for the raw API object. Exit 4: the daemon is not running.
@@ -199,38 +190,6 @@ func get(_ path: String) -> Response {
 }
 
 /// POST a JSON body with the headers the daemon requires (section 13.1).
-func post(_ path: String, _ body: [String: Any]) -> Response {
-    guard let url = URL(string: base + path), let data = try? JSONSerialization.data(withJSONObject: body) else {
-        fail("bad request \(path)")
-    }
-    var request = URLRequest(url: url)
-    request.httpMethod = "POST"
-    request.httpBody = data
-    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-    request.setValue("1", forHTTPHeaderField: "X-Loadmon")
-    let done = DispatchSemaphore(value: 0)
-    var result: Response?
-    session.dataTask(with: request) { data, response, _ in
-        if let response = response as? HTTPURLResponse {
-            result = Response(status: response.statusCode, data: data ?? Data())
-        }
-        done.signal()
-    }.resume()
-    _ = done.wait(timeout: .now() + 15)
-    guard let result else { fail("the daemon at \(base) does not answer", Exit.unreachable) }
-    return result
-}
-
-/// The reply to ack or escalate: the incident, or an exit.
-func incidentReply(_ response: Response, id: Int) -> [String: Any] {
-    if response.status == 404 { fail("no incident \(id)", Exit.unknown) }
-    guard response.status == 200, let object = response.object else {
-        let message = response.object?["error"] as? String ?? String(response.text.prefix(200))
-        fail("incident \(id): \(message)", Exit.fail)
-    }
-    return object
-}
-
 func getObject(_ path: String) -> [String: Any] {
     let response = get(path)
     guard response.status == 200, let object = response.object else {
@@ -434,10 +393,9 @@ case "incident":
         exit(Exit.ok)
     }
     let evidence = object["evidence"] as? [String: Any] ?? [:]
-    print("Incident \(id) · \(object["rule"] as? String ?? "") · \(object["severity"] as? String ?? "") · \(object["state"] as? String ?? "") · driver \(object["driver"] as? String ?? "")")
+    print("Incident \(id) · \(object["rule"] as? String ?? "") · \(object["severity"] as? String ?? "") · \(object["state"] as? String ?? "")")
     print("Workload: \(object["workload"] as? String ?? "(machine)")")
     print("Opened: \(clock(object["opened"]))" + ((object["resolved"] as? NSNumber).map { "  Resolved: \(clock($0))" } ?? ""))
-    if let until = object["acked_until"] as? NSNumber { print("Acked until: \(clock(until))") }
     print(evidence["finding"] as? String ?? "")
     let processes = evidence["processes"] as? [[String: Any]] ?? []
     if !processes.isEmpty {
@@ -457,32 +415,6 @@ case "incident":
                 .map { "\($0.key)=\($0.value)" }.joined(separator: " ")
             print("\(clock(event["ts"]))  \(pad(event["kind"] as? String ?? "", 10))\(detail)")
         }
-    }
-    exit(Exit.ok)
-
-case "ack":
-    guard let forText = take("--for"), let seconds = duration(forText) else { fail("ack needs --for, such as 30m") }
-    guard let reason = take("--reason") else { fail("ack needs --reason") }
-    guard let raw = arguments.first, let id = Int(raw), id > 0 else { fail("ack needs an incident id") }
-    let object = incidentReply(post("/v1/incidents/\(id)/ack", ["for_seconds": seconds, "reason": reason]), id: id)
-    if json {
-        printJSON(object)
-    } else {
-        print("Incident \(id) acked until \(clock(object["acked_until"])).")
-        if (object["acked_until"] as? NSNumber).map({ $0.doubleValue - Date().timeIntervalSince1970 < seconds - 1 }) == true {
-            print("That is the longest ack this rule allows. Ack again then if the load is still needed.")
-        }
-    }
-    exit(Exit.ok)
-
-case "escalate":
-    guard let reason = take("--reason") else { fail("escalate needs --reason") }
-    guard let raw = arguments.first, let id = Int(raw), id > 0 else { fail("escalate needs an incident id") }
-    let object = incidentReply(post("/v1/incidents/\(id)/escalate", ["reason": reason]), id: id)
-    if json {
-        printJSON(object)
-    } else {
-        print("Incident \(id) is with the owner. Loadmon has taken no action; leave the processes as they are.")
     }
     exit(Exit.ok)
 

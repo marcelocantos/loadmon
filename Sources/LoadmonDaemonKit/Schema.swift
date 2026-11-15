@@ -6,7 +6,7 @@ import Foundation
 /// Forward-only migrations. Each step runs once, in its own transaction.
 /// Never edit a step that has shipped; add the next one.
 enum Schema {
-    static let steps: [String] = [stepOne, stepTwo, stepThree, stepFour, stepFive]
+    static let steps: [String] = [stepOne, stepTwo, stepThree, stepFour, stepFive, stepSix]
 
     static var version: Int { steps.count }
 
@@ -247,5 +247,42 @@ enum Schema {
           SELECT id, pid, start_us, parent_id, workload_id, uid, name_id, exe_id, cwd_id, first_seen, ended FROM proc;
         DROP TABLE proc;
         ALTER TABLE proc_rebuilt RENAME TO proc;
+        """
+
+    /// Loadmon stopped notifying anyone (section 11): it publishes incidents and Sentinel
+    /// decides. The notifier's columns go, an incident is `open` or `resolved`, and the events
+    /// of sends, acks, escalations and caps go with them (all were dry runs in observe mode).
+    private static let stepSix = """
+        CREATE TABLE incident_rebuilt (
+          id          INTEGER PRIMARY KEY,
+          workload    TEXT,
+          rule        TEXT    NOT NULL,
+          severity    TEXT    NOT NULL CHECK (severity IN ('info', 'warn', 'critical')),
+          state       TEXT    NOT NULL CHECK (state IN ('open', 'resolved')),
+          opened      INTEGER NOT NULL,
+          resolved    INTEGER,
+          clear_since INTEGER,
+          evidence    TEXT    NOT NULL
+        );
+        INSERT INTO incident_rebuilt (id, workload, rule, severity, state, opened, resolved, clear_since, evidence)
+          SELECT id, workload, rule, severity, CASE state WHEN 'resolved' THEN 'resolved' ELSE 'open' END,
+                 opened, resolved, clear_since, evidence
+          FROM incident;
+        CREATE TABLE incident_event_rebuilt (
+          id          INTEGER PRIMARY KEY,
+          incident_id INTEGER NOT NULL REFERENCES incident (id),
+          ts          INTEGER NOT NULL,
+          kind        TEXT    NOT NULL CHECK (kind IN ('opened', 'reopened', 'severity', 'resolve')),
+          detail      TEXT    NOT NULL
+        );
+        INSERT INTO incident_event_rebuilt (id, incident_id, ts, kind, detail)
+          SELECT id, incident_id, ts, kind, detail FROM incident_event
+          WHERE kind IN ('opened', 'reopened', 'severity', 'resolve');
+        DROP TABLE incident_event;
+        DROP TABLE incident;
+        ALTER TABLE incident_rebuilt RENAME TO incident;
+        ALTER TABLE incident_event_rebuilt RENAME TO incident_event;
+        CREATE INDEX incident_open ON incident (state, workload);
+        CREATE INDEX incident_event_by_incident ON incident_event (incident_id, id);
         """
 }

@@ -4,8 +4,8 @@
 import Darwin
 import Foundation
 
-/// Running outbound commands, the T3 driver poll, and `notify.log`. Section 11 of docs/design.md.
-/// Every message, sent or not, is also a line in `notify.log`; in observe mode it is `dry_run`.
+/// Running outbound commands (spec commands, the T3 driver poll, `sen event`), and the
+/// T3 thread state that the `orphan` rule reads (section 7.5 of docs/design.md).
 
 public struct CommandResult: Sendable {
     public var status: Int32
@@ -102,49 +102,15 @@ public struct T3Thread: Equatable, Sendable {
     }
 }
 
-/// `notify.log` in the data directory: JSON lines, rotated at 10 MiB with one previous file kept.
-public final class NotifyLog: @unchecked Sendable {
-    public static let rotateBytes: UInt64 = 10 << 20
-    public let path: String
-    private let lock = NSLock()
+/// Values from processes go into evidence cleaned: control characters and newlines removed,
+/// cut to `limit` characters.
+public enum TextSafety {
+    public static let fieldLimit = 120
 
-    public init(path: String) {
-        self.path = path
-    }
-
-    public func append(_ object: [String: Any]) {
-        guard JSONSerialization.isValidJSONObject(object),
-              var data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
-        else { return }
-        data.append(0x0A)
-        lock.lock()
-        defer { lock.unlock() }
-        let manager = FileManager.default
-        if let size = (try? manager.attributesOfItem(atPath: path))?[.size] as? UInt64, size >= NotifyLog.rotateBytes {
-            let previous = path + ".1"
-            try? manager.removeItem(atPath: previous)
-            do {
-                try manager.moveItem(atPath: path, toPath: previous)
-            } catch {
-                fputs("loadmon: rotate notify.log: \(error)\n", stderr)
-            }
-        }
-        if !manager.fileExists(atPath: path) {
-            guard manager.createFile(atPath: path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
-                fputs("loadmon: cannot create \(path)\n", stderr)
-                return
-            }
-        }
-        guard let handle = FileHandle(forWritingAtPath: path) else {
-            fputs("loadmon: cannot open \(path)\n", stderr)
-            return
-        }
-        defer { try? handle.close() }
-        do {
-            try handle.seekToEnd()
-            try handle.write(contentsOf: data)
-        } catch {
-            fputs("loadmon: write notify.log: \(error)\n", stderr)
-        }
+    public static func clean(_ text: String, limit: Int = fieldLimit) -> String {
+        let kept = text.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) && !CharacterSet.newlines.contains($0) }
+        var out = String(String.UnicodeScalarView(kept)).trimmingCharacters(in: .whitespaces)
+        if out.count > limit { out = String(out.prefix(limit)) }
+        return out
     }
 }
