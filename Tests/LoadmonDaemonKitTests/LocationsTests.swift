@@ -469,3 +469,36 @@ private func touch(_ path: String) {
     #expect(CensusExcerpt.largest(tree, limit: 20, maxDepth: 3).rows.contains { $0.path == "/S/Users/me/b/z/deep" })
     #expect(!CensusExcerpt.largest(tree, limit: 20, maxDepth: 3).rows.contains { $0.path == "/S/Users/me/b/z/deep/deeper" })
 }
+
+@Test func aLocationInsideAWiderCandidateCoversOnlyPartOfIt() throws {
+    let dir = try scratch("coverage")
+    defer { try? FileManager.default.removeItem(atPath: dir) }
+    let fakeHome = dir + "/home"
+    let inner = fakeHome + "/Library/Caches/tool/cache"
+    try FileManager.default.createDirectory(atPath: inner, withIntermediateDirectories: true)
+    let spec = dir + "/locations.json"
+    try #"{"locations": [{"name": "tool-cache", "tool": "t", "path": "\#(inner)"}]}"#.write(toFile: spec, atomically: true, encoding: .utf8)
+    let configPath = dir + "/config.json"
+    try #"{"locations": {"spec": "\#(spec)", "builtin": false, "watch": true, "candidate_min_runs": 1, "spyder": {"enabled": false}}}"#
+        .write(toFile: configPath, atomically: true, encoding: .utf8)
+    let configFile = ConfigFile(path: configPath, development: false, home: fakeHome)
+    // One process of a running project writes under ~/Library/Caches/tool (the candidate root)
+    // and under ~/Library/Caches/other.
+    let monitor = LocationMonitor(configFile: configFile, home: fakeHome, dataDirectory: dir + "/data",
+                                  resolver: ProjectResolver(home: fakeHome), watchRoot: dir + "/watched",
+                                  walk: { _ in 1 }, openFiles: { _ in [inner + "/a.bin", fakeHome + "/Library/Caches/other/b.bin"] })
+    var context = LocationContext()
+    context.active = [racing: Date().timeIntervalSince1970 - 60]
+    context.projects = [racing]
+    context.processes = [racing: [(pid: 4242, name: "builder")]]
+    monitor.fold(now: Date().timeIntervalSince1970, context: context)
+    monitor.settle()
+    monitor.fold(now: Date().timeIntervalSince1970, context: context)
+    monitor.settle()
+    let views = monitor.candidateViews(all: true)
+    let tool = try #require(views.first { $0.candidate.root == fakeHome + "/Library/Caches/tool" })
+    #expect(tool.covered == "partly, by location tool-cache")
+    let other = try #require(views.first { $0.candidate.root == fakeHome + "/Library/Caches/other" })
+    #expect(other.covered == nil)
+    #expect(other.candidate.projects[racing]?.writers == ["builder": 2])
+}

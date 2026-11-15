@@ -639,12 +639,23 @@ public final class Daemon: @unchecked Sendable {
         guard unwritten.count >= Defaults.foldsPerWrite || runHourly else { return }
         let pending = unwritten
         unwritten = []
-        dbQueue.async { [weak self, database] in
+        dbQueue.async { [weak self, database, probe] in
             var rows = 0
             var failure: String?
             do {
+                // What each write costs, from the kernel's count of this process's writes (🎯T5).
+                // The WAL checkpoint that SQLite runs inside a commit is included.
+                let before = probe.logicalWrites(getpid()) ?? 0
                 rows = try database.writeMinutes(pending)
-                if runHourly { try database.hourly(now: Int64(now)) }
+                let written = (probe.logicalWrites(getpid()) ?? 0) &- before
+                var hourlyBytes: UInt64 = 0
+                if runHourly {
+                    let start = probe.logicalWrites(getpid()) ?? 0
+                    try database.hourly(now: Int64(now))
+                    hourlyBytes = (probe.logicalWrites(getpid()) ?? 0) &- start
+                }
+                fputs("loadmon: wrote \(pending.count) folds, \(rows) rows: \(written >> 10) KiB"
+                      + (runHourly ? "; hourly: \(hourlyBytes >> 10) KiB" : "") + "\n", stderr)
             } catch {
                 failure = "\(error)"
                 fputs("loadmon: write: \(error)\n", stderr)

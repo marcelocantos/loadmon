@@ -19,12 +19,15 @@ public enum CommandRunner {
 
     /// Runs an argv (never a shell string) with a reduced environment, the message on stdin,
     /// and a timeout. Output is cut to 2 KiB.
-    public static func run(_ argv: [String], stdin input: String?, timeout: Double, home: String) -> CommandResult {
+    /// `extraPath`: directories searched after the standard ones.
+    public static func run(_ argv: [String], stdin input: String?, timeout: Double, home: String,
+                           extraPath: [String] = []) -> CommandResult {
         guard let executable = argv.first else { return CommandResult(status: -1, stdout: "", stderr: "empty argv", timedOut: false) }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = Array(argv.dropFirst())
-        var environment = ["HOME": home, "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"]
+        var environment = ["HOME": home, "PATH": (["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"] + extraPath)
+            .joined(separator: ":")]
         if let user = ProcessInfo.processInfo.environment["USER"] { environment["USER"] = user }
         process.environment = environment
         let inPipe = Pipe()

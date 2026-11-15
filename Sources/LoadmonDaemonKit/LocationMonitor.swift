@@ -386,7 +386,11 @@ public final class LocationMonitor: @unchecked Sendable {
         var argv = argv
         // A bare name is looked up on the runner's PATH.
         if let first = argv.first, !first.hasPrefix("/") { argv = ["/usr/bin/env"] + argv }
-        let result = CommandRunner.run(argv, stdin: nil, timeout: commandTimeout, home: home)
+        // Tools a spec names often live in the owner's own bin directories, not just Homebrew's.
+        let personal = ["go/bin", ".local/bin", ".cargo/bin", ".bun/bin", ".py/bin", ".npm-global/bin"]
+            .map { (home as NSString).appendingPathComponent($0) }
+        let result = CommandRunner.run(argv, stdin: nil, timeout: commandTimeout, home: home,
+                                       extraPath: personal)
         guard result.status == 0, !result.timedOut else { return nil }
         return result.stdout
     }
@@ -444,7 +448,9 @@ public final class LocationMonitor: @unchecked Sendable {
         let paths = resolved.values.flatMap(\.paths)
         let ignores = spec.ignores.map { DaemonConfig.expandTilde($0.path, home: home) }
         return { root in
-            paths.contains { CandidateRoot.covers($0, root) || CandidateRoot.covers(root, $0) }
+            // Covered means a location or ignore contains the root. A location inside a wider root
+            // covers only part of it, and the rest is still worth a walk.
+            paths.contains { CandidateRoot.covers($0, root) }
                 || ignores.contains { CandidateRoot.covers($0, root) || Glob.matches($0, root) }
         }
     }
@@ -491,10 +497,13 @@ public final class LocationMonitor: @unchecked Sendable {
             let listed = CandidateBook.qualifies(candidate, config: config)
             guard all || listed else { return nil }
             var covered: String?
-            if let hit = paths.first(where: { CandidateRoot.covers($0.0, candidate.root) || CandidateRoot.covers(candidate.root, $0.0) }) {
+            if let hit = paths.first(where: { CandidateRoot.covers($0.0, candidate.root) }) {
                 covered = "location " + hit.1
             } else if let hit = ignores.first(where: { CandidateRoot.covers($0.0, candidate.root) || Glob.matches($0.0, candidate.root) }) {
                 covered = "ignore: " + hit.1
+            } else {
+                let inside = paths.filter { CandidateRoot.covers(candidate.root, $0.0) }.map(\.1)
+                if !inside.isEmpty { covered = "partly, by location " + Set(inside).sorted().joined(separator: ", ") }
             }
             return CandidateView(candidate: candidate, listed: listed, covered: covered)
         }

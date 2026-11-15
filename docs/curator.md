@@ -104,3 +104,26 @@ their commit history are your memory. Read them before you decide anything.
 
 Unknown keys are refused. That is deliberate, so that a typo cannot
 silently drop an entry.
+
+Matching rules:
+
+- An `ignore` covers its path and everything beneath it. In an ignore
+  path, `*` matches across `/` (`~/Library/Caches/com.apple.*` covers every
+  Apple cache and all their subfolders). So never ignore a broad parent
+  such as `~/.jevons` or `~/Library/Containers` when something beneath it
+  may matter; ignore the specific children instead.
+- A candidate is covered when a location or ignore contains it.
+  `--candidates` shows `partly, by location …` when a location sits inside
+  a wider candidate; the rest of that candidate still needs a decision.
+- A `command` runs with `PATH` set to Homebrew's and the system's
+  directories, then `~/go/bin`, `~/.local/bin`, `~/.cargo/bin`,
+  `~/.bun/bin`, `~/.py/bin` and `~/.npm-global/bin`. Prefer a command when
+  the tool is on that path and prints its cache path as the first line;
+  otherwise use a path.
+- `clean_safe: true` means the tool rebuilds whatever cleaning removes.
+  When a tool has no clean command, a `clean` of "delete <path>" with
+  `clean_safe: true` is right for a pure cache; leave `clean_safe` false
+  for anything holding state a person made (saves, settings, VM disks).
+- Leave a daemon's own data (its database, backups, journals) undecided
+  for the owner, even when it is large: whether loadmon should watch it
+  is the owner's decision, not the curator's.
