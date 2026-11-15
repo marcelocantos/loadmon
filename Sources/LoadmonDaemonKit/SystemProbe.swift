@@ -78,8 +78,17 @@ public final class SystemProbe {
 
     /// Instantaneous device gauge. Cheap enough to read several times inside one
     /// sample period; the per-process client walk stays on the period itself.
+    /// The accelerator the once-a-second gauge reads, found once and kept (🎯T5).
+    private var accelerator: io_service_t = 0
+
+    /// Called every second. It reads one property of a kept service: copying every property of
+    /// every accelerator each second was a third of the daemon's sampling cost.
     public func deviceUtilization() -> Double {
-        var device = 0.0
+        if accelerator != 0, let util = utilization(accelerator) { return min(100, max(0, util)) }
+        if accelerator != 0 {
+            IOObjectRelease(accelerator)
+            accelerator = 0
+        }
         for className in ["AGXAccelerator", "IOAccelerator"] {
             var iter: io_iterator_t = 0
             guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching(className), &iter) == KERN_SUCCESS else {
@@ -88,17 +97,24 @@ public final class SystemProbe {
             defer { IOObjectRelease(iter) }
             var service = IOIteratorNext(iter)
             while service != 0 {
-                if let props = registryProperties(service),
-                   let stats = props["PerformanceStatistics"] as? NSDictionary,
-                   let util = stats["Device Utilization %"] as? NSNumber {
-                    device = max(device, util.doubleValue)
+                if accelerator == 0, utilization(service) != nil {
+                    accelerator = service
+                } else {
+                    IOObjectRelease(service)
                 }
-                IOObjectRelease(service)
                 service = IOIteratorNext(iter)
             }
-            if device > 0 { break }
+            if accelerator != 0 { break }
         }
-        return min(100, max(0, device))
+        guard accelerator != 0, let util = utilization(accelerator) else { return 0 }
+        return min(100, max(0, util))
+    }
+
+    private func utilization(_ service: io_service_t) -> Double? {
+        guard let raw = IORegistryEntryCreateCFProperty(service, "PerformanceStatistics" as CFString, kCFAllocatorDefault, 0),
+              let stats = raw.takeRetainedValue() as? NSDictionary,
+              let util = stats["Device Utilization %"] as? NSNumber else { return nil }
+        return util.doubleValue
     }
 
     private func readGPU() -> (device: Double, timeByPid: [Int32: UInt64], nameByPid: [Int32: String]) {
@@ -113,11 +129,7 @@ public final class SystemProbe {
             defer { IOObjectRelease(iter) }
             var service = IOIteratorNext(iter)
             while service != 0 {
-                if let props = registryProperties(service),
-                   let stats = props["PerformanceStatistics"] as? NSDictionary,
-                   let util = stats["Device Utilization %"] as? NSNumber {
-                    device = max(device, util.doubleValue)
-                }
+                if let util = utilization(service) { device = max(device, util) }
                 accumulateGPUClients(of: service, time: &timeByPid, names: &nameByPid)
                 IOObjectRelease(service)
                 service = IOIteratorNext(iter)
@@ -137,11 +149,10 @@ public final class SystemProbe {
         defer { IOObjectRelease(iter) }
         var child = IOIteratorNext(iter)
         while child != 0 {
-            if let props = registryProperties(child),
-               let creator = props["IOUserClientCreator"] as? String,
+            if let creator = registryProperty(child, "IOUserClientCreator") as? String,
                let parsed = parseCreator(creator) {
                 var sum: UInt64 = 0
-                if let usage = props["AppUsage"] as? [NSDictionary] {
+                if let usage = registryProperty(child, "AppUsage") as? [NSDictionary] {
                     for item in usage {
                         if let n = item["accumulatedGPUTime"] as? NSNumber {
                             sum &+= n.uint64Value
@@ -178,8 +189,7 @@ public final class SystemProbe {
         }
         guard driver != 0 else { return (0, 0, 0, 0, bsd) }
         defer { IOObjectRelease(driver) }
-        guard let props = registryProperties(driver),
-              let stats = props["Statistics"] as? NSDictionary else {
+        guard let stats = registryProperty(driver, "Statistics") as? NSDictionary else {
             return (0, 0, 0, 0, bsd)
         }
         func u(_ key: String) -> UInt64 { (stats[key] as? NSNumber)?.uint64Value ?? 0 }
@@ -319,6 +329,11 @@ public final class SystemProbe {
         else { return nil }
         return name
     }
+}
+
+/// One property, not the whole dictionary: the per-tick reads need one or two keys (🎯T5).
+private func registryProperty(_ entry: io_registry_entry_t, _ key: String) -> Any? {
+    IORegistryEntryCreateCFProperty(entry, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
 }
 
 private func registryProperties(_ entry: io_registry_entry_t) -> NSDictionary? {
