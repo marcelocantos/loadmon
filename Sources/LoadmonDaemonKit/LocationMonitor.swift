@@ -498,6 +498,7 @@ public final class LocationMonitor: @unchecked Sendable {
         public var foldCPUNs: UInt64
         public var foldCount: Int
         public var stageNs: [UInt64]
+        public var callbackNs: UInt64
         public var stageDirs: Int
     }
 
@@ -511,7 +512,7 @@ public final class LocationMonitor: @unchecked Sendable {
         return Snapshot(config: config, specPath: specPath, specPresent: specPresent, specError: specError, entries: entries,
                         ignores: spec.ignores, spyder: spyder, spyderAlerts: spyderAlerts.values.sorted { $0.key < $1.key },
                         droppedEvents: droppedEvents, lastChanged: lastChanged, foldCPUNs: foldCPUNs &+ (watch?.callbackCPUNs ?? 0),
-                        foldCount: foldCount, stageNs: stageNs, stageDirs: stageDirs)
+                        foldCount: foldCount, stageNs: stageNs, callbackNs: watch?.callbackCPUNs ?? 0, stageDirs: stageDirs)
     }
 
     /// Candidates, with which location or ignore entry covers each. `all` includes those that do not qualify.

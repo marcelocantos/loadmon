@@ -53,6 +53,7 @@ extension DaemonAPI {
                 "stage_cpu_ms_total": ["match": Double(snap.stageNs[0]) / 1e6, "open_files": Double(snap.stageNs[1]) / 1e6,
                                        "roots": Double(snap.stageNs[2]) / 1e6] as [String: Any],
                 "directories_seen": snap.stageDirs,
+                "callback_cpu_ms_total": Double(snap.callbackNs) / 1e6,
             ])
         case "/v1/locations/candidates":
             var views = daemon.locations.candidateViews(all: query["all"] == "1")
