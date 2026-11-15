@@ -2030,6 +2030,10 @@ Add a dated line here whenever the build departs from this document or a
 - 2026-11-15, 🎯T4: a profile set aside because the disk is projected full
   now says so; it said "less than 60 GiB free" with 186 GiB free.
 
+- 2026-11-15, 🎯T6: the streaming `nettop -L 0 -s 1` cost about 1.46 cores
+  under a load average near 30, whatever its interval; one `nettop -L 1`
+  per tick costs 18 ms, so detail costs 0.36% of a core.
+
 ## 22. Owner gates
 
 | Gate | Step | Why it is the owner's |
@@ -2061,7 +2065,11 @@ Not verified; verify when the phase arrives and log the result.
 4. Directory count of the volume, and so the tree's memory and blob size.
 5. Whether FSEvents can resume from a stored event id after a long stop on
    this volume; the fallback is a walk.
-6. Cost of running `nettop` continuously. The design avoids needing it.
+6. Cost of running `nettop` continuously: measured 2026-11-15 at about 1.46
+   cores, the same at a 1, 3 or 5 s interval. Per-process network detail
+   now runs one `nettop -L 1` per tick while it is wanted (18 ms of CPU
+   each, 0.36% of a core), and the ledger takes the differences of its
+   cumulative counters (🎯T6).
 7. Disk I/O of children too short-lived to be sampled is not attributed.
    Coverage (section 7.6) reports how much that is.
 8. `responsibility_get_pid_responsible_for_pid` is a private symbol. It is

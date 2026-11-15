@@ -107,6 +107,44 @@ public final class NettopCounters {
         lock.unlock()
     }
 
+    /// One complete `nettop -L 1` reply: its rows replace the previous set.
+    public func ingest(snapshot lines: [String]) {
+        var rows: [Int32: (rx: UInt64, tx: UInt64, name: String)] = [:]
+        for line in lines {
+            if let row = parseNettop(line) { rows[row.pid] = (row.rx, row.tx, row.name) }
+        }
+        guard !rows.isEmpty else { return }
+        lock.lock()
+        latest = rows
+        latestAt = clock_gettime_nsec_np(CLOCK_MONOTONIC)
+        lock.unlock()
+    }
+
+    public static let snapshotArguments = ["-P", "-L", "1", "-x", "-t", "external", "-J", "bytes_in,bytes_out", "-n"]
+    public static let snapshotTimeout = 5.0
+
+    /// Runs one `nettop -L 1` and returns its lines; nil when it fails or overruns.
+    public static func snapshotLines() -> [String]? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/nettop")
+        process.arguments = snapshotArguments
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+        } catch {
+            return nil
+        }
+        let timer = DispatchWorkItem { if process.isRunning { process.terminate() } }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + snapshotTimeout, execute: timer)
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        timer.cancel()
+        guard process.terminationStatus == 0 else { return nil }
+        return String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline).map(String.init)
+    }
+
     public func snapshot() -> (at: UInt64, rows: [Int32: (rx: UInt64, tx: UInt64, name: String)]) {
         lock.lock()
         defer { lock.unlock() }

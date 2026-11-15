@@ -399,3 +399,18 @@ let ms: UInt64 = 1_000_000
     #expect(row?.tx == 2048)
     #expect(parseNettop("time,bytes_in,bytes_out") == nil)
 }
+
+@Test func aOneShotNettopReplyReplacesTheCounters() {
+    let net = NettopCounters()
+    net.ingest(snapshot: [",bytes_in,bytes_out,", "remoted.582,58348,10491,", "apsd.605,261114,754591,", "garbage", ""])
+    let first = net.snapshot()
+    #expect(first.at > 0)
+    #expect(first.rows[582]?.rx == 58348 && first.rows[605]?.tx == 754591 && first.rows[605]?.name == "apsd")
+    // The next reply replaces the set: a process that has gone drops out.
+    net.ingest(snapshot: [",bytes_in,bytes_out,", "apsd.605,300000,800000,"])
+    #expect(net.snapshot().rows.keys.sorted() == [605])
+    // An empty or failed reply keeps the last good one.
+    net.ingest(snapshot: [",bytes_in,bytes_out,"])
+    #expect(net.snapshot().rows[605]?.rx == 300000)
+    #expect(NettopCounters.snapshotArguments.contains("-L") && NettopCounters.snapshotArguments.contains("1"))
+}

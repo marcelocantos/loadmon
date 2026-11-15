@@ -102,7 +102,10 @@ public final class Daemon: @unchecked Sendable {
     private let system: SystemProbe
     private let tree = RunningTree()
     private let net = NettopCounters()
-    private var netPump: LinePump?
+    /// One `nettop -L 1` at a time (🎯T6): a 10 ms snapshot each tick while detail is wanted.
+    /// The streaming `nettop -L 0` cost about 1.5 cores whatever its interval.
+    private let netQueue = DispatchQueue(label: "com.marcelocantos.loadmon.nettop", qos: .utility)
+    private var netPolling = false
     private let dbQueue: DispatchQueue
     private let ledgerLock = NSLock()
     private let stateLock = NSLock()
@@ -244,8 +247,6 @@ public final class Daemon: @unchecked Sendable {
         while let thread, thread.isExecuting, Date() < deadline {
             Thread.sleep(forTimeInterval: 0.02)
         }
-        netPump?.stop()
-        netPump = nil
         ledgerLock.lock()
         if let minute = currentMinute {
             unwritten.append((buffered, ledger.fold(minute: minute)))
@@ -723,22 +724,21 @@ public final class Daemon: @unchecked Sendable {
         let requested = now - detailRequestedAt < Defaults.detailRequestSeconds
         stateLock.unlock()
         let wanted = requested || netPercent > Defaults.detailNetPercent
-        if wanted, netPump == nil {
-            let pump = LinePump { [net] line in net.ingest(line: line) }
-            do {
-                try pump.start(
-                    executable: "/usr/bin/nettop",
-                    arguments: ["-P", "-L", "0", "-x", "-c", "-s", "1", "-t", "external", "-J", "bytes_in,bytes_out", "-n"]
-                )
-                netPump = pump
-            } catch {
-                fputs("loadmon: nettop: \(error)\n", stderr)
+        guard wanted else { return false }
+        stateLock.lock()
+        let start = !netPolling
+        netPolling = true
+        stateLock.unlock()
+        if start {
+            netQueue.async { [weak self, net] in
+                if let lines = NettopCounters.snapshotLines() { net.ingest(snapshot: lines) }
+                guard let self else { return }
+                self.stateLock.lock()
+                self.netPolling = false
+                self.stateLock.unlock()
             }
-        } else if !wanted, let pump = netPump {
-            pump.stop()
-            netPump = nil
         }
-        return netPump != nil
+        return true
     }
 
     // MARK: Helpers
