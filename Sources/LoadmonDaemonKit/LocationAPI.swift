@@ -50,6 +50,9 @@ extension DaemonAPI {
                 "dropped_events": snap.droppedEvents,
                 "fold_cpu_ms_total": Double(snap.foldCPUNs) / 1e6,
                 "folds": snap.foldCount,
+                "stage_cpu_ms_total": ["match": Double(snap.stageNs[0]) / 1e6, "open_files": Double(snap.stageNs[1]) / 1e6,
+                                       "roots": Double(snap.stageNs[2]) / 1e6] as [String: Any],
+                "directories_seen": snap.stageDirs,
             ])
         case "/v1/locations/candidates":
             var views = daemon.locations.candidateViews(all: query["all"] == "1")

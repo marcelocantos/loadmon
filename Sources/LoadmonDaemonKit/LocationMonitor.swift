@@ -91,6 +91,9 @@ public final class LocationMonitor: @unchecked Sendable {
     /// CPU spent in `fold` since start, and how many folds: the cost of watching (🎯T5).
     private var foldCPUNs: UInt64 = 0
     private var foldCount = 0
+    /// Matching changes to locations, reading open files, resolving roots (🎯T5).
+    private var stageNs: [UInt64] = [0, 0, 0]
+    private var stageDirs = 0
     /// When FSEvents last reported a change under each location (🎯T7.8).
     private var lastChanged: [String: Double] = [:]
 
@@ -154,12 +157,15 @@ public final class LocationMonitor: @unchecked Sendable {
         lock.lock()
         let locationPaths = resolved.flatMap { name, have in have.paths.map { (path: $0, name: name) } }
         lock.unlock()
+        let clock = { clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) }
+        let t0 = clock()
         var touchedLocations = Set<String>()
         for dir in drained.paths {
             for location in locationPaths where !touchedLocations.contains(location.name) && CandidateRoot.covers(location.path, dir) {
                 touchedLocations.insert(location.name)
             }
         }
+        let t1 = clock()
         var writes: [(project: String, path: String, writer: String)] = []
         if lc.watch {
             var budget = lc.sampleProcesses
@@ -171,6 +177,7 @@ public final class LocationMonitor: @unchecked Sendable {
                 }
             }
         }
+        let t2 = clock()
         let known = context.projects.sorted()
         func excluded(_ dir: String) -> Bool {
             if CandidateRoot.covers(dataDirectory, dir) { return true }
@@ -192,7 +199,12 @@ public final class LocationMonitor: @unchecked Sendable {
             if let r = root(dir) { bookWrites.append(CandidateBook.Write(project: write.project, root: r, writer: write.writer)) }
         }
 
+        let t3 = clock()
         lock.lock()
+        stageNs[0] &+= t1 &- t0
+        stageNs[1] &+= t2 &- t1
+        stageNs[2] &+= t3 &- t2
+        stageDirs &+= drained.paths.count
         for name in touchedLocations { lastChanged[name] = now }
         droppedEvents += drained.dropped
         lastRuns = context.runs
@@ -485,6 +497,8 @@ public final class LocationMonitor: @unchecked Sendable {
         public var lastChanged: [String: Double]
         public var foldCPUNs: UInt64
         public var foldCount: Int
+        public var stageNs: [UInt64]
+        public var stageDirs: Int
     }
 
     public func snapshot() -> Snapshot {
@@ -497,7 +511,7 @@ public final class LocationMonitor: @unchecked Sendable {
         return Snapshot(config: config, specPath: specPath, specPresent: specPresent, specError: specError, entries: entries,
                         ignores: spec.ignores, spyder: spyder, spyderAlerts: spyderAlerts.values.sorted { $0.key < $1.key },
                         droppedEvents: droppedEvents, lastChanged: lastChanged, foldCPUNs: foldCPUNs &+ (watch?.callbackCPUNs ?? 0),
-                        foldCount: foldCount)
+                        foldCount: foldCount, stageNs: stageNs, stageDirs: stageDirs)
     }
 
     /// Candidates, with which location or ignore entry covers each. `all` includes those that do not qualify.
