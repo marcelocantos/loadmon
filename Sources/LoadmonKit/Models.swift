@@ -187,6 +187,8 @@ public struct DirectoryLargest: Equatable, Sendable {
 public struct OccupancyView: Equatable, Sendable {
     /// The largest directories below each base, unpruned, computed once per walk.
     public var largest: [String: [DirectoryLargest]] = [:]
+    /// When the last walk's memory was freed, after it was published.
+    public var settledAt: Double?
     public var scanning: Bool
     public var measuredAt: Double?
     public var partial: Bool

@@ -202,7 +202,8 @@ public struct DaemonAPI {
         me["processes_recorded"] = snap.processesRecorded
         body["self"] = me
         if let view = disk() {
-            body["disk"] = ["scanning": view.scanning, "measured_at": view.measuredAt ?? NSNull()] as [String: Any]
+            body["disk"] = ["scanning": view.scanning, "measured_at": view.measuredAt ?? NSNull(),
+                            "settled_at": view.settledAt ?? NSNull()] as [String: Any]
         } else {
             body["disk"] = ["scanning": false, "measured_at": NSNull()] as [String: Any]
         }

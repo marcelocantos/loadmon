@@ -31,6 +31,7 @@ enum Gate {
     static let workloadsP95Ms = 20.0
     static let graphP95Ms = 10.0
     static let latencySamples = 40
+    static let walkWaitSeconds = 1800.0
 }
 
 let usage = """
@@ -596,9 +597,22 @@ case "locations":
 case "selfcheck":
     let minutes = Double(intOption("--minutes", default: 10))
     func status() -> [String: Any] { getObject("/v1/ui/status") }
-    let first = status()
-    if (first["disk"] as? [String: Any])?["scanning"] as? Bool == true {
-        fputs("loadmonctl: the disk walk is running; the gates are measured after it finishes\n", stderr)
+    // The gates are for steady state: wait until the disk walk has finished and its memory is
+    // freed (settled_at), which costs a minute of CPU after each walk (🎯T5).
+    func walking(_ s: [String: Any]) -> Bool {
+        let disk = s["disk"] as? [String: Any] ?? [:]
+        if disk["scanning"] as? Bool == true { return true }
+        guard let measured = disk["measured_at"] as? Double else { return false }
+        return ((disk["settled_at"] as? Double) ?? 0) < measured
+    }
+    var first = status()
+    if walking(first) {
+        fputs("loadmonctl: the disk walk is running; measuring starts when it has finished and settled\n", stderr)
+        let deadline = Date().addingTimeInterval(Gate.walkWaitSeconds)
+        while walking(first), Date() < deadline {
+            Thread.sleep(forTimeInterval: 5)
+            first = status()
+        }
     }
     // The app's own CPU, read from the kernel: its workload is whatever launched it (a T3 thread,
     // a terminal), so no workload key names it.

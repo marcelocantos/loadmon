@@ -220,6 +220,12 @@ public final class OccupancyTree: @unchecked Sendable {
         return published
     }
 
+    public func setSettled(_ at: Double) {
+        lock.lock()
+        published.settledAt = at
+        lock.unlock()
+    }
+
     public func setScanning(_ on: Bool) {
         lock.lock()
         published.scanning = on
@@ -358,6 +364,16 @@ public final class OccupancyWalker {
     }
 
     private func pass() {
+        walk()
+        // The census (millions of records) is freed when `walk` returns; that takes CPU too, so the
+        // pass is settled only now. `selfcheck` waits for it (🎯T5).
+        let settled = Date().timeIntervalSince1970
+        tree.setSettled(settled)
+        fputs(String(format: "loadmon: volume census settled %.1f s after it was published\n",
+                     settled - (tree.view().measuredAt ?? settled)), stderr)
+    }
+
+    private func walk() {
         tree.setScanning(true)
         let started = Date()
         let census = VolumeWalk.list(root: root, volumeID: volumeID, fs: fs)
