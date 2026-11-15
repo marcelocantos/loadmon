@@ -257,6 +257,9 @@ public enum CandidateRoot {
             } else {
                 depth = 2
             }
+            // A change to a shallower directory (an entry added to ~/Library itself) names no tool's
+            // folder; as a candidate it would be ~/Library, 200 GiB to walk (🎯T5).
+            guard parts.count >= depth else { return nil }
             return home + "/" + parts.prefix(depth).joined(separator: "/")
         }
         // The per-user temporary and cache folders: /private/var/folders/<a>/<b>/{T,C}/<name>.
@@ -467,6 +470,11 @@ public struct CandidateBook: Sendable, Codable {
     public private(set) var roots: [String: Candidate] = [:]
 
     public init() {}
+
+    /// Drops roots the current collapse rule would not produce (a saved book from an earlier rule).
+    public mutating func keepRoots(home: String) {
+        roots = roots.filter { CandidateRoot.root($0.key, home: home) == $0.key }
+    }
 
     public struct Write: Equatable, Sendable {
         public var project: String

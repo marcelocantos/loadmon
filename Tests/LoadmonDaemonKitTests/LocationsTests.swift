@@ -68,6 +68,15 @@ private let engine = "/Users/me/work/github.com/acme/engine"
     #expect(CandidateRoot.root("/Users/me/.local/share/uv/python", home: home) == "/Users/me/.local/share/uv")
     #expect(CandidateRoot.root("/var/folders/xy/abc123/T/go-build998/b001", home: home) == "/private/var/folders/xy/abc123/T/go-build998")
     #expect(CandidateRoot.root("/Volumes/Storage/x", home: home) == nil)
+    // Shallower than the rule's depth names no tool's folder: ~/Library itself would be a 200 GiB walk.
+    #expect(CandidateRoot.root("/Users/me/Library", home: home) == nil)
+    #expect(CandidateRoot.root("/Users/me/Library/Caches", home: home) == nil)
+    #expect(CandidateRoot.root("/Users/me/.cursor", home: home) == nil)
+    #expect(CandidateRoot.root("/Users/me/.cursor/chats", home: home) == "/Users/me/.cursor/chats")
+    var book = CandidateBook()
+    book.fold(now: t0, changed: ["/Users/me/Library", "/Users/me/Library/Caches/go-build"], writes: [], active: [:])
+    book.keepRoots(home: home)
+    #expect(book.roots.keys.sorted() == ["/Users/me/Library/Caches/go-build"])
     #expect(CandidateRoot.covers("/a/b", "/a/b/c") && CandidateRoot.covers("/a/b", "/a/b") && !CandidateRoot.covers("/a/b", "/a/bc"))
 }
 

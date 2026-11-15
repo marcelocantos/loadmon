@@ -128,7 +128,8 @@ public final class LocationMonitor: @unchecked Sendable {
             lastChanged = saved.lastChanged ?? [:]
         }
         if let text = load(LocationMonitor.candidatesKey),
-           let saved = try? decoder.decode(CandidateBook.self, from: Data(text.utf8)) {
+           var saved = try? decoder.decode(CandidateBook.self, from: Data(text.utf8)) {
+            saved.keepRoots(home: home)
             candidates = saved
         }
     }
