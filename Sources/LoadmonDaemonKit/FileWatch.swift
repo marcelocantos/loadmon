@@ -57,9 +57,21 @@ public final class DirectoryWatch: @unchecked Sendable {
         self.stream = nil
     }
 
-    private func add(_ paths: [String]) {
+    /// CPU spent in the FSEvents callback since start (🎯T5).
+    public var callbackCPUNs: UInt64 {
         lock.lock()
         defer { lock.unlock() }
+        return callbackNs
+    }
+    private var callbackNs: UInt64 = 0
+
+    private func add(_ paths: [String]) {
+        let started = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+        lock.lock()
+        defer {
+            callbackNs &+= clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) &- started
+            lock.unlock()
+        }
         for path in paths {
             var dir = path
             while dir.count > 1, dir.hasSuffix("/") { dir.removeLast() }

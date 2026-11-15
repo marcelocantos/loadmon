@@ -88,6 +88,9 @@ public final class LocationMonitor: @unchecked Sendable {
     private var savedAt: Double
     private var candidatesSavedAt: Double
     private var droppedEvents = 0
+    /// CPU spent in `fold` since start, and how many folds: the cost of watching (🎯T5).
+    private var foldCPUNs: UInt64 = 0
+    private var foldCount = 0
     /// When FSEvents last reported a change under each location (🎯T7.8).
     private var lastChanged: [String: Double] = [:]
 
@@ -128,6 +131,14 @@ public final class LocationMonitor: @unchecked Sendable {
     // MARK: Fold
 
     public func fold(now: Double, context: LocationContext) {
+        let started = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+        defer {
+            let spent = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) &- started
+            lock.lock()
+            foldCPUNs &+= spent
+            foldCount += 1
+            lock.unlock()
+        }
         let config = configFile.config
         let lc = config.locations
         guard lc.enabled else {
@@ -472,6 +483,8 @@ public final class LocationMonitor: @unchecked Sendable {
         public var spyderAlerts: [RetainedAlert]
         public var droppedEvents: Int
         public var lastChanged: [String: Double]
+        public var foldCPUNs: UInt64
+        public var foldCount: Int
     }
 
     public func snapshot() -> Snapshot {
@@ -483,7 +496,8 @@ public final class LocationMonitor: @unchecked Sendable {
         }
         return Snapshot(config: config, specPath: specPath, specPresent: specPresent, specError: specError, entries: entries,
                         ignores: spec.ignores, spyder: spyder, spyderAlerts: spyderAlerts.values.sorted { $0.key < $1.key },
-                        droppedEvents: droppedEvents, lastChanged: lastChanged)
+                        droppedEvents: droppedEvents, lastChanged: lastChanged, foldCPUNs: foldCPUNs &+ (watch?.callbackCPUNs ?? 0),
+                        foldCount: foldCount)
     }
 
     /// Candidates, with which location or ignore entry covers each. `all` includes those that do not qualify.

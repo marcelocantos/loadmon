@@ -48,6 +48,8 @@ extension DaemonAPI {
                 "ignore": snap.ignores.map { ["path": $0.path, "reason": $0.reason] },
                 "spyder": DaemonAPI.spyderJSON(snap.spyder, alerts: snap.spyderAlerts, config: c.spyder),
                 "dropped_events": snap.droppedEvents,
+                "fold_cpu_ms_total": Double(snap.foldCPUNs) / 1e6,
+                "folds": snap.foldCount,
             ])
         case "/v1/locations/candidates":
             var views = daemon.locations.candidateViews(all: query["all"] == "1")
