@@ -23,8 +23,10 @@ run: app
 	-pkill -x Loadmon
 	open .build/Loadmon.app
 
+# Build the release API and install/restart the com.marcelocantos.loadmon
+# LaunchAgent. The name predates launchd; docs and agents call `make supervise`.
 supervise:
-	supervisor/install.sh
+	launchd/install.sh
 
 release-dist:
 	scripts/release-package.sh "$(VERSION)"

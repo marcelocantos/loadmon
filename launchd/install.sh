@@ -1,0 +1,99 @@
+#!/bin/sh
+# Build the release API, install it to ~/.local/bin, render
+# launchd/com.marcelocantos.loadmon.plist into ~/Library/LaunchAgents and
+# (re)load it in the user's GUI domain (`make supervise`). launchd runs the
+# program directly, so macOS privacy prompts (TCC) name it rather than a
+# supervisor. If an old supervisord program of the same name exists, this
+# stops it and removes its config first.
+#
+#   LAUNCHD_SKIP_LOAD=1  render only; do not build, install binaries, or
+#                        touch launchd or supervisord
+set -eu
+
+NAME=loadmon
+LABEL=com.marcelocantos.loadmon
+PORT=18746
+REPO="$(CDPATH='' cd "$(dirname "$0")/.." && pwd)"
+: "${HOME:?HOME is not set}"
+AGENTS="$HOME/Library/LaunchAgents"
+DEST="$AGENTS/$LABEL.plist"
+DOMAIN="gui/$(id -u)"
+
+mkdir -p "$AGENTS" "$HOME/.local/var/log"
+if [ "${LAUNCHD_SKIP_LOAD:-}" != 1 ]; then
+  export PATH="/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:${HOME}/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+  ( cd "$REPO" && swift build -c release )
+
+  # The agent runs the installed binary, outside SwiftPM's disposable .build.
+  BIN_DIR="$HOME/.local/bin"
+  BIN="$BIN_DIR/loadmon-api"
+  mkdir -p "$BIN_DIR"
+  new_bin="$(mktemp "$BIN_DIR/.loadmon-api.XXXXXX")"
+  trap 'rm -f "$new_bin"' EXIT HUP INT TERM
+  cp "$REPO/.build/release/loadmon-api" "$new_bin"
+  chmod 755 "$new_bin"
+  if [ -f "$BIN" ]; then
+    cp -p "$BIN" "$BIN.previous"
+  fi
+  mv "$new_bin" "$BIN"
+
+  # loadmonctl: the agents' client of the API (docs/design.md section 14).
+  CTL="$BIN_DIR/loadmonctl"
+  new_ctl="$(mktemp "$BIN_DIR/.loadmonctl.XXXXXX")"
+  trap 'rm -f "$new_bin" "$new_ctl"' EXIT HUP INT TERM
+  cp "$REPO/.build/release/loadmonctl" "$new_ctl"
+  chmod 755 "$new_ctl"
+  mv "$new_ctl" "$CTL"
+fi
+
+tmp="$(mktemp "$AGENTS/.$LABEL.XXXXXX")"
+trap 'rm -f "$tmp"' EXIT HUP INT TERM
+sed -e "s|@REPO@|$REPO|g" -e "s|@HOME@|$HOME|g" -e "s|@USER@|$(id -un)|g" \
+  "$REPO/launchd/$LABEL.plist" > "$tmp"
+plutil -lint "$tmp" >/dev/null
+chmod 644 "$tmp"
+mv "$tmp" "$DEST"
+echo "rendered $DEST"
+
+if [ "${LAUNCHD_SKIP_LOAD:-}" = 1 ]; then
+  exit 0
+fi
+
+if command -v lsof >/dev/null 2>&1; then
+  holder="$(lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null || true)"
+  if [ -n "$holder" ]; then
+    cmd="$(ps -p "$holder" -o command= 2>/dev/null || true)"
+    case "$cmd" in
+      *loadmon-api*) ;;
+      *)
+        echo "loadmon: port $PORT is held by PID $holder ($cmd)" >&2
+        exit 1
+        ;;
+    esac
+  fi
+fi
+
+old=/opt/homebrew/etc/supervisor.d/$NAME.ini
+if [ -f "$old" ]; then
+  if command -v supervisorctl >/dev/null 2>&1; then
+    supervisorctl stop "$NAME" || true
+  fi
+  rm -f "$old"
+  if command -v supervisorctl >/dev/null 2>&1; then
+    supervisorctl update >/dev/null || true
+  fi
+  echo "removed supervisord program $NAME"
+fi
+
+launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
+# bootstrap can briefly fail while the old instance is still being torn down.
+n=0
+until launchctl bootstrap "$DOMAIN" "$DEST" 2>/dev/null; do
+  n=$((n + 1))
+  if [ "$n" -ge 10 ]; then
+    launchctl bootstrap "$DOMAIN" "$DEST"
+  fi
+  sleep 1
+done
+launchctl print "$DOMAIN/$LABEL" | grep -E '^	(state|pid) = '

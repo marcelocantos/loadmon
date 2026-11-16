@@ -45,7 +45,7 @@ enum Main {
                 --help-agent:
                 The status item is four meters: CPU, GPU, network, disk I/O. Click opens an
                 NSPopover. Every figure comes from the loadmon daemon's API on
-                http://127.0.0.1:18746 (supervisor program "loadmon"). The app reads no
+                http://127.0.0.1:18746 (LaunchAgent com.marcelocantos.loadmon). The app reads no
                 files and samples nothing itself.
                 """
             )

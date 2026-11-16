@@ -10,18 +10,23 @@ needs no deploy.
 This is local. It is not a push, a pull request, or a release.
 
 1. From this repo, run `make supervise`. That builds the release binary and
-   restarts the supervisor program `loadmon`.
+   (re)loads the LaunchAgent `com.marcelocantos.loadmon`
+   (`launchd/install.sh`). A restart without a rebuild is
+   `launchctl kickstart -k gui/$(id -u)/com.marcelocantos.loadmon`
+   (or `svc restart loadmon`).
 2. When the menu-bar app changed, run `make run` as well. That rebuilds
    `.build/Loadmon.app`, quits the running Loadmon, and opens the new one.
-3. Confirm `supervisorctl status loadmon` is RUNNING and
+3. Confirm `launchctl print gui/$(id -u)/com.marcelocantos.loadmon` shows
+   `state = running` (or `svc status loadmon`) and
    `GET http://127.0.0.1:18746/health` answers. Report the pid and the
    `writer=` field.
 
 Do not replace the installed LaunchDaemon `loadmond`, and do not sudo, unless
-the user explicitly asks. The supervised `loadmon-api` is the only writer of
+the user explicitly asks. The `loadmon-api` LaunchAgent is the only writer of
 `loadmon.sqlite`; `writer=` is always `user`. Report the `installed=` and
 `rows=` fields too: `installed` is when the running binary was installed, and
-`rows` is what the last minute fold wrote.
+`rows` is what the last minute fold wrote. The log is
+`~/.local/var/log/loadmon.log`.
 
 ## Design
 

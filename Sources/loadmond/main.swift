@@ -16,7 +16,7 @@ print(
     """
     loadmond \(version)
     Not used. The Loadmon daemon is loadmon-api, which runs as the user under
-    supervisor. A root probe returns in a later release (docs/design.md, phase 9).
+    launchd. A root probe returns in a later release (docs/design.md, phase 9).
     """
 )
 exit(CommandLine.arguments.contains("--help") || CommandLine.arguments.contains("--help-agent") ? 0 : 1)

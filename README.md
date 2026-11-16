@@ -2,7 +2,7 @@
 
 Menu-bar monitor for CPU, GPU, network, disk I/O, memory and disk space. The status item is four meters (CPU, GPU, network, disk I/O). Clicking it opens a popover, not a window.
 
-Two programs make it up. `loadmon-api` is the daemon: it runs under supervisor as the user, samples the machine and every process every five seconds, keeps the history in `~/Library/Application Support/Loadmon/loadmon.sqlite`, and serves a loopback API on `127.0.0.1:18746`. `Loadmon` is the menu-bar app; every figure it shows comes from that API. If the daemon is not answering, the meters show a slash. The design and the plan for the rest of it are in [docs/design.md](docs/design.md).
+Two programs make it up. `loadmon-api` is the daemon: it runs under launchd as the user (LaunchAgent `com.marcelocantos.loadmon`), samples the machine and every process every five seconds, keeps the history in `~/Library/Application Support/Loadmon/loadmon.sqlite`, and serves a loopback API on `127.0.0.1:18746`. `Loadmon` is the menu-bar app; every figure it shows comes from that API. If the daemon is not answering, the meters show a slash. The design and the plan for the rest of it are in [docs/design.md](docs/design.md).
 
 The graph's vertical axis is 0–100%. The horizontal axis is logarithmic in age: the right edge is 5 seconds ago and the left edge is 7 days ago, a little over five orders of magnitude. CPU, network, and disk I/O are counter deltas over the five-second step. GPU device utilization is a gauge, so it is read once a second and the five readings are averaged. Memory is the share of RAM in use (anonymous, wired and compressed pages). Disk used is the share of the home volume's space that is taken. Click a legend entry to hide or show that series.
 
@@ -35,7 +35,7 @@ Every process belongs to one workload: whatever drives it. The daemon reads thre
 2. `T3CODE_THREAD_ID`, which T3 Code puts on everything a thread starts (`t3:<thread>`).
 3. `CLAUDE_CODE_SESSION_ID` for a Claude Code session outside T3 (`claude:<session>`).
 4. A `claude`, `codex` or `grok` process started some other way is its own workload (`agent:<name>:<pid>-<start>`).
-5. Otherwise a process belongs to its parent's workload, recorded when it was first seen, so a dev server keeps its owner after its shell exits. Supervisor is not a parent for this purpose: each supervised program is its own workload.
+5. Otherwise a process belongs to its parent's workload, recorded when it was first seen, so a dev server keeps its owner after its shell exits. Supervisor is not a parent for this purpose: each supervised program is its own workload. A launchd job has pid 1 as its parent and is its own responsible process, so it is its own workload too.
 6. Failing that, to the process macOS holds responsible for it, then to the app bundle it runs from (`app:<name>`), then to its program name (`svc:<name>`).
 
 `/v1/coverage` says how much of the machine's CPU, memory and writes those rules account for.
@@ -70,7 +70,7 @@ The Disk meter and the graph series stay disk I/O, the service time described ab
 
 ## Local API
 
-`loadmon-api` is the daemon. Supervisor keeps it up, and it serves `127.0.0.1:18746`. It samples the machine and every process the user can read every five seconds, and it is the only writer of `~/Library/Application Support/Loadmon/loadmon.sqlite`. Each process has CPU (its own, and the CPU of children too short-lived to sample, credited when it reaps them), memory footprint, disk bytes read and written, GPU time, and network bytes while the popover is open. The machine adds memory used, memory pressure, swap and free disk space. Five-second system rows are kept eight days; minute rows sixty days for the system and eight days per process; hourly rows longer. The design is [docs/design.md](docs/design.md).
+`loadmon-api` is the daemon. launchd keeps it up, and it serves `127.0.0.1:18746`. It samples the machine and every process the user can read every five seconds, and it is the only writer of `~/Library/Application Support/Loadmon/loadmon.sqlite`. Each process has CPU (its own, and the CPU of children too short-lived to sample, credited when it reaps them), memory footprint, disk bytes read and written, GPU time, and network bytes while the popover is open. The machine adds memory used, memory pressure, swap and free disk space. Five-second system rows are kept eight days; minute rows sixty days for the system and eight days per process; hourly rows longer. The design is [docs/design.md](docs/design.md).
 
 The older root helper `loadmond` and its `metrics.sqlite` are no longer read. If the helper is still installed, it can be removed (see "Removing the old root helper" below).
 
@@ -114,7 +114,7 @@ Every request must carry `Host: 127.0.0.1:<port>` or `localhost:<port>`. A POST 
 make supervise
 ```
 
-builds the release binary, writes the program into Homebrew's `supervisor.d`, and starts it. Quit the menu bar app from the popover, or control-click the meters. The API keeps running.
+builds the release binary, installs it to `~/.local/bin`, renders the LaunchAgent `com.marcelocantos.loadmon` into `~/Library/LaunchAgents`, and (re)loads it. `launchctl kickstart -k gui/$(id -u)/com.marcelocantos.loadmon` restarts it, `launchctl print gui/$(id -u)/com.marcelocantos.loadmon` shows its state, and it logs to `~/.local/var/log/loadmon.log`. Quit the menu bar app from the popover, or control-click the meters. The API keeps running.
 
 Sentinel probes `GET /health` for ports listed in `~/.local/share/sen/health-ports.txt`, one port per line, and keeps 512 bytes of the body. `18746` is that line.
 

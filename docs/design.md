@@ -40,7 +40,7 @@ You are the executing agent. Read this section before anything else.
 
 1. Read `AGENTS.md` in this repo and follow its Delivery section after every
    phase that changes the running program: `make supervise`, `make run` when
-   the app changed, confirm supervisor RUNNING and `/health`, report the pid.
+   the app changed, confirm the LaunchAgent is running and `/health`, report the pid.
 2. Phases are sections 20.1 to 20.9. Do them in order. One phase is one
    bullseye target. Work on `master`, commit freely, never push, never open a
    pull request, never cut a release.
@@ -100,14 +100,14 @@ Measured by the author:
 | F14 | Environment variable names seen on live processes that could identify a driver: `T3CODE_THREAD_ID` (36), `CLAUDE_CODE_SESSION_ID` (33), `JEVONS_GATE_HEAVY_LEASE` (21). Nothing identifies Codex or Grok processes. | `ps eww`, names only. |
 | F15 | The kernel name of a Claude Code process is its version (`2.1.322`); the path it was invoked by is `~/.local/bin/claude`. supervisord's kernel name is `Python`, and its executable sits inside `Python.framework/…/Python.app/`. | `ps -o ucomm,comm`. |
 | F16 | The legacy `sample.ts` column is in milliseconds. | Latest row 1794620355877. |
-| F17 | Supervisor stops this program with a 10-second wait before killing it. | `supervisor/loadmon.ini`, `stopwaitsecs=10`. |
+| F17 | launchd stops this program with a 10-second wait before killing it. | `launchd/com.marcelocantos.loadmon.plist`, `ExitTimeOut` 10 (`stopwaitsecs=10` under supervisord until 2026-11-16). |
 
 Observed by the design review and not re-measured by the author; re-check
 in the phase that depends on each:
 
 | # | Fact |
 |---|---|
-| R1 | The kernel names supervisord as the responsible process of `loadmon-api`. |
+| R1 | Under supervisord (until 2026-11-16) the kernel named supervisord as the responsible process of `loadmon-api`. Under launchd a LaunchAgent is its own responsible process and its parent is pid 1. |
 | R2 | The `claude` process itself does not carry `CLAUDE_CODE_SESSION_ID`; its children do. |
 | R3 | An exited child that has not been reaped stays in the pid list, and `proc_pid_rusage` still returns its final CPU. |
 | R4 | FSEvents on `/System/Volumes/Data` reports paths as `/Users/…` and `/private/…`, not `/System/Volumes/Data/…`. |
@@ -120,7 +120,7 @@ Three executables over `LoadmonKit` (`Package.swift`):
 - `loadmond`: root LaunchDaemon. The installed binary dates from 24 October
   and predates per-process history and the stored disk census. It is the
   current writer of `metrics.sqlite`, at one sample per second.
-- `loadmon-api`: supervised, user-level, `127.0.0.1:18746`. It stands down
+- `loadmon-api`: a user LaunchAgent, `127.0.0.1:18746`. It stands down
   as a writer while the root helper lives, but still runs its own sampler for
   an in-memory process tree and its own disk walk.
 - `Loadmon`: menu-bar app. It opens the database directly and reads the whole
@@ -160,7 +160,7 @@ process and can measure and attribute every process the user owns, which
 includes every agent workload. Root adds only (a) measuring about 330 system
 processes and (b) `fs_usage`. So:
 
-- The supervised user-level process is **the daemon**. It samples, stores,
+- The user-level `loadmon-api` is **the daemon**. It samples, stores,
   attributes, detects, notifies, acts and serves the API.
 - Root is an optional, narrow probe added last (phase 9).
 
@@ -176,7 +176,7 @@ measurements above are why.
 
 | Binary | Runs as | Role |
 |---|---|---|
-| `loadmon-api` | user, under supervisor program `loadmon` | The daemon. Name kept so `make supervise` and Sentinel's port record keep working. |
+| `loadmon-api` | user, LaunchAgent `com.marcelocantos.loadmon` | The daemon. Name kept so `make supervise` and Sentinel's port record keep working. |
 | `Loadmon` | user, menu bar | API client only. |
 | `loadmonctl` | whoever runs it | Thin API client for agents and the owner (section 14). The name avoids a clash between `Loadmon` and `loadmon` on a case-insensitive volume. |
 | `loadmon-burn` | tests only | Synthetic load: `--cpu N --mem MiB --write MiB --seconds S --children N --child-seconds S --setsid`
@@ -531,7 +531,8 @@ Notes:
 - Rule 4 makes a bare agent in a terminal its own workload instead of
   dissolving into the terminal app.
 - The `transparent_parents` exclusions make each supervised program its own
-  `svc:` workload (facts F15, R1). Rule 7's framework exclusion keeps
+  `svc:` workload (facts F15, R1). A launchd job needs no entry: its parent
+  is pid 1 and it is its own responsible process, so rules 5 and 6 skip it. Rule 7's framework exclusion keeps
   Homebrew Python programs out of `app:Python`.
 - A process of another user has no stamps, so it resolves by rules 5 to 8.
   That keeps chains such as Terminal, `login` (root), `zsh` intact.
