@@ -564,6 +564,7 @@ public final class Daemon: @unchecked Sendable {
             mem: memory.usedPercent,
             memPressure: memory.pressure,
             swapBytes: memory.swapUsed,
+            swapAllocatedBytes: memory.swapAllocated,
             diskFreeBytes: volume?.freeBytes ?? 0,
             diskUsed: volume?.usedPercent ?? 0,
             netBytes: UInt64(netBytes),

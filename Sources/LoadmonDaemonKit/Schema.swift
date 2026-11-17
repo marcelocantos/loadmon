@@ -6,7 +6,7 @@ import Foundation
 /// Forward-only migrations. Each step runs once, in its own transaction.
 /// Never edit a step that has shipped; add the next one.
 enum Schema {
-    static let steps: [String] = [stepOne, stepTwo, stepThree, stepFour, stepFive, stepSix]
+    static let steps: [String] = [stepOne, stepTwo, stepThree, stepFour, stepFive, stepSix, stepSeven]
 
     static var version: Int { steps.count }
 
@@ -284,5 +284,12 @@ enum Schema {
         ALTER TABLE incident_event_rebuilt RENAME TO incident_event;
         CREATE INDEX incident_open ON incident (state, workload);
         CREATE INDEX incident_event_by_incident ON incident_event (incident_id, id);
+        """
+
+    /// Swap allocation (the swap files' size, `vm.swapusage` total) per sample, so free-space
+    /// accounting can use its change over a window. Swap in use (`swap_bytes`) is memory, not
+    /// space. Older rows stay null: unknown, never zero.
+    private static let stepSeven = """
+        ALTER TABLE sys_5s ADD COLUMN swap_allocated_bytes INTEGER;
         """
 }

@@ -17,7 +17,9 @@ extension DaemonAPI {
             "level": state.level.rawValue,
             "cpu": ["state": state.cpu.rawValue, "percent": state.cpuPercent] as [String: Any],
             "memory": ["state": state.memory.rawValue, "percent": state.memPercent, "pressure": state.memPressure,
-                       "swap_bytes": NSNumber(value: state.swapBytes)] as [String: Any],
+                       "swap_bytes": NSNumber(value: state.swapBytes),
+                       "swap_allocated_bytes": daemon.snapshot().tick?.sample.swapAllocatedBytes
+                           .map { NSNumber(value: $0) as Any } ?? NSNull()] as [String: Any],
             "disk": ["state": state.disk.rawValue, "free_bytes": NSNumber(value: state.freeBytes),
                      "hours_to_full": state.hoursToFull.map { $0 as Any } ?? NSNull(),
                      "fill_bytes_per_hour": state.fillBytesPerHour.map { $0 as Any } ?? NSNull(),

@@ -257,6 +257,7 @@ public struct DaemonAPI {
             "mem": tick.sample.mem,
             "mem_pressure": tick.sample.memPressure,
             "swap_bytes": NSNumber(value: tick.sample.swapBytes),
+            "swap_allocated_bytes": tick.sample.swapAllocatedBytes.map { NSNumber(value: $0) as Any } ?? NSNull(),
             "disk_free_bytes": NSNumber(value: tick.sample.diskFreeBytes),
             "disk_used": tick.sample.diskUsed,
             "net_bytes_per_sec": tick.netBytesPerSec,
@@ -290,6 +291,7 @@ public struct DaemonAPI {
                     "mem": row.mem,
                     "mem_pressure": row.memPressure,
                     "swap_bytes": NSNumber(value: row.swapBytes),
+                    "swap_allocated_bytes": row.swapAllocatedBytes.map { NSNumber(value: $0) as Any } ?? NSNull(),
                     "disk_free_bytes": NSNumber(value: row.diskFreeBytes),
                 ]
             },

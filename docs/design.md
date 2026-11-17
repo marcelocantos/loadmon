@@ -612,10 +612,11 @@ CREATE TABLE sys_5s (
   disk_io         REAL    NOT NULL,
   mem             REAL    NOT NULL,
   mem_pressure    INTEGER NOT NULL CHECK (mem_pressure IN (1, 2, 4)),
-  swap_bytes      INTEGER NOT NULL,
+  swap_bytes      INTEGER NOT NULL,  -- swap in use (memory paged out), vm.swapusage used
   disk_free_bytes INTEGER NOT NULL,
   net_bytes       INTEGER NOT NULL,
-  disk_bytes      INTEGER NOT NULL
+  disk_bytes      INTEGER NOT NULL,
+  swap_allocated_bytes INTEGER       -- schema 7: the swap files' size, vm.swapusage total; NULL before
 ) WITHOUT ROWID;
 
 -- sys_1h has the same shape as sys_1m. ts is the start of the minute or hour.
@@ -1033,11 +1034,29 @@ window before this daemon started is filled from stored `wl_1m` rows, up
 to the fold it started in, so a restart does not empty the hour (🎯T7.1).
 `seconds` is what the rates divide by, and `stored_seconds` is how much of
 it came from stored rows. `disk` accounts for free space over the window
-(🎯T7.2): `free_fell_bytes` (negative when free space rose) from the first
-stored sample of the window to now, `written_bytes` summed over every
-workload, and `unexplained_bytes`, the difference. Writes are logical
-bytes and are not space, so the remainder is labelled rather than
-assigned, and it is negative when writes exceed the fall.
+(🎯T7.2, 🎯T10): `free_fell_bytes` (negative when free space rose) from the
+first stored sample of the window to now, `written_bytes` summed over every
+workload, `swap_allocated_delta_bytes`, and `unexplained_bytes`, the fall
+minus the writes minus the swap change. Writes are logical bytes and are not
+space, so the remainder is labelled rather than assigned, and it is negative
+when writes and swap together exceed the fall.
+
+Swap counts by its **allocation**: the swap files in `/System/Volumes/VM`,
+whose size `vm.swapusage` reports as `total`. That volume shares the APFS
+container's free space with the Data volume, so a grown swap file is space
+taken. The delta is between the window's first stored sample and now, and
+signed: freed swap files explain a rise. It is null, with
+`swap_unavailable` saying why, when the first sample has no allocation
+(rows from before schema 7); it is never assumed zero, and swap then stays
+among the possible causes in `text`. **Swap in use** (`vm.swapusage` used,
+`swap_bytes`) is memory, not space: `swap_used_bytes` and
+`swap_used_delta_bytes` are reported for context and explain nothing. A
+large amount of swap in use now says nothing about an earlier fall.
+
+No double counting: swap I/O is the kernel's (pid 0), and Loadmon never
+counts pid 0 as a process or a workload, so `written_bytes` holds no pageout.
+Residue: that pageouts are not charged to the faulting process's own disk
+writes is the kernel's accounting, observed but not proved here.
 
 ### 13.6 Incidents
 
@@ -1761,6 +1780,15 @@ Add a dated line here whenever the build departs from this document or a
   proposed said `disk.level` ids were `ok|warn|critical`; Loadmon's disk
   levels are `ok|low|critical`, as `/v1/pressure` reports them, so the
   hint uses those.
+- 2026-11-17, swap in the free-space accounting (🎯T10): Sentinel reported
+  free space falling 34.9 GiB in an hour with 3.3 GiB written. A reading of
+  31 GiB of swap in use afterwards was offered as the cause, but a
+  point-in-time reading cannot prove what happened in an earlier hour.
+  Schema 7 records swap allocation every sample; the accounting subtracts
+  its measured change. After the fact, the swap files' birth times showed 31
+  of them (1 GiB each) created between 14:53:10 and 14:53:35, while free
+  space fell 33.1 GiB between 14:53:09 and 14:53:40: the cause, but proved
+  from the files, not by the accounting, which had no allocation then.
 
 ## 22. Owner gates
 

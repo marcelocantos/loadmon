@@ -560,6 +560,13 @@ func journeyAWorkloadsHourSurvivesARestart() throws {
     #expect(byWritten.first { $0["key"] as? String == key } != nil, "\(byWritten)")
     let disk = overview["disk"] as? [String: Any] ?? [:]
     #expect(disk["fill_bytes_per_hour"] != nil && disk["text"] != nil)
+    // 🎯T10: swap allocation is measured at both ends of the window, so its change is a number
+    // (a fresh database has no pre-schema-7 rows), and swap in use is reported beside it.
+    let accounting = disk["accounting"] as? [String: Any] ?? [:]
+    #expect(accounting["swap_allocated_delta_bytes"] is NSNumber, "\(accounting)")
+    #expect(accounting["swap_allocated_bytes"] is NSNumber && accounting["swap_used_delta_bytes"] is NSNumber, "\(accounting)")
+    #expect(accounting["swap_unavailable"] == nil)
+    #expect((disk["text"] as? String ?? "").contains("swap allocation"), "\(disk["text"] ?? "")")
     #expect((overview["health"] as? [String: Any])?["state"] as? String == "ok")
     #expect(journey.get("/v1/overview?window=5") == nil)
 }

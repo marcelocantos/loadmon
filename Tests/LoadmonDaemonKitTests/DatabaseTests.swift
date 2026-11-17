@@ -190,3 +190,23 @@ private func sample(_ ts: Int64, cpu: Double = 10) -> SysSample {
     try check.run("SELECT parent_id FROM proc WHERE id = 8") { row in parent = row.int(0) }
     #expect(parent == 7)
 }
+
+@Test func swapAllocationIsStoredPerSampleAndUnknownStaysNull() throws {
+    let (db, root) = try tempDatabase()
+    defer { db.close(); try? FileManager.default.removeItem(at: root) }
+    let minute: Int64 = 1_794_700_000
+    var old = sample(minute)
+    old.swapAllocatedBytes = nil
+    var first = sample(minute + 5)
+    first.swapAllocatedBytes = 1 << 30
+    first.swapBytes = 200 << 20
+    var later = sample(minute + 10)
+    later.swapAllocatedBytes = 32 << 30
+    _ = try db.writeMinute(samples: [old, first, later], batch: FoldBatch(minute: minute))
+    let rows = db.sysSamples(from: minute - 1, to: minute + 60, limit: 10).rows
+    #expect(rows.map(\.swapAllocatedBytes) == [nil, 1 << 30, 32 << 30])
+    // The window's first sample carries its swap figures; a pre-schema-7 row says nil, not zero.
+    #expect(db.windowStart(atOrAfter: minute)?.swapAllocatedBytes == nil)
+    let start = db.windowStart(atOrAfter: minute + 1)
+    #expect(start?.ts == minute + 5 && start?.swapAllocatedBytes == 1 << 30 && start?.swapUsedBytes == 200 << 20)
+}

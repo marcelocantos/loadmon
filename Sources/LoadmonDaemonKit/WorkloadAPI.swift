@@ -160,16 +160,29 @@ extension DaemonAPI {
 
     /// Free space now against the first stored sample of the window, and every workload's writes.
     func freeAccounting(seconds: Double, rows: [[String: Any]], now: Double) -> FreeAccounting? {
-        guard let free = daemon.snapshot().tick?.sample.diskFreeBytes, free > 0,
-              let first = daemon.database.freeBytes(atOrAfter: Int64(now - seconds)) else { return nil }
+        guard let sample = daemon.snapshot().tick?.sample, sample.diskFreeBytes > 0,
+              let first = daemon.database.windowStart(atOrAfter: Int64(now - seconds)) else { return nil }
         let written = rows.reduce(UInt64(0)) { $0 &+ UInt64(DaemonAPI.number($1, "written_bytes")) }
         return FreeAccounting(seconds: max(daemon.tickSeconds, now - Double(first.ts)),
-                              fellBytes: Int64(clamping: first.bytes) - Int64(clamping: free), writtenBytes: written)
+                              fellBytes: Int64(clamping: first.freeBytes) - Int64(clamping: sample.diskFreeBytes),
+                              writtenBytes: written,
+                              swapAllocated: (first.swapAllocatedBytes, sample.swapAllocatedBytes),
+                              swapUsed: (first.swapUsedBytes, sample.swapBytes))
     }
 
     static func accountingJSON(_ a: FreeAccounting) -> [String: Any] {
-        ["seconds": a.seconds, "free_fell_bytes": NSNumber(value: a.fellBytes), "written_bytes": NSNumber(value: a.writtenBytes),
-         "unexplained_bytes": NSNumber(value: a.unexplainedBytes), "text": a.text]
+        func number(_ value: Int64?) -> Any { value.map { NSNumber(value: $0) as Any } ?? NSNull() }
+        func number(_ value: UInt64?) -> Any { value.map { NSNumber(value: $0) as Any } ?? NSNull() }
+        var out: [String: Any] = [
+            "seconds": a.seconds, "free_fell_bytes": NSNumber(value: a.fellBytes), "written_bytes": NSNumber(value: a.writtenBytes),
+            "swap_allocated_delta_bytes": number(a.swapAllocatedDeltaBytes), "swap_allocated_bytes": number(a.swapAllocatedBytes),
+            "swap_used_delta_bytes": number(a.swapUsedDeltaBytes), "swap_used_bytes": number(a.swapUsedBytes),
+            "unexplained_bytes": NSNumber(value: a.unexplainedBytes), "text": a.text,
+        ]
+        if a.swapAllocatedDeltaBytes == nil {
+            out["swap_unavailable"] = "swap allocation was not recorded at the start of the window"
+        }
+        return out
     }
 
     private static func sortKey(_ sort: String) -> String {

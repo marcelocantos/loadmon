@@ -223,7 +223,49 @@ private func rules(_ evaluation: Evaluation, _ key: String?) -> [RuleName] {
     #expect(short.text.contains("49.9 GiB is unexplained"))
     let over = FreeAccounting(seconds: 3600, fellBytes: 2 * gibs, writtenBytes: 9 * UInt64(gib))
     #expect(over.unexplainedBytes == -7 * gibs)
-    #expect(over.text.contains("more than the fall: writes are not space"))
+    #expect(over.text.contains("together at least the fall: writes are not space"))
     let rose = FreeAccounting(seconds: 1800, fellBytes: -3 * gibs, writtenBytes: UInt64(gib))
     #expect(rose.text.contains("did not fall over the last 30 min (it rose 3.0 GiB)"))
+}
+
+@Test func swapAllocationGrowthExplainsAFallButSwapInUseDoesNot() {
+    let gibs = Int64(gib)
+    let mib = UInt64(1 << 20)
+    // Sentinel's hour: free fell 34.9 GiB, workloads wrote 3.3 GiB. If the swap files grew from
+    // 1 GiB to 32 GiB over the same hour, that growth is measured space and explains 31 GiB.
+    let fell = Int64(34.9 * Double(gib))
+    let written = UInt64(3.3 * Double(gib))
+    let grew = FreeAccounting(seconds: 3600, fellBytes: fell, writtenBytes: written,
+                              swapAllocated: (1024 * mib, 32768 * mib), swapUsed: (200 * mib, 31266 * mib))
+    #expect(grew.swapAllocatedDeltaBytes == 31 * gibs)
+    #expect(grew.unexplainedBytes == fell - Int64(written) - 31 * gibs)
+    #expect(grew.text.contains("swap allocation grew 31.0 GiB"))
+    #expect(grew.text.contains("is unexplained: processes Loadmon cannot read, APFS snapshots, or files that grew in place"))
+    // Swap in use is reported, not counted.
+    #expect(grew.swapUsedDeltaBytes == Int64(31066 * mib))
+
+    // The same fall with the swap files already 32 GiB at the start: a large amount of swap in
+    // use now proves nothing about the hour, so nothing is explained by it.
+    let steady = FreeAccounting(seconds: 3600, fellBytes: fell, writtenBytes: written,
+                                swapAllocated: (32768 * mib, 32768 * mib), swapUsed: (31000 * mib, 31266 * mib))
+    #expect(steady.swapAllocatedDeltaBytes == 0)
+    #expect(steady.unexplainedBytes == fell - Int64(written))
+    #expect(steady.text.contains("swap allocation did not change"))
+
+    // Not recorded at the start (rows from before schema 7): unavailable, not zero, and swap
+    // stays among the possible causes.
+    let unknown = FreeAccounting(seconds: 3600, fellBytes: fell, writtenBytes: written,
+                                 swapAllocated: (nil, 32768 * mib), swapUsed: (200 * mib, 31266 * mib))
+    #expect(unknown.swapAllocatedDeltaBytes == nil)
+    #expect(unknown.swapAllocatedBytes == 32768 * mib)
+    #expect(unknown.unexplainedBytes == fell - Int64(written))
+    #expect(unknown.text.contains("swap allocation was not recorded at the start of the window"))
+    #expect(unknown.text.contains("APFS snapshots, swap, or files"))
+
+    // Swap files freed explain a rise: the delta is signed.
+    let freed = FreeAccounting(seconds: 3600, fellBytes: -10 * gibs, writtenBytes: 0,
+                               swapAllocated: (32768 * mib, 22528 * mib))
+    #expect(freed.swapAllocatedDeltaBytes == -10 * gibs)
+    #expect(freed.unexplainedBytes == 0)
+    #expect(freed.text.contains("swap allocation shrank 10.0 GiB"))
 }

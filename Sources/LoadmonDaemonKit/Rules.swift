@@ -639,34 +639,68 @@ public enum Rules {
     }
 }
 
-/// How far free space fell over a window against what the measured workloads wrote (🎯T7.2).
-/// Writes are logical bytes, so they are not space: an overwrite or a file deleted again writes
-/// without using space, and APFS snapshots, swap and processes Loadmon cannot read use space
-/// without a measured write. The remainder is labelled unexplained, never assigned.
+/// How far free space fell over a window against what the measured workloads wrote (🎯T7.2)
+/// and how much the swap files grew (🎯T10). Writes are logical bytes, so they are not space: an
+/// overwrite or a file deleted again writes without using space, and APFS snapshots and
+/// processes Loadmon cannot read use space without a measured write. The remainder is labelled
+/// unexplained, never assigned.
+///
+/// Swap counts by the change in its allocation (the swap files on the VM volume, which share
+/// the container's free space) between the window's first and last samples, signed: swap files
+/// freed explain a rise. Swap I/O is the kernel's (pid 0), which Loadmon never counts as a
+/// workload, so the two terms do not overlap. Swap in use is memory, not space: its change is
+/// reported for context and explains nothing. When the window's first sample has no
+/// allocation (rows from before schema 7) swap is unavailable, not zero.
 public struct FreeAccounting: Equatable, Sendable {
     public var seconds: Double
     /// Positive when free space fell; negative when it rose.
     public var fellBytes: Int64
     public var writtenBytes: UInt64
+    /// The change in swap allocation over the window; nil when it was not measured at both ends.
+    public var swapAllocatedDeltaBytes: Int64?
+    public var swapAllocatedBytes: UInt64?
+    /// The change in swap in use over the window. Context only.
+    public var swapUsedDeltaBytes: Int64?
+    public var swapUsedBytes: UInt64?
     public var unexplainedBytes: Int64
     public var text: String
 
-    public init(seconds: Double, fellBytes: Int64, writtenBytes: UInt64) {
+    public init(seconds: Double, fellBytes: Int64, writtenBytes: UInt64,
+                swapAllocated: (start: UInt64?, end: UInt64?) = (nil, nil),
+                swapUsed: (start: UInt64?, end: UInt64?) = (nil, nil)) {
         self.seconds = seconds
         self.fellBytes = fellBytes
         self.writtenBytes = writtenBytes
-        unexplainedBytes = fellBytes - Int64(clamping: writtenBytes)
+        func delta(_ pair: (start: UInt64?, end: UInt64?)) -> Int64? {
+            guard let start = pair.start, let end = pair.end else { return nil }
+            return Int64(clamping: end) - Int64(clamping: start)
+        }
+        swapAllocatedDeltaBytes = delta(swapAllocated)
+        swapAllocatedBytes = swapAllocated.end
+        swapUsedDeltaBytes = delta(swapUsed)
+        swapUsedBytes = swapUsed.end
+        let swap = swapAllocatedDeltaBytes
+        unexplainedBytes = fellBytes - Int64(clamping: writtenBytes) - (swap ?? 0)
         let span = Format.duration(seconds)
-        if fellBytes <= 0 {
-            text = "Free space did not fall over the last \(span) (it rose \(Format.bytes(UInt64(-fellBytes)))); "
-                + "measured workloads wrote \(Format.bytes(writtenBytes))."
-        } else if unexplainedBytes > 0 {
-            text = "Free space fell \(Format.bytes(UInt64(fellBytes))) over the last \(span); measured workloads wrote "
-                + "\(Format.bytes(writtenBytes)), so \(Format.bytes(UInt64(unexplainedBytes))) is unexplained: processes Loadmon "
-                + "cannot read, APFS snapshots, swap, or files that grew in place."
+        let wrote = "measured workloads wrote \(Format.bytes(writtenBytes))"
+        let swapClause: String
+        if let swap {
+            swapClause = swap == 0 ? "swap allocation did not change"
+                : "swap allocation \(swap > 0 ? "grew" : "shrank") \(Format.bytes(swap.magnitude))"
         } else {
-            text = "Free space fell \(Format.bytes(UInt64(fellBytes))) over the last \(span); measured workloads wrote "
-                + "\(Format.bytes(writtenBytes)), more than the fall: writes are not space (overwrites, files deleted again)."
+            swapClause = "swap allocation was not recorded at the start of the window"
+        }
+        let causes = swap == nil ? "processes Loadmon cannot read, APFS snapshots, swap, or files that grew in place"
+            : "processes Loadmon cannot read, APFS snapshots, or files that grew in place"
+        if fellBytes <= 0 {
+            text = "Free space did not fall over the last \(span) (it rose \(Format.bytes(fellBytes.magnitude))); "
+                + "\(wrote); \(swapClause)."
+        } else if unexplainedBytes > 0 {
+            text = "Free space fell \(Format.bytes(UInt64(fellBytes))) over the last \(span); \(wrote) and \(swapClause), "
+                + "so \(Format.bytes(UInt64(unexplainedBytes))) is unexplained: \(causes)."
+        } else {
+            text = "Free space fell \(Format.bytes(UInt64(fellBytes))) over the last \(span); \(wrote) and \(swapClause), "
+                + "together at least the fall: writes are not space (overwrites, files deleted again)."
         }
     }
 }

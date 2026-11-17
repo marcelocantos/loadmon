@@ -298,7 +298,11 @@ public final class KernelProbe: ProcessSource {
 public struct HostMemory: Equatable, Sendable {
     public var usedPercent: Double
     public var pressure: Int
+    /// Swap in use: memory paged out to the swap files. Not disk space.
     public var swapUsed: UInt64
+    /// Swap allocated: the size of the swap files on the VM volume, which shares the APFS
+    /// container's free space with the Data volume. Nil when the kernel would not say.
+    public var swapAllocated: UInt64?
 }
 
 public struct VolumeSpace: Equatable, Sendable {
@@ -332,8 +336,9 @@ public enum HostProbe {
         let pressure = [1, 2, 4].contains(Int(level)) ? Int(level) : 1
         var swap = xsw_usage()
         size = MemoryLayout<xsw_usage>.size
-        let swapUsed: UInt64 = sysctlbyname("vm.swapusage", &swap, &size, nil, 0) == 0 ? swap.xsu_used : 0
-        return HostMemory(usedPercent: used, pressure: pressure, swapUsed: swapUsed)
+        let swapRead = sysctlbyname("vm.swapusage", &swap, &size, nil, 0) == 0
+        return HostMemory(usedPercent: used, pressure: pressure, swapUsed: swapRead ? swap.xsu_used : 0,
+                          swapAllocated: swapRead ? swap.xsu_total : nil)
     }
 
     public static func volume(_ path: String) -> VolumeSpace? {

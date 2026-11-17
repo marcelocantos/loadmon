@@ -13,13 +13,16 @@ public struct SysSample: Equatable, Sendable {
     public var mem: Double
     public var memPressure: Int
     public var swapBytes: UInt64
+    /// The swap files' size (`vm.swapusage` total). Nil in rows from before schema 7.
+    public var swapAllocatedBytes: UInt64?
     public var diskFreeBytes: UInt64
     public var diskUsed: Double
     public var netBytes: UInt64
     public var diskBytes: UInt64
 
     public init(ts: Int64, cpu: Double, gpu: Double, net: Double, diskIO: Double, mem: Double, memPressure: Int,
-                swapBytes: UInt64, diskFreeBytes: UInt64, diskUsed: Double, netBytes: UInt64, diskBytes: UInt64) {
+                swapBytes: UInt64, swapAllocatedBytes: UInt64? = nil, diskFreeBytes: UInt64, diskUsed: Double,
+                netBytes: UInt64, diskBytes: UInt64) {
         self.ts = ts
         self.cpu = cpu
         self.gpu = gpu
@@ -28,6 +31,7 @@ public struct SysSample: Equatable, Sendable {
         self.mem = mem
         self.memPressure = memPressure
         self.swapBytes = swapBytes
+        self.swapAllocatedBytes = swapAllocatedBytes
         self.diskFreeBytes = diskFreeBytes
         self.diskUsed = diskUsed
         self.netBytes = netBytes
@@ -140,13 +144,14 @@ public final class Database: @unchecked Sendable {
         for sample in samples {
             try writer.run(
                 """
-                INSERT INTO sys_5s (ts, cpu, gpu, net, disk_io, mem, mem_pressure, swap_bytes, disk_free_bytes, net_bytes, disk_bytes)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO sys_5s (ts, cpu, gpu, net, disk_io, mem, mem_pressure, swap_bytes, disk_free_bytes, net_bytes, disk_bytes,
+                                    swap_allocated_bytes)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (ts) DO NOTHING
                 """,
                 [.int(sample.ts), .double(sample.cpu), .double(sample.gpu), .double(sample.net), .double(sample.diskIO),
                  .double(sample.mem), .int(sample.memPressure), .int(sample.swapBytes), .int(sample.diskFreeBytes),
-                 .int(sample.netBytes), .int(sample.diskBytes)]
+                 .int(sample.netBytes), .int(sample.diskBytes), sample.swapAllocatedBytes.map { .int($0) } ?? .null]
             )
             rows += 1
         }
@@ -344,7 +349,8 @@ public final class Database: @unchecked Sendable {
         read { db in
             try db.run(
                 """
-                SELECT ts, cpu, gpu, net, disk_io, mem, mem_pressure, swap_bytes, disk_free_bytes, net_bytes, disk_bytes
+                SELECT ts, cpu, gpu, net, disk_io, mem, mem_pressure, swap_bytes, disk_free_bytes, net_bytes, disk_bytes,
+                       swap_allocated_bytes
                 FROM sys_5s
                 WHERE ts > ? AND ts <= ?
                 ORDER BY ts
@@ -363,7 +369,8 @@ public final class Database: @unchecked Sendable {
         read { db in
             try db.run(
                 """
-                SELECT ts, cpu, gpu, net, disk_io, mem, mem_pressure, swap_bytes, disk_free_bytes, net_bytes, disk_bytes
+                SELECT ts, cpu, gpu, net, disk_io, mem, mem_pressure, swap_bytes, disk_free_bytes, net_bytes, disk_bytes,
+                       swap_allocated_bytes
                 FROM sys_5s
                 WHERE ts > ?
                 ORDER BY ts
@@ -468,13 +475,30 @@ public final class Database: @unchecked Sendable {
     }
 
     /// The free bytes of the first stored sample at or after `ts`, and its time.
-    public func freeBytes(atOrAfter ts: Int64) -> (ts: Int64, bytes: UInt64)? {
-        var out: (Int64, UInt64)?
+    /// The first stored sample at or after `ts` with a free-space reading: free bytes, and the
+    /// swap figures taken at the same tick (allocated is nil in rows from before schema 7).
+    public func windowStart(atOrAfter ts: Int64) -> WindowStart? {
+        var out: WindowStart?
         read { db in
-            try db.run("SELECT ts, disk_free_bytes FROM sys_5s WHERE ts >= ? AND disk_free_bytes > 0 ORDER BY ts LIMIT 1",
-                       [.int(ts)]) { row in out = (row.int(0), UInt64(max(0, row.int(1)))) }
+            try db.run(
+                """
+                SELECT ts, disk_free_bytes, swap_bytes, swap_allocated_bytes FROM sys_5s
+                WHERE ts >= ? AND disk_free_bytes > 0 ORDER BY ts LIMIT 1
+                """,
+                [.int(ts)]
+            ) { row in
+                out = WindowStart(ts: row.int(0), freeBytes: UInt64(max(0, row.int(1))), swapUsedBytes: UInt64(max(0, row.int(2))),
+                                  swapAllocatedBytes: row.isNull(3) ? nil : UInt64(max(0, row.int(3))))
+            }
         }
         return out
+    }
+
+    public struct WindowStart: Equatable, Sendable {
+        public var ts: Int64
+        public var freeBytes: UInt64
+        public var swapUsedBytes: UInt64
+        public var swapAllocatedBytes: UInt64?
     }
 
     /// The first stored workload minute, or nil when there is none.
@@ -781,6 +805,7 @@ public final class Database: @unchecked Sendable {
         SysSample(
             ts: row.int(0), cpu: row.double(1), gpu: row.double(2), net: row.double(3), diskIO: row.double(4),
             mem: row.double(5), memPressure: Int(row.int(6)), swapBytes: UInt64(max(0, row.int(7))),
+            swapAllocatedBytes: row.isNull(11) ? nil : UInt64(max(0, row.int(11))),
             diskFreeBytes: UInt64(max(0, row.int(8))), diskUsed: 0, netBytes: UInt64(max(0, row.int(9))),
             diskBytes: UInt64(max(0, row.int(10)))
         )
