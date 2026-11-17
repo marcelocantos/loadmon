@@ -87,11 +87,12 @@ if [ -f "$old" ]; then
 fi
 
 launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
-# bootstrap can briefly fail while the old instance is still being torn down.
+# bootstrap fails (error 5) while the old instance is still being torn down, which took
+# over 10 s at a load average near 100 on 2026-11-17 and left the program unloaded.
 n=0
 until launchctl bootstrap "$DOMAIN" "$DEST" 2>/dev/null; do
   n=$((n + 1))
-  if [ "$n" -ge 10 ]; then
+  if [ "$n" -ge 30 ]; then
     launchctl bootstrap "$DOMAIN" "$DEST"
   fi
   sleep 1
