@@ -53,6 +53,14 @@ their commit history are your memory. Read them before you decide anything.
      with a reason.
    - **Not sure.** Leave it out. Note it in your report. The evidence
      keeps accumulating, and a later pass can decide.
+   - **A per-run temporary directory** (a `go-build*` or a test suite's
+     `T/<name>-<random>` folder) that no longer exists. Check whether any
+     copy survives. A tool's well-known work directory that its tool
+     removes on exit is noise. A project's own run folders are not: a
+     glob entry for them would show `unresolved:` and fail validation,
+     so leave them undecided and say whether any survive.
+   - **Your own edit.** Saving the spec makes `~/.config/loadmon` a
+     candidate. Leave it alone.
 2. Simulators and emulators are spyder's. CoreSimulator and
    `~/.android/avd` are ignored by default. Don't add entries for them.
 3. A shared location's growth is blamed on the projects that ran while it
