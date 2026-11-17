@@ -86,15 +86,20 @@ if [ -f "$old" ]; then
   echo "removed supervisord program $NAME"
 fi
 
+# bootstrap fails (error 5) until the old instance has exited and launchd has dropped the
+# label, so wait for exactly that rather than guessing a delay. loadmon flushes its batched
+# rows on SIGTERM, which took over 10 s at a load average near 100 (2026-11-17); launchd
+# sends SIGKILL after its exit timeout, so the wait is bounded.
+old_pid="$(launchctl print "$DOMAIN/$LABEL" 2>/dev/null | awk '$1 == "pid" { print $3 }')"
 launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
-# bootstrap fails (error 5) while the old instance is still being torn down, which took
-# over 10 s at a load average near 100 on 2026-11-17 and left the program unloaded.
 n=0
-until launchctl bootstrap "$DOMAIN" "$DEST" 2>/dev/null; do
+while { [ -n "$old_pid" ] && kill -0 "$old_pid" 2>/dev/null; } || launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; do
   n=$((n + 1))
-  if [ "$n" -ge 30 ]; then
-    launchctl bootstrap "$DOMAIN" "$DEST"
+  if [ "$n" -ge 120 ]; then
+    echo "loadmon: the old instance (pid ${old_pid:-unknown}) did not go within 60 s" >&2
+    exit 1
   fi
-  sleep 1
+  sleep 0.5
 done
+launchctl bootstrap "$DOMAIN" "$DEST"
 launchctl print "$DOMAIN/$LABEL" | grep -E '^	(state|pid) = '
