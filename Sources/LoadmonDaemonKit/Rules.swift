@@ -683,24 +683,30 @@ public struct FreeAccounting: Equatable, Sendable {
         unexplainedBytes = fellBytes - Int64(clamping: writtenBytes) - (swap ?? 0)
         let span = Format.duration(seconds)
         let wrote = "measured workloads wrote \(Format.bytes(writtenBytes))"
-        let swapClause: String
-        if let swap {
-            swapClause = swap == 0 ? "swap allocation did not change"
-                : "swap allocation \(swap > 0 ? "grew" : "shrank") \(Format.bytes(swap.magnitude))"
-        } else {
-            swapClause = "swap allocation was not recorded at the start of the window"
-        }
-        let causes = swap == nil ? "processes Loadmon cannot read, APFS snapshots, swap, or files that grew in place"
-            : "processes Loadmon cannot read, APFS snapshots, or files that grew in place"
+        let notRecorded = "swap allocation was not recorded at the start of the window"
         if fellBytes <= 0 {
+            let swapClause = swap.map { $0 == 0 ? "swap allocation did not change"
+                : "swap allocation \($0 > 0 ? "grew" : "shrank") \(Format.bytes($0.magnitude))" } ?? notRecorded
             text = "Free space did not fall over the last \(span) (it rose \(Format.bytes(fellBytes.magnitude))); "
                 + "\(wrote); \(swapClause)."
+        } else if let swap {
+            let swapClause = swap == 0 ? "swap allocation did not change"
+                : "swap allocation \(swap > 0 ? "grew" : "shrank") \(Format.bytes(swap.magnitude))"
+            if unexplainedBytes > 0 {
+                text = "Free space fell \(Format.bytes(UInt64(fellBytes))) over the last \(span); \(wrote) and \(swapClause), "
+                    + "so \(Format.bytes(UInt64(unexplainedBytes))) is unexplained: processes Loadmon cannot read, "
+                    + "APFS snapshots, or files that grew in place."
+            } else {
+                text = "Free space fell \(Format.bytes(UInt64(fellBytes))) over the last \(span); \(wrote) and \(swapClause), "
+                    + "together at least the fall: writes are not space (overwrites, files deleted again)."
+            }
         } else if unexplainedBytes > 0 {
-            text = "Free space fell \(Format.bytes(UInt64(fellBytes))) over the last \(span); \(wrote) and \(swapClause), "
-                + "so \(Format.bytes(UInt64(unexplainedBytes))) is unexplained: \(causes)."
+            text = "Free space fell \(Format.bytes(UInt64(fellBytes))) over the last \(span); \(wrote), so "
+                + "\(Format.bytes(UInt64(unexplainedBytes))) is unexplained: processes Loadmon cannot read, APFS snapshots, "
+                + "swap, or files that grew in place (\(notRecorded))."
         } else {
-            text = "Free space fell \(Format.bytes(UInt64(fellBytes))) over the last \(span); \(wrote) and \(swapClause), "
-                + "together at least the fall: writes are not space (overwrites, files deleted again)."
+            text = "Free space fell \(Format.bytes(UInt64(fellBytes))) over the last \(span); \(wrote), more than the fall: "
+                + "writes are not space (overwrites, files deleted again); \(notRecorded)."
         }
     }
 }

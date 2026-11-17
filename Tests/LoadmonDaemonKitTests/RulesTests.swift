@@ -223,7 +223,8 @@ private func rules(_ evaluation: Evaluation, _ key: String?) -> [RuleName] {
     #expect(short.text.contains("49.9 GiB is unexplained"))
     let over = FreeAccounting(seconds: 3600, fellBytes: 2 * gibs, writtenBytes: 9 * UInt64(gib))
     #expect(over.unexplainedBytes == -7 * gibs)
-    #expect(over.text.contains("together at least the fall: writes are not space"))
+    #expect(over.text.contains("more than the fall: writes are not space"))
+    #expect(over.text.contains("swap allocation was not recorded at the start of the window"))
     let rose = FreeAccounting(seconds: 1800, fellBytes: -3 * gibs, writtenBytes: UInt64(gib))
     #expect(rose.text.contains("did not fall over the last 30 min (it rose 3.0 GiB)"))
 }
