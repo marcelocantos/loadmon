@@ -120,6 +120,11 @@ extension DaemonAPI {
         out["fill_bytes_per_hour"] = state.fillBytesPerHour.map { $0 as Any } ?? NSNull()
         out["hours_to_full"] = state.hoursToFull.map { $0 as Any } ?? NSNull()
         out["projection_seconds"] = state.projectionSeconds
+        out["burst"] = ["fill_bytes_per_hour": state.burstFillBytesPerHour.map { $0 as Any } ?? NSNull(),
+                        "hours_to_full": state.burstHoursToFull.map { $0 as Any } ?? NSNull(),
+                        "fell_bytes": state.burstFellBytes,
+                        "projection_seconds": state.burstSeconds] as [String: Any]
+        out["projection"] = state.projection.rawValue
         if let accounting {
             out["accounting"] = DaemonAPI.accountingJSON(accounting)
             out["text"] = accounting.text

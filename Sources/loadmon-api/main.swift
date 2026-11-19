@@ -87,10 +87,15 @@ do {
 let occupancy = OccupancyTree()
 var walker: OccupancyWalker?
 if !CommandLine.arguments.contains("--no-disk-walk") {
-    if let volume = VolumeMount.containing(home) {
-        let started = OccupancyWalker(tree: occupancy, root: volume.mount, volumeID: volume.id)
+    // `--disk-walk-root` and `--census-request-gap` are for the journeys: a small tree, and a
+    // requested census that is not held back by the one at start.
+    let walkRoot = argumentValue("--disk-walk-root")
+    if let gap = argumentValue("--census-request-gap").flatMap(Double.init), gap >= 0 { OccupancyWalker.requestGap = gap }
+    if let volume = VolumeMount.containing(walkRoot ?? home) {
+        let started = OccupancyWalker(tree: occupancy, root: walkRoot ?? volume.mount, volumeID: volume.id)
         started.start()
         walker = started
+        daemon.detector.onDiskWorse { level in started.request(reason: "disk level \(level.rawValue)") }
     } else {
         fputs("loadmon-api: no volume for \(home)\n", stderr)
     }

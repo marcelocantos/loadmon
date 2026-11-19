@@ -323,15 +323,21 @@ public final class OccupancyTree: @unchecked Sendable {
 }
 
 /// Walks the home volume on a background thread and publishes into `OccupancyTree`.
-/// Once at start, then once a day. The menu bar does not walk.
-public final class OccupancyWalker {
+/// Once at start, then once a day, and on request when the disk level gets worse (🎯T11).
+/// The menu bar does not walk.
+public final class OccupancyWalker: @unchecked Sendable {
     public static let interval: TimeInterval = 24 * 60 * 60
+    /// A requested walk starts at most this long after the previous one started.
+    public nonisolated(unsafe) static var requestGap: TimeInterval = 30 * 60
 
     private let tree: OccupancyTree
     private let root: String
     private let volumeID: VolumeID
     private let fs: VolumeFS
     private var stopped = false
+    private let lock = NSLock()
+    private var requested: String?
+    private var lastStarted: Date?
 
     public init(tree: OccupancyTree, root: String, volumeID: VolumeID) {
         self.tree = tree
@@ -351,13 +357,40 @@ public final class OccupancyWalker {
         stopped = true
     }
 
+    /// Asks for a walk now. Ignored while one runs or within `requestGap` of the last start:
+    /// the census then is fresh enough, and a walk costs minutes of disk.
+    public func request(reason: String) {
+        lock.lock()
+        requested = reason
+        lock.unlock()
+    }
+
+    private func takeRequest() -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let reason = requested else { return nil }
+        requested = nil
+        if let last = lastStarted, Date().timeIntervalSince(last) < Self.requestGap {
+            fputs("loadmon: volume census not repeated for \(reason): the last one started \(Int(Date().timeIntervalSince(last))) s ago\n", stderr)
+            return nil
+        }
+        return reason
+    }
+
     private func loop() {
         // A full-volume walk is large. Keep it behind interactive reads and the menu.
         _ = setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, IOPOL_THROTTLE)
+        var reason = "start"
         while !stopped {
+            fputs("loadmon: volume census started (\(reason))\n", stderr)
             pass()
             let deadline = Date().addingTimeInterval(Self.interval)
+            reason = "daily"
             while !stopped, Date() < deadline {
+                if let asked = takeRequest() {
+                    reason = asked
+                    break
+                }
                 Thread.sleep(forTimeInterval: 1)
             }
         }
@@ -376,6 +409,10 @@ public final class OccupancyWalker {
     private func walk() {
         tree.setScanning(true)
         let started = Date()
+        lock.lock()
+        lastStarted = started
+        requested = nil
+        lock.unlock()
         let census = VolumeWalk.list(root: root, volumeID: volumeID, fs: fs)
         if stopped {
             tree.setScanning(false)

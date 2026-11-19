@@ -765,12 +765,20 @@ Computed at each fold from `sys_1m` and the rings.
 | CPU | `busy` | CPU averaged at least 85% over the last 5 minutes |
 | Memory | `warn` | pressure level 2 or higher in each of the last 2 minutes |
 | Memory | `critical` | pressure level 4 in the last minute |
-| Disk | `low` | free below 60 GiB, or the last 60 minutes project a full disk within 24 hours |
-| Disk | `critical` | free below 25 GiB, or projected full within 3 hours |
+| Disk | `low` | free below 60 GiB, or the projection says full within 24 hours |
+| Disk | `critical` | free below 25 GiB, or the projection says full within 3 hours |
 
 The disk thresholds are Sentinel's, on purpose. The projection is a
 least-squares line through `disk_free_bytes_min` for the last 60 minutes; a
-non-negative slope projects nothing. Overall level: `critical` if any
+non-negative slope projects nothing. A second line runs through the last 5
+minutes (the burst projection, 🎯T11). The level uses it instead when free
+space has already fallen at least 30 GiB within those 5 minutes and it
+projects a sooner full disk: the hour's line lags a burst (19 Nov, 189 GiB in
+8 minutes, about 1,400 GiB an hour, read as 88 GiB an hour), and a single
+step of a few GiB projects a fast line the next minutes do not follow. Both
+are configurable (`rules.disk_burst`: `seconds`, `min_gib`). When the level
+rises from `ok` to `low`, or to `critical`, the daemon starts a fresh volume
+census (section 16), unless one started within the last 30 minutes. Overall level: `critical` if any
 dimension is critical; else `busy` if CPU is busy, memory is warn or disk is
 low; else `ok`.
 
@@ -972,7 +980,10 @@ updates them each tick.
 {"level": "busy", "cpu": {"state": "busy", "percent": 91.0},
  "memory": {"state": "ok", "percent": 64.2, "pressure": 1, "swap_bytes": 35548000000},
  "disk": {"state": "ok", "free_bytes": 312000000000, "hours_to_full": null,
-          "fill_bytes_per_hour": -2100000000, "projection_seconds": 3600},
+          "fill_bytes_per_hour": -2100000000, "projection_seconds": 3600,
+          "burst": {"fill_bytes_per_hour": 0, "hours_to_full": null, "fell_bytes": 0,
+                    "projection_seconds": 300},
+          "projection": "hour"},
  "advice": "Defer heavy work if you can: CPU has been above 85% for 5 minutes."}
 ```
 
@@ -981,7 +992,10 @@ slope of the least-squares line through free space over the projection
 window, positive when free space falls and negative when it rises; it is null
 only when the samples span less than half the window. `hours_to_full` is
 null whenever free space is not falling. Both come from the samples loaded
-from `sys_5s` at start, so a restart does not blank them.
+from `sys_5s` at start, so a restart does not blank them. `burst` is the same
+over the burst window, with `fell_bytes`, how far free space fell in it;
+`projection` names the line the level used (`hour` or `burst`, section 9.1).
+A caller projecting for itself should take the sooner of the two.
 
 `GET /v1/health` gives the `/health` line's facts as JSON: `state` (`ok`,
 `stale`, `empty`), `stale_reason`, `sample_age_seconds`, `last_write_at`,
@@ -1098,6 +1112,7 @@ strings cut at 400 characters (titles at 80). Sections:
 - `incidents`: every open incident (at most 40, with `truncated`): id, rule,
   severity, state, workload, opened and the finding.
 - `disk`: state, free bytes, fill rate, hours to full, projection window,
+  `burst` and `projection` as in `/v1/pressure`,
   the accounting and its sentence as `text`; `locations` (largest 16, each
   with its stable `id`, paths, size, low point, `last_changed_at`, clean hint
   and alert); `spyder` (reachable, idle unowned devices, unused runtimes,
@@ -1224,8 +1239,13 @@ already reports (`/System/Volumes/Data/…`).
 - Budget: at most 150 MiB resident for the tree. Measure the directory
   count on the first walk and record it in section 21. If the budget is
   exceeded, raise the fold size until it fits and record the value.
-- `--no-disk-walk` disables the tree; `--disk-root <dir>` builds it for
-  one directory instead of the volume. Both are for development runs.
+- `--no-disk-walk` disables the tree; `--disk-walk-root <dir>` builds it for
+  one directory instead of the volume, and `--census-request-gap <s>`
+  shortens the 30 minutes between requested walks. All three are for
+  development runs and journeys.
+- The walk runs at start, then daily, and when the disk level gets worse
+  (section 9.1). Its root is the Data volume's, so `/private/tmp` and
+  `/private/var/folders` are inside it.
 
 ### 16.3 Keeping it current
 
@@ -1365,6 +1385,7 @@ good configuration and is reported on `/health` as `config=bad`.
     "cpu_busy_seconds": 300,
     "disk_low_gib": 60,
     "disk_critical_gib": 25,
+    "disk_burst": {"seconds": 300, "min_gib": 30},
     "orphan": {"idle_seconds": 600, "min_cores": 0.25, "min_gib": 2},
     "cpu_contention": {"share": 0.5},
     "cpu_runaway": {"cores": 2, "seconds": 7200},
@@ -1789,6 +1810,14 @@ Add a dated line here whenever the build departs from this document or a
   of them (1 GiB each) created between 14:53:10 and 14:53:35, while free
   space fell 33.1 GiB between 14:53:09 and 14:53:40: the cause, but proved
   from the files, not by the accounting, which had no allocation then.
+- 2026-11-19, burst projection and census on a worse level (🎯T11): Stock
+  Car Racing's `make test-save-compat` (pueue 58) copied Unity projects into
+  `/private/tmp` across volumes, 189 GiB in about 8 minutes from 13:51. The
+  hour's line said 88 GiB an hour and 2.5 hours to full; the disk would have
+  filled in about 9 minutes. The census Sentinel quoted was 18 hours old.
+  `/private/tmp` was already inside the census (the root is
+  `/System/Volumes/Data`; on 18 Nov `/private` held 140 GB, 90 GB of it
+  under `/private/var`), so only its age hid the copies.
 
 ## 22. Owner gates
 

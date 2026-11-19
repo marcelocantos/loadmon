@@ -95,10 +95,12 @@ private final class Journey {
         try data.write(to: root.appendingPathComponent("config.json"))
     }
 
-    func start() throws {
+    /// `walk`: the volume census walks this directory instead of being off.
+    func start(walk: URL? = nil) throws {
         let process = Process()
         process.executableURL = binary("loadmon-api")
-        process.arguments = ["--addr", "127.0.0.1:\(port)", "--data-dir", root.path, "--no-disk-walk"]
+        process.arguments = ["--addr", "127.0.0.1:\(port)", "--data-dir", root.path]
+            + (walk.map { ["--disk-walk-root", $0.path, "--census-request-gap", "0"] } ?? ["--no-disk-walk"])
         process.standardOutput = FileHandle.nullDevice
         process.standardError = try FileHandle(forWritingTo: {
             let url = root.appendingPathComponent("daemon.log")
@@ -302,6 +304,37 @@ func journeyADiskLevelChangeHintsSentinel() throws {
     #expect(waitUntil(20) { journey.hints.contains("disk.level \(forced)") }, "no disk hint: \(journey.stubText)")
     Thread.sleep(forTimeInterval: 12)
     #expect(journey.hints.filter { $0.hasPrefix("disk.level") } == ["disk.level \(forced)"], "\(journey.hints)")
+}
+
+/// A disk level that gets worse starts a fresh census, so an alert is not read against
+/// yesterday's (🎯T11).
+@Test(.enabled(if: enabled), .timeLimit(.minutes(1)))
+func journeyAWorseDiskLevelStartsACensus() throws {
+    let journey = try Journey(config: [:])
+    defer { journey.stop() }
+    let tree = journey.root.appendingPathComponent("walked/a")
+    try FileManager.default.createDirectory(at: tree, withIntermediateDirectories: true)
+    try Data(count: 1 << 20).write(to: tree.appendingPathComponent("blob"))
+    try journey.start(walk: journey.root.appendingPathComponent("walked"))
+    func measuredAt() -> Double? {
+        let census = (journey.object("/v1/overview")?["disk"] as? [String: Any])?["census"] as? [String: Any]
+        return (census?["measured_at"] as? NSNumber)?.doubleValue
+    }
+    #expect(waitUntil(20) { measuredAt() != nil }, "no census at start: \(journey.daemonLog)")
+    let first = measuredAt() ?? 0
+    Thread.sleep(forTimeInterval: 12)
+    let path = journey.root.appendingPathComponent("config.json")
+    var object = (try JSONSerialization.jsonObject(with: Data(contentsOf: path))) as? [String: Any] ?? [:]
+    let real = journey.object("/v1/pressure").flatMap { ($0["disk"] as? [String: Any])?["state"] as? String } ?? "ok"
+    let forced = real == "ok" ? "low" : "critical"
+    object["dev"] = ["force_disk_state": forced]
+    try JSONSerialization.data(withJSONObject: object).write(to: path)
+    #expect(waitUntil(30) { (measuredAt() ?? 0) > first }, "no census after the level rose: \(journey.daemonLog)")
+    #expect(journey.daemonLog.contains("volume census started (disk level \(forced))"), "\(journey.daemonLog)")
+    // The pressure route carries both projections and names the one the level used.
+    let disk = journey.object("/v1/pressure")?["disk"] as? [String: Any]
+    #expect(disk?["projection"] as? String == "hour")
+    #expect((disk?["burst"] as? [String: Any])?["projection_seconds"] as? NSNumber == 300)
 }
 
 // MARK: Profiles (section 22)

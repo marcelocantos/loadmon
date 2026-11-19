@@ -215,6 +215,21 @@ public struct SystemState: Equatable, Sendable {
     /// window: negative when it rises. Nil only when the samples span less than half the window.
     public var fillBytesPerHour: Double?
     public var projectionSeconds: Double = 0
+    /// The same over the burst window (🎯T11): minutes, so a burst that would fill the disk
+    /// before the hour's line catches up shows. Nil when the samples span less than half of it.
+    public var burstFillBytesPerHour: Double?
+    public var burstHoursToFull: Double?
+    public var burstSeconds: Double = 0
+    /// How far free space fell over the burst window (0 when it rose).
+    public var burstFellBytes: Double = 0
+    /// Which projection set the level: the burst's once free space fell at least the burst
+    /// minimum in its window and it fills sooner, otherwise the hour's.
+    public var projection: Projection = .hour
+
+    public enum Projection: String, Sendable { case hour, burst }
+
+    /// The time to full the level used.
+    public var levelHoursToFull: Double? { projection == .burst ? burstHoursToFull : hoursToFull }
 
     public var level: Level {
         if memory == .critical || disk == .critical { return .critical }
@@ -329,7 +344,7 @@ public enum Rules {
         let floorReason: String
         if underFloor {
             floorReason = "the disk has less than \(Format.bytes(UInt64(pc.floorGiB * gib))) free"
-        } else if let hours = system.hoursToFull, hours < r.diskCriticalHoursToFull {
+        } else if let hours = system.levelHoursToFull, hours < r.diskCriticalHoursToFull {
             floorReason = "the disk is projected to fill within \(Format.duration(hours * 3600))"
         } else {
             floorReason = "the disk is critical"
@@ -589,10 +604,22 @@ public enum Rules {
         state.fillBytesPerHour = fill
         state.projectionSeconds = r.diskProjectionSeconds
         state.hoursToFull = fill.flatMap { rate in rate > 0 && last.diskFreeBytes > 0 ? Double(last.diskFreeBytes) / rate : nil }
+        // A burst is projected too, but only one that has already used real space: a step of a
+        // few GiB in five minutes projects a fast line that the next minutes do not follow.
+        let burst = fillRate(input.samples, since: now - r.diskBurstSeconds, minimumSpan: r.diskBurstSeconds / 2)
+        state.burstFillBytesPerHour = burst
+        state.burstSeconds = r.diskBurstSeconds
+        state.burstHoursToFull = burst.flatMap { rate in rate > 0 && last.diskFreeBytes > 0 ? Double(last.diskFreeBytes) / rate : nil }
+        state.burstFellBytes = freeFall(input.samples, since: now - r.diskBurstSeconds)
+        if state.burstFellBytes >= r.diskBurstMinGiB * gib, let fast = state.burstHoursToFull,
+           fast < (state.hoursToFull ?? .infinity) {
+            state.projection = .burst
+        }
+        let hours = state.levelHoursToFull
         if last.diskFreeBytes > 0 {
-            if free < r.diskCriticalGiB * gib || (state.hoursToFull.map { $0 < r.diskCriticalHoursToFull } ?? false) {
+            if free < r.diskCriticalGiB * gib || (hours.map { $0 < r.diskCriticalHoursToFull } ?? false) {
                 state.disk = .critical
-            } else if free < r.diskLowGiB * gib || (state.hoursToFull.map { $0 < r.diskLowHoursToFull } ?? false) {
+            } else if free < r.diskLowGiB * gib || (hours.map { $0 < r.diskLowHoursToFull } ?? false) {
                 state.disk = .low
             }
         }

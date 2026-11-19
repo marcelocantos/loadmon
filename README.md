@@ -64,7 +64,7 @@ Under the graph, **Processes** and **Disk use** are separate trees.
 
 Processes is the parent-child tree. The number on a row is that process plus the processes it started, and the heaviest row is first among its siblings. The list opens on the top level only. Opening a row loads the next level, and a row that would sit above a heavier score later in the tree is one `other…` row. Clicking that loads those processes. Selecting a row adds its graph under the system graph, and selecting it again removes that graph. The small graph on the row is that process's own history.
 
-Disk use is stored space on the home volume. A folder's number includes everything inside it, and the largest folder is first among its siblings. A level stops once the listed folders cover 60% of that folder. The daemon walks the home volume about once a day and keeps the tree in memory. The menu bar only reads that tree. Until the first walk finishes, the tab says the census is still running.
+Disk use is stored space on the home volume. A folder's number includes everything inside it, and the largest folder is first among its siblings. A level stops once the listed folders cover 60% of that folder. The daemon walks the home volume about once a day, and again when the disk level gets worse, and keeps the tree in memory. The menu bar only reads that tree. Until the first walk finishes, the tab says the census is still running.
 
 The Disk meter and the graph series stay disk I/O, the service time described above. Recent directory I/O is still collected for the API. `GET /v1/directories` is that I/O list: generic roots stay open, and any other directory opens while its hottest child holds at least 25% of its bytes.
 

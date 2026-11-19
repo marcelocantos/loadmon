@@ -189,6 +189,37 @@ private func rules(_ evaluation: Evaluation, _ key: String?) -> [RuleName] {
     #expect(abs((up.fillBytesPerHour ?? 0) + 5 * Double(gib)) < 0.01 * Double(gib))
 }
 
+@Test func aBurstThatWouldFillTheDiskInMinutesSetsTheLevel() {
+    // 19 Nov 13:51: steady for most of the hour, then 189 GiB in 8 minutes (about 1,400 GiB an
+    // hour). Five minutes in, the hour's line still says hours; the burst says minutes.
+    let start = now - 300
+    let points = samples(3600) { ts in
+        ts < start ? 397 * gib : UInt64(397 * Double(gib) - (ts - start) / 3600 * 1400 * Double(gib))
+    }
+    let state = Rules.systemState(input(samples: points, folds: [], kinds: [:]))
+    #expect(state.projection == .burst)
+    #expect(state.disk == .critical)
+    #expect(abs((state.burstFillBytesPerHour ?? 0) - 1400 * Double(gib)) < 10 * Double(gib))
+    #expect((state.burstHoursToFull ?? 99) < 0.25)
+    #expect((state.hoursToFull ?? 0) > state.burstHoursToFull ?? 99)
+    #expect(state.burstSeconds == 300)
+    #expect(state.burstFellBytes > 100 * Double(gib))
+    #expect(state.levelHoursToFull == state.burstHoursToFull)
+
+    // A single 9.4 GiB step (19 Nov 09:31) projects a fast line too, but has not used enough
+    // space to count: the level stays on the hour's projection.
+    let step = samples(3600) { ts in ts < now - 120 ? 410 * gib : UInt64(400.6 * Double(gib)) }
+    let quiet = Rules.systemState(input(samples: step, folds: [], kinds: [:]))
+    #expect(quiet.projection == .hour)
+    #expect(quiet.disk == .ok)
+    #expect(quiet.burstFillBytesPerHour ?? 0 > 0)
+
+    // The minimum is configurable.
+    var rules = RuleConfig()
+    rules.diskBurstMinGiB = 5
+    #expect(Rules.systemState(input(samples: step, folds: [], kinds: [:], rules: rules)).projection == .burst)
+}
+
 @Test func unattributedOnlyWhenNoWorkloadExplainsAPersistentLevel() {
     let quiet = folds(10) { _ in [:] }
     let busy = samples(3600, cpu: 95)

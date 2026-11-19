@@ -18,6 +18,9 @@ public struct RuleConfig: Equatable, Sendable {
     public var diskProjectionSeconds: Double = 3600
     public var diskLowHoursToFull: Double = 24
     public var diskCriticalHoursToFull: Double = 3
+    /// The burst projection's window, and how far free space must fall in it to count (🎯T11).
+    public var diskBurstSeconds: Double = 300
+    public var diskBurstMinGiB: Double = 30
     public var orphanIdleSeconds: Double = 600
     public var orphanMinCores: Double = 0.25
     public var orphanMinGiB: Double = 2
@@ -146,6 +149,10 @@ public struct DaemonConfig: Equatable, Sendable {
                 try o.number("rise_gib", &r.memGrowthRiseGiB)
                 try o.number("seconds", &r.memGrowthSeconds)
                 try o.number("min_gib", &r.memGrowthMinGiB)
+            }
+            if let o = try rules.object("disk_burst") {
+                try o.number("seconds", &r.diskBurstSeconds)
+                try o.number("min_gib", &r.diskBurstMinGiB)
             }
             if let o = try rules.object("disk_writer") {
                 try o.number("share", &r.diskWriterShare)

@@ -33,6 +33,15 @@ public final class Detector: @unchecked Sendable {
     private var tickSeconds: Double
     /// The disk level at the last evaluation; a change is a hint to Sentinel.
     private var diskLevel: SystemState.Disk?
+    /// Called, outside the lock, when the disk level rises to `low` or `critical`: the daemon
+    /// starts a fresh census then, so the facts behind the alert are current (🎯T11).
+    private var diskWorse: (@Sendable (SystemState.Disk) -> Void)?
+
+    public func onDiskWorse(_ call: @escaping @Sendable (SystemState.Disk) -> Void) {
+        lock.lock()
+        diskWorse = call
+        lock.unlock()
+    }
 
     // Profiles (section 24).
     public static let quietLogLimit = 100
@@ -198,8 +207,12 @@ public final class Detector: @unchecked Sendable {
         }
         noteQuiet(evaluation.quiet, now: now)
         var toSentinel: [SentinelHint] = []
+        var worse: SystemState.Disk?
         if let previous = diskLevel, previous != evaluation.system.disk {
             toSentinel.append(SentinelHint(kind: .diskLevel, id: evaluation.system.disk.rawValue))
+            if evaluation.system.disk == .critical || (evaluation.system.disk == .low && previous == .ok) {
+                worse = evaluation.system.disk
+            }
         }
         diskLevel = evaluation.system.disk
         system = evaluation.system
@@ -220,10 +233,12 @@ public final class Detector: @unchecked Sendable {
             book.setProcesses(incident.id, rows)
         }
         let toPoll = pollCandidates(now: now)
+        let worseCall = diskWorse
         lock.unlock()
 
         persist(step.changed, step.events)
         hints.send(SentinelHint.hints(for: step.events) + toSentinel, senPath: config.senPath)
+        if let worse { worseCall?(worse) }
         if !profileStep.completed.isEmpty { persistRuns(profileStep.completed) }
         for project in profileStep.measure { startMeasure(project) }
         for key in toPoll { poll(key, config: config) }
