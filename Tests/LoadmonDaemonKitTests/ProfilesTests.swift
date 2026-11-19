@@ -24,6 +24,41 @@ private struct FakeFS: ProjectFS {
     func worktrees(_ project: String) -> [String] { linked[project] ?? [] }
 }
 
+/// A volume that answers `stat` but never `open`: every lookup under `/Volumes/Storage` waits
+/// until the test lets it go.
+private final class HungFS: ProjectFS, @unchecked Sendable {
+    let release = DispatchSemaphore(value: 0)
+    func gitEntry(_ directory: String) -> GitEntry? {
+        if directory.hasPrefix("/Volumes/Storage") {
+            release.wait()
+            return directory == "/Volumes/Storage/worktrees/racing" ? .file("gitdir: \(repo)/.git/worktrees/racing") : nil
+        }
+        return directory == repo ? .directory : nil
+    }
+    func worktrees(_ project: String) -> [String] { [] }
+}
+
+@Test func aHungVolumeDoesNotHoldUpAFold() {
+    let fs = HungFS()
+    let resolver = ProjectResolver(fs: fs, home: "/Users/me")
+    let hung = "/Volumes/Storage/worktrees/racing"
+    var started = Date()
+    #expect(resolver.project(hung, within: 0.2) == nil)
+    #expect(Date().timeIntervalSince(started) < 1)
+    // While the worker is stuck, other uncached directories get no project, at once.
+    usleep(300_000)
+    started = Date()
+    #expect(resolver.project("\(repo)/src", within: 0.2) == nil)
+    #expect(resolver.project(of: [hung: 3, "\(repo)/src": 1], within: 0.2) == nil)
+    #expect(Date().timeIntervalSince(started) < 0.1)
+    // When the volume answers, the lookup finishes in the background and is cached.
+    fs.release.signal()
+    let deadline = Date().addingTimeInterval(5)
+    while resolver.project(hung, within: 0.2) == nil, Date() < deadline { usleep(20_000) }
+    #expect(resolver.project(hung, within: 0.2) == repo)
+    #expect(resolver.project("\(repo)/src", within: 0.2) == repo)
+}
+
 @Test func aWorkingDirectoryMapsToTheMainWorkingTreeOfItsRepository() {
     let fs = FakeFS(entries: [
         repo: .directory,

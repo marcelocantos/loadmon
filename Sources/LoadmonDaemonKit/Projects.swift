@@ -29,6 +29,14 @@ public final class ProjectResolver: @unchecked Sendable {
     let home: String
     private let lock = NSLock()
     private var cache: [String: String?] = [:]
+    /// Bounded lookups resolve here, one at a time, so a volume that has stopped answering
+    /// (19 Nov: `/Volumes/Storage` answered `stat` but not `open`) stalls this queue, never
+    /// the sampler. Paths queued and not yet resolved.
+    private let worker = DispatchQueue(label: "com.marcelocantos.loadmon.projects", qos: .utility)
+    private var pending = Set<String>()
+    /// When the job the worker is running started, and its directory.
+    private var busy: (since: Date, cwd: String)?
+    private var reportedStall: String?
 
     public init(fs: ProjectFS = OSProjectFS(), home: String) {
         self.fs = fs
@@ -50,11 +58,54 @@ public final class ProjectResolver: @unchecked Sendable {
         return found
     }
 
+    /// `project(_:)` that waits at most `seconds`. A directory not resolved by then has no
+    /// project this time; it resolves in the background and is cached for the next call. While
+    /// the worker is stuck past `seconds`, uncached directories return nil at once.
+    public func project(_ cwd: String, within seconds: Double) -> String? {
+        lock.lock()
+        if let hit = cache[cwd] {
+            lock.unlock()
+            return hit
+        }
+        if let busy, Date().timeIntervalSince(busy.since) > seconds {
+            let stuck = busy.cwd
+            let first = reportedStall != stuck
+            reportedStall = stuck
+            lock.unlock()
+            if first { fputs("loadmon: project lookup stalled on \(stuck); folds go on without it\n", stderr) }
+            return nil
+        }
+        let queued = pending.contains(cwd)
+        pending.insert(cwd)
+        lock.unlock()
+        if queued { return nil }
+        let done = DispatchSemaphore(value: 0)
+        worker.async { [self] in
+            lock.lock()
+            busy = (Date(), cwd)
+            lock.unlock()
+            let found = ProjectResolver.resolve(cwd, home: home, fs: fs)
+            lock.lock()
+            busy = nil
+            pending.remove(cwd)
+            if cache.count >= ProjectResolver.cacheLimit { cache.removeAll() }
+            cache[cwd] = .some(found)
+            lock.unlock()
+            done.signal()
+        }
+        guard done.wait(timeout: .now() + seconds) == .success else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        return cache[cwd] ?? nil
+    }
+
     /// The project with the most of a workload's processes. Ties go to the lower path.
-    public func project(of cwds: [String: Int]) -> String? {
+    /// `within`: the bounded lookup, for callers that must not block on the disk.
+    public func project(of cwds: [String: Int], within seconds: Double? = nil) -> String? {
         var counts: [String: Int] = [:]
         for (cwd, n) in cwds {
-            if let project = project(cwd) { counts[project, default: 0] += n }
+            let found = seconds.map { project(cwd, within: $0) } ?? project(cwd)
+            if let project = found { counts[project, default: 0] += n }
         }
         return counts.max { $0.value == $1.value ? $0.key > $1.key : $0.value < $1.value }?.key
     }

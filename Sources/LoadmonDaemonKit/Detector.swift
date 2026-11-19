@@ -45,6 +45,8 @@ public final class Detector: @unchecked Sendable {
 
     // Profiles (section 24).
     public static let quietLogLimit = 100
+    /// The longest a fold waits to resolve one working directory's project.
+    public static let projectLookupSeconds = 0.5
     private let resolver: ProjectResolver
     private let measure: @Sendable (String) -> UInt64?
     private let persistRuns: ([ProjectRun]) -> Void
@@ -117,7 +119,8 @@ public final class Detector: @unchecked Sendable {
         if config.profiles.enabled {
             // Scope covers projects too: a test daemon must not walk the owner's repositories.
             for (key, cwds) in batch.cwds {
-                if let project = resolver.project(of: cwds), config.scope.includes(ProjectKey.key(project)) {
+                if let project = resolver.project(of: cwds, within: Detector.projectLookupSeconds),
+                   config.scope.includes(ProjectKey.key(project)) {
                     projectOf[key] = project
                 }
             }
