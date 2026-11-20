@@ -290,29 +290,34 @@ extension DaemonAPI {
     }
 
     private func workloadSeries(key: String, query: [String: String], now: Double) -> APIReply {
-        var to = now
-        var from = now - DaemonAPI.ringWindow
+        let to: (seconds: Double, whole: Int64)
+        let from: (seconds: Double, whole: Int64)
         if let raw = query["to"] {
-            guard let value = Double(raw), value.isFinite else { return LoadmonAPI.badRequest("bad query") }
+            guard let value = DaemonAPI.queryTimestamp(raw) else { return LoadmonAPI.badRequest("bad query") }
             to = value
+        } else {
+            to = (now, Int64(now))
         }
         if let raw = query["from"] {
-            guard let value = Double(raw), value.isFinite else { return LoadmonAPI.badRequest("bad query") }
+            guard let value = DaemonAPI.queryTimestamp(raw) else { return LoadmonAPI.badRequest("bad query") }
             from = value
+        } else {
+            let since = now - DaemonAPI.ringWindow
+            from = (since, Int64(since))
         }
-        guard from < to else { return LoadmonAPI.badRequest("bad query") }
+        guard from.seconds < to.seconds else { return LoadmonAPI.badRequest("bad query") }
         var rows: [[Any]] = []
         let step: Int
-        if from >= now - DaemonAPI.ringWindow {
+        if from.seconds >= now - DaemonAPI.ringWindow {
             step = Int(daemon.tickSeconds)
-            for point in daemon.workloadRing(key) where point.ts > from && point.ts <= to {
+            for point in daemon.workloadRing(key) where point.ts > from.seconds && point.ts <= to.seconds {
                 rows.append([point.ts, point.cpuCores, NSNumber(value: point.memBytes),
                              NSNumber(value: point.writtenBytes), point.procs])
             }
         } else {
-            let hourly = from < now - Double(Retention.wl1m)
+            let hourly = from.seconds < now - Double(Retention.wl1m)
             step = hourly ? Int(Defaults.hourSeconds) : Int(daemon.foldSeconds)
-            for row in daemon.database.workloadSeries(key: key, from: Int64(from), to: Int64(to), hourly: hourly) {
+            for row in daemon.database.workloadSeries(key: key, from: from.whole, to: to.whole, hourly: hourly) {
                 rows.append([row.ts, Double(row.cpuMs) / 1000 / Double(step), NSNumber(value: row.memMB << 20),
                              NSNumber(value: row.writtenKB << 10), row.procs])
             }

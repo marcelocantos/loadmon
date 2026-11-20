@@ -465,16 +465,26 @@ public struct DaemonAPI {
         var limit: Int
     }
 
+    /// Keep fractional seconds for ring queries and check the rounded value used by SQLite queries.
+    static func queryTimestamp(_ raw: String) -> (seconds: Double, whole: Int64)? {
+        guard let seconds = Double(raw), let whole = Int64(exactly: seconds.rounded(.towardZero)) else { return nil }
+        return (seconds, whole)
+    }
+
     static func window(_ query: [String: String], now: Double) -> Window? {
         var to = Int64(now)
         if let raw = query["to"] {
-            guard let value = Double(raw), value.isFinite else { return nil }
-            to = Int64(value)
+            guard let value = queryTimestamp(raw) else { return nil }
+            to = value.whole
         }
-        var from = to - defaultWindow
+        let from: Int64
         if let raw = query["from"] {
-            guard let value = Double(raw), value.isFinite else { return nil }
-            from = Int64(value)
+            guard let value = queryTimestamp(raw) else { return nil }
+            from = value.whole
+        } else {
+            let (value, overflow) = to.subtractingReportingOverflow(defaultWindow)
+            guard !overflow else { return nil }
+            from = value
         }
         guard from < to else { return nil }
         var limit = defaultSampleLimit
