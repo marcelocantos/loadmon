@@ -93,9 +93,9 @@ public final class Detector: @unchecked Sendable {
         lock.unlock()
     }
 
-    public func record(_ sample: SysSample) {
+    public func record(_ sample: SysSample, diskMeasured: Bool = true) {
         let point = SysPoint(ts: Double(sample.ts), cpu: sample.cpu, mem: sample.mem, memPressure: sample.memPressure,
-                             swapBytes: sample.swapBytes, diskFreeBytes: sample.diskFreeBytes)
+                             swapBytes: sample.swapBytes, diskFreeBytes: sample.diskFreeBytes, diskMeasured: diskMeasured)
         let keep = configFile.config.rules.longestWindow + 2 * Double(configFile.config.foldSeconds)
         lock.lock()
         samples.append(point)

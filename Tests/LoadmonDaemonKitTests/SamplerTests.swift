@@ -11,6 +11,7 @@ final class SamplerFixture {
     let kernel = FakeKernel()
     let start: Double = 1_800_000_000
     let pid: Int32 = 42
+    private var stopped = false
 
     init() throws {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -28,16 +29,22 @@ final class SamplerFixture {
     }
 
     func close() {
-        daemon.stop()
+        stop()
         try? FileManager.default.removeItem(at: root)
     }
 
-    func tick(_ offset: UInt64) {
+    func stop() {
+        guard !stopped else { return }
+        stopped = true
+        daemon.stop()
+    }
+
+    func tick(_ offset: UInt64, readVolume: (String) -> VolumeSpace? = HostProbe.volume) {
         let reading = SystemReading(mono: offset * 1_000_000_000, cpuBusy: 0, cpuTotal: 0,
                                     gpuDevice: 0, gpuTimeByPid: [:], diskReadTime: 0, diskWriteTime: 0,
                                     diskReadBytes: 0, diskWriteBytes: 0, diskDevice: "", netRx: 0, netTx: 0,
                                     netIface: "", linkMbps: 0, wifi: false)
-        daemon.tick(reading: reading, now: start + Double(offset), source: kernel)
+        daemon.tick(reading: reading, now: start + Double(offset), source: kernel, readVolume: readVolume)
     }
 }
 
@@ -94,4 +101,25 @@ final class SamplerFixture {
     fixture.kernel.exitAndReap(fixture.pid)
     fixture.tick(20)
     #expect(fixture.daemon.snapshot().processes.isEmpty)
+}
+
+@Test func samplerClassifiesAFullVolumeAndOmitsFailedReadings() throws {
+    let fixture = try SamplerFixture()
+    defer { fixture.close() }
+    let full = VolumeSpace(freeBytes: 0, totalBytes: 128 << 30, usedPercent: 100)
+    fixture.tick(0)
+    fixture.tick(5) { _ in nil }
+    fixture.tick(10) { _ in full }
+    fixture.tick(60) { _ in nil }
+    #expect(fixture.daemon.detector.pressure.disk == .critical)
+    #expect(fixture.daemon.snapshot().level == .critical)
+    #expect(fixture.daemon.snapshot().tickAt == fixture.start + 60)
+    #expect(fixture.daemon.snapshot().tick?.sample.diskUsed == 100)
+    fixture.stop()
+
+    let db = try Database(path: fixture.daemon.options.databasePath)
+    defer { db.close() }
+    let samples = db.sysSamples(from: Int64(fixture.start), to: Int64(fixture.start + 60), limit: 10).rows
+    #expect(samples.map(\.ts) == [Int64(fixture.start + 10)])
+    #expect(samples.first?.diskFreeBytes == 0)
 }

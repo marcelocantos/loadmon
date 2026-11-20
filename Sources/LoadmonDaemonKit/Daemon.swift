@@ -29,6 +29,7 @@ public struct SystemTick: Equatable, Sendable {
     public var interface: String
     public var diskDevice: String
     public var wifi: Bool
+    var volumeMeasured = true
 }
 
 /// What API readers see. Replaced whole after each tick; never mutated.
@@ -218,8 +219,9 @@ public final class Daemon: @unchecked Sendable {
         }
         let ruleHorizon = now - config.rules.longestWindow
         detector.seed(recent.filter { Double($0.ts) >= ruleHorizon }.map { sample in
+            // Older rows used zero for both a failed probe and a full disk.
             SysPoint(ts: Double(sample.ts), cpu: sample.cpu, mem: sample.mem, memPressure: sample.memPressure,
-                     swapBytes: sample.swapBytes, diskFreeBytes: sample.diskFreeBytes)
+                     swapBytes: sample.swapBytes, diskFreeBytes: sample.diskFreeBytes, diskMeasured: sample.diskFreeBytes > 0)
         })
     }
 
@@ -507,7 +509,8 @@ public final class Daemon: @unchecked Sendable {
         }
     }
 
-    func tick(reading: SystemReading, now: Double, gauges: [Double] = [], source: ProcessSource) {
+    func tick(reading: SystemReading, now: Double, gauges: [Double] = [], source: ProcessSource,
+              readVolume: (String) -> VolumeSpace? = HostProbe.volume) {
         guard let prior = previous else {
             ledgerLock.lock()
             let baseline = ledger.tick(now: now, elapsed: tickSeconds, source: source, gpu: reading.gpuTimeByPid, net: nil)
@@ -539,7 +542,7 @@ public final class Daemon: @unchecked Sendable {
                 &+ Ledger.rise(reading.diskWriteBytes, from: prior.diskWriteBytes)
         }
         let memory = HostProbe.memory()
-        let volume = HostProbe.volume(options.home)
+        let volume = readVolume(options.home)
         if let volume { volumeTotal = volume.totalBytes }
 
         let detail = updateDetail(now: now, netPercent: netPercent)
@@ -560,6 +563,7 @@ public final class Daemon: @unchecked Sendable {
                             memBytes: UInt64(memory.usedPercent / 100 * ram), elapsed: seconds)
         ledgerLock.unlock()
 
+        let lastVolume = volume == nil ? snapshot().tick?.sample : nil
         let sample = SysSample(
             ts: Int64(now),
             cpu: cpu,
@@ -570,8 +574,8 @@ public final class Daemon: @unchecked Sendable {
             memPressure: memory.pressure,
             swapBytes: memory.swapUsed,
             swapAllocatedBytes: memory.swapAllocated,
-            diskFreeBytes: volume?.freeBytes ?? 0,
-            diskUsed: volume?.usedPercent ?? 0,
+            diskFreeBytes: volume?.freeBytes ?? lastVolume?.diskFreeBytes ?? 0,
+            diskUsed: volume?.usedPercent ?? lastVolume?.diskUsed ?? 0,
             netBytes: UInt64(netBytes),
             diskBytes: diskBytes
         )
@@ -582,7 +586,8 @@ public final class Daemon: @unchecked Sendable {
             linkMbps: reading.linkMbps,
             interface: reading.netIface,
             diskDevice: reading.diskDevice,
-            wifi: reading.wifi
+            wifi: reading.wifi,
+            volumeMeasured: volume != nil
         )
 
         let loads = processLoads(result, seconds: seconds, capacity: capacity, gpuDevice: gpu)
@@ -607,8 +612,10 @@ public final class Daemon: @unchecked Sendable {
         }
         stateLock.unlock()
 
-        buffered.append(sample)
-        detector.record(sample)
+        // The stored system row requires a disk reading. Keep live counters and process
+        // history, but don't write a system row whose free space was not measured.
+        if volume != nil { buffered.append(sample) }
+        detector.record(sample, diskMeasured: volume != nil)
         foldElapsed += seconds
         foldIfDue(now: now)
     }

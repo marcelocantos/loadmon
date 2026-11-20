@@ -160,8 +160,9 @@ extension DaemonAPI {
 
     /// Free space now against the first stored sample of the window, and every workload's writes.
     func freeAccounting(seconds: Double, rows: [[String: Any]], now: Double) -> FreeAccounting? {
-        guard let sample = daemon.snapshot().tick?.sample, sample.diskFreeBytes > 0,
+        guard let tick = daemon.snapshot().tick, tick.volumeMeasured,
               let first = daemon.database.windowStart(atOrAfter: Int64(now - seconds)) else { return nil }
+        let sample = tick.sample
         let written = rows.reduce(UInt64(0)) { $0 &+ UInt64(DaemonAPI.number($1, "written_bytes")) }
         return FreeAccounting(seconds: max(daemon.tickSeconds, now - Double(first.ts)),
                               fellBytes: Int64(clamping: first.freeBytes) - Int64(clamping: sample.diskFreeBytes),
