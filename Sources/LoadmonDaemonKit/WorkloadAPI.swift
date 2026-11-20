@@ -106,7 +106,7 @@ extension DaemonAPI {
                 var a = acc[view.ref.key] ?? Accumulated(key: view.ref.key, kind: view.ref.kind, rule: view.ref.rule, title: view.title)
                 a.view = view
                 a.cpuNs &+= totals.cpuNs
-                a.peakCores = max(a.peakCores, Double(totals.peakCPUNsPerTick) / 1e9 / daemon.tickSeconds)
+                a.peakCores = max(a.peakCores, totals.peakCPUCores)
                 a.memMax = max(a.memMax, totals.memMax)
                 a.readBytes &+= totals.readBytes
                 a.writtenBytes &+= totals.writtenBytes
@@ -306,7 +306,7 @@ extension DaemonAPI {
         if from >= now - DaemonAPI.ringWindow {
             step = Int(daemon.tickSeconds)
             for point in daemon.workloadRing(key) where point.ts > from && point.ts <= to {
-                rows.append([point.ts, Double(point.cpuNs) / 1e9 / daemon.tickSeconds, NSNumber(value: point.memBytes),
+                rows.append([point.ts, point.cpuCores, NSNumber(value: point.memBytes),
                              NSNumber(value: point.writtenBytes), point.procs])
             }
         } else {

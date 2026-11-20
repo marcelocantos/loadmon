@@ -399,7 +399,7 @@ public struct DaemonAPI {
         var step = Int(daemon.tickSeconds)
         if window.from >= Int64(now) - Int64(LedgerLimits.ringSeconds), snap.processes[id] != nil || !daemon.ring(id).isEmpty {
             for point in daemon.ring(id) where Int64(point.ts) > window.from && Int64(point.ts) <= window.to {
-                let ns = daemon.tickSeconds * 1e9
+                let ns = point.elapsed * 1e9
                 rows.append([
                     "ts": point.ts,
                     "cpu": clamp(100 * Double(point.usage.cpuNs &+ point.usage.reapedNs) / ns / ncpu),

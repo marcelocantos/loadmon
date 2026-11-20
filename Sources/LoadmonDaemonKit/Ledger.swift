@@ -52,6 +52,7 @@ public struct TickUsage: Equatable, Sendable {
 /// A sparse ring entry: one tick in which something moved.
 public struct RingPoint: Equatable, Sendable {
     public var ts: Double
+    public var elapsed: Double
     public var usage: TickUsage
 }
 
@@ -157,6 +158,7 @@ final class Entry {
 /// One tick of a workload: every measured process in it, added up.
 public struct WorkloadPoint: Equatable, Sendable {
     public var ts: Double
+    public var elapsed: Double = Defaults.tickSeconds
     public var cpuNs: UInt64 = 0
     public var memBytes: UInt64 = 0
     public var readBytes: UInt64 = 0
@@ -164,6 +166,8 @@ public struct WorkloadPoint: Equatable, Sendable {
     public var gpuNs: UInt64 = 0
     public var netBytes: UInt64 = 0
     public var procs: Int = 0
+
+    var cpuCores: Double { Double(cpuNs) / 1e9 / elapsed }
 }
 
 struct WorkloadMinute {
@@ -218,7 +222,7 @@ public struct WorkloadView: Equatable, Sendable {
 public struct WorkloadTotals: Equatable, Sendable {
     public var view: WorkloadView
     public var cpuNs: UInt64
-    public var peakCPUNsPerTick: UInt64
+    public var peakCPUCores: Double
     public var memMax: UInt64
     public var readBytes: UInt64
     public var writtenBytes: UInt64
@@ -419,9 +423,10 @@ public final class Ledger {
         source: ProcessSource,
         gpu: [Int32: UInt64] = [:],
         net: [Int32: UInt64]? = nil
-    ) -> LedgerTick {
+    ) -> LedgerTick? {
         // 1. List. Ascending start time, so a parent is recorded before its child.
-        let listed = source.list().sorted { ProcID(pid: $0.pid, startUs: $0.startUs) < ProcID(pid: $1.pid, startUs: $1.startUs) }
+        guard let snapshot = source.list() else { return nil }
+        let listed = snapshot.sorted { ProcID(pid: $0.pid, startUs: $0.startUs) < ProcID(pid: $1.pid, startUs: $1.startUs) }
         var listedIDs = Set<ProcID>()
         var currentByPid: [Int32: ProcID] = [:]
         for proc in listed {
@@ -574,7 +579,7 @@ public final class Ledger {
             leave(entry)
         }
         for state in workloads.values {
-            state.current = WorkloadPoint(ts: now)
+            state.current = WorkloadPoint(ts: now, elapsed: elapsed)
             if let anchor = state.anchor, state.anchorGoneAt == nil, entries[anchor] == nil {
                 state.anchorGoneAt = now
             }
@@ -593,7 +598,7 @@ public final class Ledger {
             entry.minute.add(usage, elapsed: elapsed)
             if entry.measured {
                 measuredCPU &+= usage.cpuNs &+ usage.reapedNs
-                appendRing(id, usage: usage, at: now)
+                appendRing(id, point: RingPoint(ts: now, elapsed: elapsed, usage: usage))
                 ringOwners[id] = (entry.displayName, entry.facts.cwd, entry.workload, entry.parent)
                 if let state = workloads[entry.workload] {
                     state.current.cpuNs &+= usage.cpuNs &+ usage.reapedNs
@@ -770,14 +775,15 @@ public final class Ledger {
         return nil
     }
 
-    private func appendRing(_ id: ProcID, usage: TickUsage, at now: Double) {
+    private func appendRing(_ id: ProcID, point: RingPoint) {
         var ring = rings[id] ?? []
+        let usage = point.usage
         let memMoved = ring.last.map { last -> Bool in
             let delta = last.usage.memBytes > usage.memBytes ? last.usage.memBytes - usage.memBytes : usage.memBytes - last.usage.memBytes
             return delta >= LedgerLimits.ringMemStepBytes
         } ?? (usage.memBytes > 0)
         guard usage.isActive || memMoved else { return }
-        ring.append(RingPoint(ts: now, usage: usage))
+        ring.append(point)
         rings[id] = ring
     }
 
@@ -945,13 +951,13 @@ public final class Ledger {
     public func workloadTotals(since: Double) -> [WorkloadTotals] {
         var out: [WorkloadTotals] = []
         for state in workloads.values {
-            var totals = WorkloadTotals(view: Ledger.view(state), cpuNs: 0, peakCPUNsPerTick: 0, memMax: 0,
+            var totals = WorkloadTotals(view: Ledger.view(state), cpuNs: 0, peakCPUCores: 0, memMax: 0,
                                         readBytes: 0, writtenBytes: 0, gpuNs: 0, netBytes: 0, procsMax: 0)
             var any = false
             for point in state.ring where point.ts > since {
                 any = true
                 totals.cpuNs &+= point.cpuNs
-                totals.peakCPUNsPerTick = max(totals.peakCPUNsPerTick, point.cpuNs)
+                totals.peakCPUCores = max(totals.peakCPUCores, point.cpuCores)
                 totals.memMax = max(totals.memMax, point.memBytes)
                 totals.readBytes &+= point.readBytes
                 totals.writtenBytes &+= point.writtenBytes
@@ -1006,7 +1012,8 @@ public final class Ledger {
     /// the same way a tick would, without adding them to the table.
     public func resolve(pid: Int32, source: ProcessSource) -> String? {
         if let key = workloadKey(pid: pid) { return key }
-        let byPid = Dictionary(source.list().map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first })
+        guard let listed = source.list() else { return nil }
+        let byPid = Dictionary(listed.map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first })
         var chain: [KernelProc] = []
         var cursor = byPid[pid]
         var known: Entry?

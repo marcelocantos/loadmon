@@ -19,6 +19,7 @@ final class FakeKernel: ProcessSource {
 
     var procs: [Int32: Proc] = [:]
     var facts: [Int32: ProcFacts] = [:]
+    var listingFailed = false
     /// Pids that `usage` reports as gone even though `list` still shows them.
     var reapBetweenListAndRead: Set<Int32> = []
     var clock: UInt64 = 1_000_000_000_000
@@ -53,7 +54,7 @@ final class FakeKernel: ProcessSource {
         procs[pid]!.proc.zombie = true
     }
 
-    func list() -> [KernelProc] { procs.values.map(\.proc) }
+    func list() -> [KernelProc]? { listingFailed ? nil : procs.values.map(\.proc) }
 
     func usage(_ pid: Int32) -> ProcUsage? {
         if reapBetweenListAndRead.contains(pid) {
@@ -86,7 +87,7 @@ final class Harness {
     func tick() -> LedgerTick {
         now += 5
         // Processes started since the previous tick must look fresh.
-        let result = ledger.tick(now: now, elapsed: 5, source: kernel)
+        let result = ledger.tick(now: now, elapsed: 5, source: kernel)!
         for process in result.processes {
             counted += process.usage.cpuNs + process.usage.reapedNs
             var row = byPid[process.id.pid] ?? (0, 0)

@@ -1,0 +1,97 @@
+// Copyright 2026 Marcelo Cantos
+// SPDX-License-Identifier: Apache-2.0
+
+import Foundation
+@testable import LoadmonDaemonKit
+import Testing
+
+final class SamplerFixture {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("loadmon-sampler-\(UUID().uuidString)")
+    let daemon: Daemon
+    let kernel = FakeKernel()
+    let start: Double = 1_800_000_000
+    let pid: Int32 = 42
+
+    init() throws {
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        do {
+            let config = """
+                {"scope":{"only":["owner:sampler-test"]},"locations":{"enabled":false},"profiles":{"enabled":false}}
+                """
+            try config.write(to: root.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+            daemon = try Daemon(options: DaemonOptions(dataDirectory: root.path, home: root.path, development: true))
+        } catch {
+            try? FileManager.default.removeItem(at: root)
+            throw error
+        }
+        kernel.spawn(pid, parent: 1, name: "worker")
+    }
+
+    func close() {
+        daemon.stop()
+        try? FileManager.default.removeItem(at: root)
+    }
+
+    func tick(_ offset: UInt64) {
+        let reading = SystemReading(mono: offset * 1_000_000_000, cpuBusy: 0, cpuTotal: 0,
+                                    gpuDevice: 0, gpuTimeByPid: [:], diskReadTime: 0, diskWriteTime: 0,
+                                    diskReadBytes: 0, diskWriteBytes: 0, diskDevice: "", netRx: 0, netTx: 0,
+                                    netIface: "", linkMbps: 0, wifi: false)
+        daemon.tick(reading: reading, now: start + Double(offset), source: kernel)
+    }
+}
+
+@Test func samplerRecordsAnOverrunAtItsActualRate() throws {
+    let fixture = try SamplerFixture()
+    defer { fixture.close() }
+    fixture.tick(0)
+    fixture.kernel.burn(fixture.pid, 5_000_000_000)
+    fixture.tick(5)
+    fixture.kernel.burn(fixture.pid, 75_000_000_000)
+    fixture.tick(80)
+    let late = fixture.daemon.snapshot()
+    #expect(late.tickAt == fixture.start + 80)
+    #expect(late.elapsed == 75)
+    #expect(late.processes.values.first?.usage.cpuNs == 75_000_000_000)
+    #expect(late.loads.first?.cpu == 100 / Double(late.ncpu))
+    let process = try #require(late.processes.values.first)
+    #expect(fixture.daemon.ring(process.id).last?.elapsed == 75)
+    #expect(fixture.daemon.workloadRing(process.workload).last?.cpuCores == 1)
+    #expect(fixture.daemon.workloadTotals(since: fixture.start).first?.peakCPUCores == 1)
+    #expect(fixture.daemon.systemTotals(since: fixture.start).seconds == 80)
+
+    fixture.kernel.burn(fixture.pid, 5_000_000_000)
+    fixture.tick(85)
+    let next = fixture.daemon.snapshot()
+    #expect(next.elapsed == 5)
+    #expect(next.processes.values.first?.usage.cpuNs == 5_000_000_000)
+    #expect(next.loads.first?.cpu == 100 / Double(next.ncpu))
+}
+
+@Test func samplerPreservesLiveProcessesThroughAListingFailure() throws {
+    let fixture = try SamplerFixture()
+    defer { fixture.close() }
+    fixture.tick(0)
+    fixture.kernel.burn(fixture.pid, 5_000_000_000)
+    fixture.tick(5)
+    let live = fixture.daemon.snapshot()
+    let process = try #require(live.processes.values.first)
+
+    fixture.kernel.burn(fixture.pid, 5_000_000_000)
+    fixture.kernel.listingFailed = true
+    fixture.tick(10)
+    let failed = fixture.daemon.snapshot()
+    #expect(failed.tickAt == live.tickAt)
+    #expect(failed.processes[process.id] != nil)
+
+    fixture.kernel.burn(fixture.pid, 5_000_000_000)
+    fixture.kernel.listingFailed = false
+    fixture.tick(15)
+    let recovered = fixture.daemon.snapshot()
+    #expect(recovered.elapsed == 10)
+    #expect(recovered.processes[process.id]?.usage.cpuNs == 10_000_000_000)
+
+    fixture.kernel.exitAndReap(fixture.pid)
+    fixture.tick(20)
+    #expect(fixture.daemon.snapshot().processes.isEmpty)
+}

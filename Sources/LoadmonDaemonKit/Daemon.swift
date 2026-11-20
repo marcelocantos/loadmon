@@ -79,6 +79,7 @@ public struct DaemonOptions: Sendable {
 struct GraphPoint {
     var ts: Double
     var values: [Double]
+    var elapsed: Double? = nil
 }
 
 public enum GraphSeriesName {
@@ -115,6 +116,7 @@ public final class Daemon: @unchecked Sendable {
     /// Folded minutes not yet written.
     private var unwritten: [(samples: [SysSample], batch: FoldBatch)] = []
     private var currentMinute: Int64?
+    private var foldElapsed = 0.0
     private var currentHour: Int64?
     private var detailRequestedAt = 0.0
     private var previous: SystemReading?
@@ -378,7 +380,8 @@ public final class Daemon: @unchecked Sendable {
         var seconds = 0.0
         var previous: Double?
         for point in history where point.ts > since {
-            let step = previous.map { min(point.ts - $0, 3 * tickSeconds) } ?? tickSeconds
+            let step = point.elapsed.map { min($0, point.ts - since) }
+                ?? previous.map { min(point.ts - $0, 3 * tickSeconds) } ?? tickSeconds
             previous = point.ts
             cores += point.values[0] / 100 * ncpu * step
             mem += point.values[4] / 100 * ram * step
@@ -444,7 +447,6 @@ public final class Daemon: @unchecked Sendable {
         // The ring is sparse: a tick with nothing moving is absent. Fill those ticks with zero
         // CPU and the last known memory, so a quiet stretch reads as quiet, not as missing.
         let step = tickSeconds
-        let tickNs = step * 1e9
         var lastMem = 0.0
         var cursor: Double?
         func fill(until ts: Double) {
@@ -455,8 +457,9 @@ public final class Daemon: @unchecked Sendable {
             }
         }
         for point in ring {
-            fill(until: point.ts)
+            fill(until: point.ts - point.elapsed + step)
             let usage = point.usage
+            let tickNs = point.elapsed * 1e9
             let cpu = clamp(100 * Double(usage.cpuNs &+ usage.reapedNs) / tickNs / ncpu)
             let gpu = clamp(100 * Double(usage.gpuNs) / tickNs)
             lastMem = ram > 0 ? clamp(100 * Double(usage.memBytes) / ram) : 0
@@ -488,7 +491,8 @@ public final class Daemon: @unchecked Sendable {
         while !isStopping() {
             let started = clock_gettime_nsec_np(CLOCK_MONOTONIC)
             autoreleasepool {
-                tick(gauges: gauges)
+                let reading = system.readSystem()
+                tick(reading: reading, now: Date().timeIntervalSince1970, gauges: gauges, source: probe)
             }
             gauges = []
             var elapsed = clock_gettime_nsec_np(CLOCK_MONOTONIC) &- started
@@ -503,19 +507,16 @@ public final class Daemon: @unchecked Sendable {
         }
     }
 
-    private func tick(gauges: [Double]) {
-        let reading = system.readSystem()
-        let now = Date().timeIntervalSince1970
+    func tick(reading: SystemReading, now: Double, gauges: [Double] = [], source: ProcessSource) {
         guard let prior = previous else {
-            previous = reading
             ledgerLock.lock()
-            _ = ledger.tick(now: now, elapsed: tickSeconds, source: probe, gpu: reading.gpuTimeByPid, net: nil)
+            let baseline = ledger.tick(now: now, elapsed: tickSeconds, source: source, gpu: reading.gpuTimeByPid, net: nil)
             ledgerLock.unlock()
+            if baseline != nil { previous = reading }
             return
         }
-        previous = reading
         let wall = reading.mono > prior.mono ? reading.mono &- prior.mono : 0
-        guard wall >= 200_000_000, wall <= 60_000_000_000 else { return }
+        guard wall >= 200_000_000 else { return }
         let seconds = Double(wall) / 1e9
 
         let busy = reading.cpuBusy &- prior.cpuBusy
@@ -549,7 +550,11 @@ public final class Daemon: @unchecked Sendable {
         }
 
         ledgerLock.lock()
-        let result = ledger.tick(now: now, elapsed: seconds, source: probe, gpu: reading.gpuTimeByPid, net: netByPid)
+        guard let result = ledger.tick(now: now, elapsed: seconds, source: source, gpu: reading.gpuTimeByPid, net: netByPid) else {
+            ledgerLock.unlock()
+            return
+        }
+        previous = reading
         let ram = Double(ProcessInfo.processInfo.physicalMemory)
         ledger.recordSystem(cpuNs: UInt64(cpu / 100 * Double(system.ncpu) * seconds * 1e9),
                             memBytes: UInt64(memory.usedPercent / 100 * ram), elapsed: seconds)
@@ -595,7 +600,7 @@ public final class Daemon: @unchecked Sendable {
         published.ranked = ranked
         published.tree = tree.snapshot()
         published.detail = detail
-        history.append(GraphPoint(ts: now, values: Daemon.graphValues(sample, total: volumeTotal)))
+        history.append(GraphPoint(ts: now, values: Daemon.graphValues(sample, total: volumeTotal), elapsed: seconds))
         let horizon = now - Defaults.graphSeconds
         if let first = history.first, first.ts < horizon {
             history.removeFirst(history.prefix { $0.ts < horizon }.count)
@@ -604,6 +609,7 @@ public final class Daemon: @unchecked Sendable {
 
         buffered.append(sample)
         detector.record(sample)
+        foldElapsed += seconds
         foldIfDue(now: now)
     }
 
@@ -651,7 +657,9 @@ public final class Daemon: @unchecked Sendable {
         ledgerLock.lock()
         let batch = ledger.fold(minute: current)
         ledgerLock.unlock()
-        runDetector(now: Double(minute), batch: batch)
+        let seconds = max(Double(foldSeconds), foldElapsed)
+        foldElapsed = 0
+        runDetector(now: Double(minute), seconds: seconds, batch: batch)
         let samples = buffered.filter { $0.ts >= current && $0.ts < current + foldSeconds }
         buffered.removeAll { $0.ts < minute }
         let hour = Int64(now) / Defaults.hourSeconds
@@ -709,9 +717,9 @@ public final class Daemon: @unchecked Sendable {
         return (until, runs, database.loadRuns(perProject: Int.max, source: .seed))
     }
 
-    private func runDetector(now: Double, batch: FoldBatch) {
+    private func runDetector(now: Double, seconds: Double, batch: FoldBatch) {
         detector.fold(
-            now: now, seconds: Double(foldSeconds), batch: batch,
+            now: now, seconds: seconds, batch: batch,
             processes: { [weak self] key, dimension, window in
                 self?.heaviest(workload: key, by: dimension, window: window, now: now) ?? []
             }
