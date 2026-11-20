@@ -255,6 +255,17 @@ public final class Database: @unchecked Sendable {
         return id
     }
 
+    /// Drops ended processes nothing refers to. Every lookup in it, including the
+    /// `ON DELETE SET NULL` on children, must use an index (schema step eight): it runs on
+    /// the database queue, and a scan per row held every write for over 10 minutes.
+    static let pruneEndedProcs = """
+        DELETE FROM proc
+        WHERE ended IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM proc_1m WHERE proc_1m.proc_id = proc.id)
+          AND NOT EXISTS (SELECT 1 FROM proc_1h WHERE proc_1h.proc_id = proc.id)
+          AND NOT EXISTS (SELECT 1 FROM proc AS child WHERE child.parent_id = proc.id AND child.ended IS NULL)
+        """
+
     /// Rolls complete hours into the hourly tables, then applies retention. Safe to repeat.
     public func hourly(now: Int64) throws {
         writeLock.lock()
@@ -317,17 +328,7 @@ public final class Database: @unchecked Sendable {
         try writer.transaction { try writer.run("DELETE FROM proc_1h WHERE ts < ?", [.int(now - Retention.proc1h)]) }
         try writer.transaction { try writer.run("DELETE FROM wl_1m WHERE ts < ?", [.int(now - Retention.wl1m)]) }
         try writer.transaction { try writer.run("DELETE FROM rule_1m WHERE ts < ?", [.int(now - Retention.wl1m)]) }
-        try writer.transaction {
-            try writer.run(
-                """
-                DELETE FROM proc
-                WHERE ended IS NOT NULL
-                  AND NOT EXISTS (SELECT 1 FROM proc_1m WHERE proc_1m.proc_id = proc.id)
-                  AND NOT EXISTS (SELECT 1 FROM proc_1h WHERE proc_1h.proc_id = proc.id)
-                  AND NOT EXISTS (SELECT 1 FROM proc AS child WHERE child.parent_id = proc.id AND child.ended IS NULL)
-                """
-            )
-        }
+        try writer.transaction { try writer.run(Database.pruneEndedProcs) }
         try writer.transaction {
             try writer.run(
                 """

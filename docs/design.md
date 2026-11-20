@@ -665,6 +665,7 @@ CREATE TABLE proc (
   ended       INTEGER,
   UNIQUE (pid, start_us)
 );
+CREATE INDEX proc_by_parent ON proc (parent_id);   -- schema 8, as are the two below
 
 -- One row per notable process per minute. proc_1h has the same shape.
 CREATE TABLE proc_1m (
@@ -680,6 +681,7 @@ CREATE TABLE proc_1m (
   net_kb     INTEGER NOT NULL,
   PRIMARY KEY (ts, proc_id)
 ) WITHOUT ROWID;
+CREATE INDEX proc_1m_by_proc ON proc_1m (proc_id);  -- and proc_1h_by_proc on proc_1h
 
 -- One row per active workload per minute. wl_1h has the same shape.
 CREATE TABLE wl_1m (
@@ -1818,6 +1820,14 @@ Add a dated line here whenever the build departs from this document or a
   `/private/tmp` was already inside the census (the root is
   `/System/Volumes/Data`; on 18 Nov `/private` held 140 GB, 90 GB of it
   under `/private/var`), so only its age hid the copies.
+- 2026-11-20, the hourly prune held every write (🎯T13): Sentinel reported
+  nothing written for 719 s while samples stayed 5 s fresh. A stack sample
+  showed the database queue inside the prune of ended processes. With about
+  100,000 `proc` rows, each candidate skip-scanned `proc_1m` and `proc_1h`
+  by `(ts, proc_id)`, and each deleted row's `ON DELETE SET NULL` scanned
+  `proc` for children. On a copy of the database the prune took over 5
+  minutes; with schema 8's three indexes it took 0.03 s, and building them
+  took 0.4 s. A test checks that the prune's plan scans only `proc`, once.
 
 ## 22. Owner gates
 

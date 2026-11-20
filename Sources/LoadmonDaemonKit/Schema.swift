@@ -6,7 +6,7 @@ import Foundation
 /// Forward-only migrations. Each step runs once, in its own transaction.
 /// Never edit a step that has shipped; add the next one.
 enum Schema {
-    static let steps: [String] = [stepOne, stepTwo, stepThree, stepFour, stepFive, stepSix, stepSeven]
+    static let steps: [String] = [stepOne, stepTwo, stepThree, stepFour, stepFive, stepSix, stepSeven, stepEight]
 
     static var version: Int { steps.count }
 
@@ -291,5 +291,15 @@ enum Schema {
     /// space. Older rows stay null: unknown, never zero.
     private static let stepSeven = """
         ALTER TABLE sys_5s ADD COLUMN swap_allocated_bytes INTEGER;
+        """
+
+    /// Indexes for the hourly prune of ended processes. Without them each candidate row
+    /// skip-scanned proc_1m and proc_1h by (ts, proc_id), and each deleted row's
+    /// `ON DELETE SET NULL` scanned all of proc for children. At 100k processes the prune
+    /// held the database queue for over 10 minutes (20 Nov), so nothing was written.
+    private static let stepEight = """
+        CREATE INDEX proc_1m_by_proc ON proc_1m (proc_id);
+        CREATE INDEX proc_1h_by_proc ON proc_1h (proc_id);
+        CREATE INDEX proc_by_parent ON proc (parent_id);
         """
 }
