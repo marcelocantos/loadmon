@@ -84,10 +84,14 @@ private final class Journey {
             return String(cString: pointer)
         } ?? root.path
         full["scope"] = ["only": ["t3:\(thread)"] + scope.map { $0.replacingOccurrences(of: "{root}", with: real) }]
-        if var locations = full["locations"] as? [String: Any], let spec = locations["spec"] as? String {
+        // Keep location lookups off the owner's spec, filesystem watch, and Spyder service.
+        var locations: [String: Any] = ["spec": "{root}/locations.json", "builtin": false, "watch": false,
+                                        "spyder": ["enabled": false]]
+        locations.merge(full["locations"] as? [String: Any] ?? [:]) { _, configured in configured }
+        if let spec = locations["spec"] as? String {
             locations["spec"] = spec.replacingOccurrences(of: "{root}", with: real)
-            full["locations"] = locations
         }
+        full["locations"] = locations
         // The stub stands in for both T3 and Sentinel's `sen`.
         full["t3_path"] = stub.path
         full["sen_path"] = stub.path
@@ -214,6 +218,34 @@ private func burn(_ arguments: [String], environment: [String: String], in direc
     process.standardOutput = FileHandle.nullDevice
     try process.run()
     return process
+}
+
+@Test(.enabled(if: enabled), .timeLimit(.minutes(1)))
+func journeyRejectsOutOfRangeTimestampsAndKeepsServing() async throws {
+    let journey = try Journey(config: ["locations": ["enabled": false]])
+    defer { journey.stop() }
+    try journey.start()
+    let processSamples = "/v1/processes/00000001-0000-0000-0000-000100000000/samples"
+    let workloadSeries = "/v1/workloads/svc:worker/series"
+    let queries = [
+        "/v1/samples?to=1e20",
+        "/v1/samples?to=-9223372036854775808",
+        "/v1/samples?from=-1e20",
+        "\(processSamples)?from=-1e20",
+        "\(workloadSeries)?from=-1e20",
+        "\(workloadSeries)?from=1&to=1e20",
+        "\(workloadSeries)?to=1e20",
+    ]
+    for path in queries {
+        let url = try #require(URL(string: "http://127.0.0.1:\(journey.port)\(path)"))
+        let result = try? await URLSession.shared.data(from: url)
+        let status = (result?.1 as? HTTPURLResponse)?.statusCode
+        try #require(status == 400, "\(path) yielded HTTP \(status.map(String.init) ?? "no response"); \(journey.daemonLog)")
+    }
+    let valid = try #require(journey.object("/v1/samples?from=1.9&to=5.1"))
+    #expect(valid["from"] as? Int == 1)
+    #expect(valid["to"] as? Int == 5)
+    #expect(journey.get("/health")?.hasPrefix("ok ") == true)
 }
 
 /// Journeys 1 and 2: a stamped burner opens a `cpu_runaway` incident, Sentinel is hinted and
@@ -428,6 +460,7 @@ func journeyAProjectsUsualBurstStaysQuietUnlessTheDiskIsLow() throws {
             as? [String: Any]) ?? [:]
         c["t3_path"] = current["t3_path"]
         c["sen_path"] = current["sen_path"]
+        c["locations"] = current["locations"]
         return c
     }(), options: [.sortedKeys])
     try critical.write(to: journey.root.appendingPathComponent("config.json"))

@@ -69,7 +69,8 @@ public struct ProcFacts: Equatable, Sendable {
 
 /// The kernel, or a fake of it in tests.
 public protocol ProcessSource {
-    func list() -> [KernelProc]
+    /// Nil means the snapshot failed. An empty array is a successful listing.
+    func list() -> [KernelProc]?
     func usage(_ pid: Int32) -> ProcUsage?
     func facts(_ proc: KernelProc) -> ProcFacts
     func cwd(_ pid: Int32) -> String?
@@ -110,11 +111,11 @@ public final class KernelProbe: ProcessSource {
             .map { unsafeBitCast($0, to: ResponsibleFn.self) }
     }
 
-    public func list() -> [KernelProc] {
+    public func list() -> [KernelProc]? {
         var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL]
         var size = 0
         for _ in 0..<4 {
-            guard sysctl(&mib, 3, nil, &size, nil, 0) == 0 else { return [] }
+            guard sysctl(&mib, 3, nil, &size, nil, 0) == 0 else { return nil }
             let stride = MemoryLayout<kinfo_proc>.stride
             size += 64 * stride
             var rows = [kinfo_proc](repeating: kinfo_proc(), count: size / stride)
@@ -123,7 +124,7 @@ public final class KernelProbe: ProcessSource {
             }
             if result != 0 {
                 if errno == ENOMEM { continue }
-                return []
+                return nil
             }
             let count = size / stride
             var out: [KernelProc] = []
@@ -153,7 +154,7 @@ public final class KernelProbe: ProcessSource {
             }
             return out
         }
-        return []
+        return nil
     }
 
     public func usage(_ pid: Int32) -> ProcUsage? {

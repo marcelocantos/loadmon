@@ -130,12 +130,18 @@ public final class Database: @unchecked Sendable {
     public func writeMinutes(_ minutes: [(samples: [SysSample], batch: FoldBatch)]) throws -> Int {
         writeLock.lock()
         defer { writeLock.unlock() }
-        return try writer.transaction {
-            var rows = 0
-            for minute in minutes {
-                rows += try writeMinuteRows(samples: minute.samples, batch: minute.batch)
+        do {
+            return try writer.transaction {
+                var rows = 0
+                for minute in minutes {
+                    rows += try writeMinuteRows(samples: minute.samples, batch: minute.batch)
+                }
+                return rows
             }
-            return rows
+        } catch {
+            // The transaction may have cached IDs for rows SQLite just rolled back.
+            textIDs.removeAll(keepingCapacity: true)
+            throw error
         }
     }
 

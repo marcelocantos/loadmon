@@ -91,8 +91,8 @@ final class SubtreeSource: ProcessSource {
 
     init(root: Int32) { self.root = root }
 
-    func list() -> [KernelProc] {
-        let all = kernel.list()
+    func list() -> [KernelProc]? {
+        guard let all = kernel.list() else { return nil }
         var keep: Set<Int32> = [root]
         var grew = true
         while grew {
@@ -158,7 +158,7 @@ final class SubtreeSource: ProcessSource {
     for _ in 0..<30 {
         Thread.sleep(forTimeInterval: 1)
         let now = Date().timeIntervalSince1970
-        let result = ledger.tick(now: now, elapsed: now - last, source: source)
+        let result = try #require(ledger.tick(now: now, elapsed: now - last, source: source))
         last = now
         for process in result.processes {
             counted += process.usage.cpuNs + process.usage.reapedNs
@@ -180,7 +180,7 @@ final class SubtreeSource: ProcessSource {
     let burn = try Burn(["--seconds", "0", "--hold", "3"])
     defer { burn.finish() }
     #expect(burn.wait(for: "ready") != nil)
-    let row = try #require(KernelProbe().list().first { $0.pid == burn.pid })
+    let row = try #require(KernelProbe().list()?.first { $0.pid == burn.pid })
     var info = proc_bsdinfo()
     let size = Int32(MemoryLayout<proc_bsdinfo>.size)
     #expect(proc_pidinfo(burn.pid, PROC_PIDTBSDINFO, 0, &info, size) == size)
@@ -195,7 +195,7 @@ final class SubtreeSource: ProcessSource {
     let zombie = try #require(Int32(line.split(separator: " ").last ?? ""))
     Thread.sleep(forTimeInterval: 0.5)
     let probe = KernelProbe()
-    let row = try #require(probe.list().first { $0.pid == zombie })
+    let row = try #require(probe.list()?.first { $0.pid == zombie })
     #expect(row.zombie)
     // Fact R3 of docs/design.md: the final counters stay readable until the reap.
     #expect(probe.usage(zombie) != nil)
@@ -217,7 +217,7 @@ final class SubtreeSource: ProcessSource {
     }
     Thread.sleep(forTimeInterval: 0.5)
     let probe = KernelProbe()
-    let row = try #require(probe.list().first { $0.pid == process.processIdentifier })
+    let row = try #require(probe.list()?.first { $0.pid == process.processIdentifier })
     let facts = probe.facts(row)
     #expect(facts.stamps["LOADMON_OWNER"] == "test:cal")
     #expect(facts.invoked == "loadmon-burn")
@@ -243,11 +243,11 @@ final class SubtreeSource: ProcessSource {
     defer { kill(pid, SIGTERM) }
     let source = SubtreeSource(root: pid)
     Thread.sleep(forTimeInterval: 0.3)
-    let first = ledger.tick(now: Date().timeIntervalSince1970, elapsed: 1, source: source)
+    let first = try #require(ledger.tick(now: Date().timeIntervalSince1970, elapsed: 1, source: source))
     #expect(first.processes.first { $0.id.pid == pid }?.workload == "owner:test:cal")
-    #expect(probe.list().first { $0.pid == pid }?.ppid == 1)
+    #expect(probe.list()?.first { $0.pid == pid }?.ppid == 1)
     Thread.sleep(forTimeInterval: 1)
-    let second = ledger.tick(now: Date().timeIntervalSince1970, elapsed: 1, source: source)
+    let second = try #require(ledger.tick(now: Date().timeIntervalSince1970, elapsed: 1, source: source))
     let row = second.processes.first { $0.id.pid == pid }
     #expect(row?.workload == "owner:test:cal")
     #expect((row?.usage.cpuNs ?? 0) > 0)

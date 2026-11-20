@@ -17,6 +17,42 @@ private func sample(_ ts: Int64, cpu: Double = 10) -> SysSample {
               diskFreeBytes: 100, diskUsed: 50, netBytes: 7, diskBytes: 9)
 }
 
+@Test(arguments: [1, 3])
+func retryingRolledBackFoldsDoesNotReuseUncommittedTextIDs(reusedIDs: Int) throws {
+    let (db, root) = try tempDatabase()
+    defer { db.close(); try? FileManager.default.removeItem(at: root) }
+    let sql = try SQLiteDB(path: db.path)
+    defer { sql.close() }
+    try sql.exec("""
+        CREATE TRIGGER reject_second_fold BEFORE INSERT ON sys_5s WHEN NEW.ts = 65
+        BEGIN SELECT RAISE(ABORT, 'injected second fold failure'); END;
+        """)
+    let worker = ProcID(pid: 42, startUs: 1)
+    var batch = FoldBatch(minute: 0)
+    batch.workloads = [WorkloadRow(id: 1, key: "svc:worker", kind: "svc", rule: 8, title: "worker", firstSeen: 5)]
+    batch.procs = [ProcRow(id: 1, proc: worker, parentID: nil, workloadID: 1, uid: 501,
+                           name: "worker", exe: "/bin/worker", cwd: "/fixture", firstSeen: 5)]
+    let folds = [(samples: [sample(55)], batch: batch), (samples: [sample(65)], batch: FoldBatch(minute: 60))]
+    #expect(throws: SQLiteError.self) { try db.writeMinutes(folds) }
+    #expect(try sql.scalarInt("SELECT count(*) FROM text_value") == 0)
+    for id in 1...reusedIDs {
+        try sql.run("INSERT INTO text_value (id, value) VALUES (?, ?)", [.int(id), .text("unrelated-\(id)")])
+    }
+    try sql.exec("DROP TRIGGER reject_second_fold")
+    try db.writeMinutes(folds)
+    #expect(db.storedProc(worker)?.name == "worker")
+    try sql.run("""
+        SELECT exe.value, cwd.value
+        FROM proc
+        JOIN text_value AS exe ON exe.id = proc.exe_id
+        JOIN text_value AS cwd ON cwd.id = proc.cwd_id
+        WHERE proc.id = 1
+        """) { row in
+        #expect(row.text(0) == "/bin/worker")
+        #expect(row.text(1) == "/fixture")
+    }
+}
+
 @Test func aMinuteIsWrittenInOneTransactionAndRolledUp() throws {
     let (db, root) = try tempDatabase()
     defer { db.close(); try? FileManager.default.removeItem(at: root) }

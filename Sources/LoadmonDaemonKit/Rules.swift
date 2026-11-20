@@ -76,14 +76,17 @@ public struct SysPoint: Equatable, Sendable {
     public var memPressure: Int
     public var swapBytes: UInt64
     public var diskFreeBytes: UInt64
+    var diskMeasured: Bool
 
-    public init(ts: Double, cpu: Double, mem: Double, memPressure: Int, swapBytes: UInt64, diskFreeBytes: UInt64) {
+    public init(ts: Double, cpu: Double, mem: Double, memPressure: Int, swapBytes: UInt64, diskFreeBytes: UInt64,
+                diskMeasured: Bool = true) {
         self.ts = ts
         self.cpu = cpu
         self.mem = mem
         self.memPressure = memPressure
         self.swapBytes = swapBytes
         self.diskFreeBytes = diskFreeBytes
+        self.diskMeasured = diskMeasured
     }
 }
 
@@ -210,6 +213,7 @@ public struct SystemState: Equatable, Sendable {
     public var swapBytes: UInt64 = 0
     public var disk: Disk = .ok
     public var freeBytes: UInt64 = 0
+    var diskMeasured = false
     public var hoursToFull: Double?
     /// How fast free space falls, in bytes an hour, from the line through the projection
     /// window: negative when it rises. Nil only when the samples span less than half the window.
@@ -338,7 +342,7 @@ public enum Rules {
         // Profiles (section 24.3): a burst inside its project's envelope stays quiet, unless the
         // disk is below the floor.
         let pc = input.profileConfig
-        let underFloor = system.freeBytes > 0 && Double(system.freeBytes) < pc.floorGiB * gib
+        let underFloor = system.diskMeasured && Double(system.freeBytes) < pc.floorGiB * gib
         let belowFloor = system.disk == .critical || underFloor
         // Say which of the two set the profile aside (🎯T4).
         let floorReason: String
@@ -574,7 +578,9 @@ public enum Rules {
         state.memPercent = last.mem
         state.memPressure = last.memPressure
         state.swapBytes = last.swapBytes
-        state.freeBytes = last.diskFreeBytes
+        let disk = input.samples.last { $0.diskMeasured }
+        state.freeBytes = disk?.diskFreeBytes ?? 0
+        state.diskMeasured = disk != nil
 
         // A window counts only when the samples reach back to its start.
         func window(_ seconds: Double) -> ArraySlice<SysPoint>? {
@@ -599,25 +605,25 @@ public enum Rules {
         default: break
         }
 
-        let free = Double(last.diskFreeBytes)
+        let free = Double(state.freeBytes)
         let fill = fillRate(input.samples, since: now - r.diskProjectionSeconds, minimumSpan: r.diskProjectionSeconds / 2)
         state.fillBytesPerHour = fill
         state.projectionSeconds = r.diskProjectionSeconds
-        state.hoursToFull = fill.flatMap { rate in rate > 0 && last.diskFreeBytes > 0 ? Double(last.diskFreeBytes) / rate : nil }
+        state.hoursToFull = fill.flatMap { rate in rate > 0 ? free / rate : nil }
         // A burst is projected too, but only one that has already used real space: a step of a
         // few GiB in five minutes projects a fast line that the next minutes do not follow.
         let burst = fillRate(input.samples, since: now - r.diskBurstSeconds, minimumSpan: r.diskBurstSeconds / 2)
         state.burstFillBytesPerHour = burst
         state.burstSeconds = r.diskBurstSeconds
-        state.burstHoursToFull = burst.flatMap { rate in rate > 0 && last.diskFreeBytes > 0 ? Double(last.diskFreeBytes) / rate : nil }
+        state.burstHoursToFull = burst.flatMap { rate in rate > 0 ? free / rate : nil }
         state.burstFellBytes = freeFall(input.samples, since: now - r.diskBurstSeconds)
         if state.burstFellBytes >= r.diskBurstMinGiB * gib, let fast = state.burstHoursToFull,
            fast < (state.hoursToFull ?? .infinity) {
             state.projection = .burst
         }
         let hours = state.levelHoursToFull
-        if last.diskFreeBytes > 0 {
-            if free < r.diskCriticalGiB * gib || (hours.map { $0 < r.diskCriticalHoursToFull } ?? false) {
+        if disk != nil {
+            if free == 0 || free < r.diskCriticalGiB * gib || (hours.map { $0 < r.diskCriticalHoursToFull } ?? false) {
                 state.disk = .critical
             } else if free < r.diskLowGiB * gib || (hours.map { $0 < r.diskLowHoursToFull } ?? false) {
                 state.disk = .low
@@ -635,14 +641,14 @@ public enum Rules {
     /// or the samples cover less than `minimumSpan` (a projection from a few minutes is noise).
     static func hoursToFull(_ samples: [SysPoint], since: Double, minimumSpan: Double) -> Double? {
         guard let rate = fillRate(samples, since: since, minimumSpan: minimumSpan), rate > 0,
-              let last = samples.last(where: { $0.ts >= since && $0.diskFreeBytes > 0 }) else { return nil }
+              let last = samples.last(where: { $0.ts >= since && $0.diskMeasured }) else { return nil }
         return Double(last.diskFreeBytes) / rate
     }
 
     /// Bytes an hour by which free space falls on the least-squares line (negative when it
     /// rises); nil when the samples cover less than `minimumSpan`.
     static func fillRate(_ samples: [SysPoint], since: Double, minimumSpan: Double) -> Double? {
-        let points = samples.filter { $0.ts >= since && $0.diskFreeBytes > 0 }
+        let points = samples.filter { $0.ts >= since && $0.diskMeasured }
         guard points.count >= 2, let first = points.first, let last = points.last, last.ts - first.ts >= minimumSpan else { return nil }
         let n = Double(points.count)
         let meanX = points.reduce(0) { $0 + ($1.ts - first.ts) } / n
@@ -660,7 +666,7 @@ public enum Rules {
 
     /// How far free space fell from the start of the window to now (0 when it rose).
     static func freeFall(_ samples: [SysPoint], since: Double) -> Double {
-        let points = samples.filter { $0.ts >= since && $0.diskFreeBytes > 0 }
+        let points = samples.filter { $0.ts >= since && $0.diskMeasured }
         guard let first = points.first, let last = points.last else { return 0 }
         return max(0, Double(first.diskFreeBytes) - Double(last.diskFreeBytes))
     }

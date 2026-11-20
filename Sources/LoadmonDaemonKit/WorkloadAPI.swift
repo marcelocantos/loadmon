@@ -106,7 +106,7 @@ extension DaemonAPI {
                 var a = acc[view.ref.key] ?? Accumulated(key: view.ref.key, kind: view.ref.kind, rule: view.ref.rule, title: view.title)
                 a.view = view
                 a.cpuNs &+= totals.cpuNs
-                a.peakCores = max(a.peakCores, Double(totals.peakCPUNsPerTick) / 1e9 / daemon.tickSeconds)
+                a.peakCores = max(a.peakCores, totals.peakCPUCores)
                 a.memMax = max(a.memMax, totals.memMax)
                 a.readBytes &+= totals.readBytes
                 a.writtenBytes &+= totals.writtenBytes
@@ -160,8 +160,9 @@ extension DaemonAPI {
 
     /// Free space now against the first stored sample of the window, and every workload's writes.
     func freeAccounting(seconds: Double, rows: [[String: Any]], now: Double) -> FreeAccounting? {
-        guard let sample = daemon.snapshot().tick?.sample, sample.diskFreeBytes > 0,
+        guard let tick = daemon.snapshot().tick, tick.volumeMeasured,
               let first = daemon.database.windowStart(atOrAfter: Int64(now - seconds)) else { return nil }
+        let sample = tick.sample
         let written = rows.reduce(UInt64(0)) { $0 &+ UInt64(DaemonAPI.number($1, "written_bytes")) }
         return FreeAccounting(seconds: max(daemon.tickSeconds, now - Double(first.ts)),
                               fellBytes: Int64(clamping: first.freeBytes) - Int64(clamping: sample.diskFreeBytes),
@@ -290,29 +291,34 @@ extension DaemonAPI {
     }
 
     private func workloadSeries(key: String, query: [String: String], now: Double) -> APIReply {
-        var to = now
-        var from = now - DaemonAPI.ringWindow
+        let to: (seconds: Double, whole: Int64)
+        let from: (seconds: Double, whole: Int64)
         if let raw = query["to"] {
-            guard let value = Double(raw), value.isFinite else { return LoadmonAPI.badRequest("bad query") }
+            guard let value = DaemonAPI.queryTimestamp(raw) else { return LoadmonAPI.badRequest("bad query") }
             to = value
+        } else {
+            to = (now, Int64(now))
         }
         if let raw = query["from"] {
-            guard let value = Double(raw), value.isFinite else { return LoadmonAPI.badRequest("bad query") }
+            guard let value = DaemonAPI.queryTimestamp(raw) else { return LoadmonAPI.badRequest("bad query") }
             from = value
+        } else {
+            let since = now - DaemonAPI.ringWindow
+            from = (since, Int64(since))
         }
-        guard from < to else { return LoadmonAPI.badRequest("bad query") }
+        guard from.seconds < to.seconds else { return LoadmonAPI.badRequest("bad query") }
         var rows: [[Any]] = []
         let step: Int
-        if from >= now - DaemonAPI.ringWindow {
+        if from.seconds >= now - DaemonAPI.ringWindow {
             step = Int(daemon.tickSeconds)
-            for point in daemon.workloadRing(key) where point.ts > from && point.ts <= to {
-                rows.append([point.ts, Double(point.cpuNs) / 1e9 / daemon.tickSeconds, NSNumber(value: point.memBytes),
+            for point in daemon.workloadRing(key) where point.ts > from.seconds && point.ts <= to.seconds {
+                rows.append([point.ts, point.cpuCores, NSNumber(value: point.memBytes),
                              NSNumber(value: point.writtenBytes), point.procs])
             }
         } else {
-            let hourly = from < now - Double(Retention.wl1m)
+            let hourly = from.seconds < now - Double(Retention.wl1m)
             step = hourly ? Int(Defaults.hourSeconds) : Int(daemon.foldSeconds)
-            for row in daemon.database.workloadSeries(key: key, from: Int64(from), to: Int64(to), hourly: hourly) {
+            for row in daemon.database.workloadSeries(key: key, from: from.whole, to: to.whole, hourly: hourly) {
                 rows.append([row.ts, Double(row.cpuMs) / 1000 / Double(step), NSNumber(value: row.memMB << 20),
                              NSNumber(value: row.writtenKB << 10), row.procs])
             }
