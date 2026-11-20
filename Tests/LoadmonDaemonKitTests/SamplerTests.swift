@@ -123,3 +123,56 @@ final class SamplerFixture {
     #expect(samples.map(\.ts) == [Int64(fixture.start + 10)])
     #expect(samples.first?.diskFreeBytes == 0)
 }
+
+@Test(arguments: [false, true])
+func samplerRetriesRolledBackFolds(atShutdown: Bool) async throws {
+    let fixture = try SamplerFixture()
+    defer { fixture.close() }
+    let path = fixture.daemon.options.databasePath
+    let sql = try SQLiteDB(path: path)
+    defer { sql.close() }
+    let start = Int64(fixture.start)
+    try sql.exec("""
+        CREATE TRIGGER reject_fold BEFORE INSERT ON sys_5s WHEN NEW.ts = \(start + 5)
+        BEGIN SELECT RAISE(ABORT, 'injected write failure'); END;
+        """)
+    fixture.tick(0)
+    fixture.tick(5)
+    let id = try #require(fixture.daemon.snapshot().processes.values.first?.id)
+    for minute in 1...Defaults.foldsPerWrite {
+        fixture.kernel.burn(fixture.pid, 1_000_000_000)
+        fixture.tick(UInt64(Int64(minute) * Defaults.foldSeconds))
+    }
+    let deadline = ContinuousClock.now + .seconds(10)
+    while fixture.daemon.snapshot().foldError == nil, ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    try #require(fixture.daemon.snapshot().foldError?.contains("injected write failure") == true)
+    #expect(fixture.daemon.database.storedProc(id) == nil)
+    try sql.exec("DROP TRIGGER reject_fold")
+
+    let lastMinute = Defaults.foldsPerWrite * (atShutdown ? 1 : 2)
+    for minute in (Defaults.foldsPerWrite + 1)...(lastMinute + (atShutdown ? 1 : 0)) {
+        fixture.kernel.burn(fixture.pid, 1_000_000_000)
+        fixture.tick(UInt64(Int64(minute) * Defaults.foldSeconds))
+    }
+    let db: Database
+    if atShutdown {
+        fixture.stop()
+        db = try Database(path: path)
+    } else {
+        let deadline = ContinuousClock.now + .seconds(10)
+        while fixture.daemon.snapshot().foldError != nil, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(fixture.daemon.snapshot().foldError == nil)
+        db = fixture.daemon.database
+    }
+    defer { if atShutdown { db.close() } }
+    let end = start + Int64(lastMinute) * Defaults.foldSeconds
+    #expect(db.sysSamples(from: start, to: end, limit: lastMinute * 2).rows.first?.ts == start + 5)
+    let stored = try #require(db.storedProc(id))
+    let series = db.procSeries(dbID: stored.dbID, from: start, to: end, hourly: false, limit: lastMinute + 1)
+    #expect(series.map(\.ts) == (0..<lastMinute).map { start + Int64($0) * Defaults.foldSeconds })
+    #expect(series.allSatisfy { $0.cpuMs == 1_000 })
+}

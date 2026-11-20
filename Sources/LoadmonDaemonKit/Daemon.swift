@@ -114,8 +114,12 @@ public final class Daemon: @unchecked Sendable {
     private var history: [GraphPoint] = []
     private var graphCache: (at: Double, columns: Int, series: [String: [Double?]])?
     private var buffered: [SysSample] = []
+    private typealias PendingFold = (samples: [SysSample], batch: FoldBatch)
     /// Folded minutes not yet written.
-    private var unwritten: [(samples: [SysSample], batch: FoldBatch)] = []
+    private var unwritten: [PendingFold] = []
+    /// Owned by dbQueue. A failed batch stays ahead of every newer fold that may reference its IDs.
+    private var pendingFolds: [PendingFold] = []
+    private var pendingHourlyAt: Int64?
     private var currentMinute: Int64?
     private var foldElapsed = 0.0
     private var currentHour: Int64?
@@ -259,9 +263,9 @@ public final class Daemon: @unchecked Sendable {
         unwritten = []
         locations.saveState()
         dbQueue.sync {
-            _ = try? database.writeMinutes(pending)
+            writeFolds(pending)
+            database.close()
         }
-        dbQueue.sync { database.close() }
     }
 
     public func snapshot() -> DaemonSnapshot {
@@ -676,37 +680,47 @@ public final class Daemon: @unchecked Sendable {
         guard unwritten.count >= Defaults.foldsPerWrite || runHourly else { return }
         let pending = unwritten
         unwritten = []
-        dbQueue.async { [weak self, database, probe] in
-            var rows = 0
-            var failure: String?
-            do {
+        dbQueue.async { [weak self] in
+            self?.writeFolds(pending, hourlyAt: runHourly ? Int64(now) : nil)
+        }
+    }
+
+    /// Runs only on dbQueue, including shutdown. Each SQLite transaction commits independently.
+    private func writeFolds(_ folds: [PendingFold], hourlyAt: Int64? = nil) {
+        pendingFolds.append(contentsOf: folds)
+        if let hourlyAt { pendingHourlyAt = hourlyAt }
+        var committed: (rows: Int, procs: Int)?
+        var failure: String?
+        do {
+            if !pendingFolds.isEmpty {
                 // What each write costs, from the kernel's count of this process's writes (🎯T5).
                 // The WAL checkpoint that SQLite runs inside a commit is included.
                 let before = probe.logicalWrites(getpid()) ?? 0
-                rows = try database.writeMinutes(pending)
+                let rows = try database.writeMinutes(pendingFolds)
                 let written = (probe.logicalWrites(getpid()) ?? 0) &- before
-                var hourlyBytes: UInt64 = 0
-                if runHourly {
-                    let start = probe.logicalWrites(getpid()) ?? 0
-                    try database.hourly(now: Int64(now))
-                    hourlyBytes = (probe.logicalWrites(getpid()) ?? 0) &- start
-                }
-                fputs("loadmon: wrote \(pending.count) folds, \(rows) rows: \(written >> 10) KiB"
-                      + (runHourly ? "; hourly: \(hourlyBytes >> 10) KiB" : "") + "\n", stderr)
-            } catch {
-                failure = "\(error)"
-                fputs("loadmon: write: \(error)\n", stderr)
+                committed = (rows, pendingFolds.reduce(0) { $0 + $1.batch.procs.count })
+                fputs("loadmon: wrote \(pendingFolds.count) folds, \(rows) rows: \(written >> 10) KiB\n", stderr)
+                pendingFolds.removeAll(keepingCapacity: true)
             }
-            guard let self else { return }
-            self.stateLock.lock()
-            if failure == nil {
-                self.published.lastFoldAt = Date().timeIntervalSince1970
-                self.published.lastFoldRows = rows
-                self.published.processesRecorded += pending.reduce(0) { $0 + $1.batch.procs.count }
+            if let at = pendingHourlyAt {
+                let before = probe.logicalWrites(getpid()) ?? 0
+                try database.hourly(now: at)
+                let written = (probe.logicalWrites(getpid()) ?? 0) &- before
+                fputs("loadmon: hourly: \(written >> 10) KiB\n", stderr)
+                pendingHourlyAt = nil
             }
-            self.published.foldError = failure
-            self.stateLock.unlock()
+        } catch {
+            failure = "\(error)"
+            fputs("loadmon: write: \(error)\n", stderr)
         }
+        stateLock.lock()
+        if let committed {
+            published.lastFoldAt = Date().timeIntervalSince1970
+            published.lastFoldRows = committed.rows
+            published.processesRecorded += committed.procs
+        }
+        published.foldError = failure
+        stateLock.unlock()
     }
 
     /// Seed runs from the stored minutes before `until` (section 24.6).

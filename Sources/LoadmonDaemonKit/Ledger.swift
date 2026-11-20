@@ -834,6 +834,8 @@ public final class Ledger {
         let workloadID = workloadRow(entry, batch: &batch)
         let id = nextProcID
         nextProcID += 1
+        // Reserve the ID while this batch is pending. The writer retries this batch
+        // before committing any later batch that uses the ID.
         entry.dbID = id
         batch.procs.append(ProcRow(
             id: id,
