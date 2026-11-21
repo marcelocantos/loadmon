@@ -112,7 +112,7 @@ public final class Database: @unchecked Sendable {
             seed.openProcs[ProcID(pid: Int32(truncatingIfNeeded: row.int(1)), startUs: UInt64(row.int(2)))] = row.int(0)
         }
         seed.nextProcID = (try writer.scalarInt("SELECT max(id) FROM proc") ?? 0) + 1
-        try writer.run("SELECT id, key FROM workload") { row in
+        try writer.run("SELECT id, key FROM workload WHERE kind <> 'agent' OR ended IS NULL") { row in
             seed.workloads[row.text(1)] = row.int(0)
         }
         seed.nextWorkloadID = (try writer.scalarInt("SELECT max(id) FROM workload") ?? 0) + 1
@@ -153,7 +153,11 @@ public final class Database: @unchecked Sendable {
                 INSERT INTO sys_5s (ts, cpu, gpu, net, disk_io, mem, mem_pressure, swap_bytes, disk_free_bytes, net_bytes, disk_bytes,
                                     swap_allocated_bytes)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT (ts) DO NOTHING
+                ON CONFLICT (ts) DO UPDATE SET
+                    cpu = excluded.cpu, gpu = excluded.gpu, net = excluded.net, disk_io = excluded.disk_io,
+                    mem = excluded.mem, mem_pressure = excluded.mem_pressure, swap_bytes = excluded.swap_bytes,
+                    disk_free_bytes = excluded.disk_free_bytes, swap_allocated_bytes = excluded.swap_allocated_bytes,
+                    net_bytes = sys_5s.net_bytes + excluded.net_bytes, disk_bytes = sys_5s.disk_bytes + excluded.disk_bytes
                 """,
                 [.int(sample.ts), .double(sample.cpu), .double(sample.gpu), .double(sample.net), .double(sample.diskIO),
                  .double(sample.mem), .int(sample.memPressure), .int(sample.swapBytes), .int(sample.diskFreeBytes),
@@ -171,7 +175,15 @@ public final class Database: @unchecked Sendable {
                 FROM sys_5s
                 WHERE ts >= ? AND ts < ?
                 HAVING count(*) > 0
-                ON CONFLICT (ts) DO NOTHING
+                ON CONFLICT (ts) DO UPDATE SET
+                    cpu_avg = excluded.cpu_avg, cpu_max = excluded.cpu_max,
+                    gpu_avg = excluded.gpu_avg, gpu_max = excluded.gpu_max,
+                    net_avg = excluded.net_avg, net_max = excluded.net_max,
+                    disk_io_avg = excluded.disk_io_avg, disk_io_max = excluded.disk_io_max,
+                    mem_avg = excluded.mem_avg, mem_max = excluded.mem_max,
+                    mem_pressure_max = excluded.mem_pressure_max, swap_bytes_max = excluded.swap_bytes_max,
+                    disk_free_bytes_min = excluded.disk_free_bytes_min,
+                    net_bytes = excluded.net_bytes, disk_bytes = excluded.disk_bytes
                 """,
                 [.int(batch.minute), .int(batch.minute), .int(batch.minute + 60)]
             )
@@ -207,7 +219,11 @@ public final class Database: @unchecked Sendable {
                 """
                 INSERT INTO proc_1m (ts, proc_id, cpu_ms, reaped_ms, cpu_peak, mem_mb, read_kb, written_kb, gpu_ms, net_kb)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT (ts, proc_id) DO NOTHING
+                ON CONFLICT (ts, proc_id) DO UPDATE SET
+                    cpu_ms = proc_1m.cpu_ms + excluded.cpu_ms, reaped_ms = proc_1m.reaped_ms + excluded.reaped_ms,
+                    cpu_peak = max(proc_1m.cpu_peak, excluded.cpu_peak), mem_mb = max(proc_1m.mem_mb, excluded.mem_mb),
+                    read_kb = proc_1m.read_kb + excluded.read_kb, written_kb = proc_1m.written_kb + excluded.written_kb,
+                    gpu_ms = proc_1m.gpu_ms + excluded.gpu_ms, net_kb = proc_1m.net_kb + excluded.net_kb
                 """,
                 [.int(batch.minute), .int(minute.procID), .int(minute.cpuMs), .int(minute.reapedMs), .int(minute.cpuPeak),
                  .int(minute.memMB), .int(minute.readKB), .int(minute.writtenKB), .int(minute.gpuMs), .int(minute.netKB)]
@@ -219,7 +235,11 @@ public final class Database: @unchecked Sendable {
                 """
                 INSERT INTO wl_1m (ts, workload_id, cpu_ms, cpu_peak, mem_mb, read_kb, written_kb, gpu_ms, net_kb, procs)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT (ts, workload_id) DO NOTHING
+                ON CONFLICT (ts, workload_id) DO UPDATE SET
+                    cpu_ms = wl_1m.cpu_ms + excluded.cpu_ms, cpu_peak = max(wl_1m.cpu_peak, excluded.cpu_peak),
+                    mem_mb = max(wl_1m.mem_mb, excluded.mem_mb), procs = max(wl_1m.procs, excluded.procs),
+                    read_kb = wl_1m.read_kb + excluded.read_kb, written_kb = wl_1m.written_kb + excluded.written_kb,
+                    gpu_ms = wl_1m.gpu_ms + excluded.gpu_ms, net_kb = wl_1m.net_kb + excluded.net_kb
                 """,
                 [.int(batch.minute), .int(row.workloadID), .int(row.cpuMs), .int(row.cpuPeak), .int(row.memMB),
                  .int(row.readKB), .int(row.writtenKB), .int(row.gpuMs), .int(row.netKB), .int(row.procs)]
@@ -231,7 +251,9 @@ public final class Database: @unchecked Sendable {
                 """
                 INSERT INTO rule_1m (ts, rule, cpu_ms, written_kb, mem_mb_seconds)
                 VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT (ts, rule) DO NOTHING
+                ON CONFLICT (ts, rule) DO UPDATE SET
+                    cpu_ms = rule_1m.cpu_ms + excluded.cpu_ms, written_kb = rule_1m.written_kb + excluded.written_kb,
+                    mem_mb_seconds = rule_1m.mem_mb_seconds + excluded.mem_mb_seconds
                 """,
                 [.int(batch.minute), .int(row.rule), .int(row.cpuMs), .int(row.writtenKB), .int(row.memMBSeconds)]
             )
@@ -287,8 +309,16 @@ public final class Database: @unchecked Sendable {
         defer { writeLock.unlock() }
         let currentHour = now / 3600 * 3600
         let folded = try writer.scalarInt("SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'hour_folded_until'")
-        let earliest = try writer.scalarInt("SELECT min(ts) FROM sys_1m") ?? currentHour
-        var hour = max(folded ?? (earliest / 3600 * 3600), currentHour - Retention.sys1m)
+        let earliest = try writer.scalarInt("""
+            SELECT min(ts)
+            FROM (
+                SELECT min(ts) AS ts FROM sys_1m
+                UNION ALL SELECT min(ts) AS ts FROM proc_1m
+                UNION ALL SELECT min(ts) AS ts FROM wl_1m
+            )
+            """) ?? currentHour
+        // Process hours outlive system minutes. Catch them up before deleting their source rows.
+        var hour = max(folded ?? (earliest / 3600 * 3600), currentHour - Retention.proc1h)
         try writer.transaction {
             while hour < currentHour {
                 let end = hour + 3600

@@ -112,15 +112,19 @@ public final class KernelProbe: ProcessSource {
     }
 
     public func list() -> [KernelProc]? {
+        list { mib, output, size in sysctl(&mib, 3, output, &size, nil, 0) }
+    }
+
+    func list(read: (inout [Int32], UnsafeMutableRawPointer?, inout Int) -> Int32) -> [KernelProc]? {
         var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL]
         var size = 0
         for _ in 0..<4 {
-            guard sysctl(&mib, 3, nil, &size, nil, 0) == 0 else { return nil }
+            guard read(&mib, nil, &size) == 0 else { return nil }
             let stride = MemoryLayout<kinfo_proc>.stride
             size += 64 * stride
             var rows = [kinfo_proc](repeating: kinfo_proc(), count: size / stride)
             let result = rows.withUnsafeMutableBytes { raw in
-                sysctl(&mib, 3, raw.baseAddress, &size, nil, 0)
+                read(&mib, raw.baseAddress, &size)
             }
             if result != 0 {
                 if errno == ENOMEM { continue }

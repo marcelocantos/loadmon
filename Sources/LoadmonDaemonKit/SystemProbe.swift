@@ -24,6 +24,7 @@ public struct SystemReading: Sendable {
     public var netIface: String
     public var linkMbps: Double
     public var wifi: Bool
+    var cpuMeasured = true
 }
 
 public final class SystemProbe {
@@ -42,8 +43,8 @@ public final class SystemProbe {
         let net = readNet()
         return SystemReading(
             mono: clock_gettime_nsec_np(CLOCK_MONOTONIC),
-            cpuBusy: cpu.busy,
-            cpuTotal: cpu.total,
+            cpuBusy: cpu?.busy ?? 0,
+            cpuTotal: cpu?.total ?? 0,
             gpuDevice: gpu.device,
             gpuTimeByPid: gpu.timeByPid,
             diskReadTime: disk.readTime,
@@ -55,11 +56,12 @@ public final class SystemProbe {
             netTx: net.tx,
             netIface: net.iface,
             linkMbps: net.linkMbps,
-            wifi: net.wifi
+            wifi: net.wifi,
+            cpuMeasured: cpu != nil
         )
     }
 
-    private func readCPU() -> (busy: UInt32, total: UInt32) {
+    private func readCPU() -> (busy: UInt32, total: UInt32)? {
         var info = host_cpu_load_info()
         var count = mach_msg_type_number_t(MemoryLayout<host_cpu_load_info>.size / MemoryLayout<integer_t>.size)
         let kr: kern_return_t = withUnsafeMutablePointer(to: &info) { ptr in
@@ -67,7 +69,7 @@ public final class SystemProbe {
                 host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, intPtr, &count)
             }
         }
-        guard kr == KERN_SUCCESS else { return (0, 0) }
+        guard kr == KERN_SUCCESS else { return nil }
         let user = info.cpu_ticks.0
         let system = info.cpu_ticks.1
         let idle = info.cpu_ticks.2

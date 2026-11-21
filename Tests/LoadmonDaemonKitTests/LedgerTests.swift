@@ -415,3 +415,96 @@ let ms: UInt64 = 1_000_000
     #expect(net.snapshot().rows[605]?.rx == 300000)
     #expect(NettopCounters.snapshotArguments.contains("-L") && NettopCounters.snapshotArguments.contains("1"))
 }
+
+@Test func aCumulativeCounterResetDoesNotInventActivity() {
+    let harness = Harness()
+    let worker = harness.spawn(42, parent: 1)
+    harness.tick()
+    harness.kernel.burn(worker, 800 * ms)
+    harness.tick()
+
+    harness.kernel.procs[worker]!.own = 100 * ms
+    #expect(harness.tick().measuredCPUNs == 0)
+    harness.kernel.burn(worker, 150 * ms)
+    #expect(harness.tick().measuredCPUNs == 150 * ms)
+}
+
+@Test func aMemoryStepAtTheRingThresholdIsRecorded() throws {
+    let harness = Harness()
+    let worker = harness.spawn(42, parent: 1)
+    harness.kernel.procs[worker]!.mem = LedgerLimits.ringMemStepBytes
+    let tick = harness.tick()
+    let id = try #require(tick.processes.first { $0.id.pid == worker }?.id)
+
+    harness.kernel.procs[worker]!.mem *= 2
+    harness.tick()
+    #expect(harness.ledger.ring(id).map(\.usage.memBytes) == [1 << 20, 2 << 20])
+}
+
+@Test func workloadRingIncludesReapedCPUThatWasNeverSeen() throws {
+    let harness = Harness()
+    let parent = harness.spawn(42, parent: 1)
+    harness.tick()
+    let child = harness.spawn(43, parent: parent)
+    harness.kernel.burn(child, 800 * ms)
+    harness.kernel.exitAndReap(child)
+
+    let tick = harness.tick()
+    let key = try #require(tick.processes.first { $0.id.pid == parent }?.workload)
+    #expect(harness.ledger.workloadRing(key).last?.cpuNs == 800 * ms)
+}
+
+@Test func aZombieReapedAfterListingDoesNotDoubleCountItsCPU() {
+    let h = Harness()
+    let parent = h.spawn(42, parent: 1)
+    h.tick()
+    let child = h.spawn(43, parent: parent)
+    h.kernel.burn(child, 120 * ms)
+    h.tick()
+    h.kernel.zombify(child)
+    // The listing still has the zombie. Its parent has already collected it by the first usage read.
+    h.kernel.procs[parent]!.child = 120 * ms
+    h.kernel.procs[child]!.readable = false
+    #expect(h.tick().measuredCPUNs == 0)
+
+    h.kernel.procs.removeValue(forKey: child)
+    h.kernel.procs[parent]!.child += 40 * ms
+    #expect(h.tick().measuredCPUNs == 40 * ms)
+}
+
+@Test func endedAgentsReleaseIDsWhileOrdinaryWorkloadsKeepThem() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("loadmon-agent-\(UUID())")
+    let db = try Database(path: root.appendingPathComponent("loadmon.sqlite").path)
+    defer { db.close(); try? FileManager.default.removeItem(at: root) }
+    let h = Harness()
+    h.tick()
+    let agent = h.spawn(42, parent: 1, name: "codex")
+    let tool = h.spawn(43, parent: 1, name: "tool")
+    h.kernel.burn(agent, 500 * ms)
+    h.kernel.burn(tool, 500 * ms)
+    let live = h.tick()
+    let agentKey = try #require(live.processes.first { $0.id.pid == agent }?.workload)
+    let toolKey = try #require(live.processes.first { $0.id.pid == tool }?.workload)
+    let initial = h.ledger.fold(minute: Int64(h.now))
+    let agentRow = try #require(initial.workloads.first { $0.key == agentKey })
+    try db.writeMinute(samples: [], batch: initial)
+    #expect(try db.seed().workloads[agentKey] == agentRow.id)
+    h.kernel.exitAndReap(agent)
+    h.kernel.exitAndReap(tool)
+    h.tick()
+    h.now += LedgerLimits.ringSeconds + 60
+    h.tick()
+    let ended = h.ledger.fold(minute: Int64(h.now))
+    #expect(ended.workloadsEnded.contains { $0.id == agentRow.id })
+    #expect(h.ledger.workloadView(agentKey) == nil)
+
+    // The private ID cache is the retained allocation this regression protects.
+    let ids = try #require(Mirror(reflecting: h.ledger).descendant("workloadIDs") as? [String: Int64])
+    #expect(ids[agentKey] == nil)
+    #expect(ids[toolKey] != nil)
+
+    try db.writeMinute(samples: [], batch: ended)
+    #expect(db.workloadExists(agentKey))
+    #expect(try db.seed().workloads[agentKey] == nil)
+    #expect(try db.seed().workloads[toolKey] != nil)
+}

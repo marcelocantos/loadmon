@@ -63,3 +63,10 @@ private func parse(_ json: String, development: Bool = false) throws -> DaemonCo
     #expect(TextSafety.clean("node\n--evil\u{1b}[31m", limit: 120) == "node--evil[31m")
     #expect(TextSafety.clean(String(repeating: "x", count: 300)).count == 120)
 }
+
+@Test func diskBurstConfigPreservesTheConfiguredThreshold() throws {
+    let data = Data(#"{"rules":{"disk_burst":{"seconds":120,"min_gib":7}}}"#.utf8)
+    let config = try DaemonConfig.parse(data, development: true, home: "/unused")
+    #expect(config.rules.diskBurstSeconds == 120)
+    #expect(config.rules.diskBurstMinGiB == 7)
+}

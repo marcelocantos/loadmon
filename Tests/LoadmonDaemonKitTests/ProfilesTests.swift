@@ -441,3 +441,61 @@ private func run(_ book: inout ProfileBook, at t: Double, before: UInt64, after:
         #expect(throws: (any Error).self) { try DaemonConfig.parse(Data(bad.utf8), development: false, home: "/Users/me") }
     }
 }
+
+@Test func aDetectorFoldDoesNotWaitForTheProjectVolume() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("loadmon-detector-\(UUID())")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let config = ConfigFile(path: root.appendingPathComponent("config.json").path, development: true, home: root.path)
+    let fs = HungFS()
+    defer { fs.release.signal() }
+    let detector = Detector(configFile: config, development: true, home: root.path, ncpu: 8, ramBytes: 16 * gib,
+                            tickSeconds: 5, stored: ([], [], 1),
+                            resolver: ProjectResolver(fs: fs, home: "/Users/me"), persist: { _, _ in })
+    var input = FoldBatch(minute: Int64(now))
+    input.cwds = ["svc:worker": ["/Volumes/Storage/worktrees/racing": 1]]
+    let batch = input
+    let finished = DispatchSemaphore(value: 0)
+    DispatchQueue.global().async {
+        detector.fold(now: now, seconds: step, batch: batch) { _, _, _ in [] }
+        finished.signal()
+    }
+    #expect(finished.wait(timeout: .now() + 4) == .success)
+}
+
+@Test(.enabled(if: geteuid() != 0))
+func aProjectWithAnUnreadableSubdirectoryHasUnknownSize() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("loadmon-unreadable-\(UUID())")
+    let child = root.appendingPathComponent("child")
+    try FileManager.default.createDirectory(at: child, withIntermediateDirectories: true)
+    defer {
+        _ = chmod(child.path, 0o700)
+        try? FileManager.default.removeItem(at: root)
+    }
+    try Data(repeating: 0x5a, count: 64 * 1024).write(to: child.appendingPathComponent("file"))
+    #expect((ProjectSize.directory(root.path) ?? 0) > 0)
+
+    try #require(chmod(child.path, 0) == 0)
+    #expect(ProjectSize.directory(root.path) == nil)
+}
+
+@Test func backToBackRunsKeepTheirOwnMeasurements() throws {
+    var settings = config()
+    settings.runQuietSeconds = 60
+    var book = ProfileBook()
+    let busy = [repo: busyFold()]
+    _ = book.observe(now: now + 60, seconds: 60, activity: busy, config: settings)
+    _ = book.observe(now: now + 120, seconds: 60, activity: [:], config: settings)
+    _ = book.observe(now: now + 180, seconds: 60, activity: busy, config: settings)
+    _ = book.observe(now: now + 240, seconds: 60, activity: [:], config: settings)
+
+    let first = book.measured(repo, bytes: 1 * gib, startedAt: now + 61, config: settings)
+    let second = book.measured(repo, bytes: 7 * gib, startedAt: now + 250, config: settings)
+    #expect(first.completed.map(\.ended) == [now + 60])
+    #expect(first.completed.first?.sizeAfter == 1 * gib)
+    #expect(first.measure == [repo])
+    #expect(second.completed.map(\.ended) == [now + 180])
+    #expect(second.completed.first?.sizeBefore == 1 * gib)
+    #expect(second.completed.first?.sizeAfter == 7 * gib)
+    #expect(book.runs[repo]?.map(\.ended) == [now + 60, now + 180])
+}

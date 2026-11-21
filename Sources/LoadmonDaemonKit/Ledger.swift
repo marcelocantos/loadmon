@@ -506,8 +506,9 @@ public final class Ledger {
                 entry.readTotal = reading.readBytes
                 entry.writtenTotal = reading.writtenBytes
                 usage.memBytes = reading.footprint
-            } else if entry.measured, !proc.zombie {
-                // Reaped between the listing and this read.
+            } else if entry.measured {
+                // A readable zombie is still listed. A failed read can mean that even a
+                // listed zombie was reaped between the listing and this read.
                 failed.append(id)
                 continue
             }
@@ -729,9 +730,17 @@ public final class Ledger {
                     state.seenWrittenAt = state.lastSeen
                 }
             }
-            if let ended = state.endedAt, state.live == 0, let id = state.dbID {
-                batch.workloadsEnded.append((id, Int64(ended)))
-                state.seenWrittenAt = nil
+            if let ended = state.endedAt, state.live == 0 {
+                if let id = state.dbID {
+                    batch.workloadsEnded.append((id, Int64(ended)))
+                    state.seenWrittenAt = nil
+                }
+                // Agent keys include process identity and will not recur. Retire the key
+                // after its last references and ended marker have joined the ordered folds.
+                if state.ref.kind == "agent", let previousTick, ended < previousTick - LedgerLimits.ringSeconds {
+                    workloads.removeValue(forKey: state.ref.key)
+                    workloadIDs.removeValue(forKey: state.ref.key)
+                }
             }
         }
         for entry in entries.values where batch.liveKinds[entry.workload] != nil {
@@ -805,7 +814,7 @@ public final class Ledger {
                 let drop = state.ring.prefix { $0.ts < horizon }.count
                 state.ring.removeFirst(max(0, min(drop, state.ring.count - 1)))
             }
-            if state.live == 0, let ended = state.endedAt, ended < horizon {
+            if state.ref.kind != "agent", state.live == 0, let ended = state.endedAt, ended < horizon {
                 workloads.removeValue(forKey: key)
             }
         }

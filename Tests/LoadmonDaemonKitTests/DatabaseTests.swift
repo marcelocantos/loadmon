@@ -261,3 +261,200 @@ func retryingRolledBackFoldsDoesNotReuseUncommittedTextIDs(reusedIDs: Int) throw
         #expect(plan.filter { $0.hasPrefix("SCAN") } == ["SCAN \(table)"], "\(table): \(plan)")
     }
 }
+
+@Test func queryWindowsTruncateNegativeFractions() throws {
+    let window = try #require(DaemonAPI.window(["from": "-3.9", "to": "-1.1"], now: 100))
+    #expect(window.from == -3)
+    #expect(window.to == -1)
+}
+
+@Test func queryWindowsRejectZeroWidthAfterTruncation() {
+    #expect(DaemonAPI.window(["from": "1.2", "to": "1.9"], now: 100) == nil)
+}
+
+@Test func aRecentFailedWriteMakesHealthStale() {
+    let tick = SystemTick(sample: sample(1000), netBytesPerSec: 0, diskBytesPerSec: 0, linkMbps: 1000,
+                          interface: "en0", diskDevice: "disk0", wifi: false)
+    let snapshot = DaemonSnapshot(started: 900, installed: nil, tick: tick, tickAt: 1000, elapsed: 5,
+                                  ncpu: 8, processes: [:], loads: [], ranked: [], tree: [],
+                                  lastFoldAt: 995, lastFoldRows: 12, foldError: "busy", detail: false)
+    #expect(DaemonAPI.staleReason(snapshot, now: 1001) == "the last write failed: busy")
+    #expect(DaemonAPI.healthLine(snapshot, schema: 8, now: 1001).hasPrefix("stale "))
+}
+
+@Test func systemSamplePaginationRespectsBothBoundsAndReportsMore() throws {
+    let (db, root) = try tempDatabase()
+    defer { db.close(); try? FileManager.default.removeItem(at: root) }
+    try db.writeMinute(samples: [sample(60), sample(65), sample(70), sample(75)], batch: FoldBatch(minute: 60))
+
+    let first = db.sysSamples(from: 60, to: 70, limit: 1)
+    #expect(first.rows.map(\.ts) == [65])
+    #expect(first.truncated)
+    let second = db.sysSamples(from: 65, to: 70, limit: 1)
+    #expect(second.rows.map(\.ts) == [70])
+    #expect(!second.truncated)
+}
+
+@Test func retentionKeepsAnEndedParentOfALiveProcess() throws {
+    let (db, root) = try tempDatabase()
+    defer { db.close(); try? FileManager.default.removeItem(at: root) }
+    let hour: Int64 = 1_800_000_000
+    let parent = ProcID(pid: 41, startUs: 1)
+    let child = ProcID(pid: 42, startUs: 2)
+    var batch = FoldBatch(minute: hour)
+    batch.workloads = [WorkloadRow(id: 1, key: "svc:x", kind: "svc", rule: 8, title: "x", firstSeen: hour)]
+    batch.procs = [
+        ProcRow(id: 1, proc: parent, parentID: nil, workloadID: 1, uid: 501,
+                name: "parent", exe: "", cwd: "", firstSeen: hour),
+        ProcRow(id: 2, proc: child, parentID: 1, workloadID: 1, uid: 501,
+                name: "child", exe: "", cwd: "", firstSeen: hour),
+    ]
+    batch.ended = [(1, hour + 10)]
+    try db.writeMinute(samples: [], batch: batch)
+
+    try db.hourly(now: hour + 3600)
+    #expect(db.storedProc(parent)?.ended == hour + 10)
+    let sql = try SQLiteDB(path: db.path)
+    defer { sql.close() }
+    #expect(try sql.scalarInt("SELECT parent_id FROM proc WHERE pid = 42") == 1)
+}
+
+@Test func retentionKeepsExactCutoffAndReferencedProcessRows() throws {
+    let (db, root) = try tempDatabase()
+    defer { db.close(); try? FileManager.default.removeItem(at: root) }
+    let hour: Int64 = 1_800_000_000
+    let worker = ProcID(pid: 42, startUs: 1)
+    var batch = FoldBatch(minute: hour)
+    batch.workloads = [WorkloadRow(id: 1, key: "svc:x", kind: "svc", rule: 8, title: "x", firstSeen: hour)]
+    batch.procs = [ProcRow(id: 1, proc: worker, parentID: nil, workloadID: 1, uid: 501,
+                           name: "child", exe: "", cwd: "", firstSeen: hour)]
+    batch.minutes = [ProcMinuteRow(procID: 1, cpuMs: 100, reapedMs: 0, cpuPeak: 1, memMB: 0,
+                                   readKB: 0, writtenKB: 0, gpuMs: 0, netKB: 0)]
+    batch.ended = [(1, hour + 10)]
+    try db.writeMinute(samples: [sample(hour + 5)], batch: batch)
+
+    let cutoff = hour + 8 * 86_400
+    try db.hourly(now: cutoff)
+    #expect(db.procSeries(dbID: 1, from: hour, to: hour + 60, hourly: false, limit: 10).map(\.ts) == [hour])
+    try db.hourly(now: cutoff + 1)
+    #expect(db.procSeries(dbID: 1, from: hour, to: hour + 60, hourly: false, limit: 10).isEmpty)
+    #expect(db.procSeries(dbID: 1, from: hour, to: hour + 3600, hourly: true, limit: 10).map(\.ts) == [hour])
+    #expect(db.storedProc(worker)?.dbID == 1)
+}
+
+@Test func processHourSumsSeparateMinutesAndKeepsTheirPeak() throws {
+    let (db, root) = try tempDatabase()
+    defer { db.close(); try? FileManager.default.removeItem(at: root) }
+    let hour: Int64 = 1_800_000_000
+    let worker = ProcID(pid: 42, startUs: 1)
+    var first = FoldBatch(minute: hour)
+    first.workloads = [WorkloadRow(id: 1, key: "svc:x", kind: "svc", rule: 8, title: "x", firstSeen: hour)]
+    first.procs = [ProcRow(id: 1, proc: worker, parentID: nil, workloadID: 1, uid: 501,
+                           name: "child", exe: "", cwd: "", firstSeen: hour)]
+    first.minutes = [ProcMinuteRow(procID: 1, cpuMs: 700, reapedMs: 200, cpuPeak: 500, memMB: 0,
+                                   readKB: 0, writtenKB: 0, gpuMs: 0, netKB: 0)]
+    var second = FoldBatch(minute: hour + 60)
+    second.minutes = [ProcMinuteRow(procID: 1, cpuMs: 1100, reapedMs: 300, cpuPeak: 800, memMB: 0,
+                                    readKB: 0, writtenKB: 0, gpuMs: 0, netKB: 0)]
+    try db.writeMinutes([(samples: [sample(hour + 5)], batch: first), (samples: [], batch: second)])
+
+    try db.hourly(now: hour + 3600)
+    let rows = db.procSeries(dbID: 1, from: hour, to: hour + 3600, hourly: true, limit: 10)
+    #expect(rows.count == 1)
+    #expect(rows.first?.cpuMs == 1800)
+    #expect(rows.first?.reapedMs == 500)
+    let sql = try SQLiteDB(path: db.path)
+    defer { sql.close() }
+    #expect(try sql.scalarInt("SELECT cpu_peak FROM proc_1h WHERE proc_id = 1") == 800)
+}
+
+@Test func restartingWithinAMinuteMergesBothLivesIntoTheHour() throws {
+    let (first, root) = try tempDatabase()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let hour: Int64 = 1_800_000_000
+    let path = first.path
+    func batch(cpuMs: Int64, peak: Int64, mem: Int64) -> FoldBatch {
+        var result = FoldBatch(minute: hour)
+        result.minutes = [ProcMinuteRow(procID: 1, cpuMs: cpuMs, reapedMs: 50, cpuPeak: peak, memMB: mem,
+                                        readKB: 2, writtenKB: 3, gpuMs: 4, netKB: 5)]
+        result.workloadMinutes = [WorkloadMinuteRow(workloadID: 1, cpuMs: cpuMs, cpuPeak: peak, memMB: mem,
+                                                   readKB: 2, writtenKB: 3, gpuMs: 4, netKB: 5, procs: 1)]
+        result.ruleMinutes = [RuleMinuteRow(rule: 8, cpuMs: cpuMs, writtenKB: 3, memMBSeconds: mem * 5)]
+        return result
+    }
+
+    var start = batch(cpuMs: 700, peak: 900, mem: 64)
+    start.workloads = [WorkloadRow(id: 1, key: "svc:x", kind: "svc", rule: 8, title: "x", firstSeen: hour)]
+    start.procs = [ProcRow(id: 1, proc: ProcID(pid: 42, startUs: 1), parentID: nil, workloadID: 1,
+                           uid: 501, name: "worker", exe: "", cwd: "", firstSeen: hour)]
+    try first.writeMinute(samples: [sample(hour + 5, cpu: 10)], batch: start)
+    first.close()
+
+    let second = try Database(path: path)
+    defer { second.close() }
+    try second.writeMinute(samples: [sample(hour + 15, cpu: 20)], batch: batch(cpuMs: 1300, peak: 500, mem: 96))
+    try second.hourly(now: hour + 3600)
+    let sql = try SQLiteDB(path: path)
+    defer { sql.close() }
+    for table in ["proc_1m", "wl_1m", "proc_1h", "wl_1h"] {
+        var metrics: [Int64]?
+        try sql.run("SELECT cpu_ms, cpu_peak, mem_mb, written_kb FROM \(table)") { row in
+            metrics = (0...3).map { row.int(Int32($0)) }
+        }
+        #expect(metrics == [2000, 900, 96, 6], "wrong rollup for \(table)")
+    }
+    #expect(try sql.scalarInt("SELECT cpu_ms FROM rule_1m WHERE rule = 8") == 2000)
+    for table in ["sys_1m", "sys_1h"] {
+        var metrics: [Double]?
+        try sql.run("SELECT cpu_avg, cpu_max, net_bytes FROM \(table)") { row in
+            metrics = (0...2).map { row.double(Int32($0)) }
+        }
+        #expect(metrics == [15, 20, 14], "wrong rollup for \(table)")
+    }
+}
+
+@Test(arguments: [false, true])
+func aLongShutdownPreservesUnfoldedProcessHoursWithinRetention(checkpointExists: Bool) throws {
+    let (db, root) = try tempDatabase()
+    defer { db.close(); try? FileManager.default.removeItem(at: root) }
+    let hour: Int64 = 1_800_000_000
+    let worker = ProcID(pid: 42, startUs: 1)
+    if checkpointExists {
+        try db.hourly(now: hour)
+    }
+    var batch = FoldBatch(minute: hour + 60)
+    batch.workloads = [WorkloadRow(id: 1, key: "svc:x", kind: "svc", rule: 8, title: "x", firstSeen: hour)]
+    batch.procs = [ProcRow(id: 1, proc: worker, parentID: nil, workloadID: 1, uid: 501,
+                           name: "worker", exe: "", cwd: "", firstSeen: hour)]
+    batch.minutes = [ProcMinuteRow(procID: 1, cpuMs: 1_000, reapedMs: 0, cpuPeak: 1, memMB: 0,
+                                   readKB: 0, writtenKB: 0, gpuMs: 0, netKB: 0)]
+    batch.ended = [(1, hour + 70)]
+    // The volume probe can fail for every sample in a fold, leaving process rows alone.
+    try db.writeMinute(samples: [], batch: batch)
+
+    try db.hourly(now: hour + 70 * 86_400)
+    #expect(db.procSeries(dbID: 1, from: hour, to: hour + 3600, hourly: false, limit: 10).isEmpty)
+    #expect(db.procSeries(dbID: 1, from: hour, to: hour + 3600, hourly: true, limit: 10).map(\.cpuMs) == [1_000])
+    #expect(db.storedProc(worker)?.dbID == 1)
+}
+
+@Test func samplesInTheSameSecondKeepBothTrafficDeltas() throws {
+    let (db, root) = try tempDatabase()
+    defer { db.close(); try? FileManager.default.removeItem(at: root) }
+    var first = sample(65, cpu: 10)
+    first.netBytes = 10
+    first.diskBytes = 14
+    var second = sample(65, cpu: 20)
+    second.netBytes = 25
+    second.diskBytes = 19
+    try db.writeMinute(samples: [first, second], batch: FoldBatch(minute: 60))
+
+    let rows = db.sysSamples(from: 60, to: 65, limit: 2).rows
+    #expect(rows.count == 1)
+    #expect(rows.first?.netBytes == 35)
+    #expect(rows.first?.diskBytes == 33)
+    #expect(rows.first?.cpu == 20)
+    let sql = try SQLiteDB(path: db.path)
+    defer { sql.close() }
+    #expect(try sql.scalarInt("SELECT net_bytes FROM sys_1m WHERE ts = 60") == 35)
+}

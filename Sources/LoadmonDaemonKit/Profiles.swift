@@ -193,7 +193,8 @@ public struct ProfileBook: Sendable {
     public private(set) var runs: [String: [ProjectRun]] = [:]
     public private(set) var active: [String: RunState] = [:]
     /// Ended runs waiting for the size after them.
-    public private(set) var settling: [String: ProjectRun] = [:]
+    private var settlingRuns: [String: [ProjectRun]] = [:]
+    public var settling: [String: ProjectRun] { settlingRuns.compactMapValues(\.first) }
     public private(set) var sizes: [String: Measured] = [:]
     public private(set) var alerts: [String: RetainedAlert] = [:]
     private var recent: [String: [Slice]] = [:]
@@ -225,7 +226,7 @@ public struct ProfileBook: Sendable {
 
     /// Every project the book knows anything about.
     public var projects: [String] {
-        Set(runs.keys).union(active.keys).union(settling.keys).union(alerts.keys).union(sizes.keys).sorted()
+        Set(runs.keys).union(active.keys).union(settlingRuns.keys).union(alerts.keys).union(sizes.keys).sorted()
     }
 
     /// One fold. `activity` is each project's load in the fold, summed over its workloads.
@@ -263,7 +264,7 @@ public struct ProfileBook: Sendable {
                                        peakCores: run.peakCores, peakMemBytes: run.peakMemBytes,
                                        sizeBefore: run.sizeBefore)
                 if measure {
-                    settling[project] = ended
+                    settlingRuns[project, default: []].append(ended)
                     request(project, &step)
                 } else {
                     step.completed.append(complete(ended, now: now, config: config))
@@ -275,7 +276,7 @@ public struct ProfileBook: Sendable {
                 run.peakCores = cores
                 run.peakMemBytes = load.memBytes
                 if measure {
-                    if let size = sizes[project], now - size.at <= config.measureReuseSeconds, settling[project] == nil {
+                    if let size = sizes[project], now - size.at <= config.measureReuseSeconds, settlingRuns[project] == nil {
                         run.sizeBefore = size.bytes
                     } else {
                         request(project, &step)
@@ -285,7 +286,7 @@ public struct ProfileBook: Sendable {
             }
         }
         if measure {
-            for project in alerts.keys.sorted() where active[project] == nil && settling[project] == nil {
+            for project in alerts.keys.sorted() where active[project] == nil && settlingRuns[project] == nil {
                 if now - (sizes[project]?.at ?? -Double.infinity) >= config.remeasureSeconds { request(project, &step) }
             }
         }
@@ -297,22 +298,28 @@ public struct ProfileBook: Sendable {
         var step = Step()
         measuring.remove(project)
         if let bytes { sizes[project] = Measured(bytes: bytes, at: startedAt) }
-        if var run = active[project], run.sizeBefore == nil {
+        var pending = settlingRuns.removeValue(forKey: project) ?? []
+        while var run = pending.first, startedAt >= run.ended {
+            pending.removeFirst()
+            let nextStarted = pending.first?.started ?? active[project]?.started
+            // A walk that began after the next run started cannot measure this run's aftermath.
+            if nextStarted.map({ startedAt < $0 }) ?? true {
+                run.sizeAfter = bytes
+            }
+            step.completed.append(complete(run, now: startedAt, config: config))
+        }
+        if let first = pending.first {
+            if pending[0].sizeBefore == nil, startedAt >= first.started - config.measureReuseSeconds {
+                pending[0].sizeBefore = bytes
+            }
+            settlingRuns[project] = pending
+            request(project, &step)
+        } else if var run = active[project], run.sizeBefore == nil,
+                  startedAt >= run.started - config.measureReuseSeconds {
             run.sizeBefore = bytes
             active[project] = run
         }
-        if var run = settling[project] {
-            if startedAt < run.ended {
-                // This walk began during the run: it is the size before, not after.
-                if run.sizeBefore == nil { run.sizeBefore = bytes }
-                settling[project] = run
-                request(project, &step)
-            } else {
-                run.sizeAfter = bytes
-                step.completed.append(complete(run, now: startedAt, config: config))
-            }
-        }
-        if let bytes, let alert = alerts[project], active[project] == nil, settling[project] == nil {
+        if let bytes, let alert = alerts[project], active[project] == nil, pending.isEmpty {
             if bytes <= alert.baselineBytes &+ alert.limitBytes / 2 {
                 alerts.removeValue(forKey: project)
             } else {
@@ -330,7 +337,6 @@ public struct ProfileBook: Sendable {
 
     /// Files a finished run and judges what it kept.
     private mutating func complete(_ run: ProjectRun, now: Double, config: ProfileConfig) -> ProjectRun {
-        settling.removeValue(forKey: run.project)
         let prior = Array((runs[run.project] ?? []).suffix(config.historyRuns))
         var list = runs[run.project] ?? []
         list.append(run)

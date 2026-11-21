@@ -301,3 +301,34 @@ private func rules(_ evaluation: Evaluation, _ key: String?) -> [RuleName] {
     #expect(freed.unexplainedBytes == 0)
     #expect(freed.text.contains("swap allocation shrank 10.0 GiB"))
 }
+
+@Test func zeroFreeSpaceIsCriticalEvenWithTheCriticalFloorDisabled() {
+    var config = RuleConfig()
+    config.diskCriticalGiB = 0
+    let full = samples(0, free: 0)
+    #expect(Rules.systemState(input(samples: full, folds: [], kinds: [:], rules: config)).disk == .critical)
+}
+
+@Test func unmeasuredDiskPointsDoNotChangeTheBurstProjection() {
+    let baseline = samples(300) { ts in
+        UInt64(200 * Double(gib) - (ts - (now - 300)) / 300 * 30 * Double(gib))
+    }
+    let missed = SysPoint(ts: now + 5, cpu: 0, mem: 50, memPressure: 1, swapBytes: 0,
+                          diskFreeBytes: 0, diskMeasured: false)
+    let expected = Rules.systemState(input(samples: baseline, folds: [], kinds: [:]))
+    let actual = Rules.systemState(input(samples: baseline + [missed], folds: [], kinds: [:]))
+
+    #expect(actual.freeBytes == 170 * gib)
+    #expect(expected.burstFillBytesPerHour != nil)
+    #expect(actual.burstFillBytesPerHour == expected.burstFillBytesPerHour)
+    #expect(actual.burstFellBytes == 30 * Double(gib))
+}
+
+@Test func theExactMinimumFallQualifiesAsABurst() {
+    let points = samples(3600) { $0 < now - 150 ? 200 * gib : 180 * gib }
+    var config = RuleConfig()
+    config.diskBurstMinGiB = 20
+    let state = Rules.systemState(input(samples: points, folds: [], kinds: [:], rules: config))
+    #expect(state.burstFellBytes == 20 * Double(gib))
+    #expect(state.projection == .burst)
+}

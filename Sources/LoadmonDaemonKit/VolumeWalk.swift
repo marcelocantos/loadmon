@@ -21,6 +21,7 @@ public struct VolumeEntry: Equatable, Sendable {
     public var bytes: UInt64
     public var isDirectory: Bool
     public var blocked: Bool
+    var hardLinkInode: ino_t?
 
     public init(name: String, bytes: UInt64, isDirectory: Bool, blocked: Bool = false) {
         self.name = name
@@ -75,6 +76,7 @@ public enum VolumeWalk {
         var mounts: [String] = []
         var directories = 0
         var files = 0
+        var countedLinks = Set<ino_t>()
 
         func noteBlocked(_ path: String) {
             blockedCount += 1
@@ -109,6 +111,8 @@ public enum VolumeWalk {
                     continue
                 }
                 files += 1
+                // The walk stays on a single volume. Lexical traversal charges the first name.
+                if let inode = entry.hardLinkInode, !countedLinks.insert(inode).inserted { continue }
                 own += entry.bytes
             }
             if own > 0 {
@@ -178,7 +182,12 @@ struct OSVolumeFS: VolumeFS {
             }
             let allocated = values?.totalFileAllocatedSize.map { UInt64(max(0, $0)) }
             let logical = values?.fileSize.map { UInt64(max(0, $0)) }
-            entries.append(VolumeEntry(name: name, bytes: allocated ?? logical ?? 0, isDirectory: false))
+            var entry = VolumeEntry(name: name, bytes: allocated ?? logical ?? 0, isDirectory: false)
+            var info = stat()
+            if lstat(item.path, &info) == 0, info.st_nlink > 1 {
+                entry.hardLinkInode = info.st_ino
+            }
+            entries.append(entry)
         }
         return entries
     }

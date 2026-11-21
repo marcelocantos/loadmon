@@ -104,3 +104,30 @@ private struct MemVolume: VolumeFS {
     #expect(found?.mount.isEmpty == false)
     #expect(found?.id == again?.id)
 }
+
+@Test func theCensusCapsTheBlockedSampleButCountsEveryEntry() {
+    let volume = VolumeID(a: 1, b: 1)
+    let count = VolumeWalk.blockedSample + 1
+    let entries = (0..<count).map { VolumeEntry(name: "blocked-\($0)", bytes: 0, isDirectory: false, blocked: true) }
+    let census = VolumeWalk.list(root: "/vol", volumeID: volume, fs: MemVolume(id: ["/vol": volume], entries: ["/vol": entries], blocked: []))
+    #expect(census.blocked.count == VolumeWalk.blockedSample)
+    #expect(census.blockedCount == count)
+}
+
+@Test func censusChargesHardLinkedBlocksOnce() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("loadmon-links-\(UUID())")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let original = root.appendingPathComponent("a")
+    try Data(repeating: 0x5a, count: 64 * 1024).write(to: original)
+    let fs = OSVolumeFS()
+    let volume = try #require(fs.volumeID(root.path))
+    let first = VolumeWalk.list(root: root.path, volumeID: volume, fs: fs)
+    let allocated = try #require(first.observations.first?.bytes)
+    #expect(allocated > 0)
+
+    try FileManager.default.linkItem(at: original, to: root.appendingPathComponent("b"))
+    let linked = VolumeWalk.list(root: root.path, volumeID: volume, fs: fs)
+    #expect(linked.files == 2)
+    #expect(linked.observations.map(\.bytes) == [allocated])
+}

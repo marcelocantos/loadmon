@@ -216,8 +216,12 @@ public enum ProjectSize {
         guard let fts = fts_open(&paths, FTS_PHYSICAL | FTS_XDEV | FTS_NOCHDIR, nil) else { return nil }
         defer { fts_close(fts) }
         var total: UInt64 = 0
-        while let entry = fts_read(fts) {
+        while true {
+            errno = 0
+            guard let entry = fts_read(fts) else { return errno == 0 ? total : nil }
             switch Int32(entry.pointee.fts_info) {
+            case FTS_DNR, FTS_ERR, FTS_NS:
+                return nil
             case FTS_F, FTS_SL, FTS_SLNONE, FTS_DEFAULT:
                 if let st = entry.pointee.fts_statp, st.pointee.st_dev == device {
                     total &+= UInt64(max(0, st.pointee.st_blocks)) * 512
@@ -226,6 +230,5 @@ public enum ProjectSize {
                 break
             }
         }
-        return total
     }
 }

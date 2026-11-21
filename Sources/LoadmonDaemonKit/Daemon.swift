@@ -108,6 +108,7 @@ public final class Daemon: @unchecked Sendable {
     private let netQueue = DispatchQueue(label: "com.marcelocantos.loadmon.nettop", qos: .utility)
     private var netPolling = false
     private let dbQueue: DispatchQueue
+    private var writerLease: FileHandle?
     private let ledgerLock = NSLock()
     private let stateLock = NSLock()
     private var published: DaemonSnapshot
@@ -125,6 +126,7 @@ public final class Daemon: @unchecked Sendable {
     private var currentHour: Int64?
     private var detailRequestedAt = 0.0
     private var previous: SystemReading?
+    private var previousCPU: (busy: UInt32, total: UInt32)?
     private var thread: Thread?
     private var stopping = false
     private var volumeTotal: UInt64 = 0
@@ -133,6 +135,15 @@ public final class Daemon: @unchecked Sendable {
 
     public init(options: DaemonOptions) throws {
         self.options = options
+        try FileManager.default.createDirectory(atPath: options.dataDirectory, withIntermediateDirectories: true)
+        let leasePath = options.databasePath + ".writer.lock"
+        let fd = open(leasePath, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, mode_t(S_IRUSR | S_IWUSR))
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        let lease = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        writerLease = lease
         database = try Database(path: options.databasePath)
         configFile = ConfigFile(path: (options.dataDirectory as NSString).appendingPathComponent("config.json"),
                                 development: options.development, home: options.home)
@@ -265,6 +276,7 @@ public final class Daemon: @unchecked Sendable {
         dbQueue.sync {
             writeFolds(pending)
             database.close()
+            writerLease = nil
         }
     }
 
@@ -519,21 +531,30 @@ public final class Daemon: @unchecked Sendable {
             ledgerLock.lock()
             let baseline = ledger.tick(now: now, elapsed: tickSeconds, source: source, gpu: reading.gpuTimeByPid, net: nil)
             ledgerLock.unlock()
-            if baseline != nil { previous = reading }
+            if baseline != nil {
+                previous = reading
+                if reading.cpuMeasured { previousCPU = (reading.cpuBusy, reading.cpuTotal) }
+            }
             return
         }
         let wall = reading.mono > prior.mono ? reading.mono &- prior.mono : 0
         guard wall >= 200_000_000 else { return }
         let seconds = Double(wall) / 1e9
 
-        let busy = reading.cpuBusy &- prior.cpuBusy
-        let total = reading.cpuTotal &- prior.cpuTotal
-        let cpu = total == 0 ? 0 : clamp(100 * Double(busy) / Double(total))
+        var cpu = 0.0
+        if reading.cpuMeasured, let previousCPU {
+            let busy = reading.cpuBusy &- previousCPU.busy
+            let total = reading.cpuTotal &- previousCPU.total
+            if total != 0 { cpu = clamp(100 * Double(busy) / Double(total)) }
+        }
         let allGauges = [reading.gpuDevice] + gauges
         let gpu = clamp(allGauges.reduce(0, +) / Double(allGauges.count))
-        let rx = Double(Ledger.rise(reading.netRx, from: prior.netRx))
-        let tx = Double(Ledger.rise(reading.netTx, from: prior.netTx))
-        let netBytes = reading.wifi ? rx + tx : max(rx, tx)
+        var netBytes = 0.0
+        if !reading.netIface.isEmpty, reading.netIface == prior.netIface {
+            let rx = Double(Ledger.rise(reading.netRx, from: prior.netRx))
+            let tx = Double(Ledger.rise(reading.netTx, from: prior.netTx))
+            netBytes = reading.wifi ? rx + tx : max(rx, tx)
+        }
         let capacity = reading.linkMbps * 1_000_000 / 8
         let netPercent = capacity > 1 ? clamp(100 * (netBytes / seconds) / capacity) : 0
         var diskIO = 0.0
@@ -562,6 +583,7 @@ public final class Daemon: @unchecked Sendable {
             return
         }
         previous = reading
+        if reading.cpuMeasured { previousCPU = (reading.cpuBusy, reading.cpuTotal) }
         let ram = Double(ProcessInfo.processInfo.physicalMemory)
         ledger.recordSystem(cpuNs: UInt64(cpu / 100 * Double(system.ncpu) * seconds * 1e9),
                             memBytes: UInt64(memory.usedPercent / 100 * ram), elapsed: seconds)

@@ -252,3 +252,26 @@ final class SubtreeSource: ProcessSource {
     #expect(row?.workload == "owner:test:cal")
     #expect((row?.usage.cpuNs ?? 0) > 0)
 }
+
+@Test func processListingErrorsAreDistinctFromAnEmptySnapshot() {
+    let probe = KernelProbe()
+    #expect(probe.list { _, _, _ in -1 } == nil)
+
+    #expect(probe.list { _, output, _ in
+        guard output != nil else { return 0 }
+        errno = EIO
+        return -1
+    } == nil)
+
+    var copies = 0
+    #expect(probe.list { _, output, _ in
+        guard output != nil else { return 0 }
+        copies += 1
+        errno = ENOMEM
+        return -1
+    } == nil)
+    #expect(copies == 4)
+
+    let empty = probe.list { _, _, size in size = 0; return 0 }
+    #expect(empty?.isEmpty == true)
+}
