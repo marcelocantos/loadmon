@@ -6,7 +6,7 @@ import Foundation
 /// Forward-only migrations. Each step runs once, in its own transaction.
 /// Never edit a step that has shipped; add the next one.
 enum Schema {
-    static let steps: [String] = [stepOne, stepTwo, stepThree, stepFour, stepFive, stepSix, stepSeven, stepEight]
+    static let steps: [String] = [stepOne, stepTwo, stepThree, stepFour, stepFive, stepSix, stepSeven, stepEight, stepNine]
 
     static var version: Int { steps.count }
 
@@ -301,5 +301,15 @@ enum Schema {
         CREATE INDEX proc_1m_by_proc ON proc_1m (proc_id);
         CREATE INDEX proc_1h_by_proc ON proc_1h (proc_id);
         CREATE INDEX proc_by_parent ON proc (parent_id);
+        """
+
+    /// Indexes for the hourly prune of unused text values. Without them each text_value row
+    /// scanned proc three times, and each deleted row's foreign-key check three more. At
+    /// 155,000 processes and 19,600 text values it held the database queue for about
+    /// 15 minutes (21 Nov).
+    private static let stepNine = """
+        CREATE INDEX proc_by_name ON proc (name_id);
+        CREATE INDEX proc_by_exe ON proc (exe_id);
+        CREATE INDEX proc_by_cwd ON proc (cwd_id);
         """
 }

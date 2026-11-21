@@ -247,15 +247,17 @@ func retryingRolledBackFoldsDoesNotReuseUncommittedTextIDs(reusedIDs: Int) throw
     #expect(start?.ts == minute + 5 && start?.swapAllocatedBytes == 1 << 30 && start?.swapUsedBytes == 200 << 20)
 }
 
-@Test func pruningEndedProcessesScansOnlyTheProcTableOnce() throws {
+@Test func eachHourlyPruneScansOnlyItsOwnTableOnce() throws {
     let (db, root) = try tempDatabase()
     defer { db.close(); try? FileManager.default.removeItem(at: root) }
     let check = try SQLiteDB(path: root.appendingPathComponent("loadmon.sqlite").path)
     defer { check.close() }
     try check.exec("PRAGMA foreign_keys = ON")
-    var plan: [String] = []
-    try check.run("EXPLAIN QUERY PLAN " + Database.pruneEndedProcs) { row in plan.append(row.text(3)) }
-    // The outer pass over proc is the only scan; the subqueries and the foreign-key action
-    // on children search an index. A scan anywhere else is per row.
-    #expect(plan.filter { $0.hasPrefix("SCAN") } == ["SCAN proc"], "\(plan)")
+    // The outer pass is the only scan; the subqueries and the foreign-key work on each
+    // deleted row search an index. A scan anywhere else is per row.
+    for (sql, table) in [(Database.pruneEndedProcs, "proc"), (Database.pruneTextValues, "text_value")] {
+        var plan: [String] = []
+        try check.run("EXPLAIN QUERY PLAN " + sql) { row in plan.append(row.text(3)) }
+        #expect(plan.filter { $0.hasPrefix("SCAN") } == ["SCAN \(table)"], "\(table): \(plan)")
+    }
 }

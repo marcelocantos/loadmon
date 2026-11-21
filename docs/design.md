@@ -666,6 +666,7 @@ CREATE TABLE proc (
   UNIQUE (pid, start_us)
 );
 CREATE INDEX proc_by_parent ON proc (parent_id);   -- schema 8, as are the two below
+CREATE INDEX proc_by_name ON proc (name_id);       -- schema 9, with proc_by_exe and proc_by_cwd
 
 -- One row per notable process per minute. proc_1h has the same shape.
 CREATE TABLE proc_1m (
@@ -1828,6 +1829,16 @@ Add a dated line here whenever the build departs from this document or a
   `proc` for children. On a copy of the database the prune took over 5
   minutes; with schema 8's three indexes it took 0.03 s, and building them
   took 0.4 s. A test checks that the prune's plan scans only `proc`, once.
+- 2026-11-21, the same fault in the text-value prune (🎯T21): Sentinel
+  reported nothing written for 926 s; samples were fresh and none were
+  lost, so the writes were late, not missing. The fold before the 11:00
+  hourly run was the last for about 15 minutes. The prune of unused
+  `text_value` rows scanned `proc` three times per text value (19,600 of
+  them, against 155,000 processes), with three more scans per deleted row
+  for its foreign keys. On a copy it ran 185 s and deleted nothing; with
+  schema 9's three indexes all the hourly maintenance took 0.15 s. The plan
+  test now covers both prunes. The 20 Nov fix had indexed only the prune
+  that had been caught in a stack sample.
 
 ## 22. Owner gates
 
