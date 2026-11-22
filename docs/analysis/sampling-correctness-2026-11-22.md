@@ -65,7 +65,37 @@ holds the answer. Sections 2 and 3 answer it layer by layer.
 
 ## 2. Invariants
 
-_pending_
+Each is a sentence the harness or a witness checks. "Holds in the harness"
+means no difference in any seeded timeline of the families that exercise it
+(section 7 gives the counts); "violated" cites the reproduction.
+
+| # | Invariant | Where it is maintained | How it breaks | Status |
+|---|---|---|---|---|
+| I1 | Between a life's baseline and its last tick, every second of monotonic time lies in exactly one processed interval. | `Daemon.tick` moves `previous` only on a processed tick (`Daemon.swift:530-541`, `:581-586`); `Ledger.tick` returns nil on a failed listing and changes nothing. | Not by any path read. | **Holds**: by argument, and in the harness `latest.*` and `process.cpu` match the reference in every family (gaps, late ticks, sub-0.2 s ticks, failed listings, failed CPU probes). |
+| I2 | On the wall clock, each interval is (tick time − measured duration, tick time], and intervals do not overlap. | Ticks take `now` from `Date()` and the duration from `CLOCK_MONOTONIC`. | A wall step: backward steps make intervals overlap, forward steps leave holes. Sleep is fine for placement, but see I6. | **Violated by design under clock steps** (no product code places intervals; the wall clock is trusted). Consequences are D3 and D4. |
+| I3 | A minute row holds the usage of the part of each interval that lies in that minute. | `Ledger.fold(minute:)` called from `Daemon.foldIfDue` (`Daemon.swift:682-708`). | The fold closes "the minute that was open" and takes everything accumulated since the last fold, the tick that landed in the next minute included. A long tick goes whole to the open minute; every boundary tick goes to the earlier minute. | **Violated**: D2. Known as residue of 🎯T14. |
+| I4 | Workload and system minute rows divide time the same way. | — | Workload rows use the open-minute rule (I3); system rows go by the tick's own timestamp (`buffered.filter`, `Daemon.swift:696`). The tick that opens a minute is in the earlier workload minute and the later system minute. | **Violated**, small (one tick per minute boundary); design finding F4. |
+| I5 | Σ `wl_1m` over a workload = Σ of its interval CPU, to 1 ms per row. | Ledger accumulators are per tick and reset at each fold. | Quantization only (floor to ms and KiB per row), and minutes not written because the workload was not "notable" (F2). | **Holds** in the harness for CPU (busy workloads); quiet workloads lose their minutes (D7). |
+| I6 | Rule-0 coverage CPU = the host's busy core-seconds. | `Ledger.recordSystem(cpuNs:)` with `cpu% × ncpu × seconds` (`Daemon.swift:588`). | `seconds` is monotonic time, which includes sleep; a failed CPU probe records 0 and the next tick's percent covers two intervals but is multiplied by one. | **Violated**: D1 (sleep), D8 (failed probe). |
+| I7 | An hour row equals the sum of its minute rows. | `Database.hourly` (`Database.swift:307-380`), run after the minute write that follows an hour change. | `ON CONFLICT DO NOTHING` keeps the first hour row, and the watermark is set to the current hour even when that moves it back, so minutes written after their hour was folded never reach it. | **Violated** after a backward wall step across an hour: D4. Holds otherwise (harness). |
+| I8 | Σ `sys_5s.net_bytes` = Σ interval traffic; `sys_1m` = Σ its `sys_5s`; `sys_1h` = Σ its `sys_1m`. | `writeMinuteRows` sums traffic on a timestamp conflict and recomputes `sys_1m` from `sys_5s`. | A sample written twice (backward step across a minute: D3); a tick whose volume probe failed stores no row, so its traffic is gone (documented by 🎯T17); I7's hour failure. | **Violated**: D3, D4; the volume case is documented. |
+| I9 | Retention never deletes a minute an hour row still needs. | `hourly` folds before it deletes, and starts from the watermark. | The catch-up starts no earlier than 90 days back, while system and workload hours are kept forever; minutes of an already-folded hour (I7) are deleted unfolded. | **Violated** only after more than 90 days stopped (Codex witness, kept) or after a backward step (D4). Low. |
+| I10 | A window (from, to] counts each interval's usage in proportion to its overlap, and its stored part counts the stored minutes inside it. | `Ledger.workloadTotals(since:)`, `processTotals`, `DaemonAPI.totals` (`WorkloadAPI.swift:77-159`). | Ring points are counted whole if they end inside the window; the stored part's start is rounded down to the minute (`Daemon.storedWorkloadTotals`, `Daemon.swift:337`); the restored span ends at the start of the restart's minute, which drops the previous life's part of that minute. | **Violated**: D5, D6. System totals clip correctly (`Daemon.systemTotals`), so the two disagree. |
+| I11 | In one response, system and workload rates divide by the same seconds. | — | Workloads divide by wall time since the window start (downtime and sleep count as zero use); system totals divide by the observed seconds. `unobserved` subtracts one from the other. | **Violated**: D1, D9. |
+| I12 | A route that answers from memory for the last hour also answers after a restart. | `/v1/workloads` restores from stored minutes (🎯T7.1). | `/v1/workloads/{key}/series` and `/v1/processes/{id}/samples` take the ring path for any range starting in the last hour, and the ring is empty after a restart. | **Violated**: D10. |
+| I13 | Two samples in one second give one row whose traffic is the sum and whose other values describe both. | `sys_5s` upsert (`Database.swift:151-165`). | Traffic is summed (🎯T20's fix); CPU, GPU, memory and disk I/O are the later sample's, which may cover 0.3 s. | Traffic **holds**; the rest is design finding F5. |
+| I14 | `/health rows` is the row count of the last committed write. | `Daemon.writeFolds` (`Daemon.swift:739-741`). | It counts a batch of up to five folds and counts no-op inserts; it is in-memory and reads 0 after a restart. | Holds as written in `design.md` 13.2; `AGENTS.md`'s description is wrong (section 6). |
+
+### Documented results of the six scenarios
+
+| Scenario | Documented result (where) | What the code does |
+|---|---|---|
+| Gap: a failed listing, a tick under 0.2 s, a stalled sampler | "The next successful sample covers the whole gap" (🎯T15, `55c9fe1`). | As documented for the live values and rings. |
+| Late sample | "Recorded over the time it measured" (🎯T14). Residue: "a late tick's CPU is filed in the minute that was open". | As documented for `latest`, process rates and ring rates; not for windows (D5) or minutes (D2). |
+| Sleep and wake | Not documented. | One tick spans the sleep (`CLOCK_MONOTONIC` counts sleep). Rates are right; system CPU in coverage and windows is inflated by sleep time over awake time (D1). |
+| Clock change | Not documented. | Intervals are placed by the wall clock; a backward step double-counts stored traffic (D3) and loses minutes from hour rows (D4). |
+| Restart | Workload windows "survive a restart" (🎯T7.1); a restart inside a minute "merges both lives' minute rows" (🎯T20). | Minute rows merge as documented. Windows lose the previous life's part of the restart's minute (D6); series and process samples go blank (D10); `rows` reads 0 (section 6). |
+| Two samples in one second | "A single row that sums both traffic deltas" (spare-capacity Ready row; 🎯T20). | As documented for traffic; the other columns are the later sample's (F5). |
 
 ## 3. Confirmed defects
 
