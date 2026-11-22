@@ -99,7 +99,45 @@ means no difference in any seeded timeline of the families that exercise it
 
 ## 3. Confirmed defects
 
-_pending_
+Most severe first. Severity is about what a reader of the API is told: high
+when a headline number is wrong by a large factor in a situation that recurs
+on this host; medium when a number is wrong by a bounded but material amount
+or a route answers nothing where it should answer; low when the error is
+small or needs a rare event. Each has a witness in
+`docs/analysis/sampling-correctness-2026-11-22/Witnesses.swift` (W-names) or
+in the kept Codex partials (C-names), and the harness field that shows it
+(section 7).
+
+### D1. A sleep adds no system CPU
+
+- **Severity: high.** The laptop sleeps daily. After a one-hour sleep the
+  machine's CPU over that hour reads as if it had been awake at its pre-sleep
+  load, in coverage (`/v1/coverage`, the overview's `coverage`) for every
+  window that contains the wake, and in `/v1/workloads` and `/v1/overview`
+  `system` and `unobserved` for an hour after it.
+- **Mechanism.** `CLOCK_MONOTONIC` keeps counting during sleep
+  (`man clock_gettime`), so the first tick after wake has `seconds` equal to
+  the sleep plus five seconds (`Daemon.swift:540-542`). The host CPU counters
+  do not advance while asleep, so the tick's percent is the awake load. Then
+  `Ledger.recordSystem(cpuNs: cpu / 100 × ncpu × seconds × 1e9)`
+  (`Daemon.swift:588`) multiplies the awake percent by the whole interval,
+  and the history point that `Daemon.systemTotals` integrates carries
+  `elapsed: seconds` (`Daemon.swift:634`, `:401`). Process CPU is the
+  kernel's own count and is right, so coverage's `unobserved` and the
+  windows' `unobserved` jump towards 1.
+- **Reproduction.** W `witnessSleepChargesPhantomSystemCPU`: one busy core,
+  a one-hour sleep with five seconds awake. Rule-0 coverage CPU is about
+  3,725 core-seconds where 130 were used; `/v1/workloads?window=3600` reports
+  about one system core and 0.98 cores unobserved while the measured
+  workloads used 0.02. Harness: `sleep.coverage.total_core_seconds`,
+  `sleep.window.system_cpu_cores`, `sleep.window.unobserved_cores`.
+- **Smallest fix.** Record the host's busy time, not percent × wall:
+  `recordSystem(cpuNs: busyTicksDelta × 1e9 / CLK_TCK)` (the counters already
+  are core-time), or read `CLOCK_UPTIME_RAW` beside `CLOCK_MONOTONIC` and use
+  the awake seconds for `recordSystem` and for the history point's `elapsed`.
+
+_The remaining defects are written up below once the harness run confirms
+their numbers; their mechanisms are listed in section 2 (D2 to D12)._
 
 ## 4. Design findings
 
