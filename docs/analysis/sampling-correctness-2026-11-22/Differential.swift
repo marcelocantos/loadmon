@@ -124,7 +124,9 @@ final class Timeline {
         self.seed = seed
         self.family = family
         self.tally = tally
-        random = SplitMix(state: seed &* 7919 &+ UInt64(families.firstIndex { $0.name == family.name } ?? 0) &* 104_729)
+        var rng = SplitMix(state: seed &* 7919 &+ UInt64(families.firstIndex { $0.name == family.name } ?? 0) &* 104_729)
+        let phase = family.name == "aligned" ? 0 : rng.unit() * 5
+        random = rng
         root = URL(fileURLWithPath: ProcessInfo.processInfo.environment["ANALYSIS_SCRATCH"]!)
             .appendingPathComponent("diff-\(family.name)-\(seed)-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -133,7 +135,7 @@ final class Timeline {
             """.write(to: root.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
         // Twenty minutes before an hour, at a random phase inside a tick.
         let hour = 1_900_000_800.0 / 3600
-        wall = hour.rounded(.down) * 3600 - 1200 + (family.name == "aligned" ? 0 : random.unit() * 5)
+        wall = hour.rounded(.down) * 3600 - 1200 + phase
         kernel.owners = ["test:a", "test:a", "test:b"]
         reference.workloadOf = kernel.owners.map { "owner:" + $0 }
         kernel.procs = (0..<3).map { KernelProc(pid: Int32(4101 + $0), ppid: 1, uid: 501, startUs: 1_000_000, kname: "w\($0)") }

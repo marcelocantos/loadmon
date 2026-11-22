@@ -330,3 +330,55 @@ private func value(_ object: [String: Any], _ path: String...) -> Double {
                             "after_restart_each_minute": afterRestart.joined(separator: ",")])
     #expect(afterRestart.first == "rows=0")
 }
+
+/// Coverage reads only committed minute rows: the open minute and up to five unwritten folds
+/// are missing, so a short window is empty or nearly so.
+@Test func witnessCoverageMissesUnwrittenMinutes() throws {
+    let minute = (hourStart.rounded(.down)) * 3600 - 1200
+    let rig = try Rig(start: minute)
+    rig.tick(after: 0)
+    for _ in 0..<(12 * 13 + 6) { rig.tick(after: 5) }       // 13.5 minutes of one busy core
+    Thread.sleep(forTimeInterval: 0.5)
+    var answers: [String] = []
+    for window in [60, 300, 900] {
+        let coverage = rig.json("/v1/coverage?window=\(window)")
+        answers.append("w\(window):minutes=\(coverage["minutes"] ?? "nil"),core_s=\(value(coverage, "cpu", "total_core_seconds"))")
+    }
+    witness("coverage-lag", ["answers": answers.joined(separator: ";"), "expected_core_s_w300": 300.0])
+    let short = rig.json("/v1/coverage?window=60")
+    #expect(value(short, "cpu", "total_core_seconds") == 0)
+}
+
+/// Windows over an hour come from stored rows alone, so the unwritten folds and the open
+/// minute are missing while `seconds` counts them; and a workload with no notable minute in
+/// the window is not listed at all, whatever memory it holds.
+@Test func witnessLongWindowsMissRecentAndQuietWorkloads() throws {
+    let start = (hourStart.rounded(.down)) * 3600 - 1200
+    let rig = try Rig(start: start, processes: 2)
+    rig.tick(after: 0)
+    // Process 0: one busy core. Process 1: 1 ms of CPU a tick, 128 MiB held throughout.
+    for _ in 0..<(12 * 72 + 6) {
+        rig.wall += 5
+        rig.mono += 5
+        rig.cpu[0] += 5e9
+        rig.cpu[1] += 1e6
+        rig.busy += 5 * 100 + 0.1
+        rig.total += rig.ncpu * 5 * 100
+        rig.tick(after: 0)
+    }
+    Thread.sleep(forTimeInterval: 0.5)
+    let short = rig.json("/v1/workloads?window=3600")
+    let long = rig.json("/v1/workloads?window=3601")
+    func row(_ reply: [String: Any], _ key: String) -> [String: Any]? {
+        ((reply["workloads"] as? [[String: Any]]) ?? []).first { $0["key"] as? String == key }
+    }
+    let busyKey = "owner:" + rig.kernel.owners[0]
+    let quietKey = "owner:" + rig.kernel.owners[1]
+    witness("long-window", ["w3600_busy_cores": row(short, busyKey).map { value($0, "cpu_cores") } ?? -1,
+                            "w3601_busy_cores": row(long, busyKey).map { value($0, "cpu_cores") } ?? -1,
+                            "w3600_quiet_listed": row(short, quietKey) != nil,
+                            "w3601_quiet_listed": row(long, quietKey) != nil,
+                            "w3600_quiet_mem": row(short, quietKey).map { value($0, "mem_bytes") } ?? -1])
+    #expect(row(long, quietKey) == nil)
+    #expect((row(long, busyKey).map { value($0, "cpu_cores") } ?? 1) < 0.97)
+}
