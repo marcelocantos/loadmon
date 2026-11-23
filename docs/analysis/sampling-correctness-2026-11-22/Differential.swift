@@ -66,6 +66,9 @@ let families: [Family] = {
 struct Tally {
     var checks: [String: Int] = [:]
     var mismatches: [String: Int] = [:]
+    /// Mismatches whose error exceeds 1% and 10% of the expected value (or of 1 when it is 0).
+    var over1: [String: Int] = [:]
+    var over10: [String: Int] = [:]
     var worst: [String: Double] = [:]
     var examples: [String: [String: String]] = [:]
 
@@ -77,6 +80,8 @@ struct Tally {
         mismatches[field, default: 0] += 1
         let relative = expected != 0 ? error / abs(expected) : error
         worst[field] = max(worst[field] ?? 0, relative)
+        if relative > 0.01 { over1[field, default: 0] += 1 }
+        if relative > 0.10 { over10[field, default: 0] += 1 }
         if examples[field] == nil {
             var example = context()
             example["actual"] = String(format: "%.6f", actual)
@@ -334,6 +339,14 @@ final class Timeline {
             }
             let system = reply["system"] as? [String: Any] ?? [:]
             let host = reference.hostCoreSeconds(from: from, to: now)
+            // The function the route divides: core-seconds and the seconds they cover.
+            if let daemon {
+                AnalysisClock.override = now
+                let totals = daemon.systemTotals(since: from)
+                let observed = reference.tape.reduce(0.0) { $0 + $1.overlap(from, now) }
+                tally.check("\(tag).window.system_core_seconds", actual: totals.coreSeconds, expected: host, context: ctx)
+                tally.check("\(tag).window.system_observed_seconds", actual: totals.seconds, expected: observed, context: ctx)
+            }
             let rate = expectedSeconds > 0 ? host / expectedSeconds : 0
             tally.check("\(tag).window.system_cpu_cores", actual: jsonNumber(system, "cpu_cores"), expected: rate, context: ctx)
             let unobserved = reply["unobserved"] as? [String: Any] ?? [:]
@@ -481,6 +494,7 @@ func jsonNumber(_ row: [String: Any], _ key: String) -> Double {
         let bad = tally.mismatches[field] ?? 0
         var line = "\(field) checks=\(tally.checks[field]!) mismatches=\(bad)"
         if bad > 0 {
+            line += " over1pct=\(tally.over1[field] ?? 0) over10pct=\(tally.over10[field] ?? 0)"
             line += String(format: " worst_rel=%.4g", tally.worst[field] ?? 0)
             let example = tally.examples[field] ?? [:]
             line += " first=" + example.keys.sorted().map { "\($0):\(example[$0]!)" }.joined(separator: ";")
