@@ -1,0 +1,544 @@
+┌───────────────────────────────────────┐
+│ Task 1645:    failed with exit code 1 │
+└───────────────────────────────────────┘
+Command: env ANALYSIS_SEEDS=1 ANALYSIS_STEPS=300 uv run docs/analysis/sampling-correctness-2026-11-22/run.py 
+   Path: /Users/marcelo/.t3/worktrees/loadmon/filler-analysis-2026-11-f16ab4f72caaf5e1                       
+  Label: loadmon analysis: smoke, all analysis tests (2)                                                     
+  Start: Mon, 23 Nov 2026 12:16:16 +1100                                                                     
+    End: Mon, 23 Nov 2026 12:19:15 +1100                                                                     
+
+output:
+{"clock_substitutions": {"Sources/LoadmonDaemonKit/Daemon.swift": 7, "Sources/LoadmonDaemonKit/DaemonAPI.swift": 2, "Sources/LoadmonDaemonKit/Database.swift": 1, "Sources/LoadmonDaemonKit/Detector.swift": 3, "Sources/LoadmonDaemonKit/LocationAPI.swift": 1, "Sources/LoadmonDaemonKit/LocationMonitor.swift": 6, "Sources/LoadmonDaemonKit/OverviewAPI.swift": 1, "Sources/LoadmonDaemonKit/VolumeWalk.swift": 2}, "head": "771dc04f61b7efe138c58fb3af2c8f4ab46d72f6", "product_source_sha256": {"Sources/LoadmonDaemonKit/Attribution.swift": "60649280331a1a244ef807a64e5997e447d5df7ac3251857788bac2c9b6667b9", "Sources/LoadmonDaemonKit/Command.swift": "60e014e61260d561a1d2b0de368c3d2fd8038e76da5a47c6fd8a38e65a302dea", "Sources/LoadmonDaemonKit/Config.swift": "b6bd9b124f7913c1ebb557f5546eacfbade09410438dc89b9d8ee44f010d3906", "Sources/LoadmonDaemonKit/Daemon.swift": "2c5aad00f000f024790d91d4efeb94e2d12ac480ee5ec590c8210b6c1207b663", "Sources/LoadmonDaemonKit/DaemonAPI.swift": "def5f84ff1b5d875185659309cc994536e2bc99666adc41968175057c55acf2d", "Sources/LoadmonDaemonKit/Database.swift": "1c1d4396c25a29461ce66e04fd570227056712bc92c4c0523071c8d1e1f0cd5b", "Sources/LoadmonDaemonKit/Detector.swift": "25235a145a7d9bec06673acb4d5ae734e48ffa14ae79bd75b34560043631a9ce", "Sources/LoadmonDaemonKit/FileWatch.swift": "a04320f22b25964e71b094cbaf3d1a908b60ae0312ef8c4bc8f41533efc47ed7", "Sources/LoadmonDaemonKit/IncidentAPI.swift": "48ae0334f13bd3084474f3219f773b7b0678ce9b2548f7f39eddadb9512940fb", "Sources/LoadmonDaemonKit/IncidentJSON.swift": "61f5d826d17daa2d804b57c5a8a16152824620b4b04664fcb2e786c530d9f264", "Sources/LoadmonDaemonKit/Incidents.swift": "29a3d7146e9b83fe80a9b210c30710d2f6de7ad97638e143394fba6b51b5a202", "Sources/LoadmonDaemonKit/KernelProbe.swift": "c8378e10bc19d65bfc65d7f8a6662654df5010f26733a7cc25fdced5f61dfb55", "Sources/LoadmonDaemonKit/Ledger.swift": "a484455ddd041969947f5569f16fa6e92ae181989558954ab22bdff4cc50ca8b", "Sources/LoadmonDaemonKit/LocationAPI.swift": "9353f425ae43087ae606cbe39d05e229e5c82484f17f958a0397f44e38496d72", "Sources/LoadmonDaemonKit/LocationMonitor.swift": "4ec5cbb4b0ec383d0e7c429534d68ea175e3f773371da55f69cb52d13248cb48", "Sources/LoadmonDaemonKit/Locations.swift": "ade014539bc980115ceb9ff565e5a777ca676c19a76584b550dee8c033a7aa60", "Sources/LoadmonDaemonKit/OverviewAPI.swift": "e0d007c2760df7fdfb89576177b496014bf671cabb75ba1a1fc7efe6b6993c29", "Sources/LoadmonDaemonKit/Paths.swift": "b2040fc7d4f7d1af9fc0cf4da8017e9f3977298e48d2256881bc6548a53bbf39", "Sources/LoadmonDaemonKit/ProfileAPI.swift": "c6ac1a87ec5e636bb08567d0f630488c8ebdec60b421a5a764eb6ef5ee4687f5", "Sources/LoadmonDaemonKit/Profiles.swift": "add7144bb290db09285e7d4abe0302376bc61d65f4fdfec23032602eadea8a69", "Sources/LoadmonDaemonKit/Projects.swift": "91721b2586ad0acf3818b09a75d7e84e88dddc31b476693b724b92dea38749c5", "Sources/LoadmonDaemonKit/Rules.swift": "ce4037d13138d9bc8885153dcdd7aaeb0283e0df4f40c816d4fece3b5331ff4c", "Sources/LoadmonDaemonKit/SQLite.swift": "cdd6754fb9f43a1c9f0a01c290468ad53d9df7dba3321cc13bd9198957496f2b", "Sources/LoadmonDaemonKit/Schema.swift": "99567984f703bf70c5ffadb96bbd1c5327e06c83cc8da06e03804fb24f71cbdb", "Sources/LoadmonDaemonKit/SentinelEvents.swift": "25277bd0fc9a332db863075fad0b00890cbac78d6199be1515007222e4f72e7f", "Sources/LoadmonDaemonKit/Streams.swift": "b1f1370b98a9a866d0edecfadea4a5c60dd8e7b362660376fc75741d181e4b04", "Sources/LoadmonDaemonKit/SystemProbe.swift": "21e259e39aca36a2962369428370e0963e6dd0f48d69e3c9f5bac881fc995df1", "Sources/LoadmonDaemonKit/VolumeWalk.swift": "b471bc11a83ae62ecce47817662127e167d4be4c0c7ddc49ae61e8d964e45a20", "Sources/LoadmonDaemonKit/WorkloadAPI.swift": "f4d53e091a6552707472d23fdc4f72535f8bad812ad42cfdf0829a8a4d897ed3", "Sources/LoadmonKit/API.swift": "4a30e6a876950cde6db02fbb5fca4d243246909c82629d84e93d283c4a4ad7af", "Sources/LoadmonKit/Client.swift": "163ec789d880da00343d1a5b96329358ec78e461429390a3e12b9453051336eb", "Sources/LoadmonKit/Models.swift": "9f1bd4d743d94e5797fe8f25281f00e2672bf51838d36117260b46aa1f1dc416", "Sources/LoadmonKit/Policy.swift": "ea990b5e3b8a05bc73d064ea9fdcc157183514a88ec9a779efe3f5ace610b190", "Sources/LoadmonKit/ProcessKey.swift": "747a7e818218b98f955f7a860f1d63db3d8a21ca3f9b42a4d8430fa3110dc9d3"}}
+Building for debugging...
+[Computing dependencies]
+[Constructing description]
+[Pre-planning 1 / 95]
+[Planning 1 / 95]
+[Planning deferred tasks]
+[Starting]
+[13 / 64] LoadmonKit
+[19 / 64] LoadmonDaemonKit
+[29 / 64] AnalysisTests-product
+[33 / 64]
+[34 / 65] LoadmonKit
+[37 / 105]
+[39 / 105]
+[40 / 105]
+[41 / 105]
+[43 / 105]
+[44 / 105]
+[46 / 105]
+[48 / 105]
+[49 / 105]
+[51 / 105]
+[52 / 105]
+[53 / 105]
+[56 / 105]
+[57 / 105]
+[58 / 105]
+[59 / 105]
+[60 / 105]
+[62 / 105]
+[65 / 105]
+[66 / 105]
+[67 / 105]
+[68 / 105]
+[71 / 105] LoadmonKit
+[72 / 105] LoadmonKit
+[78 / 105] LoadmonKit
+[79 / 105] LoadmonKit
+[80 / 105] LoadmonDaemonKit
+[81 / 106]
+[83 / 106]
+[83 / 106] LoadmonDaemonKit
+[86 / 126]
+[89 / 126] LoadmonDaemonKit
+[90 / 126] LoadmonDaemonKit
+[92 / 126] LoadmonDaemonKit
+[96 / 126] LoadmonDaemonKit
+[98 / 126] LoadmonDaemonKit
+[99 / 126] LoadmonDaemonKit
+[100 / 126] LoadmonDaemonKit
+[102 / 126] LoadmonDaemonKit
+[103 / 126] LoadmonDaemonKit
+[104 / 126] LoadmonDaemonKit
+[105 / 126] LoadmonDaemonKit
+[106 / 126] LoadmonDaemonKit
+[107 / 126] LoadmonDaemonKit
+[108 / 126] LoadmonDaemonKit
+[109 / 126] LoadmonDaemonKit
+[109 / 126] AnalysisTests-product
+[111 / 126] LoadmonDaemonKit
+[113 / 126] LoadmonDaemonKit
+[116 / 127] AnalysisTests-product
+[117 / 137]
+[118 / 137]
+[121 / 137] AnalysisTests-product
+[122 / 137] AnalysisTests-product
+[123 / 137] AnalysisTests-product
+[128 / 137] AnalysisTests-product
+[130 / 137] AnalysisTests-product
+[131 / 137] AnalysisTests-product
+[132 / 137] AnalysisTests-product
+[133 / 137] AnalysisTests-product
+[135 / 137] AnalysisTests-product
+Build complete! (131.86 sec.)
+Test Suite 'All tests' started at 2026-11-23 12:18:43.180.
+Test Suite 'All tests' passed at 2026-11-23 12:18:43.187.
+	 Executed 0 tests, with 0 failures (0 unexpected) in 0.000 (0.008) seconds
+◇ Test run started.
+↳ Testing Library Version: 2403
+↳ Target Platform: arm64e-apple-macos14.0
+◇ Test apiLongTickIncludesCPUOutsideRequestedWindow() started.
+ANALYSIS api-window-clipping actual_cores=1.25 expected_cores=1 actual_written=78643200 expected_written=62914560 system_cores=1
+ANALYSIS api-series-duration advertised_step=5.0 integrated_core_seconds=10.0 measured_core_seconds=80
+loadmon: wrote 2 folds, 10 rows: 0 KiB
+✔ Test apiLongTickIncludesCPUOutsideRequestedWindow() passed after 0.040 seconds.
+◇ Test apiRestartSeriesDropsCommittedRecentHistory() started.
+ANALYSIS api-restart-series stored_minutes=1 list_written=62914560 series_rows=0 expected_series_rows=1
+✔ Test apiRestartSeriesDropsCommittedRecentHistory() passed after 0.037 seconds.
+◇ Test apiIdleProcessLosesMemoryWhenItsSparseRingExpires() started.
+loadmon: wrote 5 folds, 70 rows: 0 KiB
+loadmon: wrote 5 folds, 75 rows: 0 KiB
+loadmon: wrote 5 folds, 75 rows: 0 KiB
+loadmon: wrote 5 folds, 75 rows: 0 KiB
+loadmon: wrote 5 folds, 75 rows: 0 KiB
+loadmon: wrote 5 folds, 75 rows: 0 KiB
+loadmon: wrote 5 folds, 75 rows: 0 KiB
+loadmon: wrote 5 folds, 75 rows: 0 KiB
+loadmon: wrote 2 folds, 30 rows: 0 KiB
+loadmon: hourly: 0 KiB
+loadmon: wrote 5 folds, 75 rows: 0 KiB
+loadmon: wrote 5 folds, 75 rows: 0 KiB
+loadmon: wrote 5 folds, 75 rows: 0 KiB
+ANALYSIS api-idle-memory workload_mem=67108864 live_processes=1 processes_total=0 expected_processes_total=1
+loadmon: wrote 4 folds, 58 rows: 0 KiB
+✔ Test apiIdleProcessLosesMemoryWhenItsSparseRingExpires() passed after 0.344 seconds.
+◇ Test apiHealthRowsRestartsAtZeroWithoutLosingStoredRows() started.
+loadmon: wrote 1 folds, 8 rows: 0 KiB
+ANALYSIS health-rows prior_batch_rows=8 restarted_rows=0 persisted_system_rows=1 no_data_loss=true
+loadmon: wrote 1 folds, 6 rows: 0 KiB
+✔ Test apiHealthRowsRestartsAtZeroWithoutLosingStoredRows() passed after 0.025 seconds.
+◇ Test apiCoverageChargesBaselineMemoryWithoutSystemTime() started.
+ANALYSIS api-baseline-memory process_mb_seconds=640 system_mb_seconds=320 actual_share=2 expected_share=1
+✔ Test apiCoverageChargesBaselineMemoryWithoutSystemTime() passed after 0.015 seconds.
+◇ Test seededDifferential() started.
+loadmon: wrote 5 folds, 104 rows: 0 KiB
+loadmon: wrote 5 folds, 100 rows: 0 KiB
+loadmon: wrote 5 folds, 100 rows: 0 KiB
+loadmon: wrote 5 folds, 100 rows: 0 KiB
+loadmon: hourly: 0 KiB
+loadmon: wrote 5 folds, 99 rows: 0 KiB
+loadmon: wrote 1 folds, 2 rows: 0 KiB
+loadmon: wrote 5 folds, 89 rows: 0 KiB
+loadmon: wrote 5 folds, 96 rows: 0 KiB
+loadmon: wrote 5 folds, 90 rows: 0 KiB
+loadmon: wrote 1 folds, 18 rows: 0 KiB
+loadmon: hourly: 0 KiB
+loadmon: wrote 5 folds, 68 rows: 0 KiB
+loadmon: wrote 5 folds, 85 rows: 0 KiB
+loadmon: wrote 5 folds, 74 rows: 0 KiB
+loadmon: wrote 1 folds, 13 rows: 0 KiB
+loadmon: wrote 5 folds, 62 rows: 0 KiB
+loadmon: wrote 5 folds, 79 rows: 0 KiB
+loadmon: wrote 5 folds, 70 rows: 0 KiB
+loadmon: wrote 2 folds, 32 rows: 0 KiB
+loadmon: hourly: 0 KiB
+loadmon: wrote 5 folds, 76 rows: 0 KiB
+loadmon: wrote 5 folds, 71 rows: 0 KiB
+loadmon: wrote 5 folds, 79 rows: 0 KiB
+loadmon: wrote 5 folds, 71 rows: 0 KiB
+loadmon: wrote 5 folds, 74 rows: 0 KiB
+loadmon: wrote 3 folds, 47 rows: 0 KiB
+loadmon: wrote 5 folds, 67 rows: 0 KiB
+loadmon: wrote 5 folds, 75 rows: 0 KiB
+loadmon: wrote 5 folds, 78 rows: 0 KiB
+loadmon: hourly: 0 KiB
+loadmon: wrote 4 folds, 60 rows: 0 KiB
+loadmon: wrote 5 folds, 84 rows: 0 KiB
+loadmon: wrote 5 folds, 84 rows: 0 KiB
+loadmon: wrote 5 folds, 72 rows: 0 KiB
+loadmon: wrote 1 folds, 11 rows: 0 KiB
+loadmon: wrote 5 folds, 94 rows: 0 KiB
+loadmon: wrote 5 folds, 87 rows: 0 KiB
+loadmon: wrote 5 folds, 69 rows: 0 KiB
+loadmon: wrote 3 folds, 43 rows: 0 KiB
+loadmon: hourly: 0 KiB
+loadmon: wrote 5 folds, 71 rows: 0 KiB
+loadmon: wrote 5 folds, 78 rows: 0 KiB
+loadmon: wrote 5 folds, 67 rows: 0 KiB
+loadmon: wrote 5 folds, 79 rows: 0 KiB
+loadmon: wrote 5 folds, 80 rows: 0 KiB
+loadmon: wrote 5 folds, 74 rows: 0 KiB
+loadmon: wrote 5 folds, 96 rows: 0 KiB
+loadmon: wrote 2 folds, 24 rows: 0 KiB
+loadmon: hourly: 0 KiB
+loadmon: wrote 5 folds, 61 rows: 0 KiB
+loadmon: wrote 5 folds, 82 rows: 0 KiB
+loadmon: wrote 5 folds, 94 rows: 0 KiB
+loadmon: wrote 2 folds, 27 rows: 0 KiB
+ANALYSIS_DIFF_BEGIN seeds=1 steps=300
+aligned.coverage.total_core_seconds checks=1 mismatches=0
+aligned.fold.sys_1h_net_equals_minutes checks=1 mismatches=0
+aligned.fold.sys_1m_cpu_avg checks=26 mismatches=0
+aligned.fold.sys_1m_net_equals_rows checks=26 mismatches=0
+aligned.fold.sys_5s_net_total checks=1 mismatches=0
+aligned.fold.sys_5s_row_cpu checks=300 mismatches=0
+aligned.fold.sys_5s_row_net checks=300 mismatches=0
+aligned.fold.sys_5s_row_present checks=300 mismatches=0
+aligned.fold.wl_1h_equals_minutes checks=2 mismatches=0
+aligned.fold.wl_1m_minute_ms checks=50 mismatches=0
+aligned.fold.wl_1m_total_ms checks=2 mismatches=0
+aligned.latest.cpu checks=61 mismatches=0
+aligned.latest.disk_bytes_per_sec checks=61 mismatches=0
+aligned.latest.net_bytes_per_sec checks=61 mismatches=0
+aligned.process.cpu checks=183 mismatches=0
+aligned.samples.count checks=1 mismatches=0
+aligned.series.cpu_core_seconds checks=122 mismatches=0
+aligned.window.cpu_core_seconds checks=488 mismatches=0
+aligned.window.seconds checks=244 mismatches=0
+aligned.window.system_cpu_cores checks=244 mismatches=0
+aligned.window.unobserved_cores checks=244 mismatches=0
+aligned.window.written_bytes checks=488 mismatches=0
+clock.coverage.total_core_seconds checks=1 mismatches=0
+clock.fold.sys_1h_net_equals_minutes checks=1 mismatches=0
+clock.fold.sys_1m_cpu_avg checks=36 mismatches=26 worst_rel=0.3305 first=actual:20.313272;expected:20.312689;minute:1900005840;recent:normal,normal,normal,normal;seed:1;step:299
+clock.fold.sys_1m_net_equals_rows checks=36 mismatches=0
+clock.fold.sys_5s_net_total checks=1 mismatches=1 worst_rel=0.007162 first=actual:765702700.000000;expected:760257500.000000;recent:normal,normal,normal,normal;seed:1;step:299
+clock.fold.sys_5s_row_cpu checks=277 mismatches=5 worst_rel=0.4733 first=actual:7.708333;expected:7.812500;recent:normal,normal,normal,normal;seed:1;step:299;ts:1899999800
+clock.fold.sys_5s_row_net checks=277 mismatches=5 worst_rel=1 first=actual:104800.000000;expected:52400.000000;recent:normal,normal,normal,normal;seed:1;step:299;ts:1900005672
+clock.fold.sys_5s_row_present checks=277 mismatches=0
+clock.fold.wl_1h_equals_minutes checks=2 mismatches=0
+clock.fold.wl_1m_minute_ms checks=78 mismatches=73 worst_rel=1.851 first=actual:119295.000000;expected:111909.422398;minute:1899999600;recent:normal,normal,normal,normal;seed:1;step:299;workload:owner:test:a
+clock.fold.wl_1m_total_ms checks=2 mismatches=0
+clock.latest.cpu checks=96 mismatches=0
+clock.latest.disk_bytes_per_sec checks=96 mismatches=0
+clock.latest.net_bytes_per_sec checks=96 mismatches=0
+clock.process.cpu checks=288 mismatches=0
+clock.samples.count checks=1 mismatches=0
+clock.series.cpu_core_seconds checks=192 mismatches=190 worst_rel=0.6092 first=actual:7.500000;event:normal;expected:7.875000;recent:normal;seed:1;step:0
+clock.window.cpu_core_seconds checks=768 mismatches=337 worst_rel=21.48 first=actual:124.270000;event:normal;expected:122.965198;recent:normal,normal,normal,normal;seed:1;step:10;window:60
+clock.window.seconds checks=384 mismatches=0
+clock.window.system_cpu_cores checks=384 mismatches=384 worst_rel=719 first=actual:2.000000;event:normal;expected:1.412210;recent:normal;seed:1;step:0;window:60
+clock.window.unobserved_cores checks=384 mismatches=369 worst_rel=2951 first=actual:0.764316;event:normal;expected:0.176526;recent:normal;seed:1;step:0;window:60
+clock.window.written_bytes checks=768 mismatches=329 worst_rel=17.87 first=actual:28590000.000000;event:normal;expected:28329039.573670;recent:normal,normal,normal,normal;seed:1;step:10;window:60
+probes.coverage.total_core_seconds checks=1 mismatches=1 worst_rel=0.02567 first=actual:5704.657000;expected:5854.940000;recent:normal,normal,normal,normal;seed:1;step:299
+probes.fold.sys_1h_net_equals_minutes checks=1 mismatches=0
+probes.fold.sys_1m_cpu_avg checks=34 mismatches=29 worst_rel=0.2427 first=actual:19.790986;expected:20.866362;minute:1900001580;recent:normal,normal,normal,normal;seed:1;step:299
+probes.fold.sys_1m_net_equals_rows checks=34 mismatches=0
+probes.fold.sys_5s_net_total checks=1 mismatches=1 worst_rel=0.0107 first=actual:952469300.000000;expected:962770300.000000;recent:normal,normal,normal,normal;seed:1;step:299
+probes.fold.sys_5s_row_cpu checks=259 mismatches=2 worst_rel=0.0009385 first=actual:3.125000;expected:3.122070;recent:normal,normal,normal,normal;seed:1;step:299;ts:1900001328
+probes.fold.sys_5s_row_net checks=259 mismatches=0
+probes.fold.sys_5s_row_present checks=275 mismatches=16 worst_rel=1 first=actual:0.000000;expected:1.000000;recent:normal,normal,normal,normal;seed:1;step:299;ts:1900000066
+probes.fold.wl_1h_equals_minutes checks=2 mismatches=0
+probes.fold.wl_1m_minute_ms checks=72 mismatches=70 worst_rel=1.801 first=actual:321700.000000;expected:114844.069481;minute:1899999660;recent:normal,normal,normal,normal;seed:1;step:299;workload:owner:test:a
+probes.fold.wl_1m_total_ms checks=2 mismatches=0
+probes.latest.cpu checks=112 mismatches=0
+probes.latest.disk_bytes_per_sec checks=112 mismatches=0
+probes.latest.net_bytes_per_sec checks=112 mismatches=0
+probes.process.cpu checks=336 mismatches=0
+probes.samples.count checks=1 mismatches=1 worst_rel=0.05818 first=actual:259.000000;expected:275.000000;recent:normal,normal,normal,normal;seed:1;step:299
+probes.series.cpu_core_seconds checks=226 mismatches=223 worst_rel=0.6221 first=actual:75.000000;event:normal;expected:78.029999;recent:normal,normal,normal,normal;seed:1;step:5
+probes.window.cpu_core_seconds checks=904 mismatches=466 worst_rel=8.037 first=actual:136.147500;event:cpuFail;expected:123.183414;recent:normal,normal,normal,cpuFail;seed:1;step:12;window:60
+probes.window.seconds checks=452 mismatches=4 worst_rel=0.6123 first=actual:5.000000;event:sub;expected:3.101222;recent:sub;seed:1;step:0;window:60
+probes.window.system_cpu_cores checks=452 mismatches=448 worst_rel=0.1954 first=actual:3.500192;event:normal;expected:3.133178;recent:normal,normal,normal,normal;seed:1;step:5;window:60
+probes.window.unobserved_cores checks=452 mismatches=442 worst_rel=2693 first=actual:0.814759;event:normal;expected:0.447744;recent:normal,normal,normal,normal;seed:1;step:5;window:60
+probes.window.written_bytes checks=904 mismatches=469 worst_rel=12.79 first=actual:72125520.000000;event:cpuFail;expected:72108235.066413;recent:normal,normal,normal,cpuFail;seed:1;step:12;window:60
+restart.coverage.total_core_seconds checks=1 mismatches=0
+restart.fold.sys_1h_net_equals_minutes checks=1 mismatches=0
+restart.fold.sys_1m_cpu_avg checks=37 mismatches=31 worst_rel=0.388 first=actual:29.464286;expected:29.471180;minute:1900001580;recent:normal,normal,normal,normal;seed:1;step:299
+restart.fold.sys_1m_net_equals_rows checks=37 mismatches=0
+restart.fold.sys_5s_net_total checks=1 mismatches=0
+restart.fold.sys_5s_row_cpu checks=262 mismatches=4 worst_rel=0.08625 first=actual:17.291667;expected:17.193141;recent:normal,normal,normal,normal;seed:1;step:299;ts:1900001476
+restart.fold.sys_5s_row_net checks=262 mismatches=0
+restart.fold.sys_5s_row_present checks=262 mismatches=0
+restart.fold.wl_1h_equals_minutes checks=2 mismatches=0
+restart.fold.wl_1m_minute_ms checks=78 mismatches=77 worst_rel=61.51 first=actual:30967.000000;expected:30249.411583;minute:1899999600;recent:normal,normal,normal,normal;seed:1;step:299;workload:owner:test:b
+restart.fold.wl_1m_total_ms checks=2 mismatches=0
+restart.latest.cpu checks=97 mismatches=0
+restart.latest.disk_bytes_per_sec checks=97 mismatches=0
+restart.latest.net_bytes_per_sec checks=97 mismatches=0
+restart.process.cpu checks=291 mismatches=0
+restart.restored.series.cpu_core_seconds checks=150 mismatches=150 worst_rel=0.9963 first=actual:7.500000;event:sub;expected:296.047500;recent:normal,restart,normal,sub;seed:1;step:20
+restart.restored.window.cpu_core_seconds checks=384 mismatches=232 worst_rel=0.8522 first=actual:21.697000;event:sub;expected:37.473097;recent:normal,restart,normal,sub;seed:1;step:20;window:60
+restart.restored.window.seconds checks=192 mismatches=124 worst_rel=0.7499 first=actual:259.195699;event:sub;expected:254.469522;recent:normal,restart,normal,sub;seed:1;step:20;window:300
+restart.restored.window.system_cpu_cores checks=192 mismatches=192 worst_rel=1.376 first=actual:1.987103;event:sub;expected:0.961935;recent:normal,restart,normal,sub;seed:1;step:20;window:60
+restart.restored.window.unobserved_cores checks=192 mismatches=192 worst_rel=9.459 first=actual:1.540570;event:sub;expected:0.147296;recent:normal,restart,normal,sub;seed:1;step:20;window:60
+restart.restored.window.written_bytes checks=384 mismatches=228 worst_rel=0.7135 first=actual:3081648.000000;event:sub;expected:3107380.957603;recent:normal,restart,normal,sub;seed:1;step:20;window:60
+restart.samples.count checks=1 mismatches=0
+restart.series.cpu_core_seconds checks=44 mismatches=44 worst_rel=0.6446 first=actual:7.500000;event:normal;expected:7.680000;recent:normal;seed:1;step:0
+restart.window.cpu_core_seconds checks=392 mismatches=330 worst_rel=3.883 first=actual:74.862500;event:normal;expected:72.635616;recent:normal,normal,normal,normal;seed:1;step:10;window:60
+restart.window.seconds checks=196 mismatches=4 worst_rel=0.4404 first=actual:51.618523;event:normal;expected:60.000000;recent:sub,normal,normal,normal;seed:1;step:30;window:60
+restart.window.system_cpu_cores checks=196 mismatches=196 worst_rel=0.9411 first=actual:2.000000;event:normal;expected:1.595448;recent:normal;seed:1;step:0;window:60
+restart.window.unobserved_cores checks=196 mismatches=178 worst_rel=3014 first=actual:0.603983;event:normal;expected:0.199431;recent:normal;seed:1;step:0;window:60
+restart.window.written_bytes checks=392 mismatches=276 worst_rel=17.14 first=actual:6380740.000000;event:normal;expected:5935363.278866;recent:normal,normal,normal,normal;seed:1;step:10;window:60
+sleep.coverage.total_core_seconds checks=1 mismatches=1 worst_rel=0.4884 first=actual:9973.001000;expected:6700.520000;recent:normal,listingFail,normal,normal;seed:1;step:299
+sleep.fold.sys_1h_net_equals_minutes checks=1 mismatches=0
+sleep.fold.sys_1m_cpu_avg checks=42 mismatches=34 worst_rel=0.5826 first=actual:22.300839;expected:22.278729;minute:1900001580;recent:normal,listingFail,normal,normal;seed:1;step:299
+sleep.fold.sys_1m_net_equals_rows checks=42 mismatches=0
+sleep.fold.sys_5s_net_total checks=1 mismatches=0
+sleep.fold.sys_5s_row_cpu checks=275 mismatches=4 worst_rel=0.3207 first=actual:13.958333;expected:14.062500;recent:normal,listingFail,normal,normal;seed:1;step:299;ts:1900001986
+sleep.fold.sys_5s_row_net checks=275 mismatches=0
+sleep.fold.sys_5s_row_present checks=275 mismatches=0
+sleep.fold.wl_1h_equals_minutes checks=2 mismatches=0
+sleep.fold.wl_1m_minute_ms checks=136 mismatches=133 worst_rel=10.81 first=actual:128070.000000;expected:89634.665966;minute:1899999600;recent:normal,listingFail,normal,normal;seed:1;step:299;workload:owner:test:a
+sleep.fold.wl_1m_total_ms checks=2 mismatches=0
+sleep.latest.cpu checks=100 mismatches=0
+sleep.latest.disk_bytes_per_sec checks=100 mismatches=0
+sleep.latest.net_bytes_per_sec checks=100 mismatches=0
+sleep.process.cpu checks=300 mismatches=0
+sleep.samples.count checks=1 mismatches=0
+sleep.series.cpu_core_seconds checks=200 mismatches=200 worst_rel=0.9386 first=actual:1.250000;event:normal;expected:1.312500;recent:normal;seed:1;step:0
+sleep.window.cpu_core_seconds checks=800 mismatches=504 worst_rel=9.738 first=actual:18.750000;event:late;expected:13.795425;recent:normal,normal,late;seed:1;step:2;window:60
+sleep.window.seconds checks=400 mismatches=0
+sleep.window.system_cpu_cores checks=400 mismatches=400 worst_rel=127.9 first=actual:2.000000;event:normal;expected:1.191812;recent:normal;seed:1;step:0;window:60
+sleep.window.unobserved_cores checks=400 mismatches=390 worst_rel=3.387e+04 first=actual:0.957165;event:normal;expected:0.148976;recent:normal;seed:1;step:0;window:60
+sleep.window.written_bytes checks=800 mismatches=446 worst_rel=9.738 first=actual:150000.000000;event:late;expected:110363.399506;recent:normal,normal,late;seed:1;step:2;window:60
+steady.coverage.total_core_seconds checks=1 mismatches=0
+steady.fold.sys_1h_net_equals_minutes checks=1 mismatches=0
+steady.fold.sys_1m_cpu_avg checks=32 mismatches=27 worst_rel=1.379 first=actual:16.008829;expected:15.987370;minute:1900000800;recent:normal,normal,normal,normal;seed:1;step:299
+steady.fold.sys_1m_net_equals_rows checks=32 mismatches=0
+steady.fold.sys_5s_net_total checks=1 mismatches=0
+steady.fold.sys_5s_row_cpu checks=274 mismatches=4 worst_rel=0.01333 first=actual:7.708333;expected:7.812500;recent:normal,normal,normal,normal;seed:1;step:299;ts:1900001486
+steady.fold.sys_5s_row_net checks=274 mismatches=0
+steady.fold.sys_5s_row_present checks=274 mismatches=0
+steady.fold.wl_1h_equals_minutes checks=2 mismatches=0
+steady.fold.wl_1m_minute_ms checks=68 mismatches=66 worst_rel=2.734 first=actual:225930.000000;expected:85245.091438;minute:1899999600;recent:normal,normal,normal,normal;seed:1;step:299;workload:owner:test:a
+steady.fold.wl_1m_total_ms checks=2 mismatches=0
+steady.latest.cpu checks=90 mismatches=0
+steady.latest.disk_bytes_per_sec checks=90 mismatches=0
+steady.latest.net_bytes_per_sec checks=90 mismatches=0
+steady.process.cpu checks=270 mismatches=0
+steady.samples.count checks=1 mismatches=0
+steady.series.cpu_core_seconds checks=182 mismatches=180 worst_rel=0.8672 first=actual:2.500000;event:late;expected:3.847500;recent:normal,normal,normal,late;seed:1;step:4
+steady.window.cpu_core_seconds checks=728 mismatches=336 worst_rel=3.083 first=actual:195.000000;event:late;expected:86.369509;recent:normal,normal,normal,late;seed:1;step:4;window:60
+steady.window.seconds checks=364 mismatches=0
+steady.window.system_cpu_cores checks=364 mismatches=358 worst_rel=0.3286 first=actual:2.000000;event:late;expected:1.919322;recent:normal,normal,normal,late;seed:1;step:4;window:60
+steady.window.unobserved_cores checks=364 mismatches=357 worst_rel=1.056e+05 first=actual:0.000000;event:late;expected:0.479831;recent:normal,normal,normal,late;seed:1;step:4;window:60
+steady.window.written_bytes checks=728 mismatches=405 worst_rel=83.82 first=actual:260000.000000;event:late;expected:115159.344673;recent:normal,normal,normal,late;seed:1;step:4;window:60
+ANALYSIS_DIFF_END
+✔ Test seededDifferential() passed after 12.313 seconds.
+◇ Test seededSamplingDifferential() started.
+loadmon: wrote 5 folds, 42 rows: 0 KiB
+loadmon: wrote 5 folds, 48 rows: 0 KiB
+loadmon: wrote 5 folds, 40 rows: 0 KiB
+loadmon: wrote 5 folds, 40 rows: 0 KiB
+loadmon: wrote 4 folds, 32 rows: 0 KiB
+loadmon: wrote 5 folds, 48 rows: 0 KiB
+loadmon: wrote 5 folds, 43 rows: 0 KiB
+loadmon: wrote 5 folds, 59 rows: 0 KiB
+loadmon: wrote 2 folds, 17 rows: 0 KiB
+loadmon: wrote 5 folds, 53 rows: 0 KiB
+loadmon: wrote 5 folds, 35 rows: 0 KiB
+loadmon: wrote 5 folds, 40 rows: 0 KiB
+loadmon: wrote 5 folds, 44 rows: 0 KiB
+loadmon: wrote 3 folds, 25 rows: 0 KiB
+loadmon: wrote 5 folds, 43 rows: 0 KiB
+loadmon: wrote 5 folds, 43 rows: 0 KiB
+loadmon: wrote 5 folds, 58 rows: 0 KiB
+loadmon: wrote 5 folds, 36 rows: 0 KiB
+loadmon: wrote 1 folds, 7 rows: 0 KiB
+loadmon: wrote 5 folds, 51 rows: 0 KiB
+loadmon: wrote 5 folds, 36 rows: 0 KiB
+loadmon: wrote 5 folds, 38 rows: 0 KiB
+loadmon: wrote 5 folds, 47 rows: 0 KiB
+loadmon: wrote 4 folds, 26 rows: 0 KiB
+loadmon: wrote 5 folds, 52 rows: 0 KiB
+loadmon: wrote 5 folds, 42 rows: 0 KiB
+loadmon: wrote 5 folds, 41 rows: 0 KiB
+loadmon: wrote 5 folds, 47 rows: 0 KiB
+loadmon: wrote 5 folds, 46 rows: 0 KiB
+loadmon: wrote 5 folds, 46 rows: 0 KiB
+loadmon: wrote 5 folds, 42 rows: 0 KiB
+loadmon: wrote 5 folds, 45 rows: 0 KiB
+loadmon: wrote 1 folds, 8 rows: 0 KiB
+loadmon: wrote 5 folds, 43 rows: 0 KiB
+loadmon: wrote 5 folds, 58 rows: 0 KiB
+loadmon: wrote 5 folds, 40 rows: 0 KiB
+loadmon: wrote 3 folds, 31 rows: 0 KiB
+loadmon: wrote 5 folds, 55 rows: 0 KiB
+loadmon: wrote 5 folds, 39 rows: 0 KiB
+loadmon: wrote 5 folds, 43 rows: 0 KiB
+loadmon: wrote 5 folds, 44 rows: 0 KiB
+loadmon: wrote 1 folds, 2 rows: 0 KiB
+loadmon: wrote 5 folds, 44 rows: 0 KiB
+loadmon: wrote 5 folds, 46 rows: 0 KiB
+loadmon: wrote 5 folds, 50 rows: 0 KiB
+loadmon: wrote 4 folds, 33 rows: 0 KiB
+loadmon: wrote 5 folds, 55 rows: 0 KiB
+loadmon: wrote 5 folds, 45 rows: 0 KiB
+loadmon: wrote 5 folds, 41 rows: 0 KiB
+loadmon: wrote 3 folds, 31 rows: 0 KiB
+loadmon: wrote 5 folds, 55 rows: 0 KiB
+loadmon: wrote 5 folds, 62 rows: 0 KiB
+loadmon: wrote 4 folds, 35 rows: 0 KiB
+loadmon: wrote 5 folds, 41 rows: 0 KiB
+loadmon: wrote 5 folds, 46 rows: 0 KiB
+loadmon: wrote 5 folds, 34 rows: 0 KiB
+loadmon: wrote 5 folds, 40 rows: 0 KiB
+loadmon: wrote 5 folds, 41 rows: 0 KiB
+loadmon: wrote 4 folds, 23 rows: 0 KiB
+loadmon: wrote 5 folds, 41 rows: 0 KiB
+loadmon: wrote 5 folds, 44 rows: 0 KiB
+loadmon: wrote 5 folds, 43 rows: 0 KiB
+loadmon: wrote 5 folds, 49 rows: 0 KiB
+loadmon: wrote 4 folds, 23 rows: 0 KiB
+loadmon: wrote 5 folds, 47 rows: 0 KiB
+loadmon: wrote 5 folds, 38 rows: 0 KiB
+loadmon: wrote 5 folds, 36 rows: 0 KiB
+loadmon: wrote 5 folds, 46 rows: 0 KiB
+loadmon: wrote 4 folds, 39 rows: 0 KiB
+loadmon: wrote 5 folds, 48 rows: 0 KiB
+loadmon: wrote 5 folds, 47 rows: 0 KiB
+loadmon: wrote 5 folds, 53 rows: 0 KiB
+loadmon: wrote 2 folds, 26 rows: 0 KiB
+loadmon: wrote 5 folds, 44 rows: 0 KiB
+loadmon: wrote 5 folds, 56 rows: 0 KiB
+loadmon: wrote 5 folds, 44 rows: 0 KiB
+loadmon: wrote 5 folds, 41 rows: 0 KiB
+loadmon: wrote 2 folds, 17 rows: 0 KiB
+loadmon: wrote 5 folds, 55 rows: 0 KiB
+loadmon: wrote 5 folds, 49 rows: 0 KiB
+loadmon: wrote 5 folds, 40 rows: 0 KiB
+loadmon: wrote 4 folds, 39 rows: 0 KiB
+loadmon: wrote 5 folds, 58 rows: 0 KiB
+loadmon: wrote 5 folds, 40 rows: 0 KiB
+loadmon: wrote 5 folds, 48 rows: 0 KiB
+loadmon: wrote 5 folds, 32 rows: 0 KiB
+loadmon: wrote 5 folds, 43 rows: 0 KiB
+loadmon: wrote 5 folds, 41 rows: 0 KiB
+loadmon: wrote 5 folds, 36 rows: 0 KiB
+loadmon: wrote 5 folds, 49 rows: 0 KiB
+loadmon: wrote 3 folds, 30 rows: 0 KiB
+loadmon: wrote 5 folds, 56 rows: 0 KiB
+loadmon: wrote 5 folds, 46 rows: 0 KiB
+loadmon: wrote 5 folds, 38 rows: 0 KiB
+loadmon: wrote 3 folds, 34 rows: 0 KiB
+loadmon: wrote 5 folds, 52 rows: 0 KiB
+loadmon: wrote 5 folds, 35 rows: 0 KiB
+loadmon: wrote 5 folds, 51 rows: 0 KiB
+loadmon: wrote 4 folds, 43 rows: 0 KiB
+loadmon: wrote 5 folds, 59 rows: 0 KiB
+loadmon: wrote 5 folds, 49 rows: 0 KiB
+loadmon: wrote 5 folds, 55 rows: 0 KiB
+loadmon: wrote 5 folds, 47 rows: 0 KiB
+loadmon: wrote 5 folds, 42 rows: 0 KiB
+loadmon: wrote 5 folds, 50 rows: 0 KiB
+loadmon: wrote 5 folds, 42 rows: 0 KiB
+loadmon: wrote 3 folds, 16 rows: 0 KiB
+ANALYSIS_DIFFERENTIAL {"checks":{"all-folds.cpu":24,"clock.minute.cpu":237,"clock.window.cpu":2880,"clock.window.written":2880,"latest.cpu":1920,"latest.disk_bytes_per_sec":1920,"minute.cpu":273,"process.cpu":1920,"restart.samples.count":24,"restart.samples.cpu":1531,"window.cpu":2880,"window.written":2880},"first_examples":{"clock.minute.cpu":{"actual":76000,"event":720,"expected":60500,"seed":13},"clock.window.cpu":{"actual":6,"event":1,"expected":1,"seed":13},"clock.window.written":{"actual":31457280,"event":1,"expected":5242880,"seed":13},"latest.cpu":{"actual":9.5,"event":5,"expected":9.375,"seed":2},"minute.cpu":{"actual":78750,"event":750,"expected":65000,"seed":1},"restart.samples.cpu":{"actual":9.5,"event":81,"expected":9.375,"seed":2},"window.cpu":{"actual":12,"event":0,"expected":2,"seed":1},"window.written":{"actual":62914560,"event":0,"expected":10485760,"seed":1}},"mismatches":{"clock.minute.cpu":236,"clock.window.cpu":2121,"clock.window.written":2121,"latest.cpu":164,"minute.cpu":266,"restart.samples.cpu":127,"window.cpu":2296,"window.written":2296}}
+✘ Test seededSamplingDifferential() recorded an issue at SamplingAnalysis.swift:194:5: Expectation failed: results.mismatches["latest.cpu"] == nil
+↳ results.mismatches["latest.cpu"] == nil → false
+↳   results.mismatches["latest.cpu"] → 164
+↳     some → 164
+✘ Test seededSamplingDifferential() failed after 9.234 seconds with 1 issue.
+◇ Test boundaryAndGapReproductions() started.
+loadmon: wrote 2 folds, 10 rows: 0 KiB
+ANALYSIS_BOUNDARY observed=[[0, 80000]] expected=[[0,60000],[60,20000]] window_cpu=1.25 expected=1
+✔ Test boundaryAndGapReproductions() passed after 0.015 seconds.
+◇ Test failedListingGapPreservesCounterTotal() started.
+ANALYSIS_LISTING_GAP recovered_ns=10000000000 elapsed=10
+loadmon: wrote 1 folds, 9 rows: 0 KiB
+✔ Test failedListingGapPreservesCounterTotal() passed after 0.013 seconds.
+◇ Test storageLateMinuteCannotRepairCommittedHour() started.
+STORAGE late-hour: minute CPU=3000ms, hour CPU=1000ms; minute net=200B, hour net=100B
+✔ Test storageLateMinuteCannotRepairCommittedHour() passed after 0.024 seconds.
+◇ Test storageCatchupMustPreserveForeverHours(daysStopped:) started.
+◇ Test case passing 1 argument daysStopped → 70 to storageCatchupMustPreserveForeverHours(daysStopped:) started.
+STORAGE catchup 70d: expected forever system/workload hours=1/1, actual=1/1
+◇ Test case passing 1 argument daysStopped → 91 to storageCatchupMustPreserveForeverHours(daysStopped:) started.
+STORAGE catchup 91d: expected forever system/workload hours=1/1, actual=0/0
+✔ Test storageCatchupMustPreserveForeverHours(daysStopped:) with 2 test cases passed after 0.228 seconds.
+◇ Test storageUnequalMinuteWeightsChangeHourMean() started.
+STORAGE unequal-minute-weights: reference=7.6923076923076925%, hour=50.0%
+✔ Test storageUnequalMinuteWeightsChangeHourMean() passed after 0.104 seconds.
+◇ Test storageDuplicateSecondLosesItsEarlierPeak() started.
+STORAGE duplicate-second: input CPU peak=100%, minute peak=0.0%; byte sum retained=200B
+✔ Test storageDuplicateSecondLosesItsEarlierPeak() passed after 0.055 seconds.
+◇ Test storageRestartAndRepeatedHourlyConserveQuantizedTotals() started.
+STORAGE restart-control: all minute/hour CPU=3000ms; repeated hourly did not duplicate
+✔ Test storageRestartAndRepeatedHourlyConserveQuantizedTotals() passed after 0.022 seconds.
+◇ Test witnessSleepChargesPhantomSystemCPU() started.
+loadmon: wrote 2 folds, 24 rows: 0 KiB
+loadmon: hourly: 0 KiB
+loadmon: wrote 2 folds, 24 rows: 0 KiB
+ANALYSIS_WITNESS sleep-phantom-cpu rule0_core_seconds=3725.0 process_core_seconds=130.0 expected_rule0=130.0 window3600_system_cores=1.0 window3600_measured_cores=0.019444444444444448 window3600_unobserved_cores=0.9805555555555555
+✔ Test witnessSleepChargesPhantomSystemCPU() passed after 0.190 seconds.
+◇ Test witnessBackwardStepDoublesStoredTraffic() started.
+loadmon: wrote 5 folds, 55 rows: 0 KiB
+ANALYSIS_WITNESS backward-step-traffic row_ts=1899999661 row_net_bytes=10000 expected_row=5000 sys_5s_total=140000 sys_1m_total=140000 truth_total=135000
+✔ Test witnessBackwardStepDoublesStoredTraffic() passed after 0.095 seconds.
+◇ Test witnessBackwardStepAcrossHourLosesMinutesFromHours() started.
+loadmon: wrote 5 folds, 86 rows: 0 KiB
+loadmon: wrote 5 folds, 85 rows: 0 KiB
+loadmon: hourly: 0 KiB
+loadmon: wrote 1 folds, 7 rows: 8 KiB
+loadmon: hourly: 0 KiB
+loadmon: wrote 1 folds, 6 rows: 0 KiB
+loadmon: hourly: 0 KiB
+loadmon: wrote 3 folds, 47 rows: 0 KiB
+loadmon: hourly: 0 KiB
+loadmon: wrote 1 folds, 7 rows: 0 KiB
+ANALYSIS_WITNESS backward-step-hour folded_after_first=1900000800 folded_after_jump=1899997200 wl_1m_ms=605000 wl_1h_ms=600000 sys_1m_net=600000 sys_1h_net=595000
+✔ Test witnessBackwardStepAcrossHourLosesMinutesFromHours() passed after 1.275 seconds.
+◇ Test witnessRestartBlanksSeriesAndProcessSamples() started.
+loadmon: wrote 5 folds, 86 rows: 0 KiB
+loadmon: wrote 1 folds, 2 rows: 0 KiB
+ANALYSIS_WITNESS restart-series series_rows=7 series_core_seconds=30.0 process_sample_rows=7 process_step=5.0 list_core_seconds=330.0
+loadmon: wrote 2 folds, 12 rows: 0 KiB
+✔ Test witnessRestartBlanksSeriesAndProcessSamples() passed after 0.091 seconds.
+◇ Test witnessSameMinuteRestartDropsPartialMinuteFromWindows() started.
+loadmon: wrote 2 folds, 30 rows: 0 KiB
+ANALYSIS_WITNESS same-minute-restart window_seconds=107.0 core_seconds=75.0 expected_core_seconds=105.0
+loadmon: wrote 1 folds, 8 rows: 0 KiB
+✔ Test witnessSameMinuteRestartDropsPartialMinuteFromWindows() passed after 0.018 seconds.
+◇ Test witnessDowntimeInflatesUnobserved() started.
+loadmon: wrote 5 folds, 86 rows: 0 KiB
+loadmon: wrote 1 folds, 2 rows: 0 KiB
+ANALYSIS_WITNESS downtime-unobserved system_cores=1.0 measured_cores=0.6 unobserved_cores=0.4 expected_unobserved=0.0
+loadmon: wrote 5 folds, 76 rows: 0 KiB
+loadmon: wrote 1 folds, 14 rows: 0 KiB
+✔ Test witnessDowntimeInflatesUnobserved() passed after 0.067 seconds.
+◇ Test witnessFailedCPUProbeLosesSystemCPU() started.
+loadmon: wrote 2 folds, 25 rows: 0 KiB
+ANALYSIS_WITNESS cpu-probe-failure rule0_core_seconds=60.0 expected=65.0
+✔ Test witnessFailedCPUProbeLosesSystemCPU() passed after 0.167 seconds.
+◇ Test witnessMinuteAverageIgnoresTickDuration() started.
+loadmon: wrote 2 folds, 15 rows: 0 KiB
+ANALYSIS_WITNESS minute-average-weight sys_1m_cpu_avg=1.0416666666666667 time_weighted=3.409090909090909 row_count=6
+✔ Test witnessMinuteAverageIgnoresTickDuration() passed after 0.117 seconds.
+◇ Test witnessHealthRows() started.
+loadmon: wrote 5 folds, 110 rows: 0 KiB
+loadmon: wrote 2 folds, 39 rows: 0 KiB
+loadmon: wrote 5 folds, 95 rows: 0 KiB
+ANALYSIS_WITNESS health-rows first_life_each_minute=rows=0,rows=0,rows=0,rows=0,rows=110,rows=110 after_restart_each_minute=rows=0,rows=0,rows=0,rows=0,rows=95,rows=95
+loadmon: wrote 2 folds, 40 rows: 0 KiB
+✔ Test witnessHealthRows() passed after 3.749 seconds.
+◇ Test witnessCoverageMissesUnwrittenMinutes() started.
+loadmon: wrote 5 folds, 86 rows: 0 KiB
+loadmon: wrote 5 folds, 85 rows: 0 KiB
+ANALYSIS_WITNESS coverage-lag answers=w60:minutes=0,core_s=0.0;w300:minutes=1,core_s=60.0;w900:minutes=10,core_s=600.0 expected_core_s_w300=300.0
+loadmon: wrote 4 folds, 63 rows: 0 KiB
+✔ Test witnessCoverageMissesUnwrittenMinutes() passed after 0.706 seconds.
+◇ Test witnessLongWindowsMissRecentAndQuietWorkloads() started.
+loadmon: wrote 5 folds, 90 rows: 0 KiB
+loadmon: wrote 5 folds, 85 rows: 0 KiB
+loadmon: wrote 5 folds, 85 rows: 0 KiB
+loadmon: wrote 5 folds, 85 rows: 0 KiB
+loadmon: hourly: 0 KiB
+loadmon: wrote 5 folds, 85 rows: 0 KiB
+loadmon: wrote 5 folds, 85 rows: 0 KiB
+loadmon: wrote 5 folds, 85 rows: 0 KiB
+loadmon: wrote 5 folds, 85 rows: 0 KiB
+loadmon: wrote 5 folds, 85 rows: 0 KiB
+loadmon: wrote 5 folds, 85 rows: 0 KiB
+loadmon: wrote 5 folds, 85 rows: 0 KiB
+loadmon: wrote 5 folds, 85 rows: 0 KiB
+loadmon: wrote 5 folds, 85 rows: 0 KiB
+loadmon: wrote 5 folds, 85 rows: 0 KiB
+ANALYSIS_WITNESS long-window w3600_busy_cores=1.0 w3601_busy_cores=0.9497361843932242 w3600_quiet_listed=true w3601_quiet_listed=false w3600_quiet_mem=134217728.0
+loadmon: wrote 3 folds, 46 rows: 0 KiB
+✔ Test witnessLongWindowsMissRecentAndQuietWorkloads() passed after 1.367 seconds.
+✘ Test run with 25 tests in 0 suites failed after 30.327 seconds with 1 issue.
+Note: Some test targets reported failures:
+  - AnalysisTests (Swift Testing)
