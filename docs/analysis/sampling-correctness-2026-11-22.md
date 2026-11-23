@@ -123,7 +123,7 @@ in the kept Codex partials (C-names), and the harness field that shows it
 
 ### D1. A sleep adds no system CPU
 
-- **Severity: high.** The laptop sleeps daily. After a one-hour sleep the
+- **Severity: high, given the premise below.** The laptop sleeps daily. After a one-hour sleep the
   machine's CPU over that hour reads as if it had been awake at its pre-sleep
   load, in coverage (`/v1/coverage`, the overview's `coverage`) for every
   window that contains the wake, and in `/v1/workloads` and `/v1/overview`
@@ -149,9 +149,10 @@ in the kept Codex partials (C-names), and the harness field that shows it
   kernel's absolute time base, which `man clock_gettime` describes as not
   incrementing during sleep (`CLOCK_UPTIME_RAW` "is identical to
   `mach_absolute_time()`"). I did not sleep this host to check. If idle ticks
-  did advance during sleep, `recordSystem` would be right and the sample's
-  `cpu` percent would instead read the sleep-diluted average. Either way the
-  post-wake row misdescribes the hour.
+  did advance during sleep, `recordSystem` would be right, this defect would
+  not exist, and the post-wake sample would read the hour's mostly idle
+  average instead. Checking takes one sleep with `host_statistics` read on
+  both sides.
 - **Smallest fix.** Record the host's busy time, not percent × wall:
   `recordSystem(cpuNs: busyTicksDelta × 1e9 / CLK_TCK)` (the counters already
   are core-time), or read `CLOCK_UPTIME_RAW` beside `CLOCK_MONOTONIC` and use
