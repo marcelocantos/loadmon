@@ -79,9 +79,10 @@ means no difference in any seeded timeline of the families that exercise it
 | I6 | Rule-0 coverage CPU = the host's busy core-seconds. | `Ledger.recordSystem(cpuNs:)` with `cpu% × ncpu × seconds` (`Daemon.swift:588`). | `seconds` is monotonic time, which includes sleep; a failed CPU probe records 0 and the next tick's percent covers two intervals but is multiplied by one. | **Violated**: D1 (sleep), D12 (failed probe). |
 | I7 | An hour row equals the sum of its minute rows. | `Database.hourly` (`Database.swift:307-380`), run after the minute write that follows an hour change. | `ON CONFLICT DO NOTHING` keeps the first hour row, and the watermark is set to the current hour even when that moves it back, so minutes written after their hour was folded never reach it. | **Violated** after a backward wall step across an hour: D11. Holds otherwise (harness). |
 | I8 | Σ `sys_5s.net_bytes` = Σ interval traffic; `sys_1m` = Σ its `sys_5s`; `sys_1h` = Σ its `sys_1m`. | `writeMinuteRows` sums traffic on a timestamp conflict and recomputes `sys_1m` from `sys_5s`. | A sample written twice (backward step across a minute: D10); a tick whose volume probe failed stores no row, so its traffic is gone (documented by 🎯T17); I7's hour failure. | **Violated**: D10, D11; the volume case is documented. |
-| I9 | Retention never deletes a minute an hour row still needs. | `hourly` folds before it deletes, and starts from the watermark. | The catch-up starts no earlier than 90 days back, while system and workload hours are kept forever; minutes of an already-folded hour (I7) are deleted unfolded. | **Violated** only after more than 90 days stopped (Codex witness, kept) or after a backward step (D11). Low. |
+| I9 | Retention never deletes a minute an hour row still needs. | `hourly` folds before it deletes, and starts from the watermark. | The catch-up starts no earlier than 90 days back, while system and workload hours are kept forever; minutes of an already-folded hour (I7) are deleted unfolded. | **Violated** only after more than 90 days stopped (D14) or after a backward step (D11). Low. |
 | I10 | A window (from, to] counts each interval's usage in proportion to its overlap, and its stored part counts the stored minutes inside it. | `Ledger.workloadTotals(since:)`, `processTotals`, `DaemonAPI.totals` (`WorkloadAPI.swift:77-159`). | Ring points are counted whole if they end inside the window; the stored part's start is rounded down to the minute (`Daemon.storedWorkloadTotals`, `Daemon.swift:337`); the restored span ends at the start of the restart's minute, which drops the previous life's part of that minute. | **Violated**: D2, D7. System totals clip correctly (`Daemon.systemTotals`), so the two disagree. |
 | I11 | In one response, system and workload rates divide by the same seconds. | — | Workloads divide by wall time since the window start (downtime and sleep count as zero use); system totals divide by the observed seconds. `unobserved` subtracts one from the other. | **Violated**: D1, D4. |
+| I12b | System totals over a window that reaches before a restart weight each sample by the time it measured. | `Daemon.systemTotals` over `history`, reloaded from `sys_5s` at start (`Daemon.swift:230-234`). | Reloaded rows carry no duration; each counts the gap to the previous row, capped at 15 s. | **Violated**: D13. |
 | I12 | A route that answers from memory for the last hour also answers after a restart. | `/v1/workloads` restores from stored minutes (🎯T7.1). | `/v1/workloads/{key}/series` and `/v1/processes/{id}/samples` take the ring path for any range starting in the last hour, and the ring is empty after a restart. | **Violated**: D6. |
 | I13 | Two samples in one second give one row whose traffic is the sum and whose other values describe both. | `sys_5s` upsert (`Database.swift:151-165`). | Traffic is summed (🎯T20's fix); CPU, GPU, memory and disk I/O are the later sample's, which may cover 0.3 s. | Traffic **holds**; the rest is design finding F5. |
 | I14 | `/health rows` is the row count of the last committed write. | `Daemon.writeFolds` (`Daemon.swift:739-741`). | It counts a batch of up to five folds and counts no-op inserts; it is in-memory and reads 0 after a restart. | Holds as written in `design.md` 13.2; `AGENTS.md`'s description is wrong (section 6). |
@@ -141,8 +142,9 @@ in the kept Codex partials (C-names), and the harness field that shows it
 - **Severity: medium-high.** Under load, which is when loadmon is consulted,
   ticks run long (🎯T14 made a 75 s tick a normal record). A 130 s tick that
   ends inside a 60 s window puts all 130 s of its CPU and writes into that
-  window: the harness saw a workload's 60 s window read 3.1 times its true
-  CPU and 84 times its true writes. Every ring-based figure is affected:
+  window. In the `steady` family (6% late ticks), 18% of window CPU figures
+  and 16% of window write figures were more than 10% wrong, the worst about
+  390 times too large. Every ring-based figure is affected:
   `/v1/workloads` and `/v1/overview` rows, `/v1/workloads/{key}` and its
   `processes`, incident evidence (`Daemon.heaviest`), and the workload series.
   With ordinary five-second ticks the bias is half a tick per window edge,
@@ -174,9 +176,10 @@ in the kept Codex partials (C-names), and the harness field that shows it
   The open-minute rule puts a late tick's whole interval into the minute that
   was open: the 🎯T14 residue says so. It also moves every boundary tick: with
   ticks at phase *p* seconds past the minute, minute *M* holds
-  (*M + p*, *M + 60 + p*]. The harness found 97% of workload minutes off by
-  more than 1 ms against an overlap split in the non-aligned families; the
-  error is under 10% except where a tick was late.
+  (*M + p*, *M + 60 + p*]. In the `steady` family 98% of workload minutes
+  were more than 1 ms from an overlap split and 62% more than 10% (the rates
+  change from tick to tick, so the misplaced boundary tick often carries more
+  than a twelfth of the minute); the worst minute held 23 times its share.
 - **Mechanism.** `Daemon.tick` adds the tick to the ledger's accumulators
   first (`Daemon.swift:581`), then `foldIfDue` folds everything accumulated
   into `currentMinute`, the minute that was open (`Daemon.swift:688-691`).
@@ -365,7 +368,25 @@ in the kept Codex partials (C-names), and the harness field that shows it
 - **Smallest fix.** Same as D1: record busy ticks since the last good reading,
   not percent × this interval.
 
-### D13. Hours that are kept forever survive a long stop
+### D13. System totals after a restart weight each restored sample by what it measured
+
+- **Severity: medium-low.** For an hour after every restart, `system` and
+  `unobserved` in `/v1/workloads` and `/v1/overview` come partly from
+  `sys_5s` rows reloaded into `history`. In the `restart` family, 73% of
+  restored windows had their system core-seconds more than 10% wrong.
+- **Mechanism.** Reloaded points have no `elapsed` (`Daemon.swift:232-234`),
+  so `systemTotals` gives each the time since the previous point, capped at
+  three ticks (`Daemon.swift:401-402`): a 130 s tick counts 15 s, a gap of
+  downtime counts 15 s as observed, and the first point in a window is not
+  clipped to the window's start. Rows a failed volume probe kept out of
+  `sys_5s` are missing altogether.
+- **Reproduction.** Harness: `restart.restored.window.system_core_seconds`
+  (8,549 of 11,691 over 10%) and `.system_observed_seconds`; with no restore
+  in the window the same comparisons match (`restart.window.system_core_seconds`:
+  8 differences in 13,085, all from the threshold artefact noted in section 7).
+- **Smallest fix.** F1: store each row's measured seconds and reload it.
+
+### D14. Hours that are kept forever survive a long stop
 
 - **Severity: low.** After more than 90 days stopped, the restart's hourly
   run starts its catch-up 90 days back (`Database.swift:321`), skips the last
@@ -375,7 +396,7 @@ in the kept Codex partials (C-names), and the harness field that shows it
   91 neither. Fix: start at `min(folded, earliest)` for the tables kept
   forever, and apply the 90-day bound only to `proc_1h`.
 
-### D14. The baseline tick charges memory to rules but not to the machine
+### D15. The baseline tick charges memory to rules but not to the machine
 
 - **Severity: low.** The first tick of each life calls `Ledger.tick`, which
   adds every process's memory × 5 s to `ruleMinute`, but not
@@ -387,7 +408,7 @@ in the kept Codex partials (C-names), and the harness field that shows it
   baseline tick too (an `elapsed` of 0 would make the ring's rates divide by
   zero).
 
-### D15. A live workload's idle process stays in its detail
+### D16. A live workload's idle process stays in its detail
 
 - **Severity: low.** `/v1/workloads/{key}` lists processes from their rings;
   a process whose memory has not moved by 1 MiB and that used no CPU for an
@@ -655,8 +676,8 @@ were read in full and run unchanged (copied verbatim into
 | File | Verdict | Use here |
 |---|---|---|
 | `run_sampling_analysis.py` | Sound: copying the product sources into a throwaway package keeps analysis tests out of the repository's build. It could not simulate a restart, because `Daemon` reads the real clock for `started`. | Adapted into `run.py`, which adds the injectable wall clock (section 7) and proves the substitution is the only change. The original is not kept. |
-| `APIAnalysis.swift` | Sound. All six tests pass and print what they claim. | Kept verbatim. Witnesses for D2 (`apiLongTickIncludesCPUOutsideRequestedWindow`, both the window and the series step), D6 (`apiRestartSeriesDropsCommittedRecentHistory`), D15, D14, and section 6 (`apiHealthRowsRestartsAtZeroWithoutLosingStoredRows`). |
-| `StorageAnalysis.swift` | Sound. All five pass. | Kept verbatim. Witnesses for D11's storage half (`storageLateMinuteCannotRepairCommittedHour`), D13, D9's hour half, F5 (`storageDuplicateSecondLosesItsEarlierPeak`), and a control that holds (`storageRestartAndRepeatedHourlyConserveQuantizedTotals`). |
+| `APIAnalysis.swift` | Sound. All six tests pass and print what they claim. | Kept verbatim. Witnesses for D2 (`apiLongTickIncludesCPUOutsideRequestedWindow`, both the window and the series step), D6 (`apiRestartSeriesDropsCommittedRecentHistory`), D16, D15, and section 6 (`apiHealthRowsRestartsAtZeroWithoutLosingStoredRows`). |
+| `StorageAnalysis.swift` | Sound. All five pass. | Kept verbatim. Witnesses for D11's storage half (`storageLateMinuteCannotRepairCommittedHour`), D14, D9's hour half, F5 (`storageDuplicateSecondLosesItsEarlierPeak`), and a control that holds (`storageRestartAndRepeatedHourlyConserveQuantizedTotals`). |
 | `SamplingAnalysis.swift` | Partly sound. `boundaryAndGapReproductions` (D3) and `failedListingGapPreservesCounterTotal` (I1 holds) are right. `seededSamplingDifferential` fails its own `latest.cpu` expectation, and that failure is the harness's: its fake counters round each step separately (`busy += round(d × cores × 100)`), so the counter ratio is not `cores / ncpu` (9.5% read against 9.375% expected). Its window and minute mismatches are D2 and D3; its clock-jump expectations rest on a contract it never stated; it runs simulated time ahead of the real clock, so it cannot check a window across a restart. | Kept verbatim for the record. Its differential is replaced by `Differential.swift` and `Reference.swift`. |
 
 ## 9. Coverage
