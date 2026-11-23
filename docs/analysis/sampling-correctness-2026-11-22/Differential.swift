@@ -221,7 +221,9 @@ final class Timeline {
             reference.lifeStarts.append(wall)
             return
         }
-        guard let before = last, mono - before.mono >= 0.2 else { return }
+        // The product compares whole nanoseconds against 200 ms (Daemon.swift:540-541); so does this.
+        let monoNs = UInt64((mono * 1e9).rounded())
+        guard let before = last, monoNs >= UInt64((before.mono * 1e9).rounded()) + 200_000_000 else { return }
         var percent = 0.0
         if !cpuFails, let good = lastGoodCPU {
             let dBusy = Double(busy &- good.busy)
