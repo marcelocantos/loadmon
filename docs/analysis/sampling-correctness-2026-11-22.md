@@ -671,9 +671,10 @@ Pueue 1674 (`results/pueue-1674-rerun.log`): 16 seeds × 1,200 steps per
 family, 1,541 s. Each cell is differences / comparisons, with the number over
 10% in brackets; `restart+r` is the restart family's windows that reach back
 into an earlier life. Pueue 1656 (`results/pueue-1656-full.log`) ran the same
-timelines with all witnesses and the Codex files; its only differences from
-1674 are 4 to 21 per family in `latest`, `process` and the system totals, every
-one after two 0.1 s ticks in a row. That was the harness's fault: it compared
+timelines with all witnesses and the Codex files; it differs from 1674 by 39
+to 231 differences per family, in `latest`, `process`, the system totals and
+the stored rows next to them, every one after two 0.1 s ticks in a row (the
+two runs agree on everything else). That was the harness's fault: it compared
 the 0.2 s threshold in floating point where the product compares whole
 nanoseconds. 1674 compares nanoseconds.
 
@@ -706,7 +707,7 @@ nanoseconds. 1674 compares nanoseconds.
 How each column reads:
 
 - **`aligned`** (ticks exactly five seconds apart from a minute boundary,
-  queried on a tick) matches the reference in every one of the 290,000
+  queried on a tick) matches the reference in every one of its 233,859
   comparisons. That is the harness's check on itself: with no late tick, no
   partial tick at a window edge and no boundary tick split across minutes, the
   reference and the product agree to the nanosecond and the byte.
