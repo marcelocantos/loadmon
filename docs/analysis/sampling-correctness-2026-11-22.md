@@ -591,7 +591,59 @@ scratch database (section 7 has the output).
 
 ## 7. The differential harness
 
-_pending_
+Files, all under `docs/analysis/sampling-correctness-2026-11-22/`:
+
+- `run.py` copies `Sources/LoadmonKit` and `Sources/LoadmonDaemonKit` into a
+  temporary package under `scratch-root`, adds the analysis tests, and runs
+  `swift test --jobs 2 --no-parallel`. The copy differs from the repository in
+  one way: in `LoadmonDaemonKit`, each `Date().timeIntervalSince1970` (23
+  occurrences in 8 files; the counts are printed at the top of each run)
+  reads `AnalysisClock.wall()`, which returns the real time unless a test sets
+  it. The script checks that reversing the substitution gives back the
+  repository's bytes, and prints the SHA-256 of every source file and the
+  commit. Without this the daemon's `started`, `lastFoldAt` and the 60-day
+  table choice read the real clock, and no timeline could restart.
+- `Reference.swift` is the slow reference. It imports only Foundation and
+  holds a flat tape of intervals built from the generator's ground truth.
+  Every query scans the whole tape. Its contract is stated at the top of the
+  file and in section 2: intervals are placed end-anchored on the wall clock,
+  usage is spread evenly over an interval, a window or a minute takes each
+  interval in proportion to overlap, system CPU is busy ticks / 100, and a
+  system row is keyed by the second its tick ended in.
+- `Differential.swift` drives the real `Daemon` (through `Daemon.tick`, the
+  function the sampling thread calls, with a fake process source and fake
+  host counters) and the reference side by side, then reads the API through
+  `DaemonAPI.reply`, the function the HTTP server calls. Six families of
+  seeded timelines (SplitMix64; seeds 1 to 16; 1,200 steps each):
+  - `aligned`: five-second ticks starting on a minute, queried on a tick. The
+    control: every comparison must match.
+  - `steady`: ticks of 5.00 to 5.25 s at a random phase, with late ticks (12,
+    30, 75, 130 s; 6%), ticks under 0.2 s (3%), two ticks in one second (4%)
+    and failed listings (4%), queried at a random time between ticks.
+  - `sleep`: steady plus sleeps of 600, 1,800 or 3,700 s with 5 s awake (1%).
+  - `restart`: steady plus a stop and a new daemon on the same directory
+    after 2, 30 or 400 s (1.2%).
+  - `clock`: steady plus wall steps of +40, +4,000, −3, −40 or −130 s (1.5%).
+  - `probes`: steady plus failed CPU probes (4%) and failed volume probes (4%).
+
+  At every fifth step and every unusual one it compares `/v1/latest`,
+  `/v1/processes/{id}`, `/v1/workloads?window=` 60, 300, 900 and 3600 (each
+  workload's core-seconds and written bytes, `seconds`, `system`,
+  `unobserved`, and `Daemon.systemTotals` directly), and
+  `/v1/workloads/{key}/series` over 900 s. After the last step it stops the
+  daemon and compares the stored tables (`wl_1m` per minute and in total,
+  `wl_1h` against its minutes, `sys_5s` rows and traffic, `sys_1m` averages
+  and traffic, `sys_1h` against its minutes), then starts a new daemon on the
+  directory and compares `/v1/coverage` and `/v1/samples`.
+- `Witnesses.swift` holds one deterministic reproduction per defect.
+- `codex-2026-11-21/` holds the kept Codex files (section 8).
+
+A field's name is `family[.restored].route.quantity`; `restored` marks
+windows that reach back into an earlier life of the daemon. Every difference
+beyond quantization is counted; `over1pct` and `over10pct` count those whose
+error is more than 1% and 10% of the expected value.
+
+_Results: pending the full run (Pueue 1656)._
 
 ## 8. What was kept from the 2026-11-21 Codex partials
 
