@@ -6,6 +6,20 @@ was changed. Supporting files are under
 throwaway package to run, so `swift build` and `swift test` in the repository
 never see them.
 
+**Answer.** The per-tick numbers are right: `/v1/latest`, `/v1/processes`,
+process and ring rates matched an independent reference in all 145,920
+comparisons, through gaps, late ticks, failed listings and probes, sleeps,
+restarts and clock steps. Stored minute totals add up, and hours equal
+their minutes, except after a backward clock step. What is wrong is how
+usage is cut into time. A window counts whole ticks (D2). A minute takes
+the whole tick that closes it (D3). A sleep is billed as awake system CPU
+(D1). System and workload rates in one reply divide by different seconds
+(D4). Windows over an hour, coverage and the routes read after a restart
+miss data that exists (D5 to D8, D13). Sixteen defects in all: one high,
+one medium-high, four medium, the rest medium-low or low. `/health`'s
+`rows` is the size of the last five-fold write batch, kept only in memory,
+so a restart resets it to 0 for about five minutes (section 6).
+
 ## 1. What the system is
 
 From the code, not the documents.
@@ -69,11 +83,11 @@ means no difference in any seeded timeline of the families that exercise it
 
 | # | Invariant | Where it is maintained | How it breaks | Status |
 |---|---|---|---|---|
-| I1 | Between a life's baseline and its last tick, every second of monotonic time lies in exactly one processed interval. | `Daemon.tick` moves `previous` only on a processed tick (`Daemon.swift:530-541`, `:581-586`); `Ledger.tick` returns nil on a failed listing and changes nothing. | Not by any path read. | **Holds**: by argument, and in the harness `latest.*` and `process.cpu` match the reference in every family (gaps, late ticks, sub-0.2 s ticks, failed listings, failed CPU probes). |
+| I1 | Between a life's baseline and its last tick, every second of monotonic time lies in exactly one processed interval. | `Daemon.tick` moves `previous` only on a processed tick (`Daemon.swift:530-541`, `:581-586`); `Ledger.tick` returns nil on a failed listing and changes nothing. | Not by any path read. | **Holds**: by argument, and in the harness `latest.*` and `process.cpu` match the reference in all 145,920 comparisons, in every family (gaps, late ticks, sub-0.2 s ticks, failed listings, failed probes, sleeps, restarts, steps). |
 | I2 | On the wall clock, each interval is (tick time − measured duration, tick time], and intervals do not overlap. | Ticks take `now` from `Date()` and the duration from `CLOCK_MONOTONIC`. | A wall step: backward steps make intervals overlap, forward steps leave holes. Sleep is fine for placement, but see I6. | **Violated by design under clock steps** (no product code places intervals; the wall clock is trusted). Consequences are D10 and D11. |
 | I3 | A minute row holds the usage of the part of each interval that lies in that minute. | `Ledger.fold(minute:)` called from `Daemon.foldIfDue` (`Daemon.swift:682-708`). | The fold closes "the minute that was open" and takes everything accumulated since the last fold, the tick that landed in the next minute included. A long tick goes whole to the open minute; every boundary tick goes to the earlier minute. | **Violated**: D3. Known as residue of 🎯T14. |
 | I4 | Workload and system minute rows divide time the same way. | — | Workload rows use the open-minute rule (I3); system rows go by the tick's own timestamp (`buffered.filter`, `Daemon.swift:696`). The tick that opens a minute is in the earlier workload minute and the later system minute. | **Violated**, small (one tick per minute boundary); design finding F4. |
-| I5 | Σ `wl_1m` over a workload = Σ of its interval CPU, to 1 ms per row. | Ledger accumulators are per tick and reset at each fold. | Quantization only (floor to ms and KiB per row), and minutes not written because the workload was not "notable" (F2). | **Holds** in the harness for CPU (busy workloads); quiet workloads lose their minutes (D5). |
+| I5 | Σ `wl_1m` over a workload = Σ of its interval CPU, to 1 ms per row. | Ledger accumulators are per tick and reset at each fold. | Quantization only (floor to ms and KiB per row), and minutes not written because the workload was not "notable" (F2). | **Holds** in the harness for CPU (0 differences in 192 workload totals); quiet workloads lose their minutes (D5). |
 | I6 | Rule-0 coverage CPU = the host's busy core-seconds. | `Ledger.recordSystem(cpuNs:)` with `cpu% × ncpu × seconds` (`Daemon.swift:588`). | `seconds` is monotonic time, which includes sleep; a failed CPU probe records 0 and the next tick's percent covers two intervals but is multiplied by one. | **Violated**: D1 (sleep), D12 (failed probe). |
 | I7 | An hour row equals the sum of its minute rows. | `Database.hourly` (`Database.swift:307-380`), run after the minute write that follows an hour change. | `ON CONFLICT DO NOTHING` keeps the first hour row, and the watermark is set to the current hour even when that moves it back, so minutes written after their hour was folded never reach it. | **Violated** after a backward wall step across an hour: D11. Holds otherwise (harness). |
 | I8 | Σ `sys_5s.net_bytes` = Σ interval traffic; `sys_1m` = Σ its `sys_5s`; `sys_1h` = Σ its `sys_1m`. | `writeMinuteRows` sums traffic on a timestamp conflict and recomputes `sys_1m` from `sys_5s`. | A sample written twice (backward step across a minute: D10); a tick whose volume probe failed stores no row, so its traffic is gone (documented by 🎯T17); I7's hour failure. | **Violated**: D10, D11; the volume case is documented. |
