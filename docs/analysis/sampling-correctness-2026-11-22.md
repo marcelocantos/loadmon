@@ -396,7 +396,7 @@ in the kept Codex partials (C-names), and the harness field that shows it
   91 neither. Fix: start at `min(folded, earliest)` for the tables kept
   forever, and apply the 90-day bound only to `proc_1h`.
 
-### D15. The baseline tick charges memory to rules but not to the machine
+### D15. The baseline tick charges memory to the machine as it does to the rules
 
 - **Severity: low.** The first tick of each life calls `Ledger.tick`, which
   adds every process's memory × 5 s to `ruleMinute`, but not
@@ -608,7 +608,10 @@ reset, not lost data: 1,497 is one five-minute batch at this host's usual
 rate of about 300 rows a minute. The witness `witnessHealthRows` in
 `Witnesses.swift` and the Codex witness
 `apiHealthRowsRestartsAtZeroWithoutLosingStoredRows` both show it on a
-scratch database (section 7 has the output).
+scratch database. With three processes ticking every five seconds, the
+witness read `rows` once a minute: `0, 0, 0, 0, 110, 110` in the first life
+and `0, 0, 0, 0, 95, 95` after a three-second restart, while every row of the
+first life stayed in the tables.
 
 ## 7. The differential harness
 
