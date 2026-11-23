@@ -671,10 +671,10 @@ Pueue 1674 (`results/pueue-1674-rerun.log`): 16 seeds × 1,200 steps per
 family, 1,541 s. Each cell is differences / comparisons, with the number over
 10% in brackets; `restart+r` is the restart family's windows that reach back
 into an earlier life. Pueue 1656 (`results/pueue-1656-full.log`) ran the same
-timelines with all witnesses and the Codex files; it differs from 1674 by 39
-to 231 differences per family, in `latest`, `process`, the system totals and
-the stored rows next to them, every one after two 0.1 s ticks in a row (the
-two runs agree on everything else). That was the harness's fault: it compared
+timelines with all witnesses and the Codex files. It counted 39 to 231 more
+differences per family than 1674, in `latest`, `process`, the system totals
+and the windows and stored rows around them; the first example of each
+followed two 0.1 s ticks in a row. That was the harness's fault: it compared
 the 0.2 s threshold in floating point where the product compares whole
 nanoseconds. 1674 compares nanoseconds.
 
