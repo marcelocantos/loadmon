@@ -82,10 +82,10 @@ means no difference in any seeded timeline of the families that exercise it
 | I9 | Retention never deletes a minute an hour row still needs. | `hourly` folds before it deletes, and starts from the watermark. | The catch-up starts no earlier than 90 days back, while system and workload hours are kept forever; minutes of an already-folded hour (I7) are deleted unfolded. | **Violated** only after more than 90 days stopped (D14) or after a backward step (D11). Low. |
 | I10 | A window (from, to] counts each interval's usage in proportion to its overlap, and its stored part counts the stored minutes inside it. | `Ledger.workloadTotals(since:)`, `processTotals`, `DaemonAPI.totals` (`WorkloadAPI.swift:77-159`). | Ring points are counted whole if they end inside the window; the stored part's start is rounded down to the minute (`Daemon.storedWorkloadTotals`, `Daemon.swift:337`); the restored span ends at the start of the restart's minute, which drops the previous life's part of that minute. | **Violated**: D2, D7. System totals clip correctly (`Daemon.systemTotals`), so the two disagree. |
 | I11 | In one response, system and workload rates divide by the same seconds. | — | Workloads divide by wall time since the window start (downtime and sleep count as zero use); system totals divide by the observed seconds. `unobserved` subtracts one from the other. | **Violated**: D1, D4. |
-| I12b | System totals over a window that reaches before a restart weight each sample by the time it measured. | `Daemon.systemTotals` over `history`, reloaded from `sys_5s` at start (`Daemon.swift:230-234`). | Reloaded rows carry no duration; each counts the gap to the previous row, capped at 15 s. | **Violated**: D13. |
 | I12 | A route that answers from memory for the last hour also answers after a restart. | `/v1/workloads` restores from stored minutes (🎯T7.1). | `/v1/workloads/{key}/series` and `/v1/processes/{id}/samples` take the ring path for any range starting in the last hour, and the ring is empty after a restart. | **Violated**: D6. |
-| I13 | Two samples in one second give one row whose traffic is the sum and whose other values describe both. | `sys_5s` upsert (`Database.swift:151-165`). | Traffic is summed (🎯T20's fix); CPU, GPU, memory and disk I/O are the later sample's, which may cover 0.3 s. | Traffic **holds**; the rest is design finding F5. |
-| I14 | `/health rows` is the row count of the last committed write. | `Daemon.writeFolds` (`Daemon.swift:739-741`). | It counts a batch of up to five folds and counts no-op inserts; it is in-memory and reads 0 after a restart. | Holds as written in `design.md` 13.2; `AGENTS.md`'s description is wrong (section 6). |
+| I13 | System totals over a window that reaches before a restart weight each sample by the time it measured. | `Daemon.systemTotals` over `history`, reloaded from `sys_5s` at start (`Daemon.swift:230-234`). | Reloaded rows carry no duration; each counts the gap to the previous row, capped at 15 s. | **Violated**: D13. |
+| I14 | Two samples in one second give one row whose traffic is the sum and whose other values describe both. | `sys_5s` upsert (`Database.swift:151-165`). | Traffic is summed (🎯T20's fix); CPU, GPU, memory and disk I/O are the later sample's, which may cover 0.3 s. | Traffic **holds**; the rest is design finding F5. |
+| I15 | `/health rows` is the row count of the last committed write. | `Daemon.writeFolds` (`Daemon.swift:739-741`). | It counts a batch of up to five folds and counts no-op inserts; it is in-memory and reads 0 after a restart. | Holds as written in `design.md` 13.2; `AGENTS.md`'s description is wrong (section 6). |
 
 ### Documented results of the six scenarios
 
@@ -497,7 +497,7 @@ accumulators while a tick straddles a boundary.
 
 🎯T20 made the `sys_5s` upsert sum traffic, which is right, but CPU, GPU,
 memory, disk I/O and swap are replaced by the later sample's, which may
-describe 0.3 s (I13). Without a duration column (F1) the merge cannot weight
+describe 0.3 s (I14). Without a duration column (F1) the merge cannot weight
 them. Change: with F1, `cpu = (cpu × seconds + excluded.cpu × excluded.seconds)
 / (seconds + excluded.seconds)`; peaks keep the maximum. Cost: the upsert's
 `SET` list.
