@@ -139,9 +139,122 @@ in the kept Codex partials (C-names), and the harness field that shows it
 _The remaining defects are written up below once the harness run confirms
 their numbers; their mechanisms are listed in section 2 (D2 to D12)._
 
-## 4. Design findings
+## 4. Design findings that are not defects
 
-_pending_
+### F1. No stored row records how long it measured
+
+`sys_5s` has no duration column, and neither do the minute rows' inputs once
+written. Every consumer that needs time weights invents them: `sys_1m` and
+`sys_1h` average rows unweighted (D12), the history restored at startup
+assumes at most 15 s per row (`Daemon.systemTotals`, `Daemon.swift:401-402`,
+so a 75 s tick from before a restart counts as 15 s after it), and two rows in
+one second cannot be merged by weight (F5). A late tick, which 🎯T14 made the
+normal record on a saturated host, is exactly the row these shortcuts get
+wrong.
+
+Change: add `seconds REAL` to `sys_5s` (schema step 10, nullable for old
+rows), weight `sys_1m`'s averages by it (`sum(cpu * seconds) / sum(seconds)`)
+and `sys_1h`'s by a `seconds` column summed into `sys_1m`, and seed `history`
+with it. Cost: one schema step, three SQL statements, the restore loop; about
+8 bytes a row (0.1 MB a day).
+
+### F2. Two answers to one question, chosen by window length
+
+A window of an hour or less is answered from the rings, which hold every
+measured tick of every workload. A longer window is answered from `wl_1m`,
+which holds only "notable" workload minutes (`Ledger.notable(_:WorkloadState,…)`,
+`Ledger.swift:892-902`: 100 ms of CPU, 1 MiB of I/O or network, or memory
+that moved 10% since the last stored row), lags by up to five unwritten folds
+and the open minute, and is quantized to ms and KiB. So `window=3600` and
+`window=3601` differ in which workloads exist, how much memory they hold and
+how much CPU they used (D7). Design section 8 says `wl_1m` has "one row per
+active workload per minute"; the code applies the process-row rule to
+workload rows as well.
+
+Change: treat the stored path as the history before the ring, not as a
+replacement for it: for any window, take the last hour from the rings and only
+the part before the ring's start from storage (the 🎯T7.1 code already does
+this split for the restart case). Separately, write a workload's minute row
+whenever its accumulator is non-zero or it holds memory, without the 10%
+condition, which the size budget in section 8 (30 workloads a minute) already
+assumes. Cost: `DaemonAPI.totals` loses its `else` branch; `wl_1m` grows by
+the quiet workloads, bounded by the live workload count.
+
+### F3. Two clocks, no reconciliation
+
+Durations come from `CLOCK_MONOTONIC` and placement from `Date()`, and
+nothing compares them. A wall step is silently written into every table keyed
+by time (D3, D4); the minute watermark (`currentMinute`) and the hour
+watermark (`hour_folded_until`) both follow the wall clock backwards. Sleep
+is the mirror case: the monotonic clock includes it, the CPU counters do not
+(D1).
+
+Change: in `Daemon.tick`, compare the wall delta with the monotonic delta.
+When they differ by more than a second, close the open minute, drop the
+buffered samples that were already folded, start a new baseline, and log the
+step. Never let `hourly` move `hour_folded_until` backwards
+(`max(folded, currentHour)`), and make the hour roll-up recompute
+(`ON CONFLICT DO UPDATE SET col = excluded.col`, as `sys_1m` already does) so
+a late minute repairs its hour instead of being ignored. Keep
+`CLOCK_UPTIME_RAW` beside `CLOCK_MONOTONIC` so awake time is known. Cost: a
+few lines in `tick` and `hourly`; one more clock read a tick.
+
+### F4. Workload and system minutes use different boundaries
+
+The ledger folds "what accumulated since the last fold" into the open minute
+(I3), while system samples are filed by their own timestamp (I4). Coverage
+compares rule-0 (from the ledger) with rules 1–8 (from the ledger) and is
+consistent; but anything that sets `sys_1m` beside `wl_1m` for the same
+minute is one tick off, and a late tick moves usage across minutes in one
+table and not in the other.
+
+Change: split a tick's usage across the minutes its interval spans, in
+proportion to overlap, in both the ledger fold and the system rows; or, at
+least, file both by the same rule. Cost: the ledger keeps two minute
+accumulators while a tick straddles a boundary.
+
+### F5. A same-second merge keeps the later sample's percentages
+
+🎯T20 made the `sys_5s` upsert sum traffic, which is right, but CPU, GPU,
+memory, disk I/O and swap are replaced by the later sample's, which may
+describe 0.3 s (I13). Without a duration column (F1) the merge cannot weight
+them. Change: with F1, `cpu = (cpu × seconds + excluded.cpu × excluded.seconds)
+/ (seconds + excluded.seconds)`; peaks keep the maximum. Cost: the upsert's
+`SET` list.
+
+### F6. Readers of stored rows cannot tell how stale they are
+
+Coverage (D11), windows over an hour (D7) and `/health rows` (section 6) all
+read the result of batched writes, and none of them says that up to five
+minutes are missing. Change: have these routes add the unwritten folds the
+daemon holds in memory (`Daemon.unwritten`, already folded and ordered), or
+report `stored_until`. Cost: a locked copy of `unwritten`; it holds at most
+five folds.
+
+### F7. Tests that pin the behaviour this report calls wrong
+
+- `workloadSeriesUsesActualDurationAndOpenStart` (`SamplerTests.swift:242`)
+  asserts that a series from `start + 5.25` returns the whole 75 s tick ending
+  at `start + 80`: the unclipped window (D5) is the expected value.
+- `workloadPeakKeepsAnEarlierFasterTick` and
+  `samplerRecordsAnOverrunAtItsActualRate` check rates and peaks of a late
+  tick, which are right, but nothing checks a window total across a late
+  tick; `systemTotalsClipALongTickToTheRequestedWindow` checks the system's
+  clipping and has no workload counterpart, which is how the two came to
+  disagree (I10).
+- No test drives a wall-clock step or a sleep through `Daemon.tick`, and no
+  test reads a route after a restart except `/v1/workloads`.
+
+Change: port the harness's reference (section 7) into `LoadmonDaemonKitTests`
+as a property test on a few fixed seeds; it is about 150 lines without the
+storage checks. Cost: a second of test time.
+
+### F8. `AGENTS.md` describes `rows` wrongly
+
+`AGENTS.md` says `rows` "is what the last minute fold wrote"; it is the last
+batch of up to five folds (section 6). Change the sentence; nothing reads the
+field programmatically except Sentinel's line parser, which only needs the
+first seven fields.
 
 ## 5. Unconfirmed suspicions
 
