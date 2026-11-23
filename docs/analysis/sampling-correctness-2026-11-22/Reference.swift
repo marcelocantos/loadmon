@@ -49,7 +49,7 @@ struct RefInterval {
     }
 }
 
-struct Reference {
+struct SamplingReference {
     var tape: [RefInterval] = []
     /// Wall time of each life's baseline tick.
     var lifeStarts: [Double] = []

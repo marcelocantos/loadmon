@@ -1,7 +1,7 @@
 // Copyright 2026 Marcelo Cantos
 // SPDX-License-Identifier: Apache-2.0
 //
-// Seeded random timelines driven through the real Daemon and through Reference side by side.
+// Seeded random timelines driven through the real Daemon and through SamplingReference side by side.
 // Every API answer the harness reads is compared with the reference; every difference is
 // tallied by family and field, with the first example kept. Run by run.py, never by the
 // repository's own `swift test`.
@@ -93,7 +93,7 @@ final class Timeline {
     let root: URL
     var daemon: Daemon?
     let kernel = DiffKernel()
-    var reference = Reference()
+    var reference = SamplingReference()
     var tally: Tally
     // Clocks.
     var wall: Double
@@ -111,7 +111,7 @@ final class Timeline {
     var extraCores = 0.25
     var netRate = 10_000.0
     var diskRate = 100_000.0
-    // Reference observation state for the current life.
+    // SamplingReference observation state for the current life.
     var life = 0
     var baselinePending = true
     var last: (mono: Double, cpu: [UInt64], written: [UInt64], busy: UInt32, net: UInt64, disk: UInt64, awake: Double)?
@@ -298,22 +298,22 @@ final class Timeline {
         let now = family.name == "aligned" ? wall : wall + random.unit() * 4.9
         if let interval = reference.tape.last, interval.life == life, let latest = json("/v1/latest", now: now) {
             let ctx = context(["event": event.rawValue])
-            tally.check("\(f).latest.cpu", actual: number(latest, "cpu"), expected: interval.cpuPercent, context: ctx)
-            tally.check("\(f).latest.disk_bytes_per_sec", actual: number(latest, "disk_bytes_per_sec"),
+            tally.check("\(f).latest.cpu", actual: jsonNumber(latest, "cpu"), expected: interval.cpuPercent, context: ctx)
+            tally.check("\(f).latest.disk_bytes_per_sec", actual: jsonNumber(latest, "disk_bytes_per_sec"),
                         expected: interval.diskBytes / interval.duration, tolerance: 1, context: ctx)
-            tally.check("\(f).latest.net_bytes_per_sec", actual: number(latest, "net_bytes_per_sec"),
+            tally.check("\(f).latest.net_bytes_per_sec", actual: jsonNumber(latest, "net_bytes_per_sec"),
                         expected: interval.netBytes / interval.duration, tolerance: 1, context: ctx)
             for index in 0..<3 {
                 let id = ProcID(pid: kernel.procs[index].pid, startUs: kernel.procs[index].startUs)
                 guard let detail = json("/v1/processes/\(id.key.text)", now: now) else { continue }
                 let expected = min(100, 100 * interval.cpuNs[index] / 1e9 / interval.duration / reference.ncpu)
-                tally.check("\(f).process.cpu", actual: number(detail, "cpu"), expected: expected, context: ctx)
+                tally.check("\(f).process.cpu", actual: jsonNumber(detail, "cpu"), expected: expected, context: ctx)
             }
         }
         for window in [60.0, 300, 900, 3600] {
             guard let reply = json("/v1/workloads?window=\(Int(window))", now: now) else { continue }
             let from = now - window
-            let seconds = number(reply, "seconds")
+            let seconds = jsonNumber(reply, "seconds")
             let expectedSeconds = reference.windowSeconds(from: from, to: now)
             let earlier = reference.tape.contains { $0.life < life && $0.end > from }
             let tag = earlier ? "\(f).restored" : f
@@ -326,24 +326,24 @@ final class Timeline {
                 let row = rows.first { $0["key"] as? String == key } ?? [:]
                 let expected = reference.coreSeconds(workload: key, from: from, to: now)
                 measured += expected
-                tally.check("\(tag).window.cpu_core_seconds", actual: number(row, "cpu_cores") * seconds, expected: expected,
+                tally.check("\(tag).window.cpu_core_seconds", actual: jsonNumber(row, "cpu_cores") * seconds, expected: expected,
                             tolerance: earlier ? 0.001 * minutes : 1e-6, context: ctx)
-                tally.check("\(tag).window.written_bytes", actual: number(row, "written_bytes"),
+                tally.check("\(tag).window.written_bytes", actual: jsonNumber(row, "written_bytes"),
                             expected: reference.writtenBytes(workload: key, from: from, to: now),
                             tolerance: earlier ? 1024 * minutes : 1, context: ctx)
             }
             let system = reply["system"] as? [String: Any] ?? [:]
             let host = reference.hostCoreSeconds(from: from, to: now)
             let rate = expectedSeconds > 0 ? host / expectedSeconds : 0
-            tally.check("\(tag).window.system_cpu_cores", actual: number(system, "cpu_cores"), expected: rate, context: ctx)
+            tally.check("\(tag).window.system_cpu_cores", actual: jsonNumber(system, "cpu_cores"), expected: rate, context: ctx)
             let unobserved = reply["unobserved"] as? [String: Any] ?? [:]
-            tally.check("\(tag).window.unobserved_cores", actual: number(unobserved, "cpu_cores"),
+            tally.check("\(tag).window.unobserved_cores", actual: jsonNumber(unobserved, "cpu_cores"),
                         expected: expectedSeconds > 0 ? max(0, (host - measured) / expectedSeconds) : 0, context: ctx)
         }
         let from = now - 900
         for key in Set(reference.workloadOf) {
             guard let series = json("/v1/workloads/\(key)/series?from=\(from)&to=\(now)", now: now) else { continue }
-            let step = number(series, "step")
+            let step = jsonNumber(series, "step")
             let rows = series["rows"] as? [[Any]] ?? []
             let integrated = rows.reduce(0.0) { $0 + ((($1[1] as? NSNumber)?.doubleValue) ?? 0) * step }
             let earlier = reference.tape.contains { $0.life < life && $0.end > from }
@@ -442,7 +442,7 @@ final class Timeline {
         if let coverage = json("/v1/coverage?window=\(Int(window))", now: wall) {
             let cpu = coverage["cpu"] as? [String: Any] ?? [:]
             let minutes = Double(coverage["minutes"] as? Int ?? 0)
-            tally.check("\(f).coverage.total_core_seconds", actual: number(cpu, "total_core_seconds"),
+            tally.check("\(f).coverage.total_core_seconds", actual: jsonNumber(cpu, "total_core_seconds"),
                         expected: reference.totalHostCoreSeconds(), tolerance: 0.001 * (minutes + 1), context: context())
         }
         let lo = Int64(first) - 1
@@ -459,7 +459,7 @@ final class Timeline {
     }
 }
 
-func number(_ row: [String: Any], _ key: String) -> Double {
+func jsonNumber(_ row: [String: Any], _ key: String) -> Double {
     (row[key] as? NSNumber)?.doubleValue ?? 0
 }
 

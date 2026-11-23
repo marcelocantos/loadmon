@@ -14,7 +14,7 @@ import Testing
 /// A daemon on a scratch directory, ticked by hand on a simulated clock.
 final class Rig {
     let root: URL
-    var daemon: Daemon
+    var daemon: Daemon!
     let kernel = DiffKernel()
     let ncpu = Double(max(1, ProcessInfo.processInfo.processorCount))
     var wall: Double
