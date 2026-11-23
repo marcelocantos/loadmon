@@ -258,7 +258,38 @@ the field: Sentinel reads the overview's `health` section
 
 ## 5. Unconfirmed suspicions
 
-_pending_
+1. **`Daemon.stop()` can race a tick that is still running.** `stop()` waits
+   at most three seconds for the sampling thread (`Daemon.swift:263-266`),
+   then reads and empties `buffered`, `unwritten` and `currentMinute`, which
+   the sampling thread mutates without a lock (`Daemon.swift:643-706`), and
+   closes the database. A tick that takes longer than three seconds (seen on
+   this host under load 188, defect hunt of 2026-11-20) can append to arrays
+   being copied on another thread, or queue a write after `database.close()`.
+   Not reproduced: `loop()` uses the real `KernelProbe`, so a test cannot
+   make a tick slow without changing product code. What would confirm it: a
+   build with a delay injected into `Ledger.tick` and Thread Sanitizer.
+2. **A backward wall step makes new processes look old.** `Entry.fresh`
+   compares a new process's kernel start time with the wall time of the
+   previous tick (`Ledger.swift:467`). After a backward step, a process that
+   started after the previous tick can have a start time before it, so its
+   first sample's CPU is dropped as if the daemon had started mid-life. Read
+   only; the harness's processes never start mid-run.
+3. **The 60-day window reads hour rows and misses the hour in progress.**
+   `Database.workloadTotals` chooses `wl_1h` when `from` is older than 60 days
+   (`Database.swift:491`), and `from` is exactly 60 days back whenever the
+   caller asks for the maximum window and the store is older than that; hour
+   rows exist only for folded hours. At most an hour in 60 days (0.07%). Read
+   only; no witness was built because the harness would need 60 days of
+   stored minutes.
+4. **The reaped-children carry under a clock step or a sleep.** Pending
+   credits expire after 60 s of wall time (`Ledger.swift:573`). A sleep or a
+   forward step longer than that between a child's exit and its reaper's
+   counter rise would drop a credit and count the child's CPU twice. Not
+   exercised: the fake kernel has no children.
+5. **Detector rates after a restart.** The first fold of a life passes
+   `seconds = max(60, foldElapsed)` (`Daemon.swift:693`) though it may cover
+   less than a minute, so rules see a lower rate for that fold. Incident
+   evidence is an API value, but the rules were out of scope here.
 
 ## 6. What `/health`'s `rows` counts
 
