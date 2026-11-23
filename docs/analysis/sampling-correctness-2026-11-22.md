@@ -661,4 +661,45 @@ were read in full and run unchanged (copied verbatim into
 
 ## 9. Coverage
 
-_pending_
+**Read in full:** `AGENTS.md`; `docs/design.md` sections 2, 6, 8 and 13;
+the loadmon sections of `defect-hunts-2026-11-20.md` and the loadmon rows of
+`spare-capacity.md`; the commit messages of `55c9fe1` and `ff4bb71`;
+`Daemon.swift`, `Ledger.swift`, `Database.swift`, `DaemonAPI.swift`,
+`WorkloadAPI.swift`, `SQLite.swift`, `loadmon-api/main.swift`; the four
+Codex partials. There is no `~/.claude` rule file for Swift; `python.md`
+was read for the runner.
+
+**Skimmed:** `SystemProbe.swift` (the readings and the CPU probe),
+`KernelProbe.swift` (the source protocol, its types, `HostProbe`),
+`OverviewAPI.swift` (the workload, health and coverage sections),
+`Config.swift` (parsing, development defaults), `Detector.fold` (its use of
+fold seconds and rule-0 CPU), `Attribution.swift` (owner stamps),
+`Policy.swift` (`RunningTree`), the tests named in F7, and Sentinel's
+`loadmon.go` (what it reads from health).
+
+**Not reached:** `Schema.swift` and the migrations; the rules, incidents
+and their evidence (`Rules.swift`, `Incidents.swift`, `IncidentAPI.swift`);
+profiles, locations and the disk census (`Profiles.swift`, `Locations.swift`,
+`LocationMonitor.swift`, `VolumeWalk.swift`, `Projects.swift`); per-process
+network (`Streams.swift`, `nettop`); GPU accounting; reaped-children
+accounting beyond suspicion 4; the menu-bar app and `loadmonctl`; the HTTP
+server in `LoadmonKit/API.swift`.
+
+**Not exercised by the harness:** failed database writes and their retry
+(the mutation audit covered `pendingFolds`); processes that start, exit or
+reap children mid-run; per-process network and GPU; interface and disk
+device changes (fixed and tested by 🎯T20); memory figures, because
+`HostProbe.memory()` reads the real host and cannot be faked without changing
+product code; the sampling thread itself (`Daemon.loop`), which only the
+journeys run. No TLA+ model was written: the write pipeline is one serial
+queue with one producer, and the parts with interleavings that matter here
+(restarts, clock steps, late ticks) are covered by the seeded timelines; the
+`stop()` race (suspicion 1) is the one concurrency question left, and it
+needs a build with an injected delay, not a model.
+
+**Untouched:** the installed LaunchAgent and LaunchDaemon, the running
+app, the live API on port 18746 and the live data directory. Every daemon in
+this analysis ran inside a test process on a scratch directory and served no
+port. Builds and tests ran as Pueue tasks 1607 (failed to compile: a name
+clash with the Codex files), 1645 (smoke) and 1656 (full), each with
+`--jobs 2`.
