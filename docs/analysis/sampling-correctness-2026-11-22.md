@@ -252,9 +252,9 @@ storage checks. Cost: a second of test time.
 ### F8. `AGENTS.md` describes `rows` wrongly
 
 `AGENTS.md` says `rows` "is what the last minute fold wrote"; it is the last
-batch of up to five folds (section 6). Change the sentence; nothing reads the
-field programmatically except Sentinel's line parser, which only needs the
-first seven fields.
+batch of up to five folds (section 6). Change the sentence. No program reads
+the field: Sentinel reads the overview's `health` section
+(`sentinel/loadmon.go:451`), which has no `rows`.
 
 ## 5. Unconfirmed suspicions
 
