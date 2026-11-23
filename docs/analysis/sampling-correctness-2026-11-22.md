@@ -6,10 +6,10 @@ was changed. Supporting files are under
 throwaway package to run, so `swift build` and `swift test` in the repository
 never see them.
 
-**Answer.** The per-tick numbers are right: `/v1/latest`, `/v1/processes`,
-process and ring rates matched an independent reference in all 145,920
-comparisons, through gaps, late ticks, failed listings and probes, sleeps,
-restarts and clock steps. Stored minute totals add up, and hours equal
+**Answer.** The per-tick numbers are right. The CPU of `/v1/latest` and
+`/v1/processes/{id}` matched an independent reference in all 145,920
+comparisons, and its traffic and disk rates in all 72,960, through gaps,
+late ticks, failed listings and probes, sleeps, restarts and clock steps. Stored minute totals add up, and hours equal
 their minutes, except after a backward clock step. What is wrong is how
 usage is cut into time. A window counts whole ticks (D2). A minute takes
 the whole tick that closes it (D3). A sleep is billed as awake system CPU
