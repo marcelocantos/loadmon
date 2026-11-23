@@ -304,9 +304,11 @@ in the kept Codex partials (C-names), and the harness field that shows it
 ### D8. Coverage includes the minutes not yet written
 
 - **Severity: medium-low.** `/v1/coverage?window=60`, and the overview's
-  coverage at its minimum window, are always empty; `window=300` sees one or
-  two of its five minutes. The overview says "no stored minutes in the window
-  yet" indefinitely.
+  coverage at its minimum window, are empty except at the instant a minute
+  starts; `window=300` sees between none and four of its minutes, depending on
+  where the five-fold batch stands (one in the witness). At its minimum
+  window the overview says "no stored minutes in the window yet" for as long
+  as it runs.
 - **Mechanism.** `coverageJSON` reads `rule_1m` rows with `ts` in
   `[now − window, now)` (`Database.coverage`, `Database.swift:579-597`). The
   open minute is never stored, and folds are written five at a time.
