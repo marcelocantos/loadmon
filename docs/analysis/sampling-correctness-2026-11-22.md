@@ -595,7 +595,17 @@ _pending_
 
 ## 8. What was kept from the 2026-11-21 Codex partials
 
-_pending_
+The four files in
+`/Users/marcelo/master/analysis-partials-2026-11-21/loadmon-filler_analysis-2026-11-21/docs/analysis/`
+were read in full and run unchanged (copied verbatim into
+`sampling-correctness-2026-11-22/codex-2026-11-21/`; Pueue 1645).
+
+| File | Verdict | Use here |
+|---|---|---|
+| `run_sampling_analysis.py` | Sound: copying the product sources into a throwaway package keeps analysis tests out of the repository's build. It could not simulate a restart, because `Daemon` reads the real clock for `started`. | Adapted into `run.py`, which adds the injectable wall clock (section 7) and proves the substitution is the only change. The original is not kept. |
+| `APIAnalysis.swift` | Sound. All six tests pass and print what they claim. | Kept verbatim. Witnesses for D2 (`apiLongTickIncludesCPUOutsideRequestedWindow`, both the window and the series step), D6 (`apiRestartSeriesDropsCommittedRecentHistory`), D15, D14, and section 6 (`apiHealthRowsRestartsAtZeroWithoutLosingStoredRows`). |
+| `StorageAnalysis.swift` | Sound. All five pass. | Kept verbatim. Witnesses for D11's storage half (`storageLateMinuteCannotRepairCommittedHour`), D13, D9's hour half, F5 (`storageDuplicateSecondLosesItsEarlierPeak`), and a control that holds (`storageRestartAndRepeatedHourlyConserveQuantizedTotals`). |
+| `SamplingAnalysis.swift` | Partly sound. `boundaryAndGapReproductions` (D3) and `failedListingGapPreservesCounterTotal` (I1 holds) are right. `seededSamplingDifferential` fails its own `latest.cpu` expectation, and that failure is the harness's: its fake counters round each step separately (`busy += round(d × cores × 100)`), so the counter ratio is not `cores / ncpu` (9.5% read against 9.375% expected). Its window and minute mismatches are D2 and D3; its clock-jump expectations rest on a contract it never stated; it runs simulated time ahead of the real clock, so it cannot check a window across a restart. | Kept verbatim for the record. Its differential is replaced by `Differential.swift` and `Reference.swift`. |
 
 ## 9. Coverage
 
