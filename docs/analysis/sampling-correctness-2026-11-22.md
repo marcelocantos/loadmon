@@ -6,8 +6,6 @@ was changed. Supporting files are under
 throwaway package to run, so `swift build` and `swift test` in the repository
 never see them.
 
-Status: in progress. Sections marked _pending_ are not written yet.
-
 ## 1. What the system is
 
 From the code, not the documents.
@@ -667,7 +665,86 @@ windows that reach back into an earlier life of the daemon. Every difference
 beyond quantization is counted; `over1pct` and `over10pct` count those whose
 error is more than 1% and 10% of the expected value.
 
-_Results: pending the full run (Pueue 1656)._
+### Results
+
+Pueue 1674 (`results/pueue-1674-rerun.log`): 16 seeds × 1,200 steps per
+family, 1,541 s. Each cell is differences / comparisons, with the number over
+10% in brackets; `restart+r` is the restart family's windows that reach back
+into an earlier life. Pueue 1656 (`results/pueue-1656-full.log`) ran the same
+timelines with all witnesses and the Codex files; its only differences from
+1674 are 4 to 21 per family in `latest`, `process` and the system totals, every
+one after two 0.1 s ticks in a row. That was the harness's fault: it compared
+the 0.2 s threshold in floating point where the product compares whole
+nanoseconds. 1674 compares nanoseconds.
+
+| Field | aligned | steady | sleep | restart | restart+r | clock | probes |
+|---|---|---|---|---|---|---|---|
+| `latest.cpu` | 0/3856 | 0/6295 | 0/6425 | 0/6176 | – | 0/6403 | 0/7325 |
+| `latest.net_bytes_per_sec` | 0/3856 | 0/6295 | 0/6425 | 0/6176 | – | 0/6403 | 0/7325 |
+| `process.cpu` | 0/11568 | 0/18885 | 0/19275 | 0/18528 | – | 0/19209 | 0/21975 |
+| `window.cpu_core_seconds` | 0/30848 | 38976/50376 (8967) | 41969/51408 (10629) | 18643/26170 (6931) | 19772/23382 (3058) | 31439/51232 (10360) | 44809/58616 (9962) |
+| `window.written_bytes` | 0/30848 | 37141/50376 (8202) | 40752/51408 (9831) | 17374/26170 (6180) | 18691/23382 (3135) | 30096/51232 (9208) | 43014/58616 (8961) |
+| `series.cpu_core_seconds` | 0/7712 | 12587/12594 (12295) | 12772/12852 (11524) | 4078/4088 (3872) | 8293/8300 (8276) | 12613/12808 (11797) | 14644/14654 (14105) |
+| `window.seconds` | 0/15424 | 0/25188 | 0/25704 | 465/13085 (169) | 1760/11691 (226) | 279/25616 (201) | 4/29308 (4) |
+| `window.system_core_seconds` | 0/15424 | 0/25188 | 12306/25704 (11708) | 0/13085 | 11689/11691 (8549) | 2012/25616 (1106) | 22502/29308 (1179) |
+| `window.system_observed_seconds` | 0/15424 | 0/25188 | 0/25704 | 0/13085 | 11688/11691 (8683) | 2012/25616 (1141) | 0/29308 |
+| `window.system_cpu_cores` | 0/15424 | 25161/25188 (856) | 25689/25704 (12519) | 13060/13085 (2094) | 11691/11691 (7361) | 25607/25616 (10822) | 29292/29308 (1405) |
+| `window.unobserved_cores` | 0/15424 | 24179/25188 (11708) | 24669/25704 (20194) | 12139/13085 (8581) | 11669/11691 (11210) | 24664/25616 (21131) | 28132/29308 (25325) |
+| `fold.wl_1m_total_ms` | 0/32 | 0/32 | 0/32 | 0/32 | – | 0/32 | 0/32 |
+| `fold.wl_1m_minute_ms` | 0/3187 | 5018/5129 (3184) | 15330/15478 (13473) | 5244/5417 (3395) | – | 4786/4914 (3113) | 4912/5037 (3073) |
+| `fold.wl_1h_equals_minutes` | 0/64 | 0/96 | 0/289 | 0/108 | – | 7/191 (1) | 0/96 |
+| `fold.sys_5s_net_total` | 0/16 | 0/16 | 0/16 | 0/16 | – | 16/16 | 16/16 |
+| `fold.sys_5s_row_present` | 0/19200 | 0/17370 | 0/17427 | 0/17175 | – | 0/17336 | 719/17483 (719) |
+| `fold.sys_5s_row_net` | 0/19200 | 0/17370 | 0/17427 | 0/17175 | – | 231/17336 (215) | 11/16764 (11) |
+| `fold.sys_5s_row_cpu` | 0/19200 | 286/17370 (66) | 274/17427 (74) | 277/17175 (81) | – | 410/17336 (193) | 273/16764 (89) |
+| `fold.sys_1m_net_equals_rows` | 0/1616 | 0/2260 | 0/2448 | 0/2360 | – | 1/2192 (1) | 0/2199 |
+| `fold.sys_1m_cpu_avg` | 0/1616 | 1910/2260 (339) | 2003/2448 (399) | 1966/2360 (343) | – | 1868/2192 (307) | 1926/2204 (380) |
+| `fold.sys_1h_net_equals_minutes` | 0/32 | 0/48 | 0/145 | 0/54 | – | 2/96 | 0/48 |
+| `coverage.total_core_seconds` | 0/16 | 0/16 | 16/16 (16) | 0/16 | – | 1/16 | 16/16 |
+| `samples.count` | 0/16 | 0/16 | 0/16 | 0/16 | – | 6/16 | 16/16 |
+
+How each column reads:
+
+- **`aligned`** (ticks exactly five seconds apart from a minute boundary,
+  queried on a tick) matches the reference in every one of the 290,000
+  comparisons. That is the harness's check on itself: with no late tick, no
+  partial tick at a window edge and no boundary tick split across minutes, the
+  reference and the product agree to the nanosecond and the byte.
+- **The live values hold everywhere.** `latest.*` and `process.cpu`: 0
+  differences in 36,480 and 109,440 comparisons across all six families,
+  including late ticks, gaps, sleeps, restarts, steps and failed probes (I1).
+  The system's window totals clip correctly: `window.system_core_seconds`
+  and `.system_observed_seconds` match in `steady` and `restart`.
+- **Stored totals hold except where a defect says otherwise.**
+  `fold.wl_1m_total_ms` matches in every family (I5); `wl_1h` equals its
+  minutes except in `clock` (D11); `sys_5s` traffic is exact except in `clock`
+  (D10) and `probes` (a failed volume probe stores no row: documented);
+  coverage's machine CPU is exact except in `sleep` (D1) and `probes` (D12).
+- **Window CPU, writes and series** differ in every non-aligned family: D2
+  (whole ticks at the window edge; series rows × 5 s), with D7 in `restart+r`
+  and D6 in `restart+r`'s series (8,276 of 8,300 over 10%).
+- **System rates and `unobserved`** differ in every non-aligned family. In
+  `steady` most differences are under 10% (856 of 25,161): the window's
+  workload rates count the seconds since the last tick, the system's do not
+  (D4). In `sleep` they are D1 (12,519 over 10%); in `restart+r`, D13; in
+  `probes`, D12. `unobserved` also inherits D2's overcount, which clamps it to
+  0 (11,708 over 10% in `steady`).
+- **`window.seconds`** differs in `restart` and `restart+r` (D4's
+  "since the restart or since the window's start", D7's rounded start).
+- **Minute rows** (`fold.wl_1m_minute_ms`) differ in every non-aligned
+  family: D3. `fold.sys_1m_cpu_avg`: D9. `fold.sys_5s_row_cpu`: the same-second
+  merge keeps the later CPU (F5), and in `clock`, a backward step that ends a
+  tick in a second an earlier tick already used.
+- **`clock`** is placed by the end-anchored contract, which the product does
+  not claim to follow; its window and system figures are reported but are not
+  findings by themselves. The storage-level differences are: D10
+  (`sys_5s_row_net`, `sys_5s_net_total`), D11 (`wl_1h`, `sys_1h`), and one
+  `sys_1m` minute whose traffic differs from its rows, because `Daemon.stop`
+  writes every buffered sample under the current minute's batch
+  (`Daemon.swift:268-270`) and so does not recompute the minute of a sample a
+  backward step left behind (part of D10). `samples.count` and coverage in
+  `clock` differ because after a net backward step some stored rows are dated
+  after the final `now` and fall outside the query.
 
 ## 8. What was kept from the 2026-11-21 Codex partials
 

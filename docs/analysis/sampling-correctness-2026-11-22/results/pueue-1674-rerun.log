@@ -1,0 +1,241 @@
+┌──────────────────────────────────────┐
+│ Task 1674:    completed successfully │
+└──────────────────────────────────────┘
+Command: env ANALYSIS_SEEDS=16 ANALYSIS_STEPS=1200 uv run docs/analysis/sampling-correctness-2026-11-22/run.py --filter seededDifferential 
+   Path: /Users/marcelo/.t3/worktrees/loadmon/filler-analysis-2026-11-f16ab4f72caaf5e1                                                     
+  Label: loadmon analysis: full differential rerun (ns threshold)                                                                          
+  Start: Mon, 23 Nov 2026 13:35:25 +1100                                                                                                   
+    End: Mon, 23 Nov 2026 14:02:50 +1100                                                                                                   
+
+output:
+{"clock_substitutions": {"Sources/LoadmonDaemonKit/Daemon.swift": 7, "Sources/LoadmonDaemonKit/DaemonAPI.swift": 2, "Sources/LoadmonDaemonKit/Database.swift": 1, "Sources/LoadmonDaemonKit/Detector.swift": 3, "Sources/LoadmonDaemonKit/LocationAPI.swift": 1, "Sources/LoadmonDaemonKit/LocationMonitor.swift": 6, "Sources/LoadmonDaemonKit/OverviewAPI.swift": 1, "Sources/LoadmonDaemonKit/VolumeWalk.swift": 2}, "head": "81ac015c2f9c6eaac0b69e854e761b2326d2ab2e", "product_source_sha256": {"Sources/LoadmonDaemonKit/Attribution.swift": "60649280331a1a244ef807a64e5997e447d5df7ac3251857788bac2c9b6667b9", "Sources/LoadmonDaemonKit/Command.swift": "60e014e61260d561a1d2b0de368c3d2fd8038e76da5a47c6fd8a38e65a302dea", "Sources/LoadmonDaemonKit/Config.swift": "b6bd9b124f7913c1ebb557f5546eacfbade09410438dc89b9d8ee44f010d3906", "Sources/LoadmonDaemonKit/Daemon.swift": "2c5aad00f000f024790d91d4efeb94e2d12ac480ee5ec590c8210b6c1207b663", "Sources/LoadmonDaemonKit/DaemonAPI.swift": "def5f84ff1b5d875185659309cc994536e2bc99666adc41968175057c55acf2d", "Sources/LoadmonDaemonKit/Database.swift": "1c1d4396c25a29461ce66e04fd570227056712bc92c4c0523071c8d1e1f0cd5b", "Sources/LoadmonDaemonKit/Detector.swift": "25235a145a7d9bec06673acb4d5ae734e48ffa14ae79bd75b34560043631a9ce", "Sources/LoadmonDaemonKit/FileWatch.swift": "a04320f22b25964e71b094cbaf3d1a908b60ae0312ef8c4bc8f41533efc47ed7", "Sources/LoadmonDaemonKit/IncidentAPI.swift": "48ae0334f13bd3084474f3219f773b7b0678ce9b2548f7f39eddadb9512940fb", "Sources/LoadmonDaemonKit/IncidentJSON.swift": "61f5d826d17daa2d804b57c5a8a16152824620b4b04664fcb2e786c530d9f264", "Sources/LoadmonDaemonKit/Incidents.swift": "29a3d7146e9b83fe80a9b210c30710d2f6de7ad97638e143394fba6b51b5a202", "Sources/LoadmonDaemonKit/KernelProbe.swift": "c8378e10bc19d65bfc65d7f8a6662654df5010f26733a7cc25fdced5f61dfb55", "Sources/LoadmonDaemonKit/Ledger.swift": "a484455ddd041969947f5569f16fa6e92ae181989558954ab22bdff4cc50ca8b", "Sources/LoadmonDaemonKit/LocationAPI.swift": "9353f425ae43087ae606cbe39d05e229e5c82484f17f958a0397f44e38496d72", "Sources/LoadmonDaemonKit/LocationMonitor.swift": "4ec5cbb4b0ec383d0e7c429534d68ea175e3f773371da55f69cb52d13248cb48", "Sources/LoadmonDaemonKit/Locations.swift": "ade014539bc980115ceb9ff565e5a777ca676c19a76584b550dee8c033a7aa60", "Sources/LoadmonDaemonKit/OverviewAPI.swift": "e0d007c2760df7fdfb89576177b496014bf671cabb75ba1a1fc7efe6b6993c29", "Sources/LoadmonDaemonKit/Paths.swift": "b2040fc7d4f7d1af9fc0cf4da8017e9f3977298e48d2256881bc6548a53bbf39", "Sources/LoadmonDaemonKit/ProfileAPI.swift": "c6ac1a87ec5e636bb08567d0f630488c8ebdec60b421a5a764eb6ef5ee4687f5", "Sources/LoadmonDaemonKit/Profiles.swift": "add7144bb290db09285e7d4abe0302376bc61d65f4fdfec23032602eadea8a69", "Sources/LoadmonDaemonKit/Projects.swift": "91721b2586ad0acf3818b09a75d7e84e88dddc31b476693b724b92dea38749c5", "Sources/LoadmonDaemonKit/Rules.swift": "ce4037d13138d9bc8885153dcdd7aaeb0283e0df4f40c816d4fece3b5331ff4c", "Sources/LoadmonDaemonKit/SQLite.swift": "cdd6754fb9f43a1c9f0a01c290468ad53d9df7dba3321cc13bd9198957496f2b", "Sources/LoadmonDaemonKit/Schema.swift": "99567984f703bf70c5ffadb96bbd1c5327e06c83cc8da06e03804fb24f71cbdb", "Sources/LoadmonDaemonKit/SentinelEvents.swift": "25277bd0fc9a332db863075fad0b00890cbac78d6199be1515007222e4f72e7f", "Sources/LoadmonDaemonKit/Streams.swift": "b1f1370b98a9a866d0edecfadea4a5c60dd8e7b362660376fc75741d181e4b04", "Sources/LoadmonDaemonKit/SystemProbe.swift": "21e259e39aca36a2962369428370e0963e6dd0f48d69e3c9f5bac881fc995df1", "Sources/LoadmonDaemonKit/VolumeWalk.swift": "b471bc11a83ae62ecce47817662127e167d4be4c0c7ddc49ae61e8d964e45a20", "Sources/LoadmonDaemonKit/WorkloadAPI.swift": "f4d53e091a6552707472d23fdc4f72535f8bad812ad42cfdf0829a8a4d897ed3", "Sources/LoadmonKit/API.swift": "4a30e6a876950cde6db02fbb5fca4d243246909c82629d84e93d283c4a4ad7af", "Sources/LoadmonKit/Client.swift": "163ec789d880da00343d1a5b96329358ec78e461429390a3e12b9453051336eb", "Sources/LoadmonKit/Models.swift": "9f1bd4d743d94e5797fe8f25281f00e2672bf51838d36117260b46aa1f1dc416", "Sources/LoadmonKit/Policy.swift": "ea990b5e3b8a05bc73d064ea9fdcc157183514a88ec9a779efe3f5ace610b190", "Sources/LoadmonKit/ProcessKey.swift": "747a7e818218b98f955f7a860f1d63db3d8a21ca3f9b42a4d8430fa3110dc9d3"}}
+Building for debugging...
+[Computing dependencies]
+[Pre-planning 1 / 95]
+[Planning deferred tasks]
+[33 / 64]
+[34 / 65] LoadmonKit
+[37 / 105]
+[38 / 105]
+[40 / 105]
+[41 / 105]
+[42 / 105]
+[43 / 105]
+[45 / 105]
+[46 / 105]
+[49 / 105]
+[51 / 105]
+[52 / 105]
+[53 / 105]
+[56 / 105]
+[57 / 105]
+[58 / 105]
+[59 / 105]
+[60 / 105]
+[62 / 105]
+[65 / 105]
+[66 / 105]
+[67 / 105]
+[68 / 105]
+[71 / 105] LoadmonKit
+[74 / 105] LoadmonKit
+[79 / 105] LoadmonKit
+[80 / 105] LoadmonDaemonKit
+[81 / 106] LoadmonKit
+[83 / 106] LoadmonKit
+[83 / 106] LoadmonDaemonKit
+[86 / 126]
+[89 / 126] LoadmonDaemonKit
+[90 / 126] LoadmonDaemonKit
+[92 / 126] LoadmonDaemonKit
+[98 / 126] LoadmonDaemonKit
+[99 / 126] LoadmonDaemonKit
+[101 / 126] LoadmonDaemonKit
+[102 / 126] LoadmonDaemonKit
+[103 / 126] LoadmonDaemonKit
+[104 / 126] LoadmonDaemonKit
+[105 / 126] LoadmonDaemonKit
+[106 / 126] LoadmonDaemonKit
+[107 / 126] LoadmonDaemonKit
+[108 / 126] LoadmonDaemonKit
+[109 / 126] LoadmonDaemonKit
+[109 / 126] AnalysisTests-product
+[109 / 126]
+[110 / 126] AnalysisTests-product
+[111 / 126] LoadmonDaemonKit
+[113 / 126] LoadmonDaemonKit
+[116 / 127]
+[116 / 127] AnalysisTests-product
+[117 / 137]
+[118 / 137]
+[121 / 137] AnalysisTests-product
+[122 / 137] AnalysisTests-product
+[125 / 137] AnalysisTests-product
+[127 / 137] AnalysisTests-product
+[128 / 137] AnalysisTests-product
+[130 / 137] AnalysisTests-product
+[131 / 137] AllIncludingTests
+[131 / 137] AnalysisTests-product
+[133 / 137] AnalysisTests-product
+[134 / 137] AnalysisTests-product
+Build complete! (91.69 sec.)
+◇ Test run started.
+↳ Testing Library Version: 2403
+↳ Target Platform: arm64e-apple-macos14.0
+◇ Test seededDifferential() started.
+ANALYSIS_DIFF_BEGIN seeds=16 steps=1200
+aligned.coverage.total_core_seconds checks=16 mismatches=0
+aligned.fold.sys_1h_net_equals_minutes checks=32 mismatches=0
+aligned.fold.sys_1m_cpu_avg checks=1616 mismatches=0
+aligned.fold.sys_1m_net_equals_rows checks=1616 mismatches=0
+aligned.fold.sys_5s_net_total checks=16 mismatches=0
+aligned.fold.sys_5s_row_cpu checks=19200 mismatches=0
+aligned.fold.sys_5s_row_net checks=19200 mismatches=0
+aligned.fold.sys_5s_row_present checks=19200 mismatches=0
+aligned.fold.wl_1h_equals_minutes checks=64 mismatches=0
+aligned.fold.wl_1m_minute_ms checks=3187 mismatches=0
+aligned.fold.wl_1m_total_ms checks=32 mismatches=0
+aligned.latest.cpu checks=3856 mismatches=0
+aligned.latest.disk_bytes_per_sec checks=3856 mismatches=0
+aligned.latest.net_bytes_per_sec checks=3856 mismatches=0
+aligned.process.cpu checks=11568 mismatches=0
+aligned.samples.count checks=16 mismatches=0
+aligned.series.cpu_core_seconds checks=7712 mismatches=0
+aligned.window.cpu_core_seconds checks=30848 mismatches=0
+aligned.window.seconds checks=15424 mismatches=0
+aligned.window.system_core_seconds checks=15424 mismatches=0
+aligned.window.system_cpu_cores checks=15424 mismatches=0
+aligned.window.system_observed_seconds checks=15424 mismatches=0
+aligned.window.unobserved_cores checks=15424 mismatches=0
+aligned.window.written_bytes checks=30848 mismatches=0
+clock.coverage.total_core_seconds checks=16 mismatches=1 over1pct=1 over10pct=0 worst_rel=0.01004 first=actual:22822.919000;expected:23054.450000;recent:sameSecond,sub,normal,normal;seed:9;step:1199
+clock.fold.sys_1h_net_equals_minutes checks=96 mismatches=2 over1pct=0 over10pct=0 worst_rel=0.0003602 first=actual:579670200.000000;expected:579873000.000000;hour:1899997200;recent:normal,normal,normal,normal;seed:10;step:1199
+clock.fold.sys_1m_cpu_avg checks=2192 mismatches=1868 over1pct=859 over10pct=307 worst_rel=1.862 first=actual:6.755001;expected:5.093023;minute:1900019880;recent:normal,sameSecond,normal,normal;seed:1;step:1199
+clock.fold.sys_1m_net_equals_rows checks=2192 mismatches=1 over1pct=1 over10pct=1 worst_rel=0.5 first=actual:15681300.000000;expected:31362600.000000;minute:1900019940;recent:sameSecond,sub,normal,normal;seed:9;step:1199
+clock.fold.sys_5s_net_total checks=16 mismatches=16 over1pct=9 over10pct=0 worst_rel=0.04815 first=actual:2818138200.000000;expected:2736459900.000000;recent:normal,sameSecond,normal,normal;seed:1;step:1199
+clock.fold.sys_5s_row_cpu checks=17336 mismatches=410 over1pct=252 over10pct=193 worst_rel=3.886 first=actual:23.333333;expected:7.216981;recent:normal,sameSecond,normal,normal;seed:1;step:1199;ts:1900014332
+clock.fold.sys_5s_row_net checks=17336 mismatches=231 over1pct=219 over10pct=215 worst_rel=1 first=actual:10000000.000000;expected:5000000.000000;recent:normal,sameSecond,normal,normal;seed:1;step:1199;ts:1900014592
+clock.fold.sys_5s_row_present checks=17336 mismatches=0
+clock.fold.wl_1h_equals_minutes checks=191 mismatches=7 over1pct=7 over10pct=1 worst_rel=0.1454 first=actual:947538.000000;cell:1899997200/2;expected:1009538.000000;recent:normal,normal,normal,normal;seed:6;step:1199
+clock.fold.wl_1m_minute_ms checks=4914 mismatches=4786 over1pct=4549 over10pct=3113 worst_rel=1e+04 first=actual:119295.000000;expected:111909.422398;minute:1899999600;recent:normal,sameSecond,normal,normal;seed:1;step:1199;workload:owner:test:a
+clock.fold.wl_1m_total_ms checks=32 mismatches=0
+clock.latest.cpu checks=6403 mismatches=0
+clock.latest.disk_bytes_per_sec checks=6403 mismatches=0
+clock.latest.net_bytes_per_sec checks=6403 mismatches=0
+clock.process.cpu checks=19209 mismatches=0
+clock.samples.count checks=16 mismatches=6 over1pct=3 over10pct=0 worst_rel=0.01311 first=actual:1076.000000;expected:1079.000000;recent:late,normal,late,normal;seed:2;step:1199
+clock.series.cpu_core_seconds checks=12808 mismatches=12613 over1pct=12547 over10pct=11797 worst_rel=5.716 first=actual:1.250000;event:normal;expected:1.312500;recent:normal;seed:1;step:0
+clock.window.cpu_core_seconds checks=51232 mismatches=31439 over1pct=21899 over10pct=10360 worst_rel=68.21 first=actual:124.270000;event:normal;expected:122.965198;recent:normal,normal,normal,normal;seed:1;step:10;window:60
+clock.window.seconds checks=25616 mismatches=279 over1pct=278 over10pct=201 worst_rel=5 first=actual:5.000000;event:jump;expected:0.000000;recent:normal,normal,normal,jump;seed:2;step:21;window:60
+clock.window.system_core_seconds checks=25616 mismatches=2012 over1pct=1828 over10pct=1106 worst_rel=29.5 first=actual:353.426342;event:jump;expected:177.327886;recent:normal,normal,normal,jump;seed:1;step:60;window:60
+clock.window.system_cpu_cores checks=25616 mismatches=25607 over1pct=21059 over10pct=10822 worst_rel=719 first=actual:2.000000;event:normal;expected:1.412210;recent:normal;seed:1;step:0;window:60
+clock.window.system_observed_seconds checks=25616 mismatches=2012 over1pct=1861 over10pct=1141 worst_rel=20.88 first=actual:99.332114;event:jump;expected:65.000000;recent:normal,normal,normal,jump;seed:1;step:60;window:60
+clock.window.unobserved_cores checks=25616 mismatches=24664 over1pct=24144 over10pct=21131 worst_rel=2.526e+18 first=actual:0.764316;event:normal;expected:0.176526;recent:normal;seed:1;step:0;window:60
+clock.window.written_bytes checks=51232 mismatches=30096 over1pct=18038 over10pct=9208 worst_rel=3.826e+07 first=actual:28590000.000000;event:normal;expected:28329039.573670;recent:normal,normal,normal,normal;seed:1;step:10;window:60
+probes.coverage.total_core_seconds checks=16 mismatches=16 over1pct=16 over10pct=0 worst_rel=0.03118 first=actual:22888.638000;expected:23481.440000;recent:listingFail,normal,normal,late;seed:1;step:1199
+probes.fold.sys_1h_net_equals_minutes checks=48 mismatches=0
+probes.fold.sys_1m_cpu_avg checks=2204 mismatches=1926 over1pct=1150 over10pct=380 worst_rel=3.465 first=actual:20.833333;expected:20.843466;minute:1900002060;recent:listingFail,normal,normal,late;seed:1;step:1199
+probes.fold.sys_1m_net_equals_rows checks=2199 mismatches=0
+probes.fold.sys_5s_net_total checks=16 mismatches=16 over1pct=15 over10pct=0 worst_rel=0.03542 first=actual:3717865400.000000;expected:3748817400.000000;recent:listingFail,normal,normal,late;seed:1;step:1199
+probes.fold.sys_5s_row_cpu checks=16764 mismatches=273 over1pct=125 over10pct=89 worst_rel=33.37 first=actual:14.166667;expected:14.064004;recent:listingFail,normal,normal,late;seed:1;step:1199;ts:1900007607
+probes.fold.sys_5s_row_net checks=16764 mismatches=11 over1pct=11 over10pct=11 worst_rel=1 first=actual:0.000000;expected:50000.000000;recent:normal,sameSecond,normal,normal;seed:3;step:1199;ts:1899999611
+probes.fold.sys_5s_row_present checks=17483 mismatches=719 over1pct=719 over10pct=719 worst_rel=1 first=actual:0.000000;expected:1.000000;recent:listingFail,normal,normal,late;seed:1;step:1199;ts:1900000325
+probes.fold.wl_1h_equals_minutes checks=96 mismatches=0
+probes.fold.wl_1m_minute_ms checks=5037 mismatches=4912 over1pct=4648 over10pct=3073 worst_rel=420.4 first=actual:321700.000000;expected:114844.069481;minute:1899999660;recent:listingFail,normal,normal,late;seed:1;step:1199;workload:owner:test:a
+probes.fold.wl_1m_total_ms checks=32 mismatches=0
+probes.latest.cpu checks=7325 mismatches=0
+probes.latest.disk_bytes_per_sec checks=7325 mismatches=0
+probes.latest.net_bytes_per_sec checks=7325 mismatches=0
+probes.process.cpu checks=21975 mismatches=0
+probes.samples.count checks=16 mismatches=16 over1pct=16 over10pct=0 worst_rel=0.0536 first=actual:1056.000000;expected:1100.000000;recent:listingFail,normal,normal,late;seed:1;step:1199
+probes.series.cpu_core_seconds checks=14654 mismatches=14644 over1pct=14622 over10pct=14105 worst_rel=0.843 first=actual:75.000000;event:normal;expected:78.029999;recent:normal,normal,normal,normal;seed:1;step:5
+probes.window.cpu_core_seconds checks=58616 mismatches=44809 over1pct=25455 over10pct=9962 worst_rel=118.6 first=actual:136.147500;event:cpuFail;expected:123.183414;recent:normal,normal,normal,cpuFail;seed:1;step:12;window:60
+probes.window.seconds checks=29308 mismatches=4 over1pct=4 over10pct=4 worst_rel=0.6123 first=actual:5.000000;event:sub;expected:3.101222;recent:sub;seed:1;step:0;window:60
+probes.window.system_core_seconds checks=29308 mismatches=22502 over1pct=20983 over10pct=1179 worst_rel=0.5227 first=actual:150.785233;event:cpuFail;expected:160.785233;recent:normal,normal,normal,cpuFail;seed:1;step:12;window:60
+probes.window.system_cpu_cores checks=29308 mismatches=29292 over1pct=24480 over10pct=1405 worst_rel=0.9213 first=actual:3.500192;event:normal;expected:3.133178;recent:normal,normal,normal,normal;seed:1;step:5;window:60
+probes.window.system_observed_seconds checks=29308 mismatches=0
+probes.window.unobserved_cores checks=29308 mismatches=28132 over1pct=27859 over10pct=25325 worst_rel=3.186e+15 first=actual:0.814759;event:normal;expected:0.447744;recent:normal,normal,normal,normal;seed:1;step:5;window:60
+probes.window.written_bytes checks=58616 mismatches=43014 over1pct=20569 over10pct=8961 worst_rel=780.6 first=actual:72125520.000000;event:cpuFail;expected:72108235.066413;recent:normal,normal,normal,cpuFail;seed:1;step:12;window:60
+restart.coverage.total_core_seconds checks=16 mismatches=0
+restart.fold.sys_1h_net_equals_minutes checks=54 mismatches=0
+restart.fold.sys_1m_cpu_avg checks=2360 mismatches=1966 over1pct=908 over10pct=343 worst_rel=2.205 first=actual:11.790335;expected:15.506587;minute:1900003020;recent:normal,normal,normal,normal;seed:1;step:1199
+restart.fold.sys_1m_net_equals_rows checks=2360 mismatches=0
+restart.fold.sys_5s_net_total checks=16 mismatches=0
+restart.fold.sys_5s_row_cpu checks=17175 mismatches=277 over1pct=119 over10pct=81 worst_rel=6.431 first=actual:17.291667;expected:17.184557;recent:normal,normal,normal,normal;seed:1;step:1199;ts:1900002234
+restart.fold.sys_5s_row_net checks=17175 mismatches=0
+restart.fold.sys_5s_row_present checks=17175 mismatches=0
+restart.fold.wl_1h_equals_minutes checks=108 mismatches=0
+restart.fold.wl_1m_minute_ms checks=5417 mismatches=5244 over1pct=4997 over10pct=3395 worst_rel=61.51 first=actual:30967.000000;expected:30249.411583;minute:1899999600;recent:normal,normal,normal,normal;seed:1;step:1199;workload:owner:test:b
+restart.fold.wl_1m_total_ms checks=32 mismatches=0
+restart.latest.cpu checks=6176 mismatches=0
+restart.latest.disk_bytes_per_sec checks=6176 mismatches=0
+restart.latest.net_bytes_per_sec checks=6176 mismatches=0
+restart.process.cpu checks=18528 mismatches=0
+restart.restored.series.cpu_core_seconds checks=8300 mismatches=8293 over1pct=8293 over10pct=8276 worst_rel=1 first=actual:7.500000;event:sub;expected:296.047500;recent:normal,restart,normal,sub;seed:1;step:20
+restart.restored.window.cpu_core_seconds checks=23382 mismatches=19772 over1pct=12669 over10pct=3058 worst_rel=201 first=actual:21.697000;event:sub;expected:37.473097;recent:normal,restart,normal,sub;seed:1;step:20;window:60
+restart.restored.window.seconds checks=11691 mismatches=1760 over1pct=377 over10pct=226 worst_rel=0.8947 first=actual:259.195699;event:sub;expected:254.469522;recent:normal,restart,normal,sub;seed:1;step:20;window:300
+restart.restored.window.system_core_seconds checks=11691 mismatches=11689 over1pct=10406 over10pct=8549 worst_rel=0.9395 first=actual:41.848395;event:sub;expected:57.716074;recent:normal,restart,normal,sub;seed:1;step:20;window:60
+restart.restored.window.system_cpu_cores checks=11691 mismatches=11691 over1pct=11061 over10pct=7361 worst_rel=28.59 first=actual:1.987103;event:sub;expected:0.961935;recent:normal,restart,normal,sub;seed:1;step:20;window:60
+restart.restored.window.system_observed_seconds checks=11691 mismatches=11688 over1pct=10449 over10pct=8683 worst_rel=0.8917 first=actual:21.060000;event:sub;expected:27.930477;recent:normal,restart,normal,sub;seed:1;step:20;window:60
+restart.restored.window.unobserved_cores checks=11691 mismatches=11669 over1pct=11618 over10pct=11210 worst_rel=5.991e+15 first=actual:1.540570;event:sub;expected:0.147296;recent:normal,restart,normal,sub;seed:1;step:20;window:60
+restart.restored.window.written_bytes checks=23382 mismatches=18691 over1pct=10825 over10pct=3135 worst_rel=6.2e+07 first=actual:3081648.000000;event:sub;expected:3107380.957603;recent:normal,restart,normal,sub;seed:1;step:20;window:60
+restart.samples.count checks=16 mismatches=0
+restart.series.cpu_core_seconds checks=4088 mismatches=4078 over1pct=4065 over10pct=3872 worst_rel=3.736 first=actual:1.250000;event:normal;expected:1.280000;recent:normal;seed:1;step:0
+restart.window.cpu_core_seconds checks=26170 mismatches=18643 over1pct=14236 over10pct=6931 worst_rel=114.3 first=actual:30.967500;event:normal;expected:30.596353;recent:normal,normal,normal,normal;seed:1;step:10;window:60
+restart.window.seconds checks=13085 mismatches=465 over1pct=324 over10pct=169 worst_rel=0.8612 first=actual:51.618523;event:normal;expected:60.000000;recent:sub,normal,normal,normal;seed:1;step:30;window:60
+restart.window.system_core_seconds checks=13085 mismatches=0
+restart.window.system_cpu_cores checks=13085 mismatches=13060 over1pct=8698 over10pct=2094 worst_rel=59 first=actual:2.000000;event:normal;expected:1.595448;recent:normal;seed:1;step:0;window:60
+restart.window.system_observed_seconds checks=13085 mismatches=0
+restart.window.unobserved_cores checks=13085 mismatches=12139 over1pct=11513 over10pct=8581 worst_rel=9.837e+16 first=actual:0.603983;event:normal;expected:0.199431;recent:normal;seed:1;step:0;window:60
+restart.window.written_bytes checks=26170 mismatches=17374 over1pct=11395 over10pct=6180 worst_rel=587.5 first=actual:10817660.000000;event:normal;expected:10814690.824509;recent:normal,normal,normal,normal;seed:1;step:10;window:60
+sleep.coverage.total_core_seconds checks=16 mismatches=16 over1pct=16 over10pct=16 worst_rel=3.546 first=actual:53484.753000;expected:25349.840000;recent:normal,normal,normal,normal;seed:1;step:1199
+sleep.fold.sys_1h_net_equals_minutes checks=145 mismatches=0
+sleep.fold.sys_1m_cpu_avg checks=2448 mismatches=2003 over1pct=922 over10pct=399 worst_rel=7.944 first=actual:13.436611;expected:12.773790;minute:1900025340;recent:normal,normal,normal,normal;seed:1;step:1199
+sleep.fold.sys_1m_net_equals_rows checks=2448 mismatches=0
+sleep.fold.sys_5s_net_total checks=16 mismatches=0
+sleep.fold.sys_5s_row_cpu checks=17427 mismatches=274 over1pct=118 over10pct=74 worst_rel=17.13 first=actual:7.708333;expected:7.815378;recent:normal,normal,normal,normal;seed:1;step:1199;ts:1900019748
+sleep.fold.sys_5s_row_net checks=17427 mismatches=0
+sleep.fold.sys_5s_row_present checks=17427 mismatches=0
+sleep.fold.wl_1h_equals_minutes checks=289 mismatches=0
+sleep.fold.wl_1m_minute_ms checks=15478 mismatches=15330 over1pct=15048 over10pct=13473 worst_rel=256.6 first=actual:128070.000000;expected:89634.665966;minute:1899999600;recent:normal,normal,normal,normal;seed:1;step:1199;workload:owner:test:a
+sleep.fold.wl_1m_total_ms checks=32 mismatches=0
+sleep.latest.cpu checks=6425 mismatches=0
+sleep.latest.disk_bytes_per_sec checks=6425 mismatches=0
+sleep.latest.net_bytes_per_sec checks=6425 mismatches=0
+sleep.process.cpu checks=19275 mismatches=0
+sleep.samples.count checks=16 mismatches=0
+sleep.series.cpu_core_seconds checks=12852 mismatches=12772 over1pct=12734 over10pct=11524 worst_rel=1.297 first=actual:7.500000;event:normal;expected:7.875000;recent:normal;seed:1;step:0
+sleep.window.cpu_core_seconds checks=51408 mismatches=41969 over1pct=24705 over10pct=10629 worst_rel=234.4 first=actual:18.750000;event:late;expected:13.795425;recent:normal,normal,late;seed:1;step:2;window:60
+sleep.window.seconds checks=25704 mismatches=0
+sleep.window.system_core_seconds checks=25704 mismatches=12306 over1pct=12246 over10pct=11708 worst_rel=739 first=actual:139.691563;event:sleep;expected:1.164096;recent:normal,normal,normal,sleep;seed:1;step:123;window:60
+sleep.window.system_cpu_cores checks=25704 mismatches=25689 over1pct=20087 over10pct=12519 worst_rel=861.7 first=actual:2.000000;event:normal;expected:1.191812;recent:normal;seed:1;step:0;window:60
+sleep.window.system_observed_seconds checks=25704 mismatches=0
+sleep.window.unobserved_cores checks=25704 mismatches=24669 over1pct=23947 over10pct=20194 worst_rel=6.577e+18 first=actual:0.957165;event:normal;expected:0.148976;recent:normal;seed:1;step:0;window:60
+sleep.window.written_bytes checks=51408 mismatches=40752 over1pct=20640 over10pct=9831 worst_rel=112.2 first=actual:150000.000000;event:late;expected:110363.399506;recent:normal,normal,late;seed:1;step:2;window:60
+steady.coverage.total_core_seconds checks=16 mismatches=0
+steady.fold.sys_1h_net_equals_minutes checks=48 mismatches=0
+steady.fold.sys_1m_cpu_avg checks=2260 mismatches=1910 over1pct=932 over10pct=339 worst_rel=3.114 first=actual:10.626517;expected:11.628112;minute:1900003020;recent:normal,normal,sub,normal;seed:1;step:1199
+steady.fold.sys_1m_net_equals_rows checks=2260 mismatches=0
+steady.fold.sys_5s_net_total checks=16 mismatches=0
+steady.fold.sys_5s_row_cpu checks=17370 mismatches=286 over1pct=121 over10pct=66 worst_rel=5.707 first=actual:14.166667;expected:14.068223;recent:normal,normal,sub,normal;seed:1;step:1199;ts:1900002911
+steady.fold.sys_5s_row_net checks=17370 mismatches=0
+steady.fold.sys_5s_row_present checks=17370 mismatches=0
+steady.fold.wl_1h_equals_minutes checks=96 mismatches=0
+steady.fold.wl_1m_minute_ms checks=5129 mismatches=5018 over1pct=4744 over10pct=3184 worst_rel=22.17 first=actual:225930.000000;expected:85245.091438;minute:1899999600;recent:normal,normal,sub,normal;seed:1;step:1199;workload:owner:test:a
+steady.fold.wl_1m_total_ms checks=32 mismatches=0
+steady.latest.cpu checks=6295 mismatches=0
+steady.latest.disk_bytes_per_sec checks=6295 mismatches=0
+steady.latest.net_bytes_per_sec checks=6295 mismatches=0
+steady.process.cpu checks=18885 mismatches=0
+steady.samples.count checks=16 mismatches=0
+steady.series.cpu_core_seconds checks=12594 mismatches=12587 over1pct=12564 over10pct=12295 worst_rel=0.8672 first=actual:30.000000;event:late;expected:225.930000;recent:normal,normal,normal,late;seed:1;step:4
+steady.window.cpu_core_seconds checks=50376 mismatches=38976 over1pct=22574 over10pct=8967 worst_rel=392.2 first=actual:195.000000;event:late;expected:86.369509;recent:normal,normal,normal,late;seed:1;step:4;window:60
+steady.window.seconds checks=25188 mismatches=0
+steady.window.system_core_seconds checks=25188 mismatches=0
+steady.window.system_cpu_cores checks=25188 mismatches=25161 over1pct=9243 over10pct=856 worst_rel=0.914 first=actual:2.000000;event:late;expected:1.919322;recent:normal,normal,normal,late;seed:1;step:4;window:60
+steady.window.system_observed_seconds checks=25188 mismatches=0
+steady.window.unobserved_cores checks=25188 mismatches=24179 over1pct=20154 over10pct=11708 worst_rel=4.053e+14 first=actual:0.000000;event:late;expected:0.479831;recent:normal,normal,normal,late;seed:1;step:4;window:60
+steady.window.written_bytes checks=50376 mismatches=37141 over1pct=18209 over10pct=8202 worst_rel=462 first=actual:299000000.000000;event:late;expected:132433246.374130;recent:normal,normal,normal,late;seed:1;step:4;window:60
+ANALYSIS_DIFF_END
+✔ Test seededDifferential() passed after 1541.073 seconds.
+✔ Test run with 1 test in 0 suites passed after 1541.074 seconds.
