@@ -325,9 +325,11 @@ in the kept Codex partials (C-names), and the harness field that shows it
   10,000 bytes for a 5,000-byte interval, and `sys_5s` totals 140,000 for
   135,000 sent. Harness: `clock.fold.sys_5s_row_net`,
   `clock.fold.sys_5s_net_total`.
-- **Smallest fix.** Remove from `buffered` every sample that was handed to a
-  fold (`buffered.removeAll { $0.ts < current + foldSeconds }` after
-  selecting), not only those older than the new minute.
+- **Smallest fix.** Remove the samples handed to a fold from `buffered` when
+  they are selected (`buffered.removeAll { $0.ts >= current && $0.ts <
+  current + foldSeconds }`), as well as those older than the new minute.
+  Removing everything before `current + foldSeconds` would drop the
+  not-yet-folded samples a backward step leaves in earlier minutes.
 
 ### D11. An hour row includes minutes written after its hour was first folded
 
@@ -381,7 +383,9 @@ in the kept Codex partials (C-names), and the harness field that shows it
   restart has more process memory-seconds than machine memory-seconds. C
   `apiCoverageChargesBaselineMemoryWithoutSystemTime` shows a share of 2.0
   where 1.0 is the most possible, on a ledger fed as the daemon feeds it. Fix:
-  pass `elapsed: 0` for the baseline tick.
+  call `recordSystem(cpuNs: 0, memBytes:, elapsed: tickSeconds)` on the
+  baseline tick too (an `elapsed` of 0 would make the ring's rates divide by
+  zero).
 
 ### D15. A live workload's idle process stays in its detail
 
