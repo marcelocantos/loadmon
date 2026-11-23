@@ -144,6 +144,14 @@ in the kept Codex partials (C-names), and the harness field that shows it
   about one system core and 0.98 cores unobserved while the measured
   workloads used 0.02. Harness: `sleep.coverage.total_core_seconds`,
   `sleep.window.system_cpu_cores`, `sleep.window.unobserved_cores`.
+- **Premise, not measured here.** The witness's host counters stop while
+  asleep. `host_statistics(HOST_CPU_LOAD_INFO)` ticks are kept on the
+  kernel's absolute time base, which `man clock_gettime` describes as not
+  incrementing during sleep (`CLOCK_UPTIME_RAW` "is identical to
+  `mach_absolute_time()`"). I did not sleep this host to check. If idle ticks
+  did advance during sleep, `recordSystem` would be right and the sample's
+  `cpu` percent would instead read the sleep-diluted average. Either way the
+  post-wake row misdescribes the hour.
 - **Smallest fix.** Record the host's busy time, not percent × wall:
   `recordSystem(cpuNs: busyTicksDelta × 1e9 / CLK_TCK)` (the counters already
   are core-time), or read `CLOCK_UPTIME_RAW` beside `CLOCK_MONOTONIC` and use
