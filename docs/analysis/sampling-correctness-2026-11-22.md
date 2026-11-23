@@ -284,8 +284,10 @@ the field: Sentinel reads the overview's `health` section
 4. **The reaped-children carry under a clock step or a sleep.** Pending
    credits expire after 60 s of wall time (`Ledger.swift:573`). A sleep or a
    forward step longer than that between a child's exit and its reaper's
-   counter rise would drop a credit and count the child's CPU twice. Not
-   exercised: the fake kernel has no children.
+   counter rise would drop a credit and count the child's CPU twice. Probably
+   rare: matching runs before expiry within a tick (`Ledger.swift:563-573`),
+   so only a rise that lands on a later tick than the post-sleep one is
+   affected. Not exercised: the fake kernel has no children.
 5. **Detector rates after a restart.** The first fold of a life passes
    `seconds = max(60, foldElapsed)` (`Daemon.swift:693`) though it may cover
    less than a minute, so rules see a lower rate for that fold. Incident
