@@ -73,7 +73,8 @@ extension DaemonAPI {
                 }
         }
         let system = daemon.systemTotals(since: now - computed.seconds)
-        let seconds = max(system.seconds, daemon.tickSeconds)
+        let seconds = computed.seconds
+        let memorySeconds = max(system.seconds, daemon.tickSeconds)
         let measuredCores = computed.rows.reduce(0) { $0 + DaemonAPI.number($1, "cpu_cores") }
         let written = computed.rows.reduce(0.0) { $0 + DaemonAPI.number($1, "written_bytes") }
         var out: [String: Any] = [
@@ -84,7 +85,7 @@ extension DaemonAPI {
             "by_mem": top("mem_bytes"),
             "by_written": top("written_bytes"),
             "system": ["cpu_cores": system.coreSeconds / seconds,
-                       "mem_bytes": NSNumber(value: UInt64(system.memByteSeconds / seconds)),
+                       "mem_bytes": NSNumber(value: UInt64(system.memByteSeconds / memorySeconds)),
                        "written_bytes": NSNumber(value: UInt64(written))] as [String: Any],
             "unobserved": ["cpu_cores": max(0, system.coreSeconds / seconds - measuredCores)],
         ]

@@ -56,6 +56,19 @@ public struct RingPoint: Equatable, Sendable {
     public var usage: TickUsage
 }
 
+/// A tick measures (end - elapsed, end]. Counters are uniform within that interval;
+/// gauges and peaks retain their measured values wherever the interval overlaps.
+func intervalFraction(end: Double, elapsed: Double, from: Double, to: Double = .infinity) -> Double {
+    guard elapsed > 0 else { return 0 }
+    let start = end - elapsed
+    if from <= start, to >= end { return 1 }
+    return min(1, max(0, min(end, to) - max(start, from)) / elapsed)
+}
+
+func scaledCounter(_ value: UInt64, by fraction: Double) -> UInt64 {
+    fraction >= 1 ? value : UInt64((Double(value) * max(0, fraction)).rounded())
+}
+
 /// Totals for the minute being folded.
 struct MinuteAcc {
     var cpuNs: UInt64 = 0
@@ -66,8 +79,42 @@ struct MinuteAcc {
     var writtenBytes: UInt64 = 0
     var gpuNs: UInt64 = 0
     var netBytes: UInt64 = 0
+    var procs = 0
+    var memMBSeconds = 0.0
+    private var points: [(point: RingPoint, procs: Int, peak: Int64)] = []
 
-    mutating func add(_ usage: TickUsage, elapsed: Double) {
+    var isEmpty: Bool { points.isEmpty }
+
+    mutating func add(_ usage: TickUsage, elapsed: Double, at: Double, procs: Int = 0) {
+        let cores = elapsed > 0 ? Double(usage.cpuNs &+ usage.reapedNs) / (elapsed * 1e9) : 0
+        points.append((RingPoint(ts: at, elapsed: elapsed, usage: usage), procs, Int64((cores * 1000).rounded())))
+    }
+
+    /// Drain only the part before the fold's end. Keep the exact counter remainder
+    /// for later folds, including when one tick spans several whole minutes.
+    mutating func take(until: Double) -> MinuteAcc {
+        var out = MinuteAcc()
+        var remaining: [(point: RingPoint, procs: Int, peak: Int64)] = []
+        for (point, procs, peak) in points {
+            let fraction = intervalFraction(end: point.ts, elapsed: point.elapsed, from: -.infinity, to: until)
+            let before = point.usage.scaled(by: fraction)
+            if fraction > 0 { out.include(before, elapsed: point.elapsed * fraction, procs: procs, peak: peak) }
+            if fraction < 1 {
+                var after = point.usage
+                after.cpuNs -= before.cpuNs
+                after.reapedNs -= before.reapedNs
+                after.readBytes -= before.readBytes
+                after.writtenBytes -= before.writtenBytes
+                after.gpuNs -= before.gpuNs
+                after.netBytes -= before.netBytes
+                remaining.append((RingPoint(ts: point.ts, elapsed: point.elapsed * (1 - fraction), usage: after), procs, peak))
+            }
+        }
+        points = remaining
+        return out
+    }
+
+    private mutating func include(_ usage: TickUsage, elapsed: Double, procs: Int, peak: Int64) {
         cpuNs &+= usage.cpuNs
         reapedNs &+= usage.reapedNs
         readBytes &+= usage.readBytes
@@ -75,10 +122,22 @@ struct MinuteAcc {
         gpuNs &+= usage.gpuNs
         netBytes &+= usage.netBytes
         memMax = max(memMax, usage.memBytes)
-        if elapsed > 0 {
-            let cores = Double(usage.cpuNs &+ usage.reapedNs) / (elapsed * 1e9)
-            peakMilliCores = max(peakMilliCores, Int64((cores * 1000).rounded()))
-        }
+        self.procs = max(self.procs, procs)
+        memMBSeconds += Double(usage.memBytes >> 20) * elapsed
+        peakMilliCores = max(peakMilliCores, peak)
+    }
+}
+
+extension TickUsage {
+    func scaled(by fraction: Double) -> TickUsage {
+        var out = self
+        out.cpuNs = scaledCounter(cpuNs, by: fraction)
+        out.reapedNs = scaledCounter(reapedNs, by: fraction)
+        out.readBytes = scaledCounter(readBytes, by: fraction)
+        out.writtenBytes = scaledCounter(writtenBytes, by: fraction)
+        out.gpuNs = scaledCounter(gpuNs, by: fraction)
+        out.netBytes = scaledCounter(netBytes, by: fraction)
+        return out
     }
 }
 
@@ -170,17 +229,6 @@ public struct WorkloadPoint: Equatable, Sendable {
     var cpuCores: Double { Double(cpuNs) / 1e9 / elapsed }
 }
 
-struct WorkloadMinute {
-    var cpuNs: UInt64 = 0
-    var peakMilliCores: Int64 = 0
-    var memMax: UInt64 = 0
-    var readBytes: UInt64 = 0
-    var writtenBytes: UInt64 = 0
-    var gpuNs: UInt64 = 0
-    var netBytes: UInt64 = 0
-    var procs = 0
-}
-
 final class WorkloadState {
     let ref: WorkloadRef
     var title: String
@@ -191,7 +239,7 @@ final class WorkloadState {
     var live = 0
     var anchorGoneAt: Double?
     var endedAt: Double?
-    var minute = WorkloadMinute()
+    var minute = MinuteAcc()
     var storedMemMB: Int64?
     /// When `last_seen` was last written, or nil to write it at the next notable minute (🎯T5).
     var seenWrittenAt: Double?
@@ -391,7 +439,7 @@ public final class Ledger {
     /// Name, cwd, workload and parent of every process with a ring, kept after it exits.
     private var ringOwners: [ProcID: (name: String, cwd: String, workload: String, parent: ProcID?)] = [:]
     private var workloads: [String: WorkloadState] = [:]
-    private var ruleMinute: [Int: (cpuNs: UInt64, written: UInt64, memMBSeconds: Double)] = [:]
+    private var ruleMinute: [Int: MinuteAcc] = [:]
     public var config: AttributionConfig
     private var previousTick: Double?
     private var openFromDB: [ProcID: Int64]
@@ -411,10 +459,8 @@ public final class Ledger {
     /// The whole machine over this tick, for coverage's rule-0 row: CPU from the host counters
     /// (core-nanoseconds) and memory in use (bytes).
     public func recordSystem(cpuNs: UInt64, memBytes: UInt64, elapsed: Double) {
-        var row = ruleMinute[0] ?? (0, 0, 0)
-        row.cpuNs &+= cpuNs
-        row.memMBSeconds += Double(memBytes >> 20) * elapsed
-        ruleMinute[0] = row
+        guard let now = previousTick else { return }
+        ruleMinute[0, default: MinuteAcc()].add(TickUsage(cpuNs: cpuNs, memBytes: memBytes), elapsed: elapsed, at: now)
     }
 
     public func tick(
@@ -596,7 +642,7 @@ public final class Ledger {
             let id = ProcID(pid: proc.pid, startUs: proc.startUs)
             guard let entry = entries[id] else { continue }
             let usage = entry.usage
-            entry.minute.add(usage, elapsed: elapsed)
+            entry.minute.add(usage, elapsed: elapsed, at: now)
             if entry.measured {
                 measuredCPU &+= usage.cpuNs &+ usage.reapedNs
                 appendRing(id, point: RingPoint(ts: now, elapsed: elapsed, usage: usage))
@@ -610,11 +656,7 @@ public final class Ledger {
                     state.current.netBytes &+= usage.netBytes
                     state.current.procs += 1
                 }
-                var rule = ruleMinute[entry.workloadRef.rule] ?? (0, 0, 0)
-                rule.cpuNs &+= usage.cpuNs &+ usage.reapedNs
-                rule.written &+= usage.writtenBytes
-                rule.memMBSeconds += Double(usage.memBytes >> 20) * elapsed
-                ruleMinute[entry.workloadRef.rule] = rule
+                ruleMinute[entry.workloadRef.rule, default: MinuteAcc()].add(usage, elapsed: elapsed, at: now)
             } else {
                 unmeasured += 1
             }
@@ -636,17 +678,9 @@ public final class Ledger {
         for state in workloads.values where state.live > 0 || state.current.procs > 0 {
             let point = state.current
             state.lastSeen = now
-            state.minute.cpuNs &+= point.cpuNs
-            state.minute.readBytes &+= point.readBytes
-            state.minute.writtenBytes &+= point.writtenBytes
-            state.minute.gpuNs &+= point.gpuNs
-            state.minute.netBytes &+= point.netBytes
-            state.minute.memMax = max(state.minute.memMax, point.memBytes)
-            state.minute.procs = max(state.minute.procs, point.procs)
-            if elapsed > 0 {
-                let cores = Double(point.cpuNs) / (elapsed * 1e9)
-                state.minute.peakMilliCores = max(state.minute.peakMilliCores, Int64((cores * 1000).rounded()))
-            }
+            state.minute.add(TickUsage(cpuNs: point.cpuNs, memBytes: point.memBytes, readBytes: point.readBytes,
+                                       writtenBytes: point.writtenBytes, gpuNs: point.gpuNs, netBytes: point.netBytes),
+                             elapsed: elapsed, at: now, procs: point.procs)
             let moved = state.ring.last.map { last in
                 (last.memBytes > point.memBytes ? last.memBytes - point.memBytes : point.memBytes - last.memBytes)
                     >= LedgerLimits.ringMemStepBytes || last.procs != point.procs
@@ -662,14 +696,13 @@ public final class Ledger {
     }
 
     /// Closes the minute: notable processes get a row, exited ones are written as ended.
-    public func fold(minute: Int64) -> FoldBatch {
+    public func fold(minute: Int64, until: Double = .infinity) -> FoldBatch {
         var batch = FoldBatch(minute: minute)
         batch.ended = pendingEnded
         pendingEnded = []
         let all = Array(entries.values) + Array(exited.values)
         for entry in all.sorted(by: { $0.id < $1.id }) {
-            let acc = entry.minute
-            entry.minute = MinuteAcc()
+            let acc = entry.minute.take(until: until)
             guard notable(entry, acc) else { continue }
             guard let dbID = store(entry, batch: &batch, depth: 0) else { continue }
             let memMB = Int64(acc.memMax >> 20)
@@ -686,10 +719,10 @@ public final class Ledger {
                 netKB: Int64(acc.netBytes >> 10)
             ))
         }
-        for entry in exited.values {
+        for entry in exited.values where entry.minute.isEmpty {
             if let dbID = entry.dbID, let ended = entry.endedAt { batch.ended.append((dbID, Int64(ended))) }
         }
-        exited.removeAll()
+        exited = exited.filter { !$0.value.minute.isEmpty }
 
         var agentLive = Set<String>()
         for entry in entries.values where !agentLive.contains(entry.workload) {
@@ -700,8 +733,7 @@ public final class Ledger {
         }
         batch.agentLive = agentLive
         for state in workloads.values.sorted(by: { $0.ref.key < $1.ref.key }) {
-            let acc = state.minute
-            state.minute = WorkloadMinute()
+            let acc = state.minute.take(until: until)
             if state.live > 0 { batch.liveKinds[state.ref.key] = state.ref.kind }
             if acc.cpuNs >= LedgerLimits.detectionCPUNs || acc.memMax >= LedgerLimits.detectionMemBytes || acc.writtenBytes > 0 {
                 batch.detection[state.ref.key] = WorkloadFold(cpuNs: acc.cpuNs, memBytes: acc.memMax,
@@ -747,15 +779,16 @@ public final class Ledger {
             if !entry.facts.cwd.isEmpty { batch.cwds[entry.workload, default: [:]][entry.facts.cwd, default: 0] += 1 }
             if !entry.zombie { batch.pids[entry.workload, default: []].append((entry.id.pid, entry.displayName)) }
         }
-        for (rule, acc) in ruleMinute.sorted(by: { $0.key < $1.key }) {
+        for rule in ruleMinute.keys.sorted() {
+            let acc = ruleMinute[rule]!.take(until: until)
             batch.ruleMinutes.append(RuleMinuteRow(
                 rule: rule,
-                cpuMs: Int64(acc.cpuNs / 1_000_000),
-                writtenKB: Int64(acc.written >> 10),
+                cpuMs: Int64((acc.cpuNs &+ acc.reapedNs) / 1_000_000),
+                writtenKB: Int64(acc.writtenBytes >> 10),
                 memMBSeconds: Int64(acc.memMBSeconds.rounded())
             ))
         }
-        ruleMinute.removeAll()
+        ruleMinute = ruleMinute.filter { !$0.value.isEmpty }
         return batch
     }
 
@@ -889,7 +922,7 @@ public final class Ledger {
         return id
     }
 
-    private func notable(_ state: WorkloadState, _ acc: WorkloadMinute) -> Bool {
+    private func notable(_ state: WorkloadState, _ acc: MinuteAcc) -> Bool {
         if acc.cpuNs >= LedgerLimits.notableCPUNs { return true }
         if acc.readBytes &+ acc.writtenBytes >= LedgerLimits.notableIOBytes { return true }
         if acc.netBytes >= LedgerLimits.notableNetBytes { return true }
@@ -959,25 +992,27 @@ public final class Ledger {
     }
 
     /// Every workload with a ring point after `since`, with its totals over that span.
-    public func workloadTotals(since: Double) -> [WorkloadTotals] {
+    public func workloadTotals(since: Double, until: Double = .infinity) -> [WorkloadTotals] {
         var out: [WorkloadTotals] = []
         for state in workloads.values {
             var totals = WorkloadTotals(view: Ledger.view(state), cpuNs: 0, peakCPUCores: 0, memMax: 0,
                                         readBytes: 0, writtenBytes: 0, gpuNs: 0, netBytes: 0, procsMax: 0)
             var any = false
             for point in state.ring where point.ts > since {
+                let fraction = intervalFraction(end: point.ts, elapsed: point.elapsed, from: since, to: until)
+                guard fraction > 0 else { continue }
                 any = true
-                totals.cpuNs &+= point.cpuNs
+                totals.cpuNs &+= scaledCounter(point.cpuNs, by: fraction)
                 totals.peakCPUCores = max(totals.peakCPUCores, point.cpuCores)
                 totals.memMax = max(totals.memMax, point.memBytes)
-                totals.readBytes &+= point.readBytes
-                totals.writtenBytes &+= point.writtenBytes
-                totals.gpuNs &+= point.gpuNs
-                totals.netBytes &+= point.netBytes
+                totals.readBytes &+= scaledCounter(point.readBytes, by: fraction)
+                totals.writtenBytes &+= scaledCounter(point.writtenBytes, by: fraction)
+                totals.gpuNs &+= scaledCounter(point.gpuNs, by: fraction)
+                totals.netBytes &+= scaledCounter(point.netBytes, by: fraction)
                 totals.procsMax = max(totals.procsMax, point.procs)
             }
             // A workload whose memory never moved has one early point; it still holds that memory.
-            if !any, state.live > 0, let last = state.ring.last {
+            if !any, state.live > 0, let last = state.ring.last(where: { $0.ts <= until }) {
                 any = true
                 totals.memMax = last.memBytes
                 totals.procsMax = last.procs
@@ -988,7 +1023,7 @@ public final class Ledger {
     }
 
     /// Processes of one workload (or all, when nil) with ring points after `since`.
-    public func processTotals(workload: String?, since: Double) -> [ProcessTotals] {
+    public func processTotals(workload: String?, since: Double, until: Double = .infinity) -> [ProcessTotals] {
         var out: [ProcessTotals] = []
         for (id, ring) in rings {
             guard let owner = ringOwners[id], workload == nil || owner.workload == workload else { continue }
@@ -997,15 +1032,17 @@ public final class Ledger {
                                        memMax: 0, writtenBytes: 0, readBytes: 0, gpuNs: 0)
             var any = false
             for point in ring where point.ts > since {
+                let fraction = intervalFraction(end: point.ts, elapsed: point.elapsed, from: since, to: until)
+                guard fraction > 0 else { continue }
                 any = true
-                totals.cpuNs &+= point.usage.cpuNs
-                totals.reapedNs &+= point.usage.reapedNs
+                totals.cpuNs &+= scaledCounter(point.usage.cpuNs, by: fraction)
+                totals.reapedNs &+= scaledCounter(point.usage.reapedNs, by: fraction)
                 totals.memMax = max(totals.memMax, point.usage.memBytes)
-                totals.writtenBytes &+= point.usage.writtenBytes
-                totals.readBytes &+= point.usage.readBytes
-                totals.gpuNs &+= point.usage.gpuNs
+                totals.writtenBytes &+= scaledCounter(point.usage.writtenBytes, by: fraction)
+                totals.readBytes &+= scaledCounter(point.usage.readBytes, by: fraction)
+                totals.gpuNs &+= scaledCounter(point.usage.gpuNs, by: fraction)
             }
-            if !any, totals.live, let last = ring.last {
+            if !any, totals.live, let last = ring.last(where: { $0.ts <= until }) {
                 any = true
                 totals.memMax = last.usage.memBytes
             }
