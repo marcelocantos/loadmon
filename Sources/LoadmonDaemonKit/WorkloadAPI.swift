@@ -101,7 +101,7 @@ extension DaemonAPI {
         }
         if requested <= DaemonAPI.ringWindow {
             let ringFrom = max(now - requested, started)
-            for totals in daemon.workloadTotals(since: ringFrom) {
+            for totals in daemon.workloadTotals(since: ringFrom, until: now) {
                 let view = totals.view
                 var a = acc[view.ref.key] ?? Accumulated(key: view.ref.key, kind: view.ref.kind, rule: view.ref.rule, title: view.title)
                 a.view = view
@@ -115,11 +115,12 @@ extension DaemonAPI {
                 a.procs = max(a.procs, totals.procsMax)
                 acc[view.ref.key] = a
             }
-            seconds = now - ringFrom
+            // Unsampled time in the requested wall span contributes zero usage.
+            // Keep this denominator independent of restart time or stored-row presence.
+            seconds = requested
             if let span = storedSpan(requested: requested, now: now) {
                 addStored(from: span.from, to: span.to, cached: true)
                 storedSeconds = span.to - span.from
-                seconds = now - span.from
             }
         } else {
             seconds = min(requested, now - Double(daemon.database.firstWorkloadMinute() ?? Int64(started)))
@@ -221,8 +222,8 @@ extension DaemonAPI {
         var system: [String: Any] = [:]
         var unobserved: [String: Any] = [:]
         if window <= DaemonAPI.ringWindow {
-            let totals = daemon.systemTotals(since: now - window)
-            let seconds = max(totals.seconds, daemon.tickSeconds)
+            let totals = daemon.systemTotals(since: now - computed.seconds)
+            let seconds = computed.seconds
             system["cpu_cores"] = totals.coreSeconds / seconds
             system["mem_bytes"] = NSNumber(value: UInt64(totals.memByteSeconds / seconds))
             unobserved["cpu_cores"] = max(0, totals.coreSeconds / seconds - measuredCores)
@@ -263,14 +264,14 @@ extension DaemonAPI {
         body["window"] = min(window, DaemonAPI.ringWindow)
         body["seconds"] = computed.seconds
         body["stored_seconds"] = computed.storedSeconds
-        let processes = daemon.processTotals(workload: key, since: now - min(window, DaemonAPI.ringWindow))
+        let processes = daemon.processTotals(workload: key, since: now - min(window, DaemonAPI.ringWindow), until: now)
             .sorted { lhs, rhs in
                 let left = lhs.cpuNs &+ lhs.reapedNs
                 let right = rhs.cpuNs &+ rhs.reapedNs
                 if left == right { return lhs.memMax > rhs.memMax }
                 return left > right
             }
-        let seconds = max(daemon.tickSeconds, min(window, DaemonAPI.ringWindow, now - daemon.snapshot().started))
+        let seconds = computed.seconds
         body["processes"] = processes.prefix(DaemonAPI.processRows).map { process -> [String: Any] in
             [
                 "id": process.id.key.text,
@@ -311,9 +312,28 @@ extension DaemonAPI {
         let step: Int
         if from.seconds >= now - DaemonAPI.ringWindow {
             step = Int(daemon.tickSeconds)
-            for point in daemon.workloadRing(key) where point.ts > from.seconds && point.ts <= to.seconds {
-                rows.append([point.ts, point.cpuCores, NSNumber(value: point.memBytes),
-                             NSNumber(value: point.writtenBytes), point.procs])
+            let points = daemon.workloadRing(key)
+            // Keep the existing five columns and fixed step. Spread a late tick over
+            // the buckets it measured, including partial buckets at either query edge.
+            var start = from.seconds
+            while start < min(to.seconds, now) {
+                let end = min(start + Double(step), to.seconds, now)
+                var cpuSeconds = 0.0
+                var written = 0.0
+                var memory: UInt64 = 0
+                var procs = 0
+                var any = false
+                for point in points {
+                    let fraction = intervalFraction(end: point.ts, elapsed: point.elapsed, from: start, to: end)
+                    guard fraction > 0 else { continue }
+                    any = true
+                    cpuSeconds += Double(point.cpuNs) / 1e9 * fraction
+                    written += Double(point.writtenBytes) * fraction
+                    memory = max(memory, point.memBytes)
+                    procs = max(procs, point.procs)
+                }
+                if any { rows.append([end, cpuSeconds / Double(step), NSNumber(value: memory), written, procs]) }
+                start = end
             }
         } else {
             let hourly = from.seconds < now - Double(Retention.wl1m)

@@ -122,7 +122,6 @@ public final class Daemon: @unchecked Sendable {
     private var pendingFolds: [PendingFold] = []
     private var pendingHourlyAt: Int64?
     private var currentMinute: Int64?
-    private var foldElapsed = 0.0
     private var currentHour: Int64?
     private var detailRequestedAt = 0.0
     private var previous: SystemReading?
@@ -301,16 +300,16 @@ public final class Daemon: @unchecked Sendable {
 
     // MARK: Workloads
 
-    public func workloadTotals(since: Double) -> [WorkloadTotals] {
+    public func workloadTotals(since: Double, until: Double = .infinity) -> [WorkloadTotals] {
         ledgerLock.lock()
         defer { ledgerLock.unlock() }
-        return ledger.workloadTotals(since: since)
+        return ledger.workloadTotals(since: since, until: until)
     }
 
-    public func processTotals(workload: String?, since: Double) -> [ProcessTotals] {
+    public func processTotals(workload: String?, since: Double, until: Double = .infinity) -> [ProcessTotals] {
         ledgerLock.lock()
         defer { ledgerLock.unlock() }
-        return ledger.processTotals(workload: workload, since: since)
+        return ledger.processTotals(workload: workload, since: since, until: until)
     }
 
     public func workloadView(_ key: String) -> WorkloadView? {
@@ -582,6 +581,7 @@ public final class Daemon: @unchecked Sendable {
             ledgerLock.unlock()
             return
         }
+        if currentMinute == nil { currentMinute = Int64(now - seconds) / foldSeconds * foldSeconds }
         previous = reading
         if reading.cpuMeasured { previousCPU = (reading.cpuBusy, reading.cpuTotal) }
         let ram = Double(ProcessInfo.processInfo.physicalMemory)
@@ -642,7 +642,6 @@ public final class Daemon: @unchecked Sendable {
         // history, but don't write a system row whose free space was not measured.
         if volume != nil { buffered.append(sample) }
         detector.record(sample, diskMeasured: volume != nil)
-        foldElapsed += seconds
         foldIfDue(now: now)
     }
 
@@ -681,24 +680,29 @@ public final class Daemon: @unchecked Sendable {
 
     private func foldIfDue(now: Double) {
         let minute = Int64(now) / foldSeconds * foldSeconds
-        guard let current = currentMinute else {
+        guard let first = currentMinute else {
             currentMinute = minute
             return
         }
-        guard minute != current else { return }
+        guard minute != first else { return }
+        // A late tick can close several minutes. Drain its interval one boundary
+        // at a time instead of assigning it all to the minute that happened to be open.
+        var current = first
+        repeat {
+            let end = current + foldSeconds
+            ledgerLock.lock()
+            let batch = ledger.fold(minute: current, until: Double(end))
+            ledgerLock.unlock()
+            runDetector(now: Double(end), seconds: Double(foldSeconds), batch: batch)
+            let samples = buffered.filter { $0.ts >= current && $0.ts < end }
+            buffered.removeAll { $0.ts >= current && $0.ts < end }
+            unwritten.append((samples, batch))
+            current = end
+        } while current < minute
         currentMinute = minute
-        ledgerLock.lock()
-        let batch = ledger.fold(minute: current)
-        ledgerLock.unlock()
-        let seconds = max(Double(foldSeconds), foldElapsed)
-        foldElapsed = 0
-        runDetector(now: Double(minute), seconds: seconds, batch: batch)
-        let samples = buffered.filter { $0.ts >= current && $0.ts < current + foldSeconds }
-        buffered.removeAll { $0.ts < minute }
         let hour = Int64(now) / Defaults.hourSeconds
         let runHourly = currentHour.map { $0 != hour } ?? false
         currentHour = hour
-        unwritten.append((samples, batch))
         guard unwritten.count >= Defaults.foldsPerWrite || runHourly else { return }
         let pending = unwritten
         unwritten = []
@@ -786,8 +790,8 @@ public final class Daemon: @unchecked Sendable {
     /// A workload's heaviest processes over a window, by one dimension.
     func heaviest(workload: String, by dimension: Dimension, window: Double, now: Double) -> [EvidenceProcess] {
         let since = now - window
-        let rows = processTotals(workload: workload, since: since)
-        let seconds = max(tickSeconds, min(window, now - snapshot().started))
+        let rows = processTotals(workload: workload, since: since, until: now)
+        let seconds = max(tickSeconds, window)
         func measure(_ row: ProcessTotals) -> Double {
             switch dimension {
             case .cpu: return Double(row.cpuNs &+ row.reapedNs)

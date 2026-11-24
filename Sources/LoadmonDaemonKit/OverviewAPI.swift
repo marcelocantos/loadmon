@@ -73,7 +73,7 @@ extension DaemonAPI {
                 }
         }
         let system = daemon.systemTotals(since: now - computed.seconds)
-        let seconds = max(system.seconds, daemon.tickSeconds)
+        let seconds = computed.seconds
         let measuredCores = computed.rows.reduce(0) { $0 + DaemonAPI.number($1, "cpu_cores") }
         let written = computed.rows.reduce(0.0) { $0 + DaemonAPI.number($1, "written_bytes") }
         var out: [String: Any] = [

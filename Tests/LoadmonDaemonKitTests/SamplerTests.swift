@@ -206,6 +206,146 @@ func samplerRetriesRolledBackFolds(atShutdown: Bool) async throws {
     #expect(totals.seconds == 60)
 }
 
+@Test func workloadAndProcessWindowsClipAnOverrun() throws {
+    let fixture = try SamplerFixture()
+    defer { fixture.close() }
+    fixture.tick(0)
+    fixture.tick(5)
+    fixture.kernel.burn(fixture.pid, 75_000_000_000)
+    fixture.kernel.procs[fixture.pid]!.written = 75 << 20
+    fixture.tick(80)
+
+    let from = fixture.start + 20
+    let workload = try #require(fixture.daemon.workloadTotals(since: from).first)
+    let process = try #require(fixture.daemon.processTotals(workload: workload.view.ref.key, since: from).first)
+    #expect(workload.cpuNs == 60_000_000_000)
+    #expect(workload.writtenBytes == 60 << 20)
+    #expect(process.cpuNs == 60_000_000_000)
+    #expect(process.writtenBytes == 60 << 20)
+    #expect(workload.peakCPUCores == 1)
+
+    let api = DaemonAPI(daemon: fixture.daemon, disk: { nil })
+    for path in ["/v1/workloads", "/v1/workloads/\(workload.view.ref.key)", "/v1/overview"] {
+        let reply = api.reply(method: "GET", target: "\(path)?window=60", now: fixture.start + 80)
+        let body = try #require(try JSONSerialization.jsonObject(with: reply.body) as? [String: Any])
+        let rows = (body["workloads"] as? [[String: Any]])
+            ?? ((body["workloads"] as? [String: Any])?["by_cpu"] as? [[String: Any]]) ?? [body]
+        #expect(rows.first?["cpu_cores"] as? Double == 1)
+        #expect((rows.first?["written_bytes"] as? NSNumber)?.uint64Value == 60 << 20)
+        if let processes = body["processes"] as? [[String: Any]] {
+            #expect(processes.first?["cpu_cores"] as? Double == 1)
+        }
+    }
+}
+
+@Test(arguments: [false, true])
+func minuteFoldsSplitTicksAcrossEveryBoundary(firstTickIsLate: Bool) throws {
+    let fixture = try SamplerFixture()
+    defer { fixture.close() }
+    fixture.tick(0)
+    if !firstTickIsLate {
+        fixture.kernel.burn(fixture.pid, 5_000_000_000)
+        fixture.tick(5)
+    }
+    let duration: UInt64 = firstTickIsLate ? 195 : 190
+    fixture.kernel.burn(fixture.pid, duration * 1_000_000_000)
+    fixture.kernel.procs[fixture.pid]!.written = duration << 20
+    fixture.tick(195)
+    let live = try #require(fixture.daemon.snapshot().processes.values.first)
+    let id = live.id
+    let key = live.workload
+    fixture.stop()
+    let db = try Database(path: fixture.daemon.options.databasePath)
+    defer { db.close() }
+    let proc = try #require(db.storedProc(id))
+    let from = Int64(fixture.start)
+    let rows = db.procSeries(dbID: proc.dbID, from: from, to: from + 240, hourly: false, limit: 10)
+    #expect(rows.map(\.ts) == [from, from + 60, from + 120, from + 180])
+    #expect(rows.map(\.cpuMs) == [60_000, 60_000, 60_000, 15_000])
+    let workload = db.workloadSeries(key: key, from: from, to: from + 240, hourly: false)
+    #expect(workload.map(\.cpuMs) == [60_000, 60_000, 60_000, 15_000])
+    let expectedWrites: [Int64] = [firstTickIsLate ? 60 : 55, 60, 60, 15].map { $0 * 1024 }
+    #expect(workload.map(\.writtenKB) == expectedWrites)
+}
+
+@Test func workloadSeriesConservesUsageAtBothWindowEdges() throws {
+    let fixture = try SamplerFixture()
+    defer { fixture.close() }
+    fixture.tick(0)
+    fixture.tick(5)
+    fixture.kernel.burn(fixture.pid, 75_000_000_000)
+    fixture.kernel.procs[fixture.pid]!.written = 75 << 20
+    fixture.tick(80)
+    let key = try #require(fixture.daemon.snapshot().processes.values.first?.workload)
+    let api = DaemonAPI(daemon: fixture.daemon, disk: { nil })
+    for (from, to) in [(20.0, 80.0), (20.25, 50.5), (5.0, 80.0)] {
+        let reply = api.reply(method: "GET", target: "/v1/workloads/\(key)/series?from=\(fixture.start + from)&to=\(fixture.start + to)", now: fixture.start + 80)
+        let body = try #require(try JSONSerialization.jsonObject(with: reply.body) as? [String: Any])
+        let rows = try #require(body["rows"] as? [[Double]])
+        let step = try #require(body["step"] as? Double)
+        #expect(abs(rows.reduce(0) { $0 + $1[1] * step } - (to - from)) < 1e-8)
+        #expect(abs(rows.reduce(0) { $0 + $1[3] } - (to - from) * Double(1 << 20)) < 1)
+        #expect(rows.allSatisfy { $0[0] > fixture.start + from && $0[0] <= fixture.start + to })
+    }
+}
+
+@Test func incidentEvidenceClipsAtTheFoldBeingEvaluated() throws {
+    let fixture = try SamplerFixture()
+    defer { fixture.close() }
+    fixture.tick(0)
+    fixture.kernel.burn(fixture.pid, 5_000_000_000)
+    fixture.tick(5)
+    fixture.kernel.burn(fixture.pid, 75_000_000_000)
+    fixture.kernel.procs[fixture.pid]!.written = 75 << 20
+    fixture.tick(80)
+    let key = try #require(fixture.daemon.snapshot().processes.values.first?.workload)
+    let evidence = try #require(fixture.daemon.heaviest(workload: key, by: .cpu, window: 60, now: fixture.start + 60).first)
+    #expect(evidence.cpuCores == 1)
+    #expect(evidence.writtenBytes == 55 << 20)
+}
+
+@Test func systemAndWorkloadsUseTheSameWindowSeconds() throws {
+    let fixture = try SamplerFixture()
+    defer { fixture.close() }
+    var reading = SystemReading(mono: 0, cpuBusy: 0, cpuTotal: 1,
+                                gpuDevice: 0, gpuTimeByPid: [:], diskReadTime: 0, diskWriteTime: 0,
+                                diskReadBytes: 0, diskWriteBytes: 0, diskDevice: "", netRx: 0, netTx: 0,
+                                netIface: "", linkMbps: 0, wifi: false)
+    fixture.daemon.tick(reading: reading, now: fixture.start, source: fixture.kernel)
+    fixture.kernel.burn(fixture.pid, 60_000_000_000)
+    reading.mono = 60_000_000_000
+    reading.cpuBusy = 6_000
+    reading.cpuTotal += 6_000 * UInt32(fixture.daemon.ncpu)
+    fixture.daemon.tick(reading: reading, now: fixture.start + 60, source: fixture.kernel)
+    let api = DaemonAPI(daemon: fixture.daemon, disk: { nil })
+    // The request trails the last tick; the missing twenty seconds must be treated
+    // the same on both sides of system - measured, including overview's reuse.
+    for (path, window) in [("/v1/workloads", 60.0), ("/v1/overview", 60.0),
+                           ("/v1/workloads", 300.0), ("/v1/overview", 300.0)] {
+        let reply = api.reply(method: "GET", target: "\(path)?window=\(window)", now: fixture.start + 80)
+        let root = try #require(try JSONSerialization.jsonObject(with: reply.body) as? [String: Any])
+        let body = path == "/v1/overview" ? try #require(root["workloads"] as? [String: Any]) : root
+        let system = try #require(body["system"] as? [String: Any])
+        let unobserved = try #require(body["unobserved"] as? [String: Any])
+        let systemCores = try #require(system["cpu_cores"] as? Double)
+        let unobservedCores = try #require(unobserved["cpu_cores"] as? Double)
+        let expected = min(60, window - 20) / window
+        #expect(body["seconds"] as? Double == window)
+        #expect(abs(systemCores - expected) < 1e-9)
+        #expect(abs(unobservedCores) < 1e-9)
+    }
+}
+
+@Test func aWindowKeepsItsWallSpanDuringStartupWithoutStoredMinutes() throws {
+    let fixture = try SamplerFixture()
+    defer { fixture.close() }
+    let api = DaemonAPI(daemon: fixture.daemon, disk: { nil })
+    let now = fixture.daemon.snapshot().started + 30
+    let totals = api.totals(window: 300, now: now)
+    #expect(totals.seconds == 300)
+    #expect(totals.storedSeconds == 0)
+}
+
 @Test func workloadPeakKeepsAnEarlierFasterTick() throws {
     let fixture = try SamplerFixture()
     defer { fixture.close() }
@@ -257,9 +397,10 @@ func samplerRetriesRolledBackFolds(atShutdown: Bool) async throws {
         #expect(reply.status == 200)
         let body = try #require(try JSONSerialization.jsonObject(with: reply.body) as? [String: Any])
         let rows = try #require(body["rows"] as? [[Double]])
-        #expect(rows.count == 1)
-        #expect(rows.first?[0] == fixture.start + 80)
-        #expect(rows.first?[1] == 1)
+        #expect(rows.count == 15)
+        #expect(rows.last?[0] == fixture.start + 80)
+        #expect(abs(rows.reduce(0) { $0 + $1[1] * fixture.daemon.tickSeconds }
+                    - (fixture.start + 80 - from)) < 1e-9)
     }
 }
 
@@ -313,7 +454,7 @@ func samplerRetriesRolledBackFolds(atShutdown: Bool) async throws {
 @Test func anOverrunCountsAsTheFullDurationForCPURules() throws {
     let fixture = try SamplerFixture(config: """
         {"scope":{"only":["svc:worker"]},"locations":{"enabled":false},"profiles":{"enabled":false},
-         "rules":{"cpu_runaway":{"cores":0.9,"seconds":80}}}
+         "rules":{"cpu_runaway":{"cores":0.9,"seconds":120}}}
         """)
     defer { fixture.close() }
     fixture.tick(0)
@@ -321,6 +462,11 @@ func samplerRetriesRolledBackFolds(atShutdown: Bool) async throws {
     fixture.tick(5)
     fixture.kernel.burn(fixture.pid, 75_000_000_000)
     fixture.tick(80)
+    // Only the first sixty seconds have closed; the remaining twenty still
+    // belong to the open minute. The rule sees them when that minute closes.
+    #expect(!fixture.daemon.detector.openIncidents().contains { $0.rule == .cpuRunaway })
+    fixture.kernel.burn(fixture.pid, 40_000_000_000)
+    fixture.tick(120)
     #expect(fixture.daemon.detector.openIncidents().contains { $0.rule == .cpuRunaway })
 }
 

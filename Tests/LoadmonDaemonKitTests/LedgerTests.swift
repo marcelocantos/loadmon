@@ -108,6 +108,80 @@ final class Harness {
 
 let ms: UInt64 = 1_000_000
 
+@Test func minuteSlicesConserveAllCountersAndKeepGauges() {
+    var acc = MinuteAcc()
+    let usage = TickUsage(cpuNs: 190_000_000_000, reapedNs: 95_000_000_000, memBytes: 128 << 20,
+                          readBytes: 190 << 20, writtenBytes: 380 << 20, gpuNs: 95_000_000_000,
+                          netBytes: 570 << 20)
+    acc.add(usage, elapsed: 190, at: 195, procs: 3)
+    let slices = [60.0, 120, 180, 240].map { acc.take(until: $0) }
+    #expect(slices.map(\.cpuNs) == [55, 60, 60, 15].map { UInt64($0) * 1_000_000_000 })
+    #expect(slices.reduce(0) { $0 + $1.cpuNs } == usage.cpuNs)
+    #expect(slices.reduce(0) { $0 + $1.reapedNs } == usage.reapedNs)
+    #expect(slices.reduce(0) { $0 + $1.readBytes } == usage.readBytes)
+    #expect(slices.reduce(0) { $0 + $1.writtenBytes } == usage.writtenBytes)
+    #expect(slices.reduce(0) { $0 + $1.gpuNs } == usage.gpuNs)
+    #expect(slices.reduce(0) { $0 + $1.netBytes } == usage.netBytes)
+    #expect(slices.allSatisfy { $0.memMax == usage.memBytes && $0.procs == 3 && $0.peakMilliCores == 1500 })
+    #expect(slices.reduce(0) { $0 + $1.memMBSeconds } == 128 * 190)
+    #expect(acc.isEmpty)
+}
+
+@Test func ringWindowsClipEveryCounterAtBothEdges() throws {
+    let kernel = FakeKernel()
+    kernel.spawn(42, parent: 1)
+    kernel.procs[42]!.mem = 128 << 20
+    let ledger = Ledger()
+    _ = ledger.tick(now: 0, elapsed: 5, source: kernel, gpu: [42: 0], net: [42: 0])
+    kernel.burn(42, 75_000_000_000)
+    kernel.procs[42]!.child = 75_000_000_000
+    kernel.procs[42]!.written = 75 << 20
+    _ = ledger.tick(now: 75, elapsed: 75, source: kernel, gpu: [42: 75_000_000_000], net: [42: 75 << 20])
+    for from in [0.0, 5.25, 30, 60] {
+        let until = 70.0
+        let workload = try #require(ledger.workloadTotals(since: from, until: until).first)
+        let process = try #require(ledger.processTotals(workload: nil, since: from, until: until).first)
+        let seconds = until - from
+        #expect(abs(Double(workload.cpuNs) / 1e9 - 2 * seconds) < 1e-8)
+        #expect(abs(Double(process.cpuNs) / 1e9 - seconds) < 1e-8)
+        #expect(process.reapedNs == process.cpuNs)
+        #expect(process.gpuNs == process.cpuNs)
+        #expect(workload.gpuNs == process.cpuNs)
+        #expect(workload.writtenBytes == process.writtenBytes)
+        #expect(workload.netBytes == process.writtenBytes)
+        #expect(abs(Double(process.writtenBytes) - seconds * Double(1 << 20)) < 1)
+        #expect(workload.memMax == 128 << 20)
+        #expect(process.memMax == workload.memMax)
+        #expect(workload.peakCPUCores == 2)
+    }
+}
+
+@Test func exitedProcessesAndCoverageRetainEveryMinuteSlice() throws {
+    let kernel = FakeKernel()
+    kernel.spawn(42, parent: 1)
+    let ledger = Ledger()
+    _ = ledger.tick(now: 0, elapsed: 5, source: kernel)
+    kernel.burn(42, 195_000_000_000)
+    kernel.procs[42]!.written = 195 << 20
+    _ = ledger.tick(now: 195, elapsed: 195, source: kernel)
+    ledger.recordSystem(cpuNs: 195_000_000_000, memBytes: 128 << 20, elapsed: 195)
+    kernel.exitAndReap(42)
+    _ = ledger.tick(now: 200, elapsed: 5, source: kernel)
+    var ended = 0
+    for (minute, expected) in [(Int64(0), Int64(60_000)), (60, 60_000), (120, 60_000), (180, 15_000)] {
+        let batch = ledger.fold(minute: minute, until: Double(minute + 60))
+        let process = try #require(batch.minutes.first)
+        #expect(process.cpuMs == expected)
+        #expect(process.cpuPeak == 1000)
+        #expect(batch.workloadMinutes.first?.cpuMs == expected)
+        #expect(batch.ruleMinutes.first { $0.rule == 0 }?.cpuMs == expected)
+        #expect(batch.ruleMinutes.filter { $0.rule != 0 }.reduce(0) { $0 + $1.cpuMs } == expected)
+        if minute < 180 { #expect(batch.ended.isEmpty) }
+        ended += batch.ended.count
+    }
+    #expect(ended == 1)
+}
+
 @Test func cpuOfAProcessSeenWholeIsCountedOnce() {
     let h = Harness()
     h.spawn(10, parent: 1)
