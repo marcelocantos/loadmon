@@ -25,7 +25,11 @@ Do not replace the installed LaunchDaemon `loadmond`, and do not sudo, unless
 the user explicitly asks. The `loadmon-api` LaunchAgent is the only writer of
 `loadmon.sqlite`; `writer=` is always `user`. Report the `installed=` and
 `rows=` fields too: `installed` is when the running binary was installed, and
-`rows` is what the last minute fold wrote. The log is
+`rows` is the row-operation count reported for the last committed minute-write
+batch, normally five folds (catch-up or retries can make it larger), including
+attempted inserts that made no change. It is kept only in memory: it resets to
+0 on restart until this daemon's first batch commits, and is not a count of
+stored rows or a single minute's writes. The log is
 `~/.local/var/log/loadmon.log`.
 
 ## Design

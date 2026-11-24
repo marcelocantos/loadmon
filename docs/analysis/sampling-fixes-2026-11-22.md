@@ -97,6 +97,23 @@ after only 60 seconds have closed, then fires at 120 seconds; it passed
 in Pueue 1498. Fixing non-aligned rule windows remains reviewer-visible
 residue rather than silently changing rule semantics in this slice.
 
+## Health `rows`: correct the documentation
+
+Chose AGENTS.md correction rather than changing the field's semantics.
+`DaemonSnapshot.lastFoldRows` starts at zero; `writeFolds` replaces it only
+after `Database.writeMinutes` commits. The returned count sums a batch's
+row operations, including attempted no-op inserts. A long tick's catch-up
+or failed-write retries can produce more than the normal five folds.
+Persisting the count or replacing it with a database row total would
+change this diagnostic's meaning without repairing any lost samples.
+AGENTS.md now explicitly documents the batch, attempted inserts, in-memory
+lifetime and restart reset. The API behavior and schema stay unchanged.
+
+Verification is source tracing at `Daemon.swift`'s snapshot initializer and
+`writeFolds`, and `Database.swift`'s `writeMinutes`/`writeMinuteRows`, matching
+section 6 of the hunt report. No live health request was made. Target
+🎯T26 remains identified for review.
+
 ## Verification scope
 
 All sampling fixtures use private test directories and fake process/host
@@ -110,3 +127,18 @@ Pueue 1498: `Test run with 7 tests in 0 suites passed` (including the two
 first-tick cases). Targets 🎯T22–🎯T24 remain identified for independent
 review. The full suite runs once at the end through Pueue with at most two
 build workers.
+
+Final gate: Pueue **1500**, label `loadmon fix-analysis gate`:
+
+```sh
+pueue add --group default --label 'loadmon fix-analysis gate' -- 'swift test --jobs 2 --no-parallel'
+pueue wait 1500
+```
+
+Exit **0**. The shared target reports `Test run with 34 tests in 0 suites
+passed`; the daemon target reports `Test run with 169 tests in 0 suites
+passed`. All eight opt-in journey tests were skipped by the repository's
+default command (`LOADMON_JOURNEY` was not enabled). D2's window/series/evidence tests, D3's minute-split cases and
+exit/coverage test, and D4's matching-denominator and startup tests all
+report `passed`. The full command ran once; no deployment or installed
+service action was performed. Local code commit: `87a7645` (D2–D4).
