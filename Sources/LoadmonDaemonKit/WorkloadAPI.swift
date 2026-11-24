@@ -225,7 +225,10 @@ extension DaemonAPI {
             let totals = daemon.systemTotals(since: now - computed.seconds)
             let seconds = computed.seconds
             system["cpu_cores"] = totals.coreSeconds / seconds
-            system["mem_bytes"] = NSNumber(value: UInt64(totals.memByteSeconds / seconds))
+            // Memory is a level. Average it over the samples' own time; the wall span
+            // above counts unsampled time as zero CPU and must not dilute the level.
+            let memorySeconds = max(totals.seconds, daemon.tickSeconds)
+            system["mem_bytes"] = NSNumber(value: UInt64(totals.memByteSeconds / memorySeconds))
             unobserved["cpu_cores"] = max(0, totals.coreSeconds / seconds - measuredCores)
         }
         return LoadmonAPI.jsonOK([

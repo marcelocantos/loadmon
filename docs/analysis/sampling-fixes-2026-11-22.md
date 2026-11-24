@@ -74,10 +74,12 @@ coverage, peaks, exit markers and shutdown remainders.
 
 Pueue 1490 reproduced false unobserved CPU in both workload-list and
 overview replies when the request trails the last tick by twenty seconds.
-Both now divide by the requested wall span, with unsampled time counted
+Both now divide CPU by the requested wall span, with unsampled time counted
 consistently as zero usage. The short-window denominator is independent of
 startup time and stored-row presence. Process detail and incident evidence
-use the same wall-window convention. Restored-duration and restart-minute
+use the same wall-window convention. System `mem_bytes` is a level, so it
+stays the average over the samples' own time (`max(observed seconds, tick)`)
+and is not diluted by that unsampled tail. Restored-duration and restart-minute
 numerator errors (D7/D13) remain outside this fix.
 
 `systemAndWorkloadsUseTheSameWindowSeconds` passed in Pueue 1498 for 60-

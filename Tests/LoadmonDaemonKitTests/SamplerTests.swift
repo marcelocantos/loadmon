@@ -336,6 +336,36 @@ func minuteFoldsSplitTicksAcrossEveryBoundary(firstTickIsLate: Bool) throws {
     }
 }
 
+@Test func systemMemoryStaysTheMeasuredLevelWhenTheWindowTrailsTheSample() throws {
+    let fixture = try SamplerFixture()
+    defer { fixture.close() }
+    var reading = SystemReading(mono: 0, cpuBusy: 0, cpuTotal: 1,
+                                gpuDevice: 0, gpuTimeByPid: [:], diskReadTime: 0, diskWriteTime: 0,
+                                diskReadBytes: 0, diskWriteBytes: 0, diskDevice: "", netRx: 0, netTx: 0,
+                                netIface: "", linkMbps: 0, wifi: false)
+    fixture.daemon.tick(reading: reading, now: fixture.start, source: fixture.kernel)
+    reading.mono = 60_000_000_000
+    reading.cpuBusy = 6_000
+    reading.cpuTotal += 6_000 * UInt32(fixture.daemon.ncpu)
+    fixture.daemon.tick(reading: reading, now: fixture.start + 60, source: fixture.kernel)
+    let api = DaemonAPI(daemon: fixture.daemon, disk: { nil })
+    func memory(_ path: String, at: Double, window: Double) throws -> UInt64 {
+        let reply = api.reply(method: "GET", target: "\(path)?window=\(window)", now: fixture.start + at)
+        let root = try #require(try JSONSerialization.jsonObject(with: reply.body) as? [String: Any])
+        let body = path == "/v1/overview" ? try #require(root["workloads"] as? [String: Any]) : root
+        let system = try #require(body["system"] as? [String: Any])
+        return (system["mem_bytes"] as? NSNumber)?.uint64Value ?? 0
+    }
+    // The same sample, once filling the window and once trailed by twenty unsampled
+    // seconds. Memory is a level, so the trail must not scale it down with the CPU rate.
+    for path in ["/v1/workloads", "/v1/overview"] {
+        let covered = try memory(path, at: 60, window: 60)
+        let trailing = try memory(path, at: 80, window: 60)
+        #expect(covered > 0)
+        #expect(trailing == covered)
+    }
+}
+
 @Test func aWindowKeepsItsWallSpanDuringStartupWithoutStoredMinutes() throws {
     let fixture = try SamplerFixture()
     defer { fixture.close() }
@@ -344,6 +374,59 @@ func minuteFoldsSplitTicksAcrossEveryBoundary(firstTickIsLate: Bool) throws {
     let totals = api.totals(window: 300, now: now)
     #expect(totals.seconds == 300)
     #expect(totals.storedSeconds == 0)
+}
+
+@Test func startupWindowRatesUseTheRequestedWallSpan() throws {
+    let fixture = try SamplerFixture()
+    defer { fixture.close() }
+    let started = fixture.daemon.snapshot().started
+    let fold = Double(fixture.daemon.foldSeconds)
+    let minuteEnd = (started / fold).rounded(.down) * fold + fold
+    // Keep the measured tick inside one minute. Crossing the boundary would store
+    // a fold before the query and make the numerator depend on the clock.
+    let baseline: Double
+    let measured: Double
+    if minuteEnd - started >= 15 {
+        baseline = started
+        measured = started + 10
+    } else {
+        baseline = minuteEnd + 1
+        measured = minuteEnd + 11
+    }
+    var reading = SystemReading(mono: 0, cpuBusy: 0, cpuTotal: 1,
+                                gpuDevice: 0, gpuTimeByPid: [:], diskReadTime: 0, diskWriteTime: 0,
+                                diskReadBytes: 0, diskWriteBytes: 0, diskDevice: "", netRx: 0, netTx: 0,
+                                netIface: "", linkMbps: 0, wifi: false)
+    fixture.daemon.tick(reading: reading, now: baseline, source: fixture.kernel)
+    fixture.kernel.burn(fixture.pid, 10_000_000_000)
+    reading.mono = 10_000_000_000
+    fixture.daemon.tick(reading: reading, now: measured, source: fixture.kernel)
+    let key = try #require(fixture.daemon.snapshot().processes.values.first?.workload)
+    let api = DaemonAPI(daemon: fixture.daemon, disk: { nil })
+    let window = 300.0
+    let expected = 10 / window
+    func cores(_ path: String) throws -> Double {
+        let reply = api.reply(method: "GET", target: "\(path)?window=\(window)", now: measured)
+        let body = try #require(try JSONSerialization.jsonObject(with: reply.body) as? [String: Any])
+        let row: [String: Any]
+        if let processes = body["processes"] as? [[String: Any]], let first = processes.first {
+            row = first
+        } else {
+            let rows = try #require(body["workloads"] as? [[String: Any]])
+            row = try #require(rows.first)
+        }
+        if let number = row["cpu_cores"] as? NSNumber { return number.doubleValue }
+        if let number = row["cpu_cores"] as? Int { return Double(number) }
+        return try #require(row["cpu_cores"] as? Double)
+    }
+    // Ten core-seconds inside a 300s request is 1/30 core on every route that
+    // shares the wall span, including while this daemon has been up for far less.
+    let listed = try cores("/v1/workloads")
+    let detailed = try cores("/v1/workloads/\(key)")
+    #expect(abs(listed - expected) < 1e-9)
+    #expect(abs(detailed - expected) < 1e-9)
+    let evidence = try #require(fixture.daemon.heaviest(workload: key, by: .cpu, window: window, now: measured).first)
+    #expect(abs(evidence.cpuCores - expected) < 1e-9)
 }
 
 @Test func workloadPeakKeepsAnEarlierFasterTick() throws {
