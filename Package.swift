@@ -63,6 +63,11 @@ let package = Package(
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
         .testTarget(
+            name: "LoadmonTests",
+            dependencies: ["Loadmon"],
+            swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
+        .testTarget(
             name: "LoadmonDaemonKitTests",
             dependencies: ["LoadmonDaemonKit", "LoadmonKit", "loadmon-burn"],
             swiftSettings: [.swiftLanguageMode(.v5)]

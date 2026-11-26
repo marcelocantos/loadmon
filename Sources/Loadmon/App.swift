@@ -65,6 +65,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var popover: NSPopover?
     private let model = DashboardModel()
     private var timer: Timer?
+    private let toolTip = StatusToolTip()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let item = NSStatusBar.system.statusItem(withLength: 28)
@@ -138,9 +139,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             : zip(Palette.channels, values)
                 .map { "\($0.0.name) \(RateFormat.percent($0.1))" }
                 .joined(separator: ", ")
-        statusItem?.button?.toolTip = text
-        statusItem?.button?.setAccessibilityLabel("Loadmon")
-        statusItem?.button?.setAccessibilityValue(text)
+        toolTip.text = text
+        if let button = statusItem?.button {
+            toolTip.attach(to: button)
+            button.setAccessibilityLabel("Loadmon")
+            button.setAccessibilityValue(text)
+        }
     }
 }
 
