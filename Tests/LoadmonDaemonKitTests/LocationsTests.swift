@@ -414,17 +414,24 @@ private func touch(_ path: String) {
     let watch = try #require(DirectoryWatch(root: dir))
     defer { watch.stop() }
     // Another process makes the change: the watch ignores the daemon's own writes.
-    let child = Process()
-    child.executableURL = URL(fileURLWithPath: "/bin/sh")
-    child.arguments = ["-c", "mkdir -p \"$1/sub\" && echo x > \"$1/sub/file\"", "sh", dir]
-    try child.run()
-    child.waitUntilExit()
+    // FSEventStreamStart returns before fseventsd is delivering to the new stream, and on a
+    // loaded host a change made at once can fall before that and never be reported. The
+    // daemon's watch runs for good, so only changes after that point matter: keep changing
+    // the directory until one is seen.
+    func change() throws {
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/bin/sh")
+        child.arguments = ["-c", "mkdir -p \"$1/sub\" && echo x >> \"$1/sub/file\"", "sh", dir]
+        try child.run()
+        child.waitUntilExit()
+    }
     var seen = Set<String>()
-    for _ in 0..<40 where !seen.contains(dir + "/sub") {
+    for attempt in 0..<60 where !seen.contains(dir + "/sub") {
+        if attempt % 4 == 0 { try change() }
         try await Task.sleep(nanoseconds: 500_000_000)
         seen.formUnion(watch.drain().paths)
     }
-    #expect(seen.contains(dir + "/sub"))
+    #expect(seen.contains(dir + "/sub"), "saw \(seen.sorted())")
 }
 
 @Test func theLocationsConfigIsParsedAndChecked() throws {
