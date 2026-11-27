@@ -6,7 +6,7 @@ import Foundation
 import LoadmonDaemonKit
 import LoadmonKit
 
-let version = "0.1.0"
+let version = "0.2.0"
 
 if CommandLine.arguments.contains("--version") {
     print(version)
@@ -36,7 +36,10 @@ if CommandLine.arguments.contains("--help") || CommandLine.arguments.contains("-
         latest tick's process tree, totals rolled up from the leaves.
         /v1/processes/{id}/samples is one process: five-second rows for the last
         hour, minute rows for eight days, hourly rows after that.
-        /v1/directories/problems is the disk-use census of the home volume.
+        /v1/directories/problems is the disk-use census of the Data volume.
+        Before heavy work, check GET /v1/pressure (level ok, busy or critical).
+        /v1/overview is the one-call summary; /v1/workloads and /v1/incidents
+        say who drives the load and what has been flagged. GET /v1 lists the rest.
         Run development builds with --data-dir and another --addr port. Never
         point a second daemon at the live data directory.
         """

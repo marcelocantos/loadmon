@@ -35,7 +35,7 @@ Every process belongs to one workload: whatever drives it. The daemon reads thre
 2. `T3CODE_THREAD_ID`, which T3 Code puts on everything a thread starts (`t3:<thread>`).
 3. `CLAUDE_CODE_SESSION_ID` for a Claude Code session outside T3 (`claude:<session>`).
 4. A `claude`, `codex` or `grok` process started some other way is its own workload (`agent:<name>:<pid>-<start>`).
-5. Otherwise a process belongs to its parent's workload, recorded when it was first seen, so a dev server keeps its owner after its shell exits. Supervisor is not a parent for this purpose: each supervised program is its own workload. A launchd job has pid 1 as its parent and is its own responsible process, so it is its own workload too.
+5. Otherwise a process belongs to its parent's workload, recorded when it was first seen, so a dev server keeps its owner after its shell exits. A process started by supervisord is its own workload, not its parent's. A launchd job has pid 1 as its parent and is its own responsible process, so it is its own workload too.
 6. Failing that, to the process macOS holds responsible for it, then to the app bundle it runs from (`app:<name>`), then to its program name (`svc:<name>`).
 
 `/v1/coverage` says how much of the machine's CPU, memory and writes those rules account for.
@@ -66,7 +66,7 @@ Processes is the parent-child tree. The number on a row is that process plus the
 
 Disk use is stored space on the home volume. A folder's number includes everything inside it, and the largest folder is first among its siblings. A level stops once the listed folders cover 60% of that folder. The daemon walks the home volume about once a day, and again when the disk level gets worse, and keeps the tree in memory. The menu bar only reads that tree. Until the first walk finishes, the tab says the census is still running.
 
-The Disk meter and the graph series stay disk I/O, the service time described above. Recent directory I/O is still collected for the API. `GET /v1/directories` is that I/O list: generic roots stay open, and any other directory opens while its hottest child holds at least 25% of its bytes.
+The Disk meter and the graph series stay disk I/O, the service time described above. Directory I/O is not collected at present: `GET /v1/directories` and `/v1/directories/growth` return empty windows until the incremental disk tree lands (🎯T2.8).
 
 ## Local API
 
@@ -80,7 +80,7 @@ Every request must carry `Host: 127.0.0.1:<port>` or `localhost:<port>`. A POST 
 
 | Method | Path | Body |
 | --- | --- | --- |
-| GET | `/health` | One plain-text line: `ok`, `stale` or `empty`, then the latest CPU, GPU, network and disk percentages, the age of the sample, `writer=user`, memory used, the schema version, when the running binary was installed, the rows written by the last write, the pressure level, open incidents and the mode. `config=bad` is appended while `config.json` is invalid, and `owner_send=failing` while an owner message has failed and not yet gone through. `stale` means no sample for fifteen seconds or no database write for ten minutes. |
+| GET | `/health` | One plain-text line: `ok`, `stale` or `empty`, then the latest CPU, GPU, network and disk percentages, the age of the sample, `writer=user`, memory used, the schema version, when the running binary was installed, the rows written by the last write, the pressure level and the number of open incidents. `config=bad` is appended while `config.json` is invalid. `stale` means no sample for fifteen seconds or no database write for ten minutes. |
 | GET | `/v1` | The route list. |
 | GET | `/v1/latest` | Latest system sample, process ranking, and directory ranking. |
 | GET | `/v1/samples?from=&to=&limit=` | System samples with `from < ts <= to`, in Unix seconds. The default window is the last hour. `limit` defaults to 720 and stops at 4096. Rows are oldest first. `next_from` is set when more rows remain; pass it back as `from`. |
