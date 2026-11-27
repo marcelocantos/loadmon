@@ -27,6 +27,7 @@ mkdir -p "$stage/$name"
 cp "$bin/loadmon-api" "$bin/loadmond" "$stage/$name/"
 scripts/sign.sh com.marcelocantos.loadmon-api "$stage/$name/loadmon-api"
 scripts/sign.sh com.marcelocantos.loadmond "$stage/$name/loadmond"
+cp -R .build/Loadmon.app "$stage/$name/Loadmon.app"
 # A deploy may fall back to ad hoc; a release may not (🎯T28).
 for f in loadmon-api loadmond Loadmon.app; do
   if ! codesign --display --verbose=2 "$stage/$name/$f" 2>&1 | grep -qx "TeamIdentifier=N29CRQ669R"; then
@@ -34,7 +35,6 @@ for f in loadmon-api loadmond Loadmon.app; do
     exit 1
   fi
 done
-cp -R .build/Loadmon.app "$stage/$name/Loadmon.app"
 mkdir -p dist
 tar -C "$stage" -czf "dist/${name}.tar.gz" "$name"
 echo "dist/${name}.tar.gz"
