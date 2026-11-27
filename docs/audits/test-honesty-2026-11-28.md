@@ -56,9 +56,9 @@ Smallest change. Keep the seven-field test. Add a route test whose expected perc
 
 Confirming command, not run: `swift test --filter healthPercentsAreTheTickTheCountersDescribe`.
 
-## `writer=` names the uid of the process that wrote the line
+## `writer=` stays the literal the contract asks for
 
-Severity: high. [AGENTS.md](AGENTS.md:34) tells the operator that `writer=root` means the root helper is still the writer. The format string cannot say that:
+Severity: none. Withdrawn. An earlier draft of this report said [AGENTS.md](AGENTS.md:34) tells the operator to look for `writer=root`. The file says the opposite: `writer=` is always `user`, and `loadmon-api` is the only writer. [docs/design.md](docs/design.md:939) says the same. The format string matches that contract:
 
 ```94:96:Sources/LoadmonDaemonKit/DaemonAPI.swift
         var line = String(
@@ -66,17 +66,7 @@ Severity: high. [AGENTS.md](AGENTS.md:34) tells the operator that `writer=root` 
             fresh ? "ok" : "stale",
 ```
 
-`loadmond` is a stub that exits without sampling ([loadmond/main.swift](Sources/loadmond/main.swift:15)). A root `loadmon-api` would still print `writer=user`. The test expects the literal, so it passes for a root writer.
-
-Smallest change:
-
-```swift
-let writer = uid == 0 ? "root" : "user"
-// healthLine(..., uid: uid_t = getuid())
-// format uses \(writer) in place of the literal writer=user
-#expect(DaemonAPI.healthLine(snap, schema: 1, now: 1002, uid: 0).contains("writer=root"))
-#expect(DaemonAPI.healthLine(snap, schema: 1, now: 1002, uid: 501).contains("writer=user"))
-```
+`loadmond` exits without sampling ([loadmond/main.swift](Sources/loadmond/main.swift:15)). A test that expects the literal `writer=user` fails if the word changes. It does not fail if a root process prints it, and the contract says a root process should still print `user`. That is not a hole in the suite. By reading.
 
 ## Host memory on `/health` is checked against itself
 
