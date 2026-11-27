@@ -33,6 +33,8 @@ if [ "${LAUNCHD_SKIP_LOAD:-}" != 1 ]; then
   trap 'rm -f "$new_bin"' EXIT HUP INT TERM
   cp "$REPO/.build/release/loadmon-api" "$new_bin"
   chmod 755 "$new_bin"
+  # A stable signature keeps loadmon-api's privacy grants across deploys (🎯T28).
+  "$REPO/scripts/sign.sh" com.marcelocantos.loadmon-api "$new_bin"
   if [ -f "$BIN" ]; then
     cp -p "$BIN" "$BIN.previous"
   fi
@@ -44,6 +46,7 @@ if [ "${LAUNCHD_SKIP_LOAD:-}" != 1 ]; then
   trap 'rm -f "$new_bin" "$new_ctl"' EXIT HUP INT TERM
   cp "$REPO/.build/release/loadmonctl" "$new_ctl"
   chmod 755 "$new_ctl"
+  "$REPO/scripts/sign.sh" com.marcelocantos.loadmonctl "$new_ctl"
   mv "$new_ctl" "$CTL"
 fi
 

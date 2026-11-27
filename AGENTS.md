@@ -21,6 +21,14 @@ This is local. It is not a push, a pull request, or a release.
    `GET http://127.0.0.1:18746/health` answers. Report the pid and the
    `writer=` field.
 
+Both steps sign what they install with Canticode's Developer ID under fixed
+identifiers (`scripts/sign.sh`: `com.marcelocantos.loadmon-api`,
+`…loadmonctl`, `…loadmond`, and the app as `com.marcelocantos.loadmon`), so
+macOS privacy grants survive a rebuild. Check the output for a `signed …`
+line per program. `could not sign` means the build stayed ad hoc and macOS
+will ask for its grants again; say so. `make release-dist` refuses to package
+a build without that signature.
+
 Do not replace the installed LaunchDaemon `loadmond`, and do not sudo, unless
 the user explicitly asks. The `loadmon-api` LaunchAgent is the only writer of
 `loadmon.sqlite`; `writer=` is always `user`. Report the `installed=` and

@@ -17,7 +17,8 @@ app: build
 	cp "$$bin/Loadmon" .build/Loadmon.app/Contents/MacOS/Loadmon; \
 	cp "$$bin/loadmond" .build/Loadmon.app/Contents/MacOS/loadmond; \
 	cp Info.plist .build/Loadmon.app/Contents/Info.plist; \
-	codesign --force --sign - .build/Loadmon.app
+	scripts/sign.sh com.marcelocantos.loadmond .build/Loadmon.app/Contents/MacOS/loadmond
+	scripts/sign.sh com.marcelocantos.loadmon .build/Loadmon.app
 
 run: app
 	-pkill -x Loadmon
