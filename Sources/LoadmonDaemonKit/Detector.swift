@@ -360,6 +360,13 @@ public final class Detector: @unchecked Sendable {
         pollQueue.async { [weak self] in
             let result = CommandRunner.run(argv, stdin: nil, timeout: Detector.pollTimeout, home: home)
             let thread = result.status == 0 ? T3Thread.parse(result.stdout) : nil
+            if thread == nil {
+                // Without this the workload only ever shows as "unknown" and nobody learns why.
+                let reason = result.timedOut ? "timed out after \(Int(Detector.pollTimeout)) s"
+                    : result.status != 0 ? "exit \(result.status): \(TextSafety.clean(result.stderr, limit: 200))"
+                    : "unreadable answer of \(result.stdout.utf8.count) bytes"
+                FileHandle.standardError.write(Data("loadmon: t3 thread show \(id) failed: \(reason)\n".utf8))
+            }
             let now = Date().timeIntervalSince1970
             guard let self else { return }
             self.lock.lock()
@@ -408,15 +415,22 @@ public final class Detector: @unchecked Sendable {
         return book.incident(id)
     }
 
-    public func driver(_ key: String) -> (state: String, link: String?)? {
+    public func driver(_ key: String) -> (state: String, link: String?, title: String?)? {
         lock.lock()
         defer { lock.unlock() }
         if let entry = threads[key] {
-            guard let thread = entry.thread else { return ("unknown", nil) }
-            return (thread.running ? "active" : "idle", thread.link)
+            guard let thread = entry.thread else { return ("unknown", nil, nil) }
+            return (thread.running ? "active" : "idle", thread.link, thread.title.isEmpty ? nil : thread.title)
         }
-        if goneSince[key] != nil { return ("gone", nil) }
+        if goneSince[key] != nil { return ("gone", nil, nil) }
         return nil
+    }
+
+    /// The repository a workload's processes worked in when last seen, for up to an hour.
+    public func project(of key: String) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return lastProject[key]?.project
     }
 }
 

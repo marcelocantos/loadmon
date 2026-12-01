@@ -799,3 +799,43 @@ func memoryAndRateUnitsAgreeAcrossAPIConsumers(elapsed: Double) throws {
     let successor = try Daemon(options: options)
     successor.stop()
 }
+
+@Test func culpritsRanksWorkloadsWithTheirHeaviestProcesses() throws {
+    let fixture = try SamplerFixture()
+    defer { fixture.close() }
+    let quiet: Int32 = 43
+    fixture.kernel.spawn(quiet, parent: 1, name: "idler")
+    fixture.tick(0)
+    fixture.tick(5)
+    fixture.kernel.burn(fixture.pid, 55_000_000_000)
+    fixture.kernel.procs[fixture.pid]!.written = 55 << 20
+    fixture.tick(60)
+
+    let api = DaemonAPI(daemon: fixture.daemon, disk: { nil })
+    let reply = api.reply(method: "GET", target: "/v1/culprits?window=60&limit=1", now: fixture.start + 60)
+    #expect(reply.status == 200)
+    let decoder = JSONDecoder()
+    decoder.keyDecodingStrategy = .convertFromSnakeCase
+    let report = try decoder.decode(CulpritReport.self, from: reply.body)
+    #expect(report.machine.seconds == 60)
+    #expect(report.machine.ncpu == fixture.daemon.ncpu)
+    #expect(report.workloadsTotal == 2)
+    // `limit=1` keeps the heavier of the two.
+    #expect(report.workloads.count == 1)
+    let top = try #require(report.workloads.first)
+    #expect(top.load.key == "svc:worker")
+    #expect(top.load.kind == "svc")
+    // 55 s of CPU over the 60 s window.
+    #expect(abs(top.load.cores - 55.0 / 60) < 1e-9)
+    #expect(top.load.writtenBytes == Double(55 << 20))
+    #expect(abs(top.cpuShare - top.load.cores / Double(fixture.daemon.ncpu)) < 1e-9)
+    let process = try #require(top.processes.first)
+    #expect(process.pid == Int(fixture.pid))
+    #expect(process.name == "worker")
+    #expect(process.live)
+    #expect(abs(process.cores - top.load.cores) < 1e-9)
+
+    // Windows beyond the in-memory hour are refused, as is a bad limit.
+    #expect(api.reply(method: "GET", target: "/v1/culprits?window=7200", now: fixture.start + 60).status == 400)
+    #expect(api.reply(method: "GET", target: "/v1/culprits?limit=0", now: fixture.start + 60).status == 400)
+}

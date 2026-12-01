@@ -22,7 +22,9 @@ app: build
 
 run: app
 	-pkill -x Loadmon
-	open .build/Loadmon.app
+	@# LaunchServices refuses to open the app (error -600) while the old one is still exiting.
+	@n=0; while pgrep -x Loadmon >/dev/null && [ $$n -lt 50 ]; do sleep 0.1; n=$$((n + 1)); done
+	open .build/Loadmon.app || { sleep 1; open .build/Loadmon.app; }
 
 # Build the release API and install/restart the com.marcelocantos.loadmon
 # LaunchAgent. The name predates launchd; docs and agents call `make supervise`.

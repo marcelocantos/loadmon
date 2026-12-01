@@ -8,7 +8,7 @@ import SwiftUI
 
 private let version = "0.3.0"
 
-private enum Palette {
+enum Palette {
     /// The first four are the menu-bar meters. Memory and disk used are graph-only.
     static let channels: [(name: String, r: CGFloat, g: CGFloat, b: CGFloat)] = [
         ("CPU", 0.30, 0.55, 1.0),
@@ -236,6 +236,15 @@ final class DashboardModel: ObservableObject {
     @Published var diskTree: DirectoryProblem?
     @Published var diskPartial = false
     @Published var diskLoading = false
+    /// What is straining the machine and which workloads do it. Nil until the daemon answers.
+    @Published var culprits: CulpritReport?
+    @Published var culpritWindow = CulpritWindow.initial {
+        didSet {
+            guard culpritWindow != oldValue else { return }
+            nextCulpritsAt = 0
+            refreshCulprits()
+        }
+    }
 
     var onChange: (() -> Void)?
     private var historyGeneration = 0
@@ -253,6 +262,12 @@ final class DashboardModel: ObservableObject {
     private var childFetches: Set<Int32> = []
     /// The disk tab has been opened, so its top level is worth fetching.
     private var diskWanted = false
+    /// The process tab has been opened. Until then its tree is not fetched: the culprit list is
+    /// the first view, and the tree costs the daemon and the app CPU on a machine short of it.
+    private var processWanted = false
+    private var culpritFetch = false
+    private var nextCulpritsAt = 0.0
+    private static let culpritEvery = 5.0
     private var loadedDisk: Set<String> = []
     private var hiddenDisk: [String: [DirectoryProblem]] = [:]
     private var diskChildFetches: Set<String> = []
@@ -267,8 +282,11 @@ final class DashboardModel: ObservableObject {
     func refresh() {
         let now = Date().timeIntervalSince1970
         // The tree does not wait on the status. A click schedules it first.
-        if detail, now >= nextTreeAt {
+        if detail, processWanted, now >= nextTreeAt {
             refreshProcessTree()
+        }
+        if detail, now >= nextCulpritsAt {
+            refreshCulprits()
         }
         if diskWanted, detail, now >= nextDiskAt {
             refreshDiskTree()
@@ -365,6 +383,32 @@ final class DashboardModel: ObservableObject {
     func hiddenDirectories(_ path: String) -> [DirectoryProblem] { hiddenDisk[path] ?? [] }
 
     /// The disk tab is open. Fetch its top directory, not the whole census.
+    func watchProcesses() {
+        processWanted = true
+        nextTreeAt = 0
+        refreshProcessTree()
+    }
+
+    func refreshCulprits() {
+        guard detail, !culpritFetch else { return }
+        culpritFetch = true
+        nextCulpritsAt = Date().timeIntervalSince1970 + DashboardModel.culpritEvery
+        let window = culpritWindow
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let report = DaemonClient.culprits(window: window, limit: CulpritWindow.rows)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.culpritFetch = false
+                // A reply for a window the user has since left is dropped.
+                guard window == self.culpritWindow else {
+                    self.nextCulpritsAt = 0
+                    return
+                }
+                if let report { self.culprits = report }
+            }
+        }
+    }
+
     func watchDisk() {
         diskWanted = true
         nextDiskAt = 0
@@ -775,7 +819,9 @@ final class DashboardModel: ObservableObject {
             historyTick = 0
             nextTreeAt = 0
             nextDiskAt = 0
-            refreshProcessTree()
+            nextCulpritsAt = 0
+            refreshCulprits()
+            if processWanted { refreshProcessTree() }
             if diskWanted { refreshDiskTree() }
         }
     }
@@ -798,13 +844,14 @@ final class DashboardModel: ObservableObject {
 }
 
 private enum BoardTab: Hashable {
+    case culprits
     case processes
     case disk
 }
 
 struct Dashboard: View {
     @ObservedObject var model: DashboardModel
-    @State private var tab = BoardTab.processes
+    @State private var tab = BoardTab.culprits
     /// Series switched off in the legend, by index into `Palette.channels`.
     @State private var hidden: Set<Int> = []
 
@@ -813,6 +860,7 @@ struct Dashboard: View {
             header
             graph
             Picker("Section", selection: $tab) {
+                Text("Culprits").tag(BoardTab.culprits)
                 Text("Processes").tag(BoardTab.processes)
                 Text("Disk use").tag(BoardTab.disk)
             }
@@ -820,12 +868,16 @@ struct Dashboard: View {
             .labelsHidden()
             .onChange(of: tab) { _, next in
                 if next == .disk { model.watchDisk() }
+                if next == .processes { model.watchProcesses() }
             }
             ScrollView {
                 Group {
-                    if tab == .processes {
+                    switch tab {
+                    case .culprits:
+                        CulpritsView(report: model.culprits, window: $model.culpritWindow, home: model.home)
+                    case .processes:
                         processSection
-                    } else {
+                    case .disk:
                         diskSection
                     }
                 }

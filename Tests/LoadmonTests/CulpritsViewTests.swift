@@ -1,0 +1,87 @@
+// Copyright 2026 Marcelo Cantos
+// SPDX-License-Identifier: Apache-2.0
+
+import AppKit
+@testable import Loadmon
+import LoadmonKit
+import SwiftUI
+import Testing
+
+private let gib = Double(1 << 30)
+private let goKey = "t3:import:claudeAgent:d74036b6-2b0b-4cd3-a95c-27c09798dca1"
+
+/// The machine on 2026-12-02, as `/v1/culprits` would have reported it.
+private func badNight() -> CulpritReport {
+    let machine = MachineLoad(seconds: 900, ncpu: 16, ramBytes: 128 * gib, usedCores: 15.2, unobservedCores: 2.9,
+                              loadAverage: 368, cpuBusy: true, memPercent: 85, memState: "warn", swapBytes: 28 * gib,
+                              diskBusyPercent: 100)
+    let web = "https://app.t3.codes/threads/5181b969-5fe9-4f81-9157-c18f97ebedb1/"
+    let loads = [
+        WorkloadLoad(key: goKey, kind: "t3", title: "T3 thread d74036b6", threadTitle: "Go decimal types", driverState: "active",
+                     link: web + "import%3AclaudeAgent%3Ad74036b6-2b0b-4cd3-a95c-27c09798dca1",
+                     project: "/Users/m/work/github.com/golang/go", cores: 4.1, memBytes: 3.9 * gib,
+                     writtenBytes: 18.1 * gib, readBytes: 5.5 * gib, liveProcesses: 14),
+        WorkloadLoad(key: "t3:7b38366a-2202-4e96-acb7-59cce6dae6ad", kind: "t3", title: "T3 thread 7b38366a",
+                     threadTitle: "Ideas for More Vivid Game Visuals", driverState: "active",
+                     link: web + "7b38366a-2202-4e96-acb7-59cce6dae6ad", project: "/Users/m/work/github.com/squz/esfera2",
+                     cores: 3.6, memBytes: 1.3 * gib, writtenBytes: 0.01 * gib, liveProcesses: 24),
+        WorkloadLoad(key: "agent:claude:21860-1", kind: "agent", title: "claude pid 21860", cores: 2.3,
+                     memBytes: 10.5 * gib, liveProcesses: 32, incidentsOpen: 1),
+        WorkloadLoad(key: "app:T3_Code__Beta_", kind: "app", title: "T3 Code (Beta)", cores: 1.1, memBytes: 7.6 * gib,
+                     writtenBytes: 5.3 * gib, liveProcesses: 87),
+        WorkloadLoad(key: "app:Parallels_Desktop", kind: "app", title: "Parallels Desktop", cores: 0.05,
+                     memBytes: 34.6 * gib, liveProcesses: 4, incidentsOpen: 1),
+        WorkloadLoad(key: "svc:mnemo", kind: "svc", title: "mnemo", cores: 0.04, memBytes: 5.3 * gib, liveProcesses: 1),
+    ]
+    var report = Culprits.report(machine: machine, loads: loads, limit: 12)
+    for index in report.workloads.indices where report.workloads[index].load.key == goKey {
+        report.workloads[index].processes = [
+            ProcessLoad(pid: 83518, name: "go", cwd: "/Volumes/Storage/worktrees/go-pin-allbash/src", live: true,
+                        cores: 0.62, memBytes: 138 * 1024 * 1024, writtenBytes: 3.8 * gib),
+            ProcessLoad(pid: 28017, name: "go.test", cwd: "/Volumes/Storage/worktrees/go-pin-allbash/src/cmd/go", live: false,
+                        cores: 0.36, memBytes: 47 * 1024 * 1024, writtenBytes: 19 * 1024 * 1024),
+        ]
+    }
+    return report
+}
+
+@MainActor
+private func render(_ report: CulpritReport?, expanded: Set<String> = [], name: String) throws -> NSBitmapImageRep {
+    let view = CulpritsView(report: report, window: .constant(900), home: "/Users/m", expanded: expanded)
+        .frame(width: 528)
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(8)
+        .background(Color.white)
+        .environment(\.colorScheme, .light)
+    let renderer = ImageRenderer(content: view)
+    renderer.scale = 2
+    let rep = NSBitmapImageRep(cgImage: try #require(renderer.cgImage))
+    // LOADMON_RENDER_DIR keeps the images for a look.
+    if let dir = ProcessInfo.processInfo.environment["LOADMON_RENDER_DIR"],
+       let png = rep.representation(using: .png, properties: [:]) {
+        try png.write(to: URL(fileURLWithPath: dir).appendingPathComponent(name + ".png"))
+    }
+    return rep
+}
+
+@MainActor
+@Test func theCulpritListLaysOutAndARowOpensToItsProcesses() throws {
+    let report = badNight()
+    #expect(report.findings.count == 3)
+    let closed = try render(report, name: "culprits")
+    let open = try render(report, expanded: [goKey], name: "culprits-open")
+    // An opened row adds its process lines below it.
+    #expect(open.pixelsHigh > closed.pixelsHigh + 40)
+    #expect(open.pixelsWide == closed.pixelsWide)
+    // Before the daemon answers there is one line, far shorter than the list.
+    let waiting = try render(nil, name: "culprits-waiting")
+    #expect(waiting.pixelsHigh < closed.pixelsHigh / 3)
+}
+
+@MainActor
+@Test func aQuietMachineSaysSoAndStillListsTheHeaviest() throws {
+    var report = badNight()
+    report.findings = []
+    let quiet = try render(report, name: "culprits-quiet")
+    #expect(quiet.pixelsHigh < (try render(badNight(), name: "culprits")).pixelsHigh)
+}

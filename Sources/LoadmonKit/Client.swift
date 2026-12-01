@@ -34,6 +34,20 @@ public enum DaemonClient {
 
     /// The decoded JSON object at `path` (which includes any query), or nil on any failure.
     public static func get(_ path: String) -> [String: Any]? {
+        guard let body = data(path) else { return nil }
+        return (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
+    }
+
+    /// What is straining the machine over the last `window` seconds, and which workloads do it.
+    public static func culprits(window: Double, limit: Int) -> CulpritReport? {
+        guard let body = data("/v1/culprits?window=\(Int(window))&limit=\(limit)") else { return nil }
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try? decoder.decode(CulpritReport.self, from: body)
+    }
+
+    /// The body of a 200 reply at `path`, or nil on any failure.
+    public static func data(_ path: String) -> Data? {
         guard let url = URL(string: base + path) else { return nil }
         var request = URLRequest(url: url, timeoutInterval: timeout)
         request.httpMethod = "GET"
@@ -46,7 +60,7 @@ public enum DaemonClient {
             done.signal()
         }.resume()
         guard done.wait(timeout: .now() + timeout) == .success, status == 200, let body else { return nil }
-        return (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
+        return body
     }
 
     /// Nil when the daemon does not answer, has no sample yet, or speaks another API version.

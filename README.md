@@ -60,7 +60,9 @@ The daemon keeps the last hour of every active process in memory, at five second
 
 ## Popover lists
 
-Under the graph, **Processes** and **Disk use** are separate trees.
+Under the graph, the first tab is **Culprits**: what is straining the machine, and which workloads do it. Each strained resource gets a card (CPU when most cores are busy or runnable threads queue two deep per core; memory under pressure; the disk when it is busy most of the time) naming the workloads that account for half of it. Below the cards every workload is ranked, heaviest first, with its cores, memory and bytes written over the chosen window (1, 5 or 15 minutes, or an hour). A workload's rank is its largest share of a resource, weighted by how strained that resource is, so under memory pressure a large idle app ranks above a small busy one. A T3 thread is listed under its own title, with a button that opens the thread in T3 Code; the title comes from T3's own files. Click a row for its heaviest processes and where they run.
+
+**Processes** and **Disk use** are the older trees, on their own tabs. Neither is fetched until its tab is opened.
 
 Processes is the parent-child tree. The number on a row is that process plus the processes it started, and the heaviest row is first among its siblings. The list opens on the top level only. Opening a row loads the next level, and a row that would sit above a heavier score later in the tree is one `other…` row. Clicking that loads those processes. Selecting a row adds its graph under the system graph, and selecting it again removes that graph. The small graph on the row is that process's own history.
 
@@ -91,6 +93,7 @@ Every request must carry `Host: 127.0.0.1:<port>` or `localhost:<port>`. A POST 
 | GET | `/v1/graph?columns=&process=&history=` | Series on the log time axis, oldest column first: `cpu`, `gpu`, `net`, `disk_io`, `mem`, `disk_used`. A column with no data is `null`. With `process=<id>`, that process alone (`cpu`, `gpu`, `mem`); `history=hour` limits it to the in-memory last hour. |
 | GET | `/v1/ui/status?detail=` | The meters for the menu bar, the daemon's own CPU, writes, memory and database size. `detail=1` keeps per-process network sampling running for ten seconds. |
 | GET | `/v1/lives?limit=` | Stored process lives, newest start first. `limit` defaults to 100 and stops at 1000. |
+| GET | `/v1/culprits?window=&limit=` | What is straining the machine over the window (seconds, default 900, at most 3600) and which workloads do it: `machine` (cores in use, load average, memory, swap, disk busy), `findings` (one per strained resource, with the workloads behind it) and `workloads` ranked heaviest first, each with its shares, the findings that name it, its T3 thread title and link, and its five heaviest processes. |
 | GET | `/v1/workloads?window=&sort=&limit=` | Workloads with their totals over the window (seconds, default 900): `cpu_cores`, `cpu_peak_cores`, `mem_bytes` (highest), `read_bytes`, `written_bytes`, `net_bytes`, `gpu_cores`, `procs`. `sort` is `cpu`, `mem`, `written`, `net` or `gpu`. Up to an hour comes from memory; longer windows read minute rows. `system` and `unobserved` give the machine's CPU and the part no measured process accounts for. |
 | GET | `/v1/workloads/{key}?window=` | One workload, with its heaviest processes over the window (up to an hour): pid, name, working directory, CPU including reaped children, memory and writes. |
 | GET | `/v1/workloads/{key}/series?from=&to=` | One workload over time: `[ts, cpu_cores, mem_bytes, written_bytes, procs]` rows, five-second for the last hour, minute rows to sixty days, hourly beyond. |

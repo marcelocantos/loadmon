@@ -38,8 +38,10 @@ if CommandLine.arguments.contains("--help") || CommandLine.arguments.contains("-
         hour, minute rows for eight days, hourly rows after that.
         /v1/directories/problems is the disk-use census of the Data volume.
         Before heavy work, check GET /v1/pressure (level ok, busy or critical).
-        /v1/overview is the one-call summary; /v1/workloads and /v1/incidents
-        say who drives the load and what has been flagged. GET /v1 lists the rest.
+        /v1/culprits names what is straining the machine and ranks the workloads
+        behind it. /v1/overview is the one-call summary; /v1/workloads and
+        /v1/incidents say who drives the load and what has been flagged.
+        GET /v1 lists the rest.
         Run development builds with --data-dir and another --addr port. Never
         point a second daemon at the live data directory.
         """

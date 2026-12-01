@@ -92,6 +92,8 @@ public final class Daemon: @unchecked Sendable {
     public let database: Database
     public let configFile: ConfigFile
     public let detector: Detector
+    /// Thread titles and links, read from T3 Code's files.
+    public let t3: T3Store
     /// Space kept outside project trees (section 25).
     public let locations: LocationMonitor
     private let locationQueue = DispatchQueue(label: "com.marcelocantos.loadmon.locationfold", qos: .utility)
@@ -178,6 +180,7 @@ public final class Daemon: @unchecked Sendable {
             }
         )
         self.locations = locations
+        t3 = T3Store(home: options.home)
         detector = Detector(
             configFile: configFile, development: options.development, home: options.home,
             ncpu: system.ncpu, ramBytes: ProcessInfo.processInfo.physicalMemory,

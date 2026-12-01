@@ -64,17 +64,24 @@ if [ "${LAUNCHD_SKIP_LOAD:-}" = 1 ]; then
 fi
 
 if command -v lsof >/dev/null 2>&1; then
-  holder="$(lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null || true)"
-  if [ -n "$holder" ]; then
+  # More than one PID can hold the port: a child the daemon is starting (a `t3` or `sen`
+  # call) shares the listening socket until its exec completes. A holder that has already
+  # gone, or whose parent is loadmon-api, is that child.
+  for holder in $(lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null || true); do
     cmd="$(ps -p "$holder" -o command= 2>/dev/null || true)"
-    case "$cmd" in
-      *loadmon-api*) ;;
+    parent="$(ps -p "$holder" -o ppid= 2>/dev/null | tr -d ' ' || true)"
+    parent_cmd=""
+    if [ -n "$parent" ]; then
+      parent_cmd="$(ps -p "$parent" -o command= 2>/dev/null || true)"
+    fi
+    case "$cmd|$parent_cmd" in
+      *loadmon-api*|"|") ;;
       *)
         echo "loadmon: port $PORT is held by PID $holder ($cmd)" >&2
         exit 1
         ;;
     esac
-  fi
+  done
 fi
 
 old=/opt/homebrew/etc/supervisor.d/$NAME.ini

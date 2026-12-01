@@ -18,6 +18,8 @@ extension DaemonAPI {
         switch path {
         case "/v1/workloads":
             return workloads(query: query, now: now)
+        case "/v1/culprits":
+            return culprits(query: query, now: now)
         case "/v1/resolve":
             return resolve(query: query)
         case "/v1/coverage":
@@ -143,13 +145,25 @@ extension DaemonAPI {
                 "net_bytes": NSNumber(value: a.netBytes),
                 "gpu_cores": Double(a.gpuNs) / 1e9 / seconds,
                 "procs": a.procs,
+                "project": daemon.detector.project(of: a.key).map { $0 as Any } ?? NSNull(),
             ]
-            if let view = a.view {
+            // A workload read only from stored rows has no view, but T3 may still know its thread.
+            if a.view != nil || a.kind == "t3" {
                 var driver: [String: Any] = ["state": NSNull()]
-                if let known = daemon.detector.driver(view.ref.key) {
-                    driver = ["state": known.state, "link": known.link.map { $0 as Any } ?? NSNull()]
+                let known = daemon.detector.driver(a.key)
+                if let known {
+                    driver = ["state": known.state, "link": known.link.map { $0 as Any } ?? NSNull(),
+                              "title": known.title.map { $0 as Any } ?? NSNull()]
+                }
+                // T3's own files name the thread at once; `t3 thread show` may not have answered.
+                if a.kind == "t3" {
+                    let thread = String(a.key.dropFirst("t3:".count))
+                    if known?.title == nil, let title = daemon.t3.title(thread, now: now) { driver["title"] = title }
+                    if known?.link == nil, let link = daemon.t3.link(thread, now: now) { driver["link"] = link }
                 }
                 row["driver"] = driver
+            }
+            if let view = a.view {
                 row["live_processes"] = view.live
                 row["anchor"] = view.anchor.map { $0.key.text as Any } ?? NSNull()
                 row["anchor_gone_at"] = view.anchorGoneAt.map { $0 as Any } ?? NSNull()
@@ -219,7 +233,12 @@ extension DaemonAPI {
             return left > right
         }
         let measuredCores = rows.reduce(0) { $0 + DaemonAPI.number($1, "cpu_cores") }
-        var system: [String: Any] = [:]
+        var loads = [Double](repeating: 0, count: 3)
+        var system: [String: Any] = [
+            "ncpu": daemon.ncpu,
+            "ram_bytes": NSNumber(value: ProcessInfo.processInfo.physicalMemory),
+            "load_average": getloadavg(&loads, 3) == 3 ? loads[0] : NSNull() as Any,
+        ]
         var unobserved: [String: Any] = [:]
         if window <= DaemonAPI.ringWindow {
             let totals = daemon.systemTotals(since: now - computed.seconds)
@@ -242,6 +261,69 @@ extension DaemonAPI {
             "truncated": rows.count > limit,
             "workloads": Array(rows.prefix(limit)),
         ])
+    }
+
+    static let defaultCulpritLimit = 12
+    static let maxCulpritLimit = 50
+    static let culpritProcesses = 5
+
+    /// `/v1/culprits`: what is straining the machine and which workloads do it, ranked
+    /// (`Culprits` in LoadmonKit). The windows are the rings': an hour at most.
+    private func culprits(query: [String: String], now: Double) -> APIReply {
+        guard let requested = window(query), requested <= DaemonAPI.ringWindow else { return LoadmonAPI.badRequest("bad window") }
+        var limit = DaemonAPI.defaultCulpritLimit
+        if let raw = query["limit"] {
+            guard let value = Int(raw), value >= 1 else { return LoadmonAPI.badRequest("bad limit") }
+            limit = min(value, DaemonAPI.maxCulpritLimit)
+        }
+        let computed = totals(window: requested, now: now)
+        let seconds = computed.seconds
+        let loads = computed.rows.map { row -> WorkloadLoad in
+            let driver = row["driver"] as? [String: Any]
+            return WorkloadLoad(
+                key: row["key"] as? String ?? "", kind: row["kind"] as? String ?? "", title: row["title"] as? String ?? "",
+                threadTitle: driver?["title"] as? String, driverState: driver?["state"] as? String,
+                link: driver?["link"] as? String, project: row["project"] as? String,
+                cores: DaemonAPI.number(row, "cpu_cores"), peakCores: DaemonAPI.number(row, "cpu_peak_cores"),
+                memBytes: DaemonAPI.number(row, "mem_bytes"), writtenBytes: DaemonAPI.number(row, "written_bytes"),
+                readBytes: DaemonAPI.number(row, "read_bytes"),
+                liveProcesses: (row["live_processes"] as? Int) ?? 0, incidentsOpen: (row["incidents_open"] as? Int) ?? 0)
+        }
+        let system = daemon.systemTotals(since: now - seconds)
+        let usedCores = system.coreSeconds / seconds
+        let state = daemon.detector.pressure
+        var averages = [Double](repeating: 0, count: 3)
+        let machine = MachineLoad(
+            seconds: seconds, ncpu: daemon.ncpu, ramBytes: Double(ProcessInfo.processInfo.physicalMemory),
+            usedCores: usedCores, unobservedCores: max(0, usedCores - loads.reduce(0) { $0 + $1.cores }),
+            loadAverage: getloadavg(&averages, 3) == 3 ? averages[0] : nil,
+            cpuBusy: state.cpu != .ok, memPercent: state.memPercent, memState: state.memory.rawValue,
+            swapBytes: Double(state.swapBytes), diskBusyPercent: daemon.snapshot().tick?.sample.diskIO ?? 0)
+        var report = Culprits.report(machine: machine, loads: loads, limit: limit)
+
+        // One pass over the process rings serves every listed workload.
+        let shown = Set(report.workloads.map(\.load.key))
+        var byWorkload: [String: [ProcessTotals]] = [:]
+        for process in daemon.processTotals(workload: nil, since: now - seconds, until: now) where shown.contains(process.workload) {
+            byWorkload[process.workload, default: []].append(process)
+        }
+        for index in report.workloads.indices {
+            let heaviest = (byWorkload[report.workloads[index].load.key] ?? []).sorted {
+                let left = $0.cpuNs &+ $0.reapedNs
+                let right = $1.cpuNs &+ $1.reapedNs
+                return left == right ? ($0.memMax, $0.id.pid) > ($1.memMax, $1.id.pid) : left > right
+            }
+            report.workloads[index].processes = heaviest.prefix(DaemonAPI.culpritProcesses).map {
+                ProcessLoad(pid: Int($0.id.pid), name: $0.name, cwd: $0.cwd, live: $0.live,
+                            cores: Double($0.cpuNs &+ $0.reapedNs) / 1e9 / seconds,
+                            memBytes: Double($0.memMax), writtenBytes: Double($0.writtenBytes))
+            }
+        }
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        encoder.outputFormatting = [.sortedKeys]
+        guard let body = try? encoder.encode(report) else { return LoadmonAPI.badRequest("could not encode") }
+        return APIReply(status: 200, contentType: "application/json; charset=utf-8", body: body)
     }
 
     private func workload(key: String, query: [String: String], now: Double) -> APIReply {

@@ -204,3 +204,20 @@ private func stamped(_ h: Harness, _ pid: Int32, parent: Int32, name: String = "
     #expect(!batch.workloadsEnded.isEmpty)
     #expect(h.ledger.workloadView("owner:test:end")?.live == 0)
 }
+
+@Test func t3ThreadIdsThatAreNotUUIDsStillNameTheThread() {
+    // Imported and agent-launched threads: the heaviest workload on 2026-12-02 was one, and it
+    // was listed as "claude pid 66949" because only a UUID was accepted.
+    let imported = "import:claudeAgent:d74036b6-2b0b-4cd3-a95c-27c09798dca1"
+    let result = Attributor.attribute(input(names: ["claude"], stamps: ["T3CODE_THREAD_ID": imported]), config: config)
+    #expect(result.workload == WorkloadRef(key: "t3:" + imported, kind: "t3", rule: 2))
+    #expect(result.title == "T3 thread d74036b6")
+    #expect(Attributor.isValidKey(result.workload.key))
+    let launched = "mcp:launch:8a27544105bb836a364dad7a0af2e4f18c84297d7be477b97f6803b9b1b7f0a1"
+    #expect(Attributor.validStamp(StampKeys.t3Thread, launched) == launched)
+    #expect(Attributor.isValidKey("t3:" + launched))
+    #expect(Attributor.validStamp(StampKeys.t3Thread, "7B38366A-2202-4E96-ACB7-59CCE6DAE6AD") == "7b38366a-2202-4e96-acb7-59cce6dae6ad")
+    for bad in ["-rf", "import:", "a b:c", "x:../../etc", "import:claudeAgent:" + String(repeating: "a", count: 200)] {
+        #expect(Attributor.validStamp(StampKeys.t3Thread, bad) == nil, "\(bad)")
+    }
+}

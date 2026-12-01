@@ -225,6 +225,7 @@ public struct DaemonAPI {
                 "/v1/processes/{id}",
                 "/v1/processes/{id}/samples",
                 "/v1/lives",
+                "/v1/culprits?window=&limit=",
                 "/v1/workloads?window=&sort=&limit=",
                 "/v1/workloads/{key}?window=",
                 "/v1/workloads/{key}/series?from=&to=",

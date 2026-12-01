@@ -1840,6 +1840,25 @@ Add a dated line here whenever the build departs from this document or a
   test now covers both prunes. The 20 Nov fix had indexed only the prune
   that had been caught in a stack sample.
 
+- 2026-12-02, culprits (🎯T30): the popover's two trees did not answer
+  "what is hurting the machine" on a night at load average 400. `GET
+  /v1/culprits` ranks workloads by their largest share of a resource (cores of
+  all cores, memory of RAM, bytes moved of all bytes moved), each share
+  weighted by how strained that resource is, and names the workloads behind
+  each strained resource (`Culprits` in LoadmonKit). The popover's first tab
+  draws it; a T3 row opens its thread through `t3code://threads/…`.
+  Departures: (1) T3 thread ids are not all UUIDs (`import:claudeAgent:<uuid>`,
+  `mcp:launch:<hex>`); the heaviest workload that night was listed as "claude
+  pid 66949" until rule 2 accepted them. (2) Thread titles and links come from
+  T3's own files (`T3Store`), not `t3 thread show`: from this daemon that
+  command ran past its 20-second timeout at this load (0.5 s from a terminal),
+  so the names were missing exactly when needed. The driver-state poll of
+  section 7.5 still uses the command and has the same weakness (🎯T31).
+  Measured: one `/v1/culprits` reply cost 10–24 ms of CPU with about 1,050
+  processes. Seen the same night: `sysctl kern.proc.all` blocked system-wide
+  for about five minutes, and the sampler with it (314 s without a sample);
+  cause not established (🎯T31).
+
 ## 22. Owner gates
 
 | Gate | Step | Why it is the owner's |
