@@ -69,6 +69,41 @@ public enum TimeScale {
     }()
 }
 
+/// The caption beside the graph's hover line: how long ago that point is, and when it was.
+public enum HoverCaption {
+    /// Age to the precision a log axis can resolve: seconds under a minute, minutes and
+    /// seconds under an hour, hours and minutes under a day, then days and hours.
+    public static func age(_ seconds: Double) -> String {
+        let s = max(0, Int(seconds.rounded()))
+        let minute = 60, hour = 60 * minute, day = 24 * hour
+        if s < minute { return "\(s)s ago" }
+        if s < hour { return s % minute == 0 ? "\(s / minute)m ago" : "\(s / minute)m \(s % minute)s ago" }
+        if s < day {
+            let m = (s % hour) / minute
+            return m == 0 ? "\(s / hour)h ago" : "\(s / hour)h \(m)m ago"
+        }
+        let h = (s % day) / hour
+        return h == 0 ? "\(s / day)d ago" : "\(s / day)d \(h)h ago"
+    }
+
+    /// Wall-clock time of the point: with seconds while they mean something (under an
+    /// hour back), and with the weekday once the point is on another day.
+    public static func time(age seconds: Double, now: Date, calendar: Calendar = .current) -> String {
+        let at = now.addingTimeInterval(-max(0, seconds))
+        let formatter = DateFormatter()
+        formatter.calendar = calendar
+        formatter.timeZone = calendar.timeZone
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        let clock = seconds < 60 * 60 ? "HH:mm:ss" : "HH:mm"
+        formatter.dateFormat = calendar.isDate(at, inSameDayAs: now) ? clock : "EEE " + clock
+        return formatter.string(from: at)
+    }
+
+    public static func text(age seconds: Double, now: Date, calendar: Calendar = .current) -> String {
+        "\(age(seconds)) · \(time(age: seconds, now: now, calendar: calendar))"
+    }
+}
+
 public enum DemandScore {
     /// Euclidean norm of the three percentages, divided by sqrt(3).
     ///

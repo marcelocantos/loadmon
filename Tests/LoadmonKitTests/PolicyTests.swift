@@ -390,3 +390,25 @@ private func covers(_ ages: [Double], from start: Int, through end: Int, by step
     #expect(!volume.contains { $0.path == "/System/Volumes/Data/Users/me/work/repo" })
     #expect(largest[base + "/Users/me"]?.first?.path == "/System/Volumes/Data/Users/me/work")
 }
+
+@Test func hoverCaptionAgeKeepsWhatTheLogAxisCanResolve() {
+    #expect(HoverCaption.age(4.6) == "5s ago")
+    #expect(HoverCaption.age(59) == "59s ago")
+    #expect(HoverCaption.age(60) == "1m ago")
+    #expect(HoverCaption.age(200) == "3m 20s ago")
+    #expect(HoverCaption.age(3 * 3600 + 25 * 60 + 40) == "3h 25m ago")
+    #expect(HoverCaption.age(7200) == "2h ago")
+    #expect(HoverCaption.age(2 * 86400 + 5 * 3600 + 59) == "2d 5h ago")
+    #expect(HoverCaption.age(7 * 86400) == "7d ago")
+}
+
+@Test func hoverCaptionTimeShowsSecondsRecentlyAndTheWeekdayOnOtherDays() {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(identifier: "Australia/Sydney")!
+    // Wednesday 2 December 2026, 14:30:00 in Sydney.
+    let now = calendar.date(from: DateComponents(year: 2026, month: 12, day: 2, hour: 14, minute: 30))!
+    #expect(HoverCaption.time(age: 200, now: now, calendar: calendar) == "14:26:40")
+    #expect(HoverCaption.time(age: 3 * 3600, now: now, calendar: calendar) == "11:30")
+    #expect(HoverCaption.time(age: 86400, now: now, calendar: calendar) == "Tue 14:30")
+    #expect(HoverCaption.text(age: 200, now: now, calendar: calendar) == "3m 20s ago · 14:26:40")
+}

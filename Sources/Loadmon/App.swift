@@ -1360,11 +1360,25 @@ struct HistoryGraph: View {
     /// Indexes into `Palette.channels` that are not drawn.
     var hidden: Set<Int> = []
     var focused = false
+    /// Pointer x while it is over the graph.
+    @State private var hoverX: CGFloat?
+
+    /// `hoverX` places the hover line at once, for rendering the graph without a pointer.
+    init(bins: [SeriesBin], hidden: Set<Int> = [], focused: Bool = false, hoverX: CGFloat? = nil) {
+        self.bins = bins
+        self.hidden = hidden
+        self.focused = focused
+        _hoverX = State(initialValue: hoverX)
+    }
+
+    /// Vertical inset keeps the 0 and 100 captions inside the rounded clip.
+    private static func plotRect(_ size: CGSize) -> CGRect {
+        CGRect(x: 28, y: 12, width: size.width - 32, height: size.height - 24)
+    }
 
     var body: some View {
         Canvas { context, size in
-            // Vertical inset keeps the 0 and 100 captions inside the rounded clip.
-            let plot = CGRect(x: 28, y: 12, width: size.width - 32, height: size.height - 24)
+            let plot = Self.plotRect(size)
             for mark in [0.0, 0.25, 0.5, 0.75, 1.0] {
                 let y = plot.maxY - plot.height * mark
                 var line = Path()
@@ -1413,6 +1427,36 @@ struct HistoryGraph: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 context.draw(note, at: CGPoint(x: plot.midX, y: plot.midY), anchor: .center)
+            }
+            if let hoverX, plot.width > 0, hoverX >= plot.minX, hoverX <= plot.maxX {
+                var line = Path()
+                line.move(to: CGPoint(x: hoverX, y: plot.minY))
+                line.addLine(to: CGPoint(x: hoverX, y: plot.maxY))
+                context.stroke(line, with: .color(.primary.opacity(0.6)), lineWidth: 1)
+                let age = TimeScale.age(fraction: Double((hoverX - plot.minX) / plot.width))
+                let caption = context.resolve(
+                    Text(HoverCaption.text(age: age, now: Date()))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.primary)
+                )
+                let textSize = caption.measure(in: CGSize(width: plot.width, height: plot.height))
+                let pad: CGFloat = 3
+                // The caption sits beside the line on whichever side has room.
+                let onRight = hoverX + 4 + textSize.width + 2 * pad <= plot.maxX
+                let box = CGRect(
+                    x: onRight ? hoverX + 4 : hoverX - 4 - textSize.width - 2 * pad,
+                    y: plot.minY + 2,
+                    width: textSize.width + 2 * pad,
+                    height: textSize.height + 2 * pad
+                )
+                context.fill(Path(roundedRect: box, cornerRadius: 4), with: .color(Color(nsColor: .windowBackgroundColor).opacity(0.9)))
+                context.draw(caption, at: CGPoint(x: box.minX + pad, y: box.minY + pad), anchor: .topLeading)
+            }
+        }
+        .onContinuousHover { phase in
+            switch phase {
+            case .active(let location): hoverX = location.x
+            case .ended: hoverX = nil
             }
         }
         .background(focused ? Color.accentColor.opacity(0.08) : Color.primary.opacity(0.03))
