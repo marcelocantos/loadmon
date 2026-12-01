@@ -73,7 +73,11 @@ struct CulpritsView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
-                    ForEach(report.findings) { finding in findingCard(finding) }
+                    WrapLayout(horizontalSpacing: 6, verticalSpacing: 6) {
+                        ForEach(report.findings) { finding in
+                            findingChip(finding, machine: report.machine)
+                        }
+                    }
                 }
                 columnHeads
                 ForEach(report.workloads) { culprit in
@@ -90,25 +94,30 @@ struct CulpritsView: View {
         }
     }
 
-    private func findingCard(_ finding: Finding) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            RoundedRectangle(cornerRadius: 2).fill(finding.resource.color).frame(width: 4)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(finding.headline).font(.callout.weight(.semibold))
-                if finding.culprits.isEmpty {
-                    Text("No single workload stands out.").font(.caption).foregroundStyle(.secondary)
-                } else {
-                    Text(finding.culprits.map { "\($0.name) \($0.amount)" }.joined(separator: " · "))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                }
-            }
-            Spacer(minLength: 0)
+    private func findingChip(_ finding: Finding, machine: MachineLoad) -> some View {
+        HStack(spacing: 5) {
+            Text(finding.resource.label)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1)
+                .background(Capsule().fill(finding.resource.color))
+            Text(CulpritFormat.alert(finding.resource, machine: machine))
+                .font(.caption.weight(.medium))
+                .lineLimit(1)
         }
-        .padding(8)
-        .fixedSize(horizontal: false, vertical: true)
-        .background(RoundedRectangle(cornerRadius: 8).fill(finding.resource.color.opacity(0.12)))
+        .frame(minHeight: 16)
+        .padding(.leading, 4)
+        .padding(.trailing, 8)
+        .padding(.vertical, 3)
+        .background(RoundedRectangle(cornerRadius: 6).fill(finding.resource.color.opacity(0.12)))
+        .help(findingTooltip(finding))
+    }
+
+    private func findingTooltip(_ finding: Finding) -> String {
+        guard !finding.culprits.isEmpty else { return finding.headline }
+        let names = finding.culprits.map { "\($0.name) \($0.amount)" }.joined(separator: " · ")
+        return "\(finding.headline)\n\(names)"
     }
 
     private var columnHeads: some View {
@@ -139,6 +148,7 @@ struct CulpritsView: View {
                             .padding(.horizontal, 4)
                             .padding(.vertical, 1)
                             .background(Capsule().fill(Color.primary.opacity(0.1)))
+                            .fixedSize()
                         Text(load.name).font(.callout).lineLimit(1).truncationMode(.middle)
                         ForEach(culprit.flagged, id: \.self) { resource in
                             Text(resource.label)
@@ -147,6 +157,7 @@ struct CulpritsView: View {
                                 .padding(.horizontal, 4)
                                 .padding(.vertical, 1)
                                 .background(Capsule().fill(resource.color))
+                                .fixedSize()
                         }
                         if load.incidentsOpen > 0 {
                             Image(systemName: "exclamationmark.triangle.fill")
@@ -251,5 +262,59 @@ struct CulpritsView: View {
         .padding(.vertical, 4)
         .padding(.trailing, 0)
         .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.04)))
+    }
+}
+
+/// Flows subviews left-to-right and wraps onto additional lines when a row runs out of width.
+private struct WrapLayout: Layout {
+    var horizontalSpacing: CGFloat = 6
+    var verticalSpacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var usedWidth: CGFloat = 0
+
+        for subview in subviews {
+            let size = measured(subview, maxWidth: maxWidth)
+            if x > 0, x + horizontalSpacing + size.width > maxWidth {
+                x = 0
+                y += rowHeight + verticalSpacing
+                rowHeight = 0
+            }
+            if x > 0 { x += horizontalSpacing }
+            x += size.width
+            usedWidth = max(usedWidth, x)
+            rowHeight = max(rowHeight, size.height)
+        }
+        return CGSize(width: usedWidth, height: y + rowHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let maxWidth = bounds.width
+        var x = bounds.minX
+        var y = bounds.minY
+        var rowHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = measured(subview, maxWidth: maxWidth)
+            if x > bounds.minX, x + horizontalSpacing + size.width > bounds.maxX {
+                x = bounds.minX
+                y += rowHeight + verticalSpacing
+                rowHeight = 0
+            }
+            if x > bounds.minX { x += horizontalSpacing }
+            subview.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
+            x += size.width
+            rowHeight = max(rowHeight, size.height)
+        }
+    }
+
+    private func measured(_ subview: LayoutSubview, maxWidth: CGFloat) -> CGSize {
+        let ideal = subview.sizeThatFits(.unspecified)
+        guard ideal.width > maxWidth else { return ideal }
+        return subview.sizeThatFits(ProposedViewSize(width: maxWidth, height: nil))
     }
 }

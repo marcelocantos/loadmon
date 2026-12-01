@@ -46,9 +46,10 @@ private func badNight() -> CulpritReport {
 }
 
 @MainActor
-private func render(_ report: CulpritReport?, expanded: Set<String> = [], name: String) throws -> NSBitmapImageRep {
+private func render(_ report: CulpritReport?, expanded: Set<String> = [], width: CGFloat = 528,
+                    name: String) throws -> NSBitmapImageRep {
     let view = CulpritsView(report: report, window: .constant(900), home: "/Users/m", expanded: expanded)
-        .frame(width: 528)
+        .frame(width: width)
         .fixedSize(horizontal: false, vertical: true)
         .padding(8)
         .background(Color.white)
@@ -84,4 +85,28 @@ private func render(_ report: CulpritReport?, expanded: Set<String> = [], name: 
     report.findings = []
     let quiet = try render(report, name: "culprits-quiet")
     #expect(quiet.pixelsHigh < (try render(badNight(), name: "culprits")).pixelsHigh)
+}
+
+@MainActor
+@Test func cpuAndDiskAlertsFitOnOneLineAndMoreWrap() throws {
+    var two = badNight()
+    two.machine.usedCores = 6.4
+    two.machine.loadAverage = 136
+    two.machine.diskBusyPercent = 61
+    two.findings = two.findings.filter { $0.resource != .memory }
+    #expect(two.findings.count == 2)
+
+    var one = two
+    one.findings = Array(two.findings.prefix(1))
+
+    let oneChip = try render(one, name: "culprits-one-alert")
+    let twoChips = try render(two, name: "culprits-two-alerts")
+    // CPU and Disk chips sit on the same row, so adding Disk adds no height.
+    #expect(twoChips.pixelsHigh == oneChip.pixelsHigh)
+
+    // Three alerts fit on one line at full width and wrap onto a second line when narrower.
+    let threeWide = try render(badNight(), name: "culprits-three-alerts")
+    let threeNarrow = try render(badNight(), width: 420, name: "culprits-three-wrapped")
+    #expect(threeWide.pixelsHigh >= twoChips.pixelsHigh)
+    #expect(threeNarrow.pixelsHigh > threeWide.pixelsHigh + 20)
 }

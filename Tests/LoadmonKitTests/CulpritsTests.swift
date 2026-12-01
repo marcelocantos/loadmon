@@ -139,3 +139,15 @@ private let badNightLoads = [
     #expect(CulpritFormat.bytes(4.2 * gib) == "4.2 GiB")
     #expect(CulpritFormat.bytes(14 * 1024 * 1024) == "14 MiB")
 }
+
+@Test func compactAlertFormattingCoversEachResource() {
+    let busy = machine(usedCores: 6.4, loadAverage: 136, cpuBusy: true, memPercent: 85, memState: "warn",
+                       swap: 28 * gib, diskIO: 61)
+    #expect(CulpritFormat.alert(.cpu, machine: busy) == "6.4/16 busy, 136🧵 waiting")
+    #expect(CulpritFormat.alert(.memory, machine: busy) == "85% used, warn, 28 GiB swap")
+    #expect(CulpritFormat.alert(.disk, machine: busy) == "61% busy")
+
+    let calmQueue = machine(usedCores: 13.0, loadAverage: 8, cpuBusy: true, memPercent: 92, memState: "ok", swap: 0)
+    #expect(CulpritFormat.alert(.cpu, machine: calmQueue) == "13/16 busy")
+    #expect(CulpritFormat.alert(.memory, machine: calmQueue) == "92% used")
+}

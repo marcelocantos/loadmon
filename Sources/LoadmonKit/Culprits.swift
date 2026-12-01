@@ -340,6 +340,25 @@ public enum CulpritFormat {
         if parts.count > 4 { return "…/" + parts.suffix(2).joined(separator: "/") }
         return text
     }
+
+    /// Compact alert text for the popover chip: just the numbers, without the resource prefix.
+    public static func alert(_ resource: Resource, machine: MachineLoad) -> String {
+        switch resource {
+        case .cpu:
+            var text = "\(cores(machine.usedCores))/\(machine.ncpu) busy"
+            if let load = machine.loadAverage, load >= Double(machine.ncpu) {
+                text += ", \(Int(load.rounded()))🧵 waiting"
+            }
+            return text
+        case .memory:
+            var parts = ["\(Int(machine.memPercent.rounded()))% used"]
+            if machine.memState != "ok" { parts.append(machine.memState) }
+            if machine.swapBytes >= Culprits.minMemBytes { parts.append("\(bytes(machine.swapBytes)) swap") }
+            return parts.joined(separator: ", ")
+        case .disk:
+            return "\(Int(machine.diskBusyPercent.rounded()))% busy"
+        }
+    }
 }
 
 public enum T3Link {
