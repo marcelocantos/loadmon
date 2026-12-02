@@ -104,8 +104,14 @@ final class SystemProbeController {
             do {
                 try service.register()
             } catch {
-                showError("Could not enable system-wide monitoring", error: error)
                 onChanged()
+                // SMAppService.daemon.register() throws EPERM ("Operation not permitted")
+                // on first registration while moving the daemon to .requiresApproval.
+                if service.status == .requiresApproval {
+                    presentApprovalPrompt()
+                } else {
+                    showError("Could not enable system-wide monitoring", error: error)
+                }
                 return
             }
             onChanged()
@@ -118,7 +124,7 @@ final class SystemProbeController {
             alert.alertStyle = .informational
             alert.messageText = "Approval Needed in System Settings"
             alert.informativeText = """
-            Loadmon's system monitoring helper is registered and waiting for your approval in System Settings → General → Login Items & Extensions.
+            In System Settings → General → Login Items & Extensions, turn on Loadmon under “App Background Activity”.
             """
             alert.addButton(withTitle: "Open System Settings")
             alert.addButton(withTitle: "Disable")
@@ -164,7 +170,7 @@ final class SystemProbeController {
         alert.alertStyle = .informational
         alert.messageText = "Approve Loadmon in Login Items"
         alert.informativeText = """
-        macOS requires you to allow Loadmon's background helper once in System Settings → General → Login Items & Extensions. Once approved, it stays enabled across restarts.
+        macOS requires a one-time approval in System Settings → General → Login Items & Extensions. Turn on Loadmon under “App Background Activity”. Once approved, it stays enabled across restarts.
         """
         alert.addButton(withTitle: "Open System Settings")
         alert.addButton(withTitle: "Later")
