@@ -8,14 +8,10 @@ import SwiftUI
 /// The windows the culprit list can cover. All are within the daemon's in-memory hour.
 enum CulpritWindow {
     static let choices: [(label: String, seconds: Double)] = [
-        ("1 min", 60), ("5 min", 300), ("15 min", 900), ("1 hour", 3600),
+        ("1", 60), ("5", 300), ("10", 600), ("60", 3600),
     ]
     static let initial = 300.0
     static let rows = 12
-
-    static func phrase(_ seconds: Double) -> String {
-        choices.first { $0.seconds == seconds }.map { "the last \($0.label)" } ?? "the last \(Int(seconds)) s"
-    }
 }
 
 private extension Resource {
@@ -51,34 +47,22 @@ struct CulpritsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Picker("Window", selection: $window) {
-                    ForEach(CulpritWindow.choices, id: \.seconds) { choice in
-                        Text(choice.label).tag(choice.seconds)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .fixedSize()
-                Spacer()
+            WrapLayout(horizontalSpacing: 6, verticalSpacing: 6) {
+                windowPicker
                 if let report {
-                    Text("\(report.workloads.count) of \(report.workloadsTotal) workloads")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            if let report {
-                if report.findings.isEmpty {
-                    Text("Nothing is straining the machine. The heaviest workloads over \(CulpritWindow.phrase(window)):")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
-                    WrapLayout(horizontalSpacing: 6, verticalSpacing: 6) {
+                    if report.findings.isEmpty {
+                        Text("Nothing is straining the machine.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(.leading, 4)
+                    } else {
                         ForEach(report.findings) { finding in
                             findingChip(finding, machine: report.machine)
                         }
                     }
                 }
+            }
+            if let report {
                 columnHeads
                 ForEach(report.workloads) { culprit in
                     row(culprit, machine: report.machine)
@@ -92,6 +76,23 @@ struct CulpritsView: View {
                 Text("Measuring workloads…").font(.caption).foregroundStyle(.secondary)
             }
         }
+    }
+
+    private var windowPicker: some View {
+        HStack(spacing: 4) {
+            Picker("Window", selection: $window) {
+                ForEach(CulpritWindow.choices, id: \.seconds) { choice in
+                    Text(choice.label).tag(choice.seconds)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .fixedSize()
+            Text("min")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .padding(.trailing, 2)
     }
 
     private func findingChip(_ finding: Finding, machine: MachineLoad) -> some View {
@@ -266,50 +267,56 @@ struct CulpritsView: View {
 }
 
 /// Flows subviews left-to-right and wraps onto additional lines when a row runs out of width.
+/// Items on the same row are centered vertically so controls and chips line up cleanly.
 private struct WrapLayout: Layout {
     var horizontalSpacing: CGFloat = 6
     var verticalSpacing: CGFloat = 6
 
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let maxWidth = proposal.width ?? .infinity
-        var x: CGFloat = 0
-        var y: CGFloat = 0
-        var rowHeight: CGFloat = 0
-        var usedWidth: CGFloat = 0
+    private struct Row {
+        var items: [(subview: LayoutSubview, size: CGSize)] = []
+        var width: CGFloat = 0
+        var height: CGFloat = 0
+    }
 
-        for subview in subviews {
-            let size = measured(subview, maxWidth: maxWidth)
-            if x > 0, x + horizontalSpacing + size.width > maxWidth {
-                x = 0
-                y += rowHeight + verticalSpacing
-                rowHeight = 0
-            }
-            if x > 0 { x += horizontalSpacing }
-            x += size.width
-            usedWidth = max(usedWidth, x)
-            rowHeight = max(rowHeight, size.height)
-        }
-        return CGSize(width: usedWidth, height: y + rowHeight)
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let rows = layoutRows(subviews: subviews, maxWidth: proposal.width ?? .infinity)
+        let width = rows.map(\.width).max() ?? 0
+        let height = rows.reduce(CGFloat(0)) { $0 + $1.height }
+            + CGFloat(max(0, rows.count - 1)) * verticalSpacing
+        return CGSize(width: width, height: height)
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        let maxWidth = bounds.width
-        var x = bounds.minX
+        let rows = layoutRows(subviews: subviews, maxWidth: bounds.width)
         var y = bounds.minY
-        var rowHeight: CGFloat = 0
+        for row in rows {
+            var x = bounds.minX
+            for item in row.items {
+                let itemY = y + (row.height - item.size.height) / 2
+                item.subview.place(at: CGPoint(x: x, y: itemY), proposal: ProposedViewSize(item.size))
+                x += item.size.width + horizontalSpacing
+            }
+            y += row.height + verticalSpacing
+        }
+    }
 
+    private func layoutRows(subviews: Subviews, maxWidth: CGFloat) -> [Row] {
+        var rows: [Row] = []
+        var current = Row()
         for subview in subviews {
             let size = measured(subview, maxWidth: maxWidth)
-            if x > bounds.minX, x + horizontalSpacing + size.width > bounds.maxX {
-                x = bounds.minX
-                y += rowHeight + verticalSpacing
-                rowHeight = 0
+            let needed = current.items.isEmpty ? size.width : current.width + horizontalSpacing + size.width
+            if !current.items.isEmpty, needed > maxWidth {
+                rows.append(current)
+                current = Row()
             }
-            if x > bounds.minX { x += horizontalSpacing }
-            subview.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
-            x += size.width
-            rowHeight = max(rowHeight, size.height)
+            if !current.items.isEmpty { current.width += horizontalSpacing }
+            current.items.append((subview, size))
+            current.width += size.width
+            current.height = max(current.height, size.height)
         }
+        if !current.items.isEmpty { rows.append(current) }
+        return rows
     }
 
     private func measured(_ subview: LayoutSubview, maxWidth: CGFloat) -> CGSize {

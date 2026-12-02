@@ -48,7 +48,7 @@ private func badNight() -> CulpritReport {
 @MainActor
 private func render(_ report: CulpritReport?, expanded: Set<String> = [], width: CGFloat = 528,
                     name: String) throws -> NSBitmapImageRep {
-    let view = CulpritsView(report: report, window: .constant(900), home: "/Users/m", expanded: expanded)
+    let view = CulpritsView(report: report, window: .constant(600), home: "/Users/m", expanded: expanded)
         .frame(width: width)
         .fixedSize(horizontal: false, vertical: true)
         .padding(8)
@@ -99,14 +99,17 @@ private func render(_ report: CulpritReport?, expanded: Set<String> = [], width:
     var one = two
     one.findings = Array(two.findings.prefix(1))
 
+    var quiet = two
+    quiet.findings = []
+
+    let zeroChips = try render(quiet, name: "culprits-quiet-row")
     let oneChip = try render(one, name: "culprits-one-alert")
     let twoChips = try render(two, name: "culprits-two-alerts")
-    // CPU and Disk chips sit on the same row, so adding Disk adds no height.
+    // The window selector, CPU chip and Disk chip all share one row.
+    #expect(oneChip.pixelsHigh == zeroChips.pixelsHigh)
     #expect(twoChips.pixelsHigh == oneChip.pixelsHigh)
 
-    // Three alerts fit on one line at full width and wrap onto a second line when narrower.
+    // With three alerts alongside the window selector, the overflow wraps onto a second line.
     let threeWide = try render(badNight(), name: "culprits-three-alerts")
-    let threeNarrow = try render(badNight(), width: 420, name: "culprits-three-wrapped")
-    #expect(threeWide.pixelsHigh >= twoChips.pixelsHigh)
-    #expect(threeNarrow.pixelsHigh > threeWide.pixelsHigh + 20)
+    #expect(threeWide.pixelsHigh > twoChips.pixelsHigh + 20)
 }
