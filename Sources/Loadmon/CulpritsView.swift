@@ -30,15 +30,18 @@ struct CulpritsView: View {
     var report: CulpritReport?
     @Binding var window: Double
     var home: String
+    /// True while the optional root probe (`loadmond`) is connected to the daemon.
+    var rootProbe = false
     /// Opens a T3 thread in T3 Code.
     var open: (URL) -> Void = { NSWorkspace.shared.open($0) }
     @State private var expanded: Set<String>
 
-    init(report: CulpritReport?, window: Binding<Double>, home: String, expanded: Set<String> = [],
-         open: @escaping (URL) -> Void = { NSWorkspace.shared.open($0) }) {
+    init(report: CulpritReport?, window: Binding<Double>, home: String, rootProbe: Bool = false,
+         expanded: Set<String> = [], open: @escaping (URL) -> Void = { NSWorkspace.shared.open($0) }) {
         self.report = report
         _window = window
         self.home = home
+        self.rootProbe = rootProbe
         self.open = open
         _expanded = State(initialValue: expanded)
     }
@@ -69,7 +72,10 @@ struct CulpritsView: View {
                     row(culprit, scale: scale)
                 }
                 if report.machine.unobservedCores >= Culprits.minCores {
-                    Text("\(CulpritFormat.cores(report.machine.unobservedCores)) cores went to the kernel and to processes loadmon cannot read.")
+                    let tail = rootProbe
+                        ? "cores went to the kernel."
+                        : "cores went to the kernel and to processes loadmon cannot read."
+                    Text("\(CulpritFormat.cores(report.machine.unobservedCores)) \(tail)")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }

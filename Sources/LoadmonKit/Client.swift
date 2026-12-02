@@ -3,6 +3,13 @@
 
 import Foundation
 
+/// Constants shared by the root probe (`loadmond`), the daemon (`loadmon-api`), and the app.
+public enum RootProbe {
+    public static let label = "com.marcelocantos.loadmon.probe"
+    public static let plistName = "com.marcelocantos.loadmon.probe.plist"
+    public static let defaultSocketPath = "/var/run/loadmon-probe.sock"
+}
+
 /// What `/v1/ui/status` reports.
 public struct DaemonStatus: Equatable, Sendable {
     public var cpu: Double
@@ -17,6 +24,25 @@ public struct DaemonStatus: Equatable, Sendable {
     public var interface: String
     public var diskDevice: String
     public var api: Int
+    public var rootProbe: Bool
+
+    public init(cpu: Double, gpu: Double, net: Double, diskIO: Double, mem: Double, diskUsed: Double,
+                netBytesPerSec: Double, diskBytesPerSec: Double, linkMbps: Double, interface: String,
+                diskDevice: String, api: Int, rootProbe: Bool = false) {
+        self.cpu = cpu
+        self.gpu = gpu
+        self.net = net
+        self.diskIO = diskIO
+        self.mem = mem
+        self.diskUsed = diskUsed
+        self.netBytesPerSec = netBytesPerSec
+        self.diskBytesPerSec = diskBytesPerSec
+        self.linkMbps = linkMbps
+        self.interface = interface
+        self.diskDevice = diskDevice
+        self.api = api
+        self.rootProbe = rootProbe
+    }
 }
 
 /// A blocking client of the daemon's loopback API. Call it off the main thread.
@@ -82,7 +108,8 @@ public enum DaemonClient {
             linkMbps: num("link_mbps"),
             interface: object["interface"] as? String ?? "",
             diskDevice: object["disk_device"] as? String ?? "",
-            api: api
+            api: api,
+            rootProbe: object["root_probe"] as? Bool ?? false
         )
     }
 

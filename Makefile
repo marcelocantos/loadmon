@@ -12,12 +12,14 @@ journey:
 
 app: build
 	bin=$$(swift build -c release --show-bin-path); \
-	rm -rf .build/Loadmon.app; \
-	mkdir -p .build/Loadmon.app/Contents/MacOS; \
-	cp "$$bin/Loadmon" .build/Loadmon.app/Contents/MacOS/Loadmon; \
-	cp "$$bin/loadmond" .build/Loadmon.app/Contents/MacOS/loadmond; \
-	cp Info.plist .build/Loadmon.app/Contents/Info.plist; \
-	scripts/sign.sh com.marcelocantos.loadmond .build/Loadmon.app/Contents/MacOS/loadmond
+	mkdir -p .build/Loadmon.app/Contents/MacOS .build/Loadmon.app/Contents/Library/LaunchDaemons; \
+	cp "$$bin/Loadmon" .build/Loadmon.app/Contents/MacOS/.Loadmon.tmp; \
+	mv -f .build/Loadmon.app/Contents/MacOS/.Loadmon.tmp .build/Loadmon.app/Contents/MacOS/Loadmon; \
+	cp "$$bin/loadmond" .build/Loadmon.app/Contents/MacOS/.loadmond.tmp; \
+	scripts/sign.sh com.marcelocantos.loadmond .build/Loadmon.app/Contents/MacOS/.loadmond.tmp; \
+	mv -f .build/Loadmon.app/Contents/MacOS/.loadmond.tmp .build/Loadmon.app/Contents/MacOS/loadmond; \
+	cp -f Info.plist .build/Loadmon.app/Contents/Info.plist; \
+	cp -f launchd/com.marcelocantos.loadmon.probe.plist .build/Loadmon.app/Contents/Library/LaunchDaemons/com.marcelocantos.loadmon.probe.plist; \
 	scripts/sign.sh com.marcelocantos.loadmon .build/Loadmon.app
 
 run: app

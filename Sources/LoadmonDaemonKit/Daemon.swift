@@ -58,17 +58,23 @@ public struct DaemonSnapshot: Sendable {
     /// Hints to Sentinel that went through, and those dropped (section 11).
     public var hintsSent = 0
     public var hintsDropped = 0
+    /// True while the optional root probe (`loadmond`) answered the latest tick.
+    public var rootProbe = false
 }
 
 public struct DaemonOptions: Sendable {
     public var dataDirectory: String
     public var home: String
     public var development: Bool
+    /// Unix socket for the optional root probe (`loadmond`), or nil to disable probing.
+    public var probeSocket: String?
 
-    public init(dataDirectory: String, home: String, development: Bool) {
+    public init(dataDirectory: String, home: String, development: Bool,
+                probeSocket: String? = nil) {
         self.dataDirectory = dataDirectory
         self.home = home
         self.development = development
+        self.probeSocket = probeSocket
     }
 
     public var databasePath: String {
@@ -101,7 +107,9 @@ public final class Daemon: @unchecked Sendable {
     public let tickSeconds: Double
     public let foldSeconds: Int64
     private let ledger: Ledger
-    private let probe = KernelProbe()
+    private let kernelProbe = KernelProbe()
+    private let probeClient: RootProbeClient?
+    private let probe: ProbedProcessSource
     private let system: SystemProbe
     private let tree = RunningTree()
     private let net = NettopCounters()
@@ -152,6 +160,9 @@ public final class Daemon: @unchecked Sendable {
         tickSeconds = config.tickSeconds
         foldSeconds = config.foldSeconds
         ledger = Ledger(seed: try database.seed(), config: config.attribution)
+        let client = options.probeSocket.map { RootProbeClient(socketPath: $0) }
+        probeClient = client
+        probe = ProbedProcessSource(local: kernelProbe, client: client)
         let now = Date().timeIntervalSince1970
         let database = self.database
         let dbQueue = DispatchQueue(label: "com.marcelocantos.loadmon.db")
@@ -262,6 +273,7 @@ public final class Daemon: @unchecked Sendable {
         stateLock.lock()
         stopping = true
         stateLock.unlock()
+        probeClient?.disconnect()
         let deadline = Date().addingTimeInterval(3)
         while let thread, thread.isExecuting, Date() < deadline {
             Thread.sleep(forTimeInterval: 0.02)
@@ -413,11 +425,11 @@ public final class Daemon: @unchecked Sendable {
     public var ncpu: Int { system.ncpu }
 
     public func selfUsage() -> ProcUsage? {
-        probe.usage(getpid())
+        kernelProbe.usage(getpid())
     }
 
     public func selfLogicalWrites() -> UInt64? {
-        probe.logicalWrites(getpid())
+        kernelProbe.logicalWrites(getpid())
     }
 
     /// System series on the log time axis, oldest column first. Nil where there is no data.
@@ -634,6 +646,7 @@ public final class Daemon: @unchecked Sendable {
         published.ranked = ranked
         published.tree = tree.snapshot()
         published.detail = detail
+        published.rootProbe = (source as? ProbedProcessSource)?.isConnected ?? false
         history.append(GraphPoint(ts: now, values: Daemon.graphValues(sample, total: volumeTotal), elapsed: seconds))
         let horizon = now - Defaults.graphSeconds
         if let first = history.first, first.ts < horizon {
@@ -724,17 +737,17 @@ public final class Daemon: @unchecked Sendable {
             if !pendingFolds.isEmpty {
                 // What each write costs, from the kernel's count of this process's writes (🎯T5).
                 // The WAL checkpoint that SQLite runs inside a commit is included.
-                let before = probe.logicalWrites(getpid()) ?? 0
+                let before = kernelProbe.logicalWrites(getpid()) ?? 0
                 let rows = try database.writeMinutes(pendingFolds)
-                let written = (probe.logicalWrites(getpid()) ?? 0) &- before
+                let written = (kernelProbe.logicalWrites(getpid()) ?? 0) &- before
                 committed = (rows, pendingFolds.reduce(0) { $0 + $1.batch.procs.count })
                 fputs("loadmon: wrote \(pendingFolds.count) folds, \(rows) rows: \(written >> 10) KiB\n", stderr)
                 pendingFolds.removeAll(keepingCapacity: true)
             }
             if let at = pendingHourlyAt {
-                let before = probe.logicalWrites(getpid()) ?? 0
+                let before = kernelProbe.logicalWrites(getpid()) ?? 0
                 try database.hourly(now: at)
-                let written = (probe.logicalWrites(getpid()) ?? 0) &- before
+                let written = (kernelProbe.logicalWrites(getpid()) ?? 0) &- before
                 fputs("loadmon: hourly: \(written >> 10) KiB\n", stderr)
                 pendingHourlyAt = nil
             }

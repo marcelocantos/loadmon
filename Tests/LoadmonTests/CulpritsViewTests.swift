@@ -4,6 +4,7 @@
 import AppKit
 @testable import Loadmon
 import LoadmonKit
+import ServiceManagement
 import SwiftUI
 import Testing
 
@@ -130,4 +131,14 @@ private func render(_ report: CulpritReport?, expanded: Set<String> = [], width:
     #expect(scale.writtenFraction(0) == 0)
     // Sub-KiB writes format as "0", so they do not draw a bar.
     #expect(scale.writtenFraction(512) == 0)
+}
+
+@Test func systemProbeStateReflectsServiceRegistrationAndDaemonConnection() {
+    #expect(SystemProbeState.resolve(serviceStatus: .notRegistered, daemonConnected: false) == .disabled)
+    #expect(SystemProbeState.resolve(serviceStatus: .notFound, daemonConnected: false) == .disabled)
+    #expect(SystemProbeState.resolve(serviceStatus: .requiresApproval, daemonConnected: false) == .requiresApproval)
+    #expect(SystemProbeState.resolve(serviceStatus: .enabled, daemonConnected: false) == .starting)
+    #expect(SystemProbeState.resolve(serviceStatus: .enabled, daemonConnected: true) == .active)
+    // If the daemon already sees a live probe socket, report active regardless of SMAppService cache lag.
+    #expect(SystemProbeState.resolve(serviceStatus: .notRegistered, daemonConnected: true) == .active)
 }

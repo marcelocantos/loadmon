@@ -41,6 +41,7 @@ let package = Package(
         ),
         .executableTarget(
             name: "loadmond",
+            dependencies: ["LoadmonDaemonKit", "LoadmonKit"],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
         .executableTarget(

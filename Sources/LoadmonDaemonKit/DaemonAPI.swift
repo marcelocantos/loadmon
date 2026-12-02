@@ -143,6 +143,7 @@ public struct DaemonAPI {
             "sample_age_seconds": snap.tickAt.map { max(0, now - $0) as Any } ?? NSNull(),
             "last_write_at": snap.lastFoldAt.map { $0 as Any } ?? NSNull(),
             "writer": "user",
+            "root_probe": snap.rootProbe,
             "pid": Int(getpid()),
             "started": snap.started,
             "installed": snap.installed.map { DaemonAPI.iso($0) as Any } ?? NSNull(),
@@ -202,6 +203,7 @@ public struct DaemonAPI {
             body["disk"] = ["scanning": false, "measured_at": NSNull()] as [String: Any]
         }
         body["detail"] = snap.detail
+        body["root_probe"] = snap.rootProbe
         return LoadmonAPI.jsonOK(body)
     }
 
@@ -266,7 +268,7 @@ public struct DaemonAPI {
             "link_mbps": tick.linkMbps,
             "interface": tick.interface,
             "disk_device": tick.diskDevice,
-            "root": false,
+            "root": snap.rootProbe,
             "processes": snap.ranked.map(processJSON),
             "directories": [],
         ])

@@ -64,6 +64,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var statusItem: NSStatusItem?
     private var popover: NSPopover?
     private let model = DashboardModel()
+    private let systemProbe = SystemProbeController()
     private var timer: Timer?
     private let toolTip = StatusToolTip()
 
@@ -103,6 +104,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         guard let event = NSApp.currentEvent else { return }
         if event.type == .rightMouseUp || event.modifierFlags.contains(.control) {
             let menu = NSMenu()
+            let probeItem = NSMenuItem(title: "System-Wide Monitoring…", action: #selector(configureSystemProbe), keyEquivalent: "")
+            probeItem.target = self
+            let probeState = systemProbe.state(daemonConnected: model.reading?.rootProbe ?? false)
+            probeItem.state = probeState.isEnabled ? .on : .off
+            menu.addItem(probeItem)
+            menu.addItem(.separator())
             menu.addItem(withTitle: "Quit Loadmon", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
             statusItem?.menu = menu
             statusItem?.button?.performClick(nil)
@@ -110,6 +117,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             return
         }
         togglePopover()
+    }
+
+    @objc private func configureSystemProbe() {
+        MainActor.assumeIsolated {
+            systemProbe.presentDialog(daemonConnected: model.reading?.rootProbe ?? false, popover: popover) { [weak self] in
+                self?.syncSystemProbeState()
+                self?.model.refreshNow()
+            }
+        }
+    }
+
+    private func syncSystemProbeState() {
+        MainActor.assumeIsolated {
+            model.systemProbeState = systemProbe.state(daemonConnected: model.reading?.rootProbe ?? false)
+        }
     }
 
     private func togglePopover() {
@@ -120,8 +142,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         NSApp.activate()
         model.setDetail(true)
+        syncSystemProbeState()
         if popover.contentViewController == nil {
-            popover.contentViewController = NSHostingController(rootView: Dashboard(model: model))
+            popover.contentViewController = NSHostingController(
+                rootView: Dashboard(model: model, onConfigureSystemProbe: { [weak self] in
+                    self?.configureSystemProbe()
+                })
+            )
         }
         popover.contentSize = NSSize(width: Panel.width, height: Panel.height(focused: model.focus != nil))
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
@@ -129,6 +156,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func redraw() {
+        syncSystemProbeState()
         let values = model.values
         if let popover, popover.isShown {
             popover.contentSize = NSSize(width: Panel.width, height: Panel.height(focused: model.focus != nil))
@@ -238,6 +266,8 @@ final class DashboardModel: ObservableObject {
     @Published var diskLoading = false
     /// What is straining the machine and which workloads do it. Nil until the daemon answers.
     @Published var culprits: CulpritReport?
+    /// Combined state of the persistent root probe (`SMAppService`) and daemon connection.
+    @Published var systemProbeState: SystemProbeState = .disabled
     @Published var culpritWindow = CulpritWindow.initial {
         didSet {
             guard culpritWindow != oldValue else { return }
@@ -278,6 +308,12 @@ final class DashboardModel: ObservableObject {
     private var diskMeasuredAt = -1.0
     /// A status request is in flight. The main thread does not wait for it.
     private var probeInFlight = false
+
+    func refreshNow() {
+        historyTick = 0
+        nextCulpritsAt = 0
+        refresh()
+    }
 
     func refresh() {
         let now = Date().timeIntervalSince1970
@@ -851,6 +887,7 @@ private enum BoardTab: Hashable {
 
 struct Dashboard: View {
     @ObservedObject var model: DashboardModel
+    var onConfigureSystemProbe: () -> Void = {}
     @State private var tab = BoardTab.culprits
     /// Series switched off in the legend, by index into `Palette.channels`.
     @State private var hidden: Set<Int> = []
@@ -874,7 +911,8 @@ struct Dashboard: View {
                 Group {
                     switch tab {
                     case .culprits:
-                        CulpritsView(report: model.culprits, window: $model.culpritWindow, home: model.home)
+                        CulpritsView(report: model.culprits, window: $model.culpritWindow, home: model.home,
+                                     rootProbe: model.reading?.rootProbe ?? false)
                     case .processes:
                         processSection
                     case .disk:
@@ -890,8 +928,28 @@ struct Dashboard: View {
     }
 
     private var header: some View {
-        HStack(alignment: .firstTextBaseline) {
+        HStack(alignment: .center, spacing: 8) {
             Text("Loadmon").font(.headline)
+            Button(action: onConfigureSystemProbe) {
+                HStack(spacing: 4) {
+                    Image(systemName: model.systemProbeState.symbolName)
+                        .font(.caption2.weight(.semibold))
+                    Text(model.systemProbeState.badgeTitle)
+                        .font(.caption2.weight(.medium))
+                }
+                .foregroundStyle(model.systemProbeState.tint)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(
+                    Capsule().fill(
+                        model.systemProbeState == .disabled || model.systemProbeState == .starting
+                            ? Color.primary.opacity(0.07)
+                            : model.systemProbeState.tint.opacity(0.14)
+                    )
+                )
+            }
+            .buttonStyle(.plain)
+            .help(model.systemProbeState.tooltip)
             Spacer()
             if let reading = model.reading, !model.daemonDown {
                 Text(reading.interface.isEmpty ? "" : "\(reading.interface) \(Int(reading.linkMbps)) Mbps")

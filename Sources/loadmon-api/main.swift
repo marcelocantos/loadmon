@@ -80,10 +80,18 @@ guard let home = LoadmonPaths.homeDirectory() else {
 let liveDirectory = LoadmonPaths.dataDirectory(home: home)
 let development = argumentValue("--data-dir") != nil
 let dataDirectory = argumentValue("--data-dir").map { ($0 as NSString).expandingTildeInPath } ?? liveDirectory
+let probeSocket: String? = if CommandLine.arguments.contains("--no-root-probe") {
+    nil
+} else if let explicit = argumentValue("--probe-socket") {
+    explicit
+} else {
+    development ? nil : RootProbe.defaultSocketPath
+}
 
 let daemon: Daemon
 do {
-    daemon = try Daemon(options: DaemonOptions(dataDirectory: dataDirectory, home: home, development: development))
+    daemon = try Daemon(options: DaemonOptions(dataDirectory: dataDirectory, home: home,
+                                               development: development, probeSocket: probeSocket))
 } catch {
     fputs("loadmon-api: \(error)\n", stderr)
     exit(1)
