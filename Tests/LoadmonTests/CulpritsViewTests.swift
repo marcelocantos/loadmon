@@ -113,3 +113,21 @@ private func render(_ report: CulpritReport?, expanded: Set<String> = [], width:
     let threeWide = try render(badNight(), name: "culprits-three-alerts")
     #expect(threeWide.pixelsHigh > twoChips.pixelsHigh + 20)
 }
+
+@Test func columnBarsScaleRelativeToTheHeaviestWorkloadInEachColumn() {
+    let report = badNight()
+    let scale = ColumnScale(workloads: report.workloads)
+    // Heaviest in each column fills 100%, others scale proportionally.
+    #expect(scale.coresFraction(4.1) == 1.0)
+    #expect(abs(scale.coresFraction(2.05) - 0.5) < 1e-9)
+    #expect(scale.coresFraction(0) == 0)
+
+    #expect(scale.memFraction(34.6 * gib) == 1.0)
+    #expect(abs(scale.memFraction(17.3 * gib) - 0.5) < 1e-9)
+    #expect(scale.memFraction(512) == 0)
+
+    #expect(scale.writtenFraction(18.1 * gib) == 1.0)
+    #expect(scale.writtenFraction(0) == 0)
+    // Sub-KiB writes format as "0", so they do not draw a bar.
+    #expect(scale.writtenFraction(512) == 0)
+}

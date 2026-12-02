@@ -63,9 +63,10 @@ struct CulpritsView: View {
                 }
             }
             if let report {
+                let scale = ColumnScale(workloads: report.workloads)
                 columnHeads
                 ForEach(report.workloads) { culprit in
-                    row(culprit, machine: report.machine)
+                    row(culprit, scale: scale)
                 }
                 if report.machine.unobservedCores >= Culprits.minCores {
                     Text("\(CulpritFormat.cores(report.machine.unobservedCores)) cores went to the kernel and to processes loadmon cannot read.")
@@ -133,7 +134,7 @@ struct CulpritsView: View {
         .padding(.top, 2)
     }
 
-    private func row(_ culprit: Culprit, machine: MachineLoad) -> some View {
+    private func row(_ culprit: Culprit, scale: ColumnScale) -> some View {
         let load = culprit.load
         let isOpen = expanded.contains(load.key)
         return VStack(alignment: .leading, spacing: 3) {
@@ -184,9 +185,9 @@ struct CulpritsView: View {
                     .buttonStyle(.borderless)
                     .help("Open this thread in T3 Code")
                 }
-                meter(CulpritFormat.cores(load.cores), culprit.cpuShare, .cpu)
-                meter(CulpritFormat.bytes(load.memBytes), culprit.memShare, .memory)
-                meter(CulpritFormat.bytes(load.writtenBytes), culprit.diskShare, .disk)
+                meter(CulpritFormat.cores(load.cores), scale.coresFraction(load.cores), .cpu)
+                meter(CulpritFormat.bytes(load.memBytes), scale.memFraction(load.memBytes), .memory)
+                meter(CulpritFormat.bytes(load.writtenBytes), scale.writtenFraction(load.writtenBytes), .disk)
             }
             if isOpen { processes(culprit) }
         }
@@ -263,6 +264,36 @@ struct CulpritsView: View {
         .padding(.vertical, 4)
         .padding(.trailing, 0)
         .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.04)))
+    }
+}
+
+/// Peak values across the displayed workloads so each column's heaviest bar fills 100%.
+struct ColumnScale: Equatable {
+    var cores: Double
+    var memBytes: Double
+    var writtenBytes: Double
+
+    static let minDisplayedBytes = 1024.0
+
+    init(workloads: [Culprit]) {
+        cores = workloads.map(\.load.cores).max() ?? 0
+        memBytes = workloads.map(\.load.memBytes).max() ?? 0
+        writtenBytes = workloads.map(\.load.writtenBytes).max() ?? 0
+    }
+
+    func coresFraction(_ value: Double) -> Double {
+        guard value > 0, cores > 0 else { return 0 }
+        return min(1, value / cores)
+    }
+
+    func memFraction(_ value: Double) -> Double {
+        guard value >= Self.minDisplayedBytes, memBytes >= Self.minDisplayedBytes else { return 0 }
+        return min(1, value / memBytes)
+    }
+
+    func writtenFraction(_ value: Double) -> Double {
+        guard value >= Self.minDisplayedBytes, writtenBytes >= Self.minDisplayedBytes else { return 0 }
+        return min(1, value / writtenBytes)
     }
 }
 
