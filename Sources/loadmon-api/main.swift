@@ -99,14 +99,13 @@ do {
 
 let occupancy = OccupancyTree()
 var walker: OccupancyWalker?
+let walkRoot = argumentValue("--disk-walk-root")
 if !CommandLine.arguments.contains("--no-disk-walk") {
     // `--disk-walk-root` and `--census-request-gap` are for the journeys: a small tree, and a
     // requested census that is not held back by the one at start.
-    let walkRoot = argumentValue("--disk-walk-root")
     if let gap = argumentValue("--census-request-gap").flatMap(Double.init), gap >= 0 { OccupancyWalker.requestGap = gap }
     if let volume = VolumeMount.containing(walkRoot ?? home) {
         let started = OccupancyWalker(tree: occupancy, root: walkRoot ?? volume.mount, volumeID: volume.id)
-        started.start()
         walker = started
         daemon.detector.onDiskWorse { level in started.request(reason: "disk level \(level.rawValue)") }
     } else {
@@ -125,6 +124,43 @@ do {
     exit(1)
 }
 daemon.start()
+if walking, !development, walkRoot == nil {
+    let homeFolders = [
+        "Desktop", "Documents", "Downloads", "Library/Mobile Documents/com~apple~CloudDocs",
+        "Pictures/Photos Library.photoslibrary", "Music/Music",
+    ]
+    var paths = homeFolders.map { home + "/" + $0 }
+    var mounts: UnsafeMutablePointer<statfs>?
+    let count = getmntinfo(&mounts, MNT_NOWAIT)
+    if let mounts {
+        for index in 0..<Int(count) {
+            let flags = mounts[index].f_flags
+            guard flags & UInt32(MNT_DONTBROWSE | MNT_AUTOMOUNTED) == 0 else { continue }
+            let mount = withUnsafeBytes(of: mounts[index].f_mntonname) { bytes in
+                String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self)
+            }
+            if mount.hasPrefix("/Volumes/") || flags & UInt32(MNT_LOCAL) == 0 {
+                paths.append(mount)
+            }
+        }
+    }
+    // Each prompt can hold its directory read until the user answers. Give
+    // every location its own thread so one prompt cannot delay the others.
+    let probePaths = Set(paths)
+    fputs("loadmon-api: requesting directory access at startup for \(probePaths.count) locations\n", stderr)
+    for path in probePaths {
+        let probe = Thread {
+            guard let directory = opendir(path) else { return }
+            defer { closedir(directory) }
+            // Request directory access without retaining names or reading files.
+            _ = readdir(directory)
+        }
+        probe.name = "loadmon-privacy-probe"
+        probe.qualityOfService = .utility
+        probe.start()
+    }
+}
+walker?.start()
 fputs("loadmon-api \(version) listening on \(address.host):\(port) data \(dataDirectory)\(development ? " (development)" : "")\n", stderr)
 
 var signalSources: [DispatchSourceSignal] = []
