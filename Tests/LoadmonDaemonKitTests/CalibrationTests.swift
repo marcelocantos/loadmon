@@ -111,9 +111,9 @@ final class SubtreeSource: ProcessSource {
 }
 
 @Test func calibrationCPUOfAOneSecondBurn() throws {
-    // The burn may not get a whole core on a busy machine, so the probe is checked
-    // against the process's own getrusage, which proves the unit conversion.
-    let burn = try Burn(["--cpu", "1", "--seconds", "1", "--hold", "5"])
+    // Burn a fixed CPU budget even when the process is descheduled, then compare
+    // the probe to the process's own getrusage to verify the unit conversion.
+    let burn = try Burn(["--cpu", "1", "--cpu-seconds", "1", "--seconds", "0", "--hold", "5"])
     defer { burn.finish() }
     let reported = try #require(selfReport(burn.wait(for: "done")))
     let usage = try #require(KernelProbe().usage(burn.pid))

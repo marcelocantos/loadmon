@@ -201,8 +201,8 @@ private final class Journey {
 }
 
 private func waitUntil(_ seconds: Double, _ condition: () -> Bool) -> Bool {
-    let deadline = Date().addingTimeInterval(seconds)
-    while Date() < deadline {
+    let deadline = ProcessInfo.processInfo.systemUptime + seconds
+    while ProcessInfo.processInfo.systemUptime < deadline {
         if condition() { return true }
         Thread.sleep(forTimeInterval: 0.5)
     }
@@ -269,10 +269,10 @@ func journeyDetectHintAndResolve() throws {
     #expect(me.output.trimmingCharacters(in: .whitespacesAndNewlines) == key)
 
     var incident: [String: Any]?
-    #expect(waitUntil(90) {
+    try #require(waitUntil(90) {
         incident = journey.incidents(all: false).first { $0["workload"] as? String == key && $0["rule"] as? String == "cpu_runaway" }
         return incident != nil
-    }, "no cpu_runaway incident for \(key); workloads: \(journey.get("/v1/workloads?window=60&limit=5") ?? "")")
+    }, "no cpu_runaway incident for \(key); workload: \(journey.get("/v1/workloads/\(key)?window=60") ?? "")")
     let id = (incident?["id"] as? NSNumber)?.intValue ?? 0
     #expect(incident?["state"] as? String == "open")
     #expect(journey.get("/health")?.contains("incidents=1") == true)
@@ -493,18 +493,22 @@ func journeySpaceAProjectKeepsAfterARunIsAnIncident() throws {
     try journey.start()
     let projectKey = "project:\(repo.path)"
 
-    let burner = try burn(["--cpu", "2", "--seconds", "12"], environment: ["T3CODE_THREAD_ID": thread], in: repo)
+    // Keep the workload alive through the daemon's before-size measurement and
+    // the output write. The wall-clock limit bounds the fixture if either fails.
+    let burner = try burn(["--cpu", "2", "--seconds", "90"], environment: ["T3CODE_THREAD_ID": thread], in: repo)
     defer { if burner.isRunning { burner.terminate() } }
     // Once the size before the run is known, the run leaves 160 MiB behind.
-    #expect(waitUntil(60) {
+    try #require(waitUntil(60) {
         (project(journey, repo.path)?["running"] as? [String: Any])?["size_before_bytes"] is NSNumber
     }, "the run never started or was never measured: \(journey.get("/v1/profiles") ?? "")")
     let output = repo.appendingPathComponent("build-output.bin")
     try Data(repeating: 7, count: 160 << 20).write(to: output)
+    try #require(burner.isRunning, "the burner exited before the output was written")
+    burner.terminate()
     burner.waitUntilExit()
 
     var incident: [String: Any]?
-    #expect(waitUntil(90) {
+    try #require(waitUntil(90) {
         incident = journey.incidents(all: false).first { $0["workload"] as? String == projectKey }
         return incident != nil
     }, "no incident for the space kept: \(journey.get("/v1/profiles") ?? "")")
@@ -548,7 +552,7 @@ func journeySpaceKeptInAProjectsLocationOutsideItsTreeIsAnIncident() throws {
         return list.contains { ($0["paths"] as? [String]) == [derived.path] }
     }, "the spec's location was not resolved: \(journey.get("/v1/locations") ?? "")")
 
-    let burner = try burn(["--cpu", "2", "--seconds", "12"], environment: ["T3CODE_THREAD_ID": thread], in: repo)
+    let burner = try burn(["--cpu", "2", "--seconds", "90"], environment: ["T3CODE_THREAD_ID": thread], in: repo)
     defer { if burner.isRunning { burner.terminate() } }
     // 🎯T7.7: the burner works in the repository, so the repository is in use, under either spelling of the path.
     for spelling in [repo.path, journey.root.appendingPathComponent("repo").path] {
@@ -563,17 +567,19 @@ func journeySpaceKeptInAProjectsLocationOutsideItsTreeIsAnIncident() throws {
     }
     let unused = journey.object("/v1/paths/in-use?path=\(derived.path)")
     #expect(unused?["in_use"] as? Bool == false, "\(unused ?? [:])")
-    #expect(waitUntil(60) {
+    try #require(waitUntil(60) {
         (project(journey, repo.path)?["running"] as? [String: Any])?["size_before_bytes"] is NSNumber
     }, "the run never started or was never measured: \(journey.get("/v1/profiles") ?? "")")
     // The run's output lands outside the repository, where only the spec says it belongs.
     let output = derived.appendingPathComponent("Build/output.bin")
     try FileManager.default.createDirectory(at: output.deletingLastPathComponent(), withIntermediateDirectories: true)
     try Data(repeating: 7, count: 160 << 20).write(to: output)
+    try #require(burner.isRunning, "the burner exited before the output was written")
+    burner.terminate()
     burner.waitUntilExit()
 
     var incident: [String: Any]?
-    #expect(waitUntil(90) {
+    try #require(waitUntil(90) {
         incident = journey.incidents(all: false).first { $0["workload"] as? String == projectKey }
         return incident != nil
     }, "no incident for the space kept: \(journey.get("/v1/profiles") ?? "")")

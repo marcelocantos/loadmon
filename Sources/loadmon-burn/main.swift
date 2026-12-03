@@ -8,9 +8,10 @@ import Foundation
 
 let usage = """
     loadmon-burn: synthetic load for loadmon tests
-    usage: loadmon-burn [--cpu N] [--mem MiB] [--write MiB] [--seconds S]
+    usage: loadmon-burn [--cpu N] [--cpu-seconds S] [--mem MiB] [--write MiB] [--seconds S]
                         [--children N] [--child-seconds S] [--setsid] [--zombie S]
       --cpu N            busy threads for --seconds
+      --cpu-seconds S    CPU time to burn per thread, overriding its wall-clock duration
       --mem MiB          allocate and touch this much memory, held for --seconds
       --write MiB        write this much to a temporary file with fsync, then delete it
       --seconds S        how long to hold load (default 1)
@@ -33,6 +34,7 @@ func value(_ name: String) -> Double? {
 }
 
 let cpuThreads = Int(value("--cpu") ?? 0)
+let cpuSeconds = value("--cpu-seconds")
 let memMiB = Int(value("--mem") ?? 0)
 let writeMiB = Int(value("--write") ?? 0)
 let seconds = value("--seconds") ?? 1
@@ -44,9 +46,13 @@ let delay = value("--delay") ?? 0
 
 if args.contains("--setsid") { _ = setsid() }
 
-func burn(until deadline: Double) {
+func clockSeconds(_ clock: clockid_t) -> Double {
+    Double(clock_gettime_nsec_np(clock)) / 1_000_000_000
+}
+
+func burn(until deadline: Double, clock: clockid_t) {
     var x: UInt64 = 1
-    while Date().timeIntervalSince1970 < deadline {
+    while clockSeconds(clock) < deadline {
         for i in 0..<50_000 { x = x &* 6364136223846793005 &+ UInt64(i) }
     }
     if x == 42 { print("") }
@@ -72,7 +78,8 @@ func runChild(seconds: Double) {
 }
 
 if let childBurn = value("--child-burn") {
-    burn(until: Date().timeIntervalSince1970 + childBurn)
+    let clock = CLOCK_THREAD_CPUTIME_ID
+    burn(until: clockSeconds(clock) + childBurn, clock: clock)
     exit(0)
 }
 
@@ -111,19 +118,28 @@ if writeMiB > 0 {
 }
 
 print("ready \(getpid())")
-let deadline = Date().timeIntervalSince1970 + seconds
-var threads: [Thread] = []
+let deadline = clockSeconds(CLOCK_MONOTONIC) + seconds
+let workers = DispatchGroup()
 for _ in 0..<cpuThreads {
-    let thread = Thread { burn(until: deadline) }
+    workers.enter()
+    let thread = Thread {
+        defer { workers.leave() }
+        if let cpuSeconds {
+            let clock = CLOCK_THREAD_CPUTIME_ID
+            burn(until: clockSeconds(clock) + cpuSeconds, clock: clock)
+        } else {
+            burn(until: deadline, clock: CLOCK_MONOTONIC)
+        }
+    }
     thread.start()
-    threads.append(thread)
 }
 for _ in 0..<children {
     runChild(seconds: childSeconds)
 }
-while Date().timeIntervalSince1970 < deadline {
+while clockSeconds(CLOCK_MONOTONIC) < deadline {
     Thread.sleep(forTimeInterval: 0.05)
 }
+workers.wait()
 // Its own account of the CPU it used, for comparison with what the probe reads.
 var me = rusage()
 var kids = rusage()
