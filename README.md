@@ -11,7 +11,7 @@ The graph's vertical axis is 0–100%. The horizontal axis is logarithmic in age
 - **CPU** — fraction of host CPU time that is not idle, across every core.
 - **GPU** — Apple GPU `Device Utilization %`.
 - **Network** — bytes on the default-route interface against its current link rate. Wi-Fi is treated as half duplex (`in + out`). The legend shows the rate in MB/s, because a quiet link is a small percent of a multi-gigabit PHY.
-- **Disk** — command service time of the APFS physical store behind `/`, capped at 100%. Parallel commands on an SSD make this hit 100% before the drive's throughput limit, so the popover also shows MB/s. Other disks are ignored.
+- **Disk** — the menu-bar meter shows internal drive activity. The popover has separate graphs for the internal drive and all external physical drives combined. Each graph shows command service time capped at 100%. The popover also shows the internal transfer rate in MB/s.
 - **Mem** — RAM in use, against all of RAM. The daemon also records the kernel's memory-pressure level and swap in use.
 - **Used** — space taken on the home volume.
 
@@ -68,7 +68,7 @@ Processes is the parent-child tree. The number on a row is that process plus the
 
 Disk use is stored space on the home volume. A folder's number includes everything inside it, and the largest folder is first among its siblings. A level stops once the listed folders cover 60% of that folder. The daemon walks the home volume about once a day, and again when the disk level gets worse, and keeps the tree in memory. The menu bar only reads that tree. Until the first walk finishes, the tab says the census is still running.
 
-The Disk meter and the graph series stay disk I/O, the service time described above. Directory I/O is not collected at present: `GET /v1/directories` and `/v1/directories/growth` return empty windows until the incremental disk tree lands (🎯T2.8).
+At startup, the daemon requests access to protected folders and mounted volumes concurrently. macOS controls when the permission dialogs appear. Directory I/O is not collected at present: `GET /v1/directories` and `/v1/directories/growth` return empty windows until the incremental disk tree lands (🎯T2.8).
 
 ## Local API
 
