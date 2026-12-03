@@ -14,9 +14,10 @@ enum Palette {
         ("CPU", 0.30, 0.55, 1.0),
         ("GPU", 0.69, 0.42, 1.0),
         ("Net", 0.24, 0.72, 0.60),
-        ("Disk", 0.88, 0.64, 0.23),
+        ("Internal", 0.88, 0.64, 0.23),
         ("Mem", 0.93, 0.36, 0.45),
         ("Used", 0.60, 0.60, 0.62),
+        ("External", 0.60, 0.30, 0.13),
     ]
     static let meters = 4
 
@@ -982,11 +983,23 @@ struct Dashboard: View {
                     .help("Show or hide this series")
                 }
             }
-            HistoryGraph(bins: model.bins, hidden: hidden)
-                .frame(height: 200)
+            HistoryGraph(bins: model.bins, hidden: hidden, channels: [0, 1, 2, 4, 5])
+                .frame(height: 108)
+            HistoryGraph(bins: model.bins, hidden: hidden, channels: [3])
+                .frame(height: 52)
+                .overlay(alignment: .topTrailing) {
+                    Text("Internal disk").font(.caption2).padding(.trailing, 8)
+                }
+                .accessibilityLabel("Internal disk I/O history")
+            HistoryGraph(bins: model.bins, hidden: hidden, channels: [6])
+                .frame(height: 52)
+                .overlay(alignment: .topTrailing) {
+                    Text("External disks").font(.caption2).padding(.trailing, 8)
+                }
+                .accessibilityLabel("External disk I/O history")
             timeAxis
             if let reading = model.reading, !model.daemonDown {
-                Text("Net \(RateFormat.bytesPerSecond(reading.netBytesPerSec)) of the link · Disk \(RateFormat.bytesPerSecond(reading.diskBytesPerSec)) on \(reading.diskDevice) · Disk used is space, Disk is I/O time")
+                Text("Net \(RateFormat.bytesPerSecond(reading.netBytesPerSec)) · Internal \(RateFormat.bytesPerSecond(reading.diskBytesPerSec)) · Disk graphs show I/O time")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -1033,6 +1046,7 @@ struct Dashboard: View {
 
     private func legendPercent(_ index: Int) -> String {
         guard let reading = model.reading, !model.daemonDown else { return "—" }
+        if index == 6 { return reading.externalDiskIO.map { RateFormat.percent($0) } ?? "—" }
         let values = [reading.cpu, reading.gpu, reading.net, reading.diskIO, reading.mem, reading.diskUsed]
         return index < values.count ? RateFormat.percent(values[index]) : "—"
     }
@@ -1470,14 +1484,17 @@ struct HistoryGraph: View {
     /// Indexes into `Palette.channels` that are not drawn.
     var hidden: Set<Int> = []
     var focused = false
+    var channels: Set<Int>
     /// Pointer x while it is over the graph.
     @State private var hoverX: CGFloat?
 
     /// `hoverX` places the hover line at once, for rendering the graph without a pointer.
-    init(bins: [SeriesBin], hidden: Set<Int> = [], focused: Bool = false, hoverX: CGFloat? = nil) {
+    init(bins: [SeriesBin], hidden: Set<Int> = [], focused: Bool = false, hoverX: CGFloat? = nil,
+         channels: Set<Int> = [0, 1, 2, 3, 4, 5]) {
         self.bins = bins
         self.hidden = hidden
         self.focused = focused
+        self.channels = channels
         _hoverX = State(initialValue: hoverX)
     }
 
@@ -1489,7 +1506,8 @@ struct HistoryGraph: View {
     var body: some View {
         Canvas { context, size in
             let plot = Self.plotRect(size)
-            for mark in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let marks = size.height < 72 ? [0.0, 0.5, 1.0] : [0.0, 0.25, 0.5, 0.75, 1.0]
+            for mark in marks {
                 let y = plot.maxY - plot.height * mark
                 var line = Path()
                 line.move(to: CGPoint(x: plot.minX, y: y))
@@ -1507,22 +1525,21 @@ struct HistoryGraph: View {
             }
             guard !bins.isEmpty else { return }
             // Drawn back to front, so CPU ends on top.
-            let all: [(Int, KeyPath<SeriesBin, Double>)] = [
-                (5, \.diskUsed), (4, \.mem), (3, \.disk), (2, \.net), (1, \.gpu), (0, \.cpu),
+            let values: [(SeriesBin) -> Double?] = [
+                { $0.cpu }, { $0.gpu }, { $0.net }, { $0.disk }, { $0.mem }, { $0.diskUsed }, { $0.externalDiskIO },
             ]
-            for (index, key) in all where !hidden.contains(index) {
-                let color = Palette.colors[index]
+            for channel in values.indices.reversed() where channels.contains(channel) && !hidden.contains(channel) {
+                let color = Palette.colors[channel]
                 var path = Path()
                 var drawing = false
                 for index in bins.indices {
                     let bin = bins[index]
                     let x = plot.minX + plot.width * (CGFloat(index) + 0.5) / CGFloat(bins.count)
-                    if bin.isEmpty {
+                    guard !bin.isEmpty, let value = values[channel](bin) else {
                         drawing = false
                         continue
                     }
-                    let value = min(100, max(0, bin[keyPath: key]))
-                    let y = plot.maxY - plot.height * value / 100
+                    let y = plot.maxY - plot.height * min(100, max(0, value)) / 100
                     if drawing {
                         path.addLine(to: CGPoint(x: x, y: y))
                     } else {

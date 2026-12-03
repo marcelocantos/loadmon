@@ -25,6 +25,7 @@ public struct SystemReading: Sendable {
     public var linkMbps: Double
     public var wifi: Bool
     var cpuMeasured = true
+    var externalDiskServiceTime: [UInt64: UInt64]? = nil
 }
 
 public final class SystemProbe {
@@ -57,7 +58,8 @@ public final class SystemProbe {
             netIface: net.iface,
             linkMbps: net.linkMbps,
             wifi: net.wifi,
-            cpuMeasured: cpu != nil
+            cpuMeasured: cpu != nil,
+            externalDiskServiceTime: readExternalDiskServiceTime()
         )
     }
 
@@ -177,25 +179,53 @@ public final class SystemProbe {
         let media = IOServiceGetMatchingService(kIOMainPortDefault, IOBSDNameMatching(kIOMainPortDefault, 0, bsd))
         guard media != 0 else { return (0, 0, 0, 0, bsd) }
         var entry = media
-        var driver: io_registry_entry_t = 0
+        defer { IOObjectRelease(entry) }
         for _ in 0..<8 {
             if IOObjectConformsTo(entry, "IOBlockStorageDriver") != 0 {
-                driver = entry
-                break
+                if storageLocation(entry) == "External" {
+                    diskBSD = largestBlockDevice() ?? ""
+                    return (0, 0, 0, 0, "")
+                }
+                guard let stats = registryProperty(entry, "Statistics") as? NSDictionary else {
+                    return (0, 0, 0, 0, bsd)
+                }
+                func u(_ key: String) -> UInt64 { (stats[key] as? NSNumber)?.uint64Value ?? 0 }
+                return (u("Total Time (Read)"), u("Total Time (Write)"), u("Bytes (Read)"), u("Bytes (Write)"), bsd)
             }
             var parent: io_registry_entry_t = 0
-            let kr = IORegistryEntryGetParentEntry(entry, kIOServicePlane, &parent)
-            if entry != media { IOObjectRelease(entry) }
-            guard kr == KERN_SUCCESS else { return (0, 0, 0, 0, bsd) }
+            guard IORegistryEntryGetParentEntry(entry, kIOServicePlane, &parent) == KERN_SUCCESS else { break }
+            IOObjectRelease(entry)
             entry = parent
         }
-        guard driver != 0 else { return (0, 0, 0, 0, bsd) }
-        defer { IOObjectRelease(driver) }
-        guard let stats = registryProperty(driver, "Statistics") as? NSDictionary else {
-            return (0, 0, 0, 0, bsd)
+        return (0, 0, 0, 0, bsd)
+    }
+
+    private func storageLocation(_ driver: io_registry_entry_t) -> String? {
+        let protocolInfo = IORegistryEntrySearchCFProperty(
+            driver, kIOServicePlane, "Protocol Characteristics" as CFString, kCFAllocatorDefault,
+            IOOptionBits(kIORegistryIterateRecursively | kIORegistryIterateParents)
+        ) as? NSDictionary
+        return protocolInfo?["Physical Interconnect Location"] as? String
+    }
+
+    private func readExternalDiskServiceTime() -> [UInt64: UInt64]? {
+        var iter: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOBlockStorageDriver"), &iter) == KERN_SUCCESS else {
+            return nil
         }
-        func u(_ key: String) -> UInt64 { (stats[key] as? NSNumber)?.uint64Value ?? 0 }
-        return (u("Total Time (Read)"), u("Total Time (Write)"), u("Bytes (Read)"), u("Bytes (Write)"), bsd)
+        defer { IOObjectRelease(iter) }
+        var result: [UInt64: UInt64] = [:]
+        while case let driver = IOIteratorNext(iter), driver != 0 {
+            defer { IOObjectRelease(driver) }
+            var id: UInt64 = 0
+            guard storageLocation(driver) == "External",
+                  IORegistryEntryGetRegistryEntryID(driver, &id) == KERN_SUCCESS,
+                  let stats = registryProperty(driver, "Statistics") as? NSDictionary,
+                  let read = stats["Total Time (Read)"] as? NSNumber,
+                  let write = stats["Total Time (Write)"] as? NSNumber else { continue }
+            result[id] = read.uint64Value &+ write.uint64Value
+        }
+        return result
     }
 
     private func resolveDiskBSD() -> String {
@@ -240,7 +270,7 @@ public final class SystemProbe {
         var best: String?
         var service = IOIteratorNext(iter)
         while service != 0 {
-            if let props = registryProperties(service),
+            if storageLocation(service) == "Internal", let props = registryProperties(service),
                let stats = props["Statistics"] as? NSDictionary {
                 let bytes = ((stats["Bytes (Read)"] as? NSNumber)?.uint64Value ?? 0)
                     &+ ((stats["Bytes (Write)"] as? NSNumber)?.uint64Value ?? 0)

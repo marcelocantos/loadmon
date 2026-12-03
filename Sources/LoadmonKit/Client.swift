@@ -16,6 +16,7 @@ public struct DaemonStatus: Equatable, Sendable {
     public var gpu: Double
     public var net: Double
     public var diskIO: Double
+    public var externalDiskIO: Double?
     public var mem: Double
     public var diskUsed: Double
     public var netBytesPerSec: Double
@@ -28,11 +29,12 @@ public struct DaemonStatus: Equatable, Sendable {
 
     public init(cpu: Double, gpu: Double, net: Double, diskIO: Double, mem: Double, diskUsed: Double,
                 netBytesPerSec: Double, diskBytesPerSec: Double, linkMbps: Double, interface: String,
-                diskDevice: String, api: Int, rootProbe: Bool = false) {
+                diskDevice: String, api: Int, rootProbe: Bool = false, externalDiskIO: Double? = nil) {
         self.cpu = cpu
         self.gpu = gpu
         self.net = net
         self.diskIO = diskIO
+        self.externalDiskIO = externalDiskIO
         self.mem = mem
         self.diskUsed = diskUsed
         self.netBytesPerSec = netBytesPerSec
@@ -109,7 +111,8 @@ public enum DaemonClient {
             interface: object["interface"] as? String ?? "",
             diskDevice: object["disk_device"] as? String ?? "",
             api: api,
-            rootProbe: object["root_probe"] as? Bool ?? false
+            rootProbe: object["root_probe"] as? Bool ?? false,
+            externalDiskIO: (object["external_disk_io"] as? NSNumber)?.doubleValue
         )
     }
 
@@ -137,6 +140,7 @@ public enum DaemonClient {
         let disk = values("disk_io")
         let mem = values("mem")
         let used = values("disk_used")
+        let externalDisk = values("external_disk_io")
         func at(_ list: [Double?], _ index: Int) -> Double { index < list.count ? (list[index] ?? 0) : 0 }
         return (0..<columns).map { index in
             guard index < cpu.count, cpu[index] != nil else { return SeriesBin() }
@@ -147,7 +151,8 @@ public enum DaemonClient {
                 disk: at(disk, index),
                 mem: at(mem, index),
                 diskUsed: at(used, index),
-                count: 1
+                count: 1,
+                externalDiskIO: externalDisk.indices.contains(index) ? externalDisk[index] : nil
             )
         }
     }

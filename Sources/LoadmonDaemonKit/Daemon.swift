@@ -90,7 +90,8 @@ struct GraphPoint {
 }
 
 public enum GraphSeriesName {
-    public static let system = ["cpu", "gpu", "net", "disk_io", "mem", "disk_used"]
+    static let legacy = ["cpu", "gpu", "net", "disk_io", "mem", "disk_used"]
+    public static let system = legacy + ["external_disk_io"]
 }
 
 public final class Daemon: @unchecked Sendable {
@@ -442,7 +443,10 @@ public final class Daemon: @unchecked Sendable {
         let binned = Daemon.bin(history, now: now, columns: columns, series: GraphSeriesName.system.count)
         var out: [String: [Double?]] = [:]
         for (index, name) in GraphSeriesName.system.enumerated() {
-            out[name] = binned.map { $0?[index] }
+            out[name] = binned.map { bin in
+                guard let value = bin?[index], value.isFinite else { return nil }
+                return value
+            }
         }
         graphCache = (at, columns, out)
         return out
@@ -500,9 +504,9 @@ public final class Daemon: @unchecked Sendable {
         }
         if live { fill(until: now + step) }
 
-        let binned = Daemon.bin(points, now: now, columns: columns, series: GraphSeriesName.system.count)
+        let binned = Daemon.bin(points, now: now, columns: columns, series: GraphSeriesName.legacy.count)
         var out: [String: [Double?]] = [:]
-        for (index, name) in GraphSeriesName.system.enumerated() where name != "disk_used" {
+        for (index, name) in GraphSeriesName.legacy.enumerated() where name != "disk_used" {
             out[name] = binned.map { $0?[index] }
         }
         return out
@@ -618,7 +622,9 @@ public final class Daemon: @unchecked Sendable {
             diskFreeBytes: volume?.freeBytes ?? lastVolume?.diskFreeBytes ?? 0,
             diskUsed: volume?.usedPercent ?? lastVolume?.diskUsed ?? 0,
             netBytes: UInt64(netBytes),
-            diskBytes: diskBytes
+            diskBytes: diskBytes,
+            externalDiskIO: Self.externalDiskIO(current: reading.externalDiskServiceTime,
+                                                previous: prior.externalDiskServiceTime, wall: wall)
         )
         let systemTick = SystemTick(
             sample: sample,
@@ -848,6 +854,17 @@ public final class Daemon: @unchecked Sendable {
 
     // MARK: Helpers
 
+    static func externalDiskIO(current: [UInt64: UInt64]?, previous: [UInt64: UInt64]?, wall: UInt64) -> Double? {
+        guard let current, let previous, wall > 0 else { return nil }
+        // Skip a new driver's lifetime counter. Unplugging another drive does not
+        // affect deltas from drives that were present across the whole interval.
+        let service = current.reduce(0.0) { sum, device in
+            guard let before = previous[device.key] else { return sum }
+            return sum + Double(Ledger.rise(device.value, from: before))
+        }
+        return clamp(100 * service / Double(wall))
+    }
+
     static func graphValues(_ sample: SysSample, total: UInt64) -> [Double] {
         let used: Double
         if sample.diskUsed > 0 {
@@ -857,7 +874,7 @@ public final class Daemon: @unchecked Sendable {
         } else {
             used = 0
         }
-        return [sample.cpu, sample.gpu, sample.net, sample.diskIO, sample.mem, used]
+        return [sample.cpu, sample.gpu, sample.net, sample.diskIO, sample.mem, used, sample.externalDiskIO ?? .nan]
     }
 
     /// Averages the points that fall in each log column. A column narrower than one
@@ -876,14 +893,18 @@ public final class Daemon: @unchecked Sendable {
             let end = edges[column + 1]
             while cursor < points.count, points[cursor].ts <= start { cursor += 1 }
             var sums = [Double](repeating: 0, count: series)
-            var count = 0
+            var counts = [Int](repeating: 0, count: series)
             var index = cursor
             while index < points.count, points[index].ts <= end {
-                for s in 0..<series { sums[s] += points[index].values[s] }
-                count += 1
+                for s in 0..<series where points[index].values[s].isFinite {
+                    sums[s] += points[index].values[s]
+                    counts[s] += 1
+                }
                 index += 1
             }
-            if count > 0 { out[column] = sums.map { $0 / Double(count) } }
+            if index > cursor {
+                out[column] = zip(sums, counts).map { $1 == 0 ? .nan : $0 / Double($1) }
+            }
         }
         return out
     }

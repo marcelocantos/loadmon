@@ -6,7 +6,8 @@ import Foundation
 /// Forward-only migrations. Each step runs once, in its own transaction.
 /// Never edit a step that has shipped; add the next one.
 enum Schema {
-    static let steps: [String] = [stepOne, stepTwo, stepThree, stepFour, stepFive, stepSix, stepSeven, stepEight, stepNine]
+    static let steps: [String] = [stepOne, stepTwo, stepThree, stepFour, stepFive, stepSix, stepSeven, stepEight, stepNine,
+                                  "ALTER TABLE sys_5s ADD COLUMN external_disk_io REAL;"]
 
     static var version: Int { steps.count }
 

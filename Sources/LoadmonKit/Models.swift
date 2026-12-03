@@ -11,16 +11,18 @@ public struct SeriesBin: Equatable, Sendable {
     public var disk: Double
     public var mem: Double
     public var diskUsed: Double
+    public var externalDiskIO: Double?
     public var count: Int
 
     public init(cpu: Double = 0, gpu: Double = 0, net: Double = 0, disk: Double = 0,
-                mem: Double = 0, diskUsed: Double = 0, count: Int = 0) {
+                mem: Double = 0, diskUsed: Double = 0, count: Int = 0, externalDiskIO: Double? = nil) {
         self.cpu = cpu
         self.gpu = gpu
         self.net = net
         self.disk = disk
         self.mem = mem
         self.diskUsed = diskUsed
+        self.externalDiskIO = externalDiskIO
         self.count = count
     }
 

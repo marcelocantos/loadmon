@@ -173,6 +173,7 @@ public struct DaemonAPI {
             body["gpu"] = sample.gpu
             body["net"] = sample.net
             body["disk_io"] = sample.diskIO
+            body["external_disk_io"] = sample.externalDiskIO.map { $0 as Any } ?? NSNull()
             body["mem"] = sample.mem
             body["disk_used"] = sample.diskUsed
             body["mem_pressure"] = sample.memPressure
@@ -257,6 +258,7 @@ public struct DaemonAPI {
             "gpu": tick.sample.gpu,
             "net": tick.sample.net,
             "disk": tick.sample.diskIO,
+            "external_disk_io": tick.sample.externalDiskIO.map { $0 as Any } ?? NSNull(),
             "mem": tick.sample.mem,
             "mem_pressure": tick.sample.memPressure,
             "swap_bytes": NSNumber(value: tick.sample.swapBytes),

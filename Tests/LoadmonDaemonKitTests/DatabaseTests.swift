@@ -152,6 +152,30 @@ func retryingRolledBackFoldsDoesNotReuseUncommittedTextIDs(reusedIDs: Int) throw
     #expect(columns.first! == nil)
 }
 
+@Test func externalDiskHistorySurvivesRestartAndIgnoresLifetimeCounters() throws {
+    let measured = Daemon.externalDiskIO(
+        current: [1: 130, 2: 250, 3: 5_000, 4: 1],
+        previous: [1: 100, 2: 200, 4: 8, 5: 1_000], wall: 200
+    )
+    #expect(measured == 40)
+    let (db, root) = try tempDatabase()
+    defer { try? FileManager.default.removeItem(at: root) }
+    var current = sample(55)
+    current.externalDiskIO = measured
+    try db.writeMinute(samples: [sample(50), current], batch: FoldBatch(minute: 0))
+    let path = db.path
+    db.close()
+    let reopened = try Database(path: path)
+    defer { reopened.close() }
+    let history = reopened.recentSamples(since: 0).map {
+        GraphPoint(ts: Double($0.ts), values: Daemon.graphValues($0, total: 0))
+    }
+    #expect(history.count == 2)
+    #expect(history.first?.values.last?.isNaN == true)
+    #expect(history.last?.values.last == 40)
+    #expect(Daemon.bin(history, now: 60, columns: 1, series: 7).first??.last == 40)
+}
+
 @Test func schemaSixKeepsIncidentsAndDropsTheNotifier() throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent("loadmon-db-\(UUID().uuidString)", isDirectory: true)
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

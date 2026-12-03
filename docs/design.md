@@ -616,7 +616,8 @@ CREATE TABLE sys_5s (
   disk_free_bytes INTEGER NOT NULL,
   net_bytes       INTEGER NOT NULL,
   disk_bytes      INTEGER NOT NULL,
-  swap_allocated_bytes INTEGER       -- schema 7: the swap files' size, vm.swapusage total; NULL before
+  swap_allocated_bytes INTEGER,      -- schema 7: the swap files' size, vm.swapusage total; NULL before
+  external_disk_io REAL              -- schema 10: external drive service time; NULL before
 ) WITHOUT ROWID;
 
 -- sys_1h has the same shape as sys_1m. ts is the start of the minute or hour.
@@ -956,10 +957,12 @@ Columns on the existing log time axis (`TimeScale`), newest last.
 
 ```json
 {"columns": 320, "newest_age": 5, "oldest_age": 604800,
- "series": {"cpu": [], "gpu": [], "net": [], "disk_io": [], "mem": [], "disk_used": []}}
+ "series": {"cpu": [], "gpu": [], "net": [], "disk_io": [], "external_disk_io": [], "mem": [], "disk_used": []}}
 ```
 
-A column with no data is `null`. With `workload` or `process` the series
+A column with no data is `null`. `disk_io` reports the internal drive and
+`external_disk_io` combines the service time of all measured physical external
+drives, capped at 100 percent of the sample interval. With `workload` or `process` the series
 are `cpu` (percent of all cores), `mem` (percent of RAM), `written` (MiB per
 second) and `gpu`. The daemon keeps the system columns in memory and
 updates them each tick.
