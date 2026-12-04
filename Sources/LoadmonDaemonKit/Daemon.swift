@@ -837,7 +837,9 @@ public final class Daemon: @unchecked Sendable {
             let bytes = (kernelProbe.logicalWrites(getpid()) ?? 0) &- before
             fputs("loadmon: indexed capture, \(rows) rows: \(bytes >> 10) KiB\n", stderr)
         }
-        if let at = pendingHourlyAt {
+        // Hourly maintenance advances a shared cursor and may prune process IDs
+        // still referenced by pending captures. Wait for both streams to catch up.
+        if failures.isEmpty, let at = pendingHourlyAt {
             do {
                 try database.hourly(now: at)
                 pendingHourlyAt = nil
