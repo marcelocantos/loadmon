@@ -1,0 +1,22 @@
+repo: marcelocantos/loadmon
+tap:
+  owner: marcelocantos
+  name: homebrew-tap
+push:
+  darwin_arm64: true
+  skip_checksum: false
+  update_readme_table: true
+install: |
+  bin.install "loadmon-api", "loadmond"
+  prefix.install "Loadmon.app"
+test: |
+  assert_match version.to_s, shell_output("#{bin}/loadmon-api --version")
+  system "/usr/bin/codesign", "--verify", "--strict", prefix/"Loadmon.app"
+formula_includes: |
+  service do
+    run [opt_bin/"loadmon-api"]
+    keep_alive true
+    log_path var/"log/loadmon.log"
+    error_log_path var/"log/loadmon.log"
+    environment_variables PATH: std_service_path_env
+  end

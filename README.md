@@ -129,6 +129,21 @@ builds the release binary, installs it to `~/.local/bin`, renders the LaunchAgen
 
 Sentinel probes `GET /health` for ports listed in `~/.local/share/sen/health-ports.txt`, one port per line, and keeps 512 bytes of the body. `18746` is that line.
 
+## Install with Homebrew
+
+On Apple silicon, install the signed app and daemons from the Homebrew tap.
+
+```sh
+brew install marcelocantos/tap/loadmon
+brew services start loadmon
+open "$(brew --prefix loadmon)/Loadmon.app"
+```
+
+If you already run the Loadmon LaunchAgent installed by `make supervise`,
+keep using that agent or stop it before starting the Homebrew service.
+Both listen on the same loopback port and use the same data directory.
+The formula also installs the optional `loadmond` binary.
+
 ## Build
 
 ```
