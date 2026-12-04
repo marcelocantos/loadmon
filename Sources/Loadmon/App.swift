@@ -197,7 +197,6 @@ enum MeterImage {
         ) else {
             return NSImage(size: NSSize(width: width, height: height))
         }
-        rep.size = NSSize(width: width, height: height)
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
         NSColor.clear.setFill()
@@ -237,6 +236,9 @@ enum MeterImage {
             slash.stroke()
         }
         NSGraphicsContext.restoreGraphicsState()
+        // Draw in pixel coordinates first. Setting the logical size before
+        // creating the context would also scale its drawing coordinates.
+        rep.size = NSSize(width: width, height: height)
         let image = NSImage(size: NSSize(width: width, height: height))
         image.addRepresentation(rep)
         image.isTemplate = false
