@@ -666,3 +666,40 @@ func journeyAWorkloadsHourSurvivesARestart() throws {
     #expect((overview["health"] as? [String: Any])?["state"] as? String == "ok")
     #expect(journey.get("/v1/overview?window=5") == nil)
 }
+
+@Test(.enabled(if: enabled), .timeLimit(.minutes(3)))
+func journeyRecoversCapturedSystemTickAfterKill() throws {
+    let journey = try Journey(config: ["timing": ["fold_seconds": 120]])
+    defer { journey.stop() }
+    try journey.start()
+    let capture = journey.root.appendingPathComponent("loadmon.sqlite.system-capture")
+    let path = "/v1/samples?limit=1000"
+    func samples() -> [[String: Any]] {
+        journey.object(path)?["samples"] as? [[String: Any]] ?? []
+    }
+    let captured: Int64 = try #require({
+        let deadline = Date().addingTimeInterval(20)
+        while Date() < deadline {
+            if let bytes = try? Data(contentsOf: capture), bytes.count >= 156 {
+                let ts = bytes.withUnsafeBytes { Int64(littleEndian: $0.loadUnaligned(fromByteOffset: 16, as: Int64.self)) }
+                if !samples().contains(where: { ($0["ts"] as? NSNumber)?.int64Value == ts }) { return ts }
+            }
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        return nil
+    }())
+    let daemon = try #require(journey.daemon)
+    try #require(kill(daemon.processIdentifier, SIGKILL) == 0)
+    daemon.waitUntilExit()
+    journey.daemon = nil
+    let writer = try FileHandle(forWritingTo: capture)
+    try writer.seekToEnd()
+    try writer.write(contentsOf: Data(repeating: 0xff, count: 9))
+    try writer.close()
+
+    for _ in 0..<2 {
+        try journey.start()
+        #expect(samples().filter { ($0["ts"] as? NSNumber)?.int64Value == captured }.count == 1)
+        journey.halt()
+    }
+}

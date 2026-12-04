@@ -2189,3 +2189,21 @@ status and alerts. `GET /v1/locations/candidates[?project=<path>&all=1]`:
 the listed candidates (all of them with `all=1`), each with its evidence and
 which entry covers it. `loadmonctl locations [--candidates [--all]
 [--project PATH]]` prints the same.
+
+### Restart-safe history capture
+
+The sampler appends each measured system tick and each completed workload
+fold to separate binary capture files. A frame has a little-endian version,
+payload length and sequence number, followed by the payload and CRC32C.
+System readings preserve the original floating-point bits. Replay stops at
+the first incomplete or invalid frame, discards the unverified tail, and
+uses a cursor committed atomically with each SQLite projection to avoid
+applying measurements twice. System history is indexed every fold and
+continues when the workload transaction fails. Completed workload folds
+are indexed in batches as before.
+
+Capture writes are buffered by macOS. The recovery contract covers daemon
+termination after a completed append. The open workload minute is still
+accumulated in memory, and neither capture file is synchronously flushed
+for each tick. Capture files can be truncated once consumed and SQLite has
+completed a checkpoint.

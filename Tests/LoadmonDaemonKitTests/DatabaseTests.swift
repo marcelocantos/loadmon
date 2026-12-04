@@ -531,3 +531,55 @@ func aLongShutdownPreservesUnfoldedProcessHoursWithinRetention(checkpointExists:
     defer { sql.close() }
     #expect(try sql.scalarInt("SELECT net_bytes FROM sys_1m WHERE ts = 60") == 35)
 }
+
+@Test func captureRejectsTornTailEvenWithAValidFrameAfterIt() throws {
+    let (db, root) = try tempDatabase()
+    defer { db.close(); try? FileManager.default.removeItem(at: root) }
+    let path = root.appendingPathComponent("capture").path
+    let log = try CaptureLog(path: path, committed: 0)
+    let point = sample(65)
+    for _ in 0..<3 { _ = try log.append(point.capturePayload()) }
+
+    let url = URL(fileURLWithPath: path)
+    let complete = try Data(contentsOf: url)
+    let frame = complete.count / 3
+    for end in frame..<(2 * frame) {
+        try complete.prefix(end).write(to: url)
+        let reopened = try CaptureLog(path: path, committed: 0)
+        #expect(reopened.records().map(\.sequence) == [1])
+    }
+    var torn = complete
+    torn[frame + 30] ^= 0xff
+    try torn.write(to: url)
+    let reopened = try CaptureLog(path: path, committed: 0)
+    #expect(reopened.records().map(\.sequence) == [1])
+    #expect(try SysSample(capture: #require(reopened.records().first).payload) == point)
+    #expect(try reopened.append(point.capturePayload()) == 2)
+}
+
+@Test func captureAdvancesSystemHistoryWhenWorkloadIndexFails() throws {
+    let (db, root) = try tempDatabase()
+    defer { db.close(); try? FileManager.default.removeItem(at: root) }
+    let sql = try SQLiteDB(path: db.path)
+    defer { sql.close() }
+    let sys = try CaptureLog(path: root.appendingPathComponent("system").path, committed: 0)
+    let workloads = try CaptureLog(path: root.appendingPathComponent("workload").path, committed: 0)
+    var batch = FoldBatch(minute: 60)
+    batch.workloads = [WorkloadRow(id: 1, key: "job:fixture", kind: "job", rule: 9, title: "test", firstSeen: 60)]
+    batch.ruleMinutes = [RuleMinuteRow(rule: 9, cpuMs: 70, writtenKB: 0, memMBSeconds: 0)]
+    _ = try workloads.append(batch.capturePayload())
+    _ = try sys.append(sample(65).capturePayload())
+    try sql.exec("""
+        CREATE TRIGGER reject_workload BEFORE INSERT ON workload
+        BEGIN SELECT RAISE(ABORT, 'injected workload failure'); END;
+        """)
+    #expect(throws: SQLiteError.self) { try db.indexWorkloadCapture(workloads.records()) }
+    #expect(db.meta("capture_workload") == nil)
+    _ = try db.indexSystemCapture(sys.records())
+    _ = try db.indexSystemCapture(sys.records())
+    #expect(try sql.scalarInt("SELECT net_bytes FROM sys_5s WHERE ts = 65") == 7)
+    try sql.exec("DROP TRIGGER reject_workload")
+    _ = try db.indexWorkloadCapture(workloads.records())
+    _ = try db.indexWorkloadCapture(workloads.records())
+    #expect(try sql.scalarInt("SELECT cpu_ms FROM rule_1m WHERE rule = 9") == 70)
+}

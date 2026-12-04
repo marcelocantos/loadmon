@@ -7,7 +7,7 @@ import Foundation
 /// Never edit a step that has shipped; add the next one.
 enum Schema {
     static let steps: [String] = [stepOne, stepTwo, stepThree, stepFour, stepFive, stepSix, stepSeven, stepEight, stepNine,
-                                  "ALTER TABLE sys_5s ADD COLUMN external_disk_io REAL;", stepEleven, stepTwelve]
+                                  "ALTER TABLE sys_5s ADD COLUMN external_disk_io REAL;", stepEleven, stepTwelve, stepThirteen]
 
     private static let stepEleven = """
         ALTER TABLE sys_5s ADD COLUMN internal_disk_used REAL;
@@ -17,6 +17,35 @@ enum Schema {
     /// Earlier storage samples treated unused APFS reservations as occupied.
     private static let stepTwelve = """
         ALTER TABLE sys_5s ADD COLUMN storage_writable_space INTEGER NOT NULL DEFAULT 0;
+        """
+
+    // Supervised jobs have their own attribution rule.
+    private static let stepThirteen = """
+        CREATE TABLE workload_rebuilt (
+          id INTEGER PRIMARY KEY,
+          key TEXT NOT NULL UNIQUE,
+          kind TEXT NOT NULL,
+          rule INTEGER NOT NULL CHECK (rule IN (1, 2, 3, 4, 7, 8, 9)),
+          title TEXT NOT NULL DEFAULT '',
+          first_seen INTEGER NOT NULL,
+          last_seen INTEGER NOT NULL,
+          ended INTEGER
+        );
+        INSERT INTO workload_rebuilt SELECT * FROM workload;
+        DROP TABLE workload;
+        ALTER TABLE workload_rebuilt RENAME TO workload;
+
+        CREATE TABLE rule_1m_rebuilt (
+          ts INTEGER NOT NULL,
+          rule INTEGER NOT NULL CHECK (rule IN (0, 1, 2, 3, 4, 7, 8, 9)),
+          cpu_ms INTEGER NOT NULL,
+          written_kb INTEGER NOT NULL,
+          mem_mb_seconds INTEGER NOT NULL,
+          PRIMARY KEY (ts, rule)
+        ) WITHOUT ROWID;
+        INSERT INTO rule_1m_rebuilt SELECT * FROM rule_1m;
+        DROP TABLE rule_1m;
+        ALTER TABLE rule_1m_rebuilt RENAME TO rule_1m;
         """
 
     static var version: Int { steps.count }

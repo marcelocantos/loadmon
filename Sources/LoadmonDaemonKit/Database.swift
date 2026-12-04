@@ -152,7 +152,59 @@ public final class Database: @unchecked Sendable {
         }
     }
 
-    private func writeMinuteRows(samples: [SysSample], batch: FoldBatch) throws -> Int {
+    func indexSystemCapture(_ records: [CaptureLog.Record]) throws -> Int {
+        try indexCapture(records, key: "capture_system") { records in
+            let samples = try records.map { try SysSample(capture: $0.payload) }
+            let byMinute = Dictionary(grouping: samples) { $0.ts / 60 * 60 }
+            return try byMinute.keys.sorted().reduce(0) { total, minute in
+                total + (try writeSystemRows(samples: byMinute[minute, default: []], minute: minute))
+            }
+        }
+    }
+
+    func indexWorkloadCapture(_ records: [CaptureLog.Record]) throws -> (rows: Int, procs: Int) {
+        var procs = 0
+        let rows = try indexCapture(records, key: "capture_workload") { records in
+            try records.reduce(0) { total, record in
+                let batch = try FoldBatch(capture: record.payload)
+                procs += batch.procs.count
+                return total + (try writeWorkloadRows(batch))
+            }
+        }
+        return (rows, procs)
+    }
+
+    private func indexCapture(_ records: [CaptureLog.Record], key: String,
+                              write: ([CaptureLog.Record]) throws -> Int) throws -> Int {
+        guard let last = records.last else { return 0 }
+        writeLock.lock()
+        defer { writeLock.unlock() }
+        do {
+            return try writer.transaction {
+                let applied = try writer.scalarInt("SELECT CAST(value AS INTEGER) FROM meta WHERE key = ?", [.text(key)]) ?? 0
+                let remaining = Array(records.drop(while: { $0.sequence <= UInt64(applied) }))
+                guard !remaining.isEmpty else { return 0 }
+                guard remaining.first?.sequence == UInt64(applied) + 1 else { throw CaptureLog.Failure.sequenceGap }
+                let rows = try write(remaining)
+                try writer.run("INSERT INTO meta VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                               [.text(key), .text(String(last.sequence))])
+                return rows
+            }
+        } catch {
+            textIDs.removeAll(keepingCapacity: true)
+            throw error
+        }
+    }
+
+    func checkpointCapture() throws -> Bool {
+        writeLock.lock()
+        defer { writeLock.unlock() }
+        var complete = false
+        try writer.run("PRAGMA wal_checkpoint(FULL)") { row in complete = row.int(0) == 0 }
+        return complete
+    }
+
+    private func writeSystemRows(samples: [SysSample], minute: Int64) throws -> Int {
         var rows = 0
         for sample in samples {
             try writer.run(
@@ -198,10 +250,20 @@ public final class Database: @unchecked Sendable {
                     disk_free_bytes_min = excluded.disk_free_bytes_min,
                     net_bytes = excluded.net_bytes, disk_bytes = excluded.disk_bytes
                 """,
-                [.int(batch.minute), .int(batch.minute), .int(batch.minute + 60)]
+                [.int(minute), .int(minute), .int(minute + 60)]
             )
             rows += writer.changes
         }
+        return rows
+    }
+
+    private func writeMinuteRows(samples: [SysSample], batch: FoldBatch) throws -> Int {
+        let system = try writeSystemRows(samples: samples, minute: batch.minute)
+        return system + (try writeWorkloadRows(batch))
+    }
+
+    private func writeWorkloadRows(_ batch: FoldBatch) throws -> Int {
+        var rows = 0
         for workload in batch.workloads {
             try writer.run(
                 """

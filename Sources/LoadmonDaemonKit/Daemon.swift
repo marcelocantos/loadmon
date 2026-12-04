@@ -125,12 +125,11 @@ public final class Daemon: @unchecked Sendable {
     private var published: DaemonSnapshot
     private var history: [GraphPoint] = []
     private var graphCache: (at: Double, columns: Int, series: [String: [Double?]])?
-    private var buffered: [SysSample] = []
-    private typealias PendingFold = (samples: [SysSample], batch: FoldBatch)
-    /// Folded minutes not yet written.
-    private var unwritten: [PendingFold] = []
-    /// Owned by dbQueue. A failed batch stays ahead of every newer fold that may reference its IDs.
-    private var pendingFolds: [PendingFold] = []
+    private let systemCapture: CaptureLog
+    private let workloadCapture: CaptureLog
+    private var foldCount = 0
+    private var captureError: String?
+    private var workloadIndexError: String?
     private var pendingHourlyAt: Int64?
     private var currentMinute: Int64?
     private var currentHour: Int64?
@@ -162,7 +161,46 @@ public final class Daemon: @unchecked Sendable {
         let config = configFile.config
         tickSeconds = config.tickSeconds
         foldSeconds = config.foldSeconds
-        ledger = Ledger(seed: try database.seed(), config: config.attribution)
+        systemCapture = try CaptureLog(path: options.databasePath + ".system-capture",
+                                       committed: UInt64(database.meta("capture_system") ?? "") ?? 0)
+        workloadCapture = try CaptureLog(path: options.databasePath + ".workload-capture",
+                                         committed: UInt64(database.meta("capture_workload") ?? "") ?? 0)
+        let recoveredSystem = systemCapture.records()
+        if let last = recoveredSystem.last {
+            _ = try database.indexSystemCapture(recoveredSystem)
+            systemCapture.didIndex(through: last.sequence)
+        }
+        let recoveredWorkload = workloadCapture.records()
+        var replayError: String?
+        if let last = recoveredWorkload.last {
+            do {
+                _ = try database.indexWorkloadCapture(recoveredWorkload)
+                workloadCapture.didIndex(through: last.sequence)
+            } catch {
+                replayError = String(describing: error)
+                fputs("loadmon: workload replay: \(error)\n", stderr)
+            }
+        }
+        var seed = try database.seed()
+        if replayError != nil {
+            // Keep IDs allocated by unindexed folds reserved across a restart.
+            var openByID = Dictionary(uniqueKeysWithValues: seed.openProcs.map { ($0.value, $0.key) })
+            for record in recoveredWorkload {
+                let batch = try FoldBatch(capture: record.payload)
+                for workload in batch.workloads {
+                    seed.workloads[workload.key] = workload.id
+                    seed.nextWorkloadID = max(seed.nextWorkloadID, workload.id + 1)
+                }
+                for proc in batch.procs {
+                    openByID[proc.id] = proc.proc
+                    seed.nextProcID = max(seed.nextProcID, proc.id + 1)
+                }
+                for ended in batch.ended { openByID.removeValue(forKey: ended.id) }
+            }
+            seed.openProcs = Dictionary(uniqueKeysWithValues: openByID.map { ($0.value, $0.key) })
+        }
+        workloadIndexError = replayError
+        ledger = Ledger(seed: seed, config: config.attribution)
         let client = options.probeSocket.map { RootProbeClient(socketPath: $0) }
         probeClient = client
         probe = ProbedProcessSource(local: kernelProbe, client: client)
@@ -235,7 +273,7 @@ public final class Daemon: @unchecked Sendable {
             tree: [],
             lastFoldAt: nil,
             lastFoldRows: 0,
-            foldError: nil,
+            foldError: replayError,
             detail: false,
             tickSeconds: config.tickSeconds,
             foldSeconds: config.foldSeconds,
@@ -296,15 +334,13 @@ public final class Daemon: @unchecked Sendable {
         }
         ledgerLock.lock()
         if let minute = currentMinute {
-            unwritten.append((buffered, ledger.fold(minute: minute)))
-            buffered = []
+            appendCapture(ledger.fold(minute: minute).capturePayload(), to: workloadCapture)
         }
         ledgerLock.unlock()
-        let pending = unwritten
-        unwritten = []
         locations.saveState()
+        let failure = captureError
         dbQueue.sync {
-            writeFolds(pending)
+            indexCaptured(includeWorkloads: true, captureFailure: failure)
             database.close()
             writerLease = nil
         }
@@ -682,7 +718,7 @@ public final class Daemon: @unchecked Sendable {
 
         // The stored system row requires a disk reading. Keep live counters and process
         // history, but don't write a system row whose free space was not measured.
-        if volume != nil { buffered.append(sample) }
+        if volume != nil { appendCapture(sample.capturePayload(), to: systemCapture) }
         detector.record(sample, diskMeasured: volume != nil)
         foldIfDue(now: now)
     }
@@ -736,60 +772,94 @@ public final class Daemon: @unchecked Sendable {
             ledgerLock.lock()
             let batch = ledger.fold(minute: current, until: Double(end))
             ledgerLock.unlock()
+            appendCapture(batch.capturePayload(), to: workloadCapture)
             runDetector(now: Double(end), seconds: Double(foldSeconds), batch: batch)
-            let samples = buffered.filter { $0.ts >= current && $0.ts < end }
-            buffered.removeAll { $0.ts >= current && $0.ts < end }
-            unwritten.append((samples, batch))
+            foldCount += 1
             current = end
         } while current < minute
         currentMinute = minute
         let hour = Int64(now) / Defaults.hourSeconds
         let runHourly = currentHour.map { $0 != hour } ?? false
         currentHour = hour
-        guard unwritten.count >= Defaults.foldsPerWrite || runHourly else { return }
-        let pending = unwritten
-        unwritten = []
+        let includeWorkloads = foldCount >= Defaults.foldsPerWrite || runHourly
+        if includeWorkloads { foldCount = 0 }
+        let failure = captureError
         dbQueue.async { [weak self] in
-            self?.writeFolds(pending, hourlyAt: runHourly ? Int64(now) : nil)
+            self?.indexCaptured(includeWorkloads: includeWorkloads, captureFailure: failure,
+                                hourlyAt: runHourly ? Int64(now) : nil)
         }
     }
 
-    /// Runs only on dbQueue, including shutdown. Each SQLite transaction commits independently.
-    private func writeFolds(_ folds: [PendingFold], hourlyAt: Int64? = nil) {
-        pendingFolds.append(contentsOf: folds)
-        if let hourlyAt { pendingHourlyAt = hourlyAt }
-        var committed: (rows: Int, procs: Int)?
-        var failure: String?
+    private func appendCapture(_ payload: Data, to capture: CaptureLog) {
         do {
-            if !pendingFolds.isEmpty {
-                // What each write costs, from the kernel's count of this process's writes (🎯T5).
-                // The WAL checkpoint that SQLite runs inside a commit is included.
-                let before = kernelProbe.logicalWrites(getpid()) ?? 0
-                let rows = try database.writeMinutes(pendingFolds)
-                let written = (kernelProbe.logicalWrites(getpid()) ?? 0) &- before
-                committed = (rows, pendingFolds.reduce(0) { $0 + $1.batch.procs.count })
-                fputs("loadmon: wrote \(pendingFolds.count) folds, \(rows) rows: \(written >> 10) KiB\n", stderr)
-                pendingFolds.removeAll(keepingCapacity: true)
-            }
-            if let at = pendingHourlyAt {
-                let before = kernelProbe.logicalWrites(getpid()) ?? 0
-                try database.hourly(now: at)
-                let written = (kernelProbe.logicalWrites(getpid()) ?? 0) &- before
-                fputs("loadmon: hourly: \(written >> 10) KiB\n", stderr)
-                pendingHourlyAt = nil
-            }
+            _ = try capture.append(payload)
         } catch {
-            failure = "\(error)"
-            fputs("loadmon: write: \(error)\n", stderr)
+            captureError = "capture append: \(error)"
+            fputs("loadmon: \(captureError ?? "")\n", stderr)
         }
+    }
+
+    /// Each projection has its own transaction, replay cursor, and error handling.
+    private func indexCaptured(includeWorkloads: Bool, captureFailure: String?, hourlyAt: Int64? = nil) {
+        if let hourlyAt { pendingHourlyAt = hourlyAt }
+        var rows = 0
+        var procs = 0
+        var wrote = false
+        var failures = captureFailure.map { [$0] } ?? []
+        let before = kernelProbe.logicalWrites(getpid()) ?? 0
+        let system = systemCapture.records()
+        if let last = system.last {
+            do {
+                rows += try database.indexSystemCapture(system)
+                systemCapture.didIndex(through: last.sequence)
+                wrote = true
+                try reclaimCapture(systemCapture, through: last.sequence)
+            } catch {
+                failures.append("system history: \(error)")
+            }
+        }
+        let records = includeWorkloads ? workloadCapture.records() : []
+        if let last = records.last {
+            do {
+                let result = try database.indexWorkloadCapture(records)
+                rows += result.rows
+                procs += result.procs
+                workloadCapture.didIndex(through: last.sequence)
+                wrote = true
+                try reclaimCapture(workloadCapture, through: last.sequence)
+                workloadIndexError = nil
+            } catch {
+                workloadIndexError = "workload history: \(error)"
+            }
+        }
+        if let workloadIndexError { failures.append(workloadIndexError) }
+        if wrote {
+            let bytes = (kernelProbe.logicalWrites(getpid()) ?? 0) &- before
+            fputs("loadmon: indexed capture, \(rows) rows: \(bytes >> 10) KiB\n", stderr)
+        }
+        if let at = pendingHourlyAt {
+            do {
+                try database.hourly(now: at)
+                pendingHourlyAt = nil
+            } catch {
+                failures.append("hourly history: \(error)")
+            }
+        }
+        for failure in failures { fputs("loadmon: \(failure)\n", stderr) }
         stateLock.lock()
-        if let committed {
+        if wrote {
             published.lastFoldAt = Date().timeIntervalSince1970
-            published.lastFoldRows = committed.rows
-            published.processesRecorded += committed.procs
+            published.lastFoldRows = rows
+            published.processesRecorded += procs
         }
-        published.foldError = failure
+        published.foldError = failures.isEmpty ? nil : failures.joined(separator: "; ")
         stateLock.unlock()
+    }
+
+    private func reclaimCapture(_ capture: CaptureLog, through sequence: UInt64) throws {
+        if capture.canReclaim(through: sequence), try database.checkpointCapture() {
+            try capture.reclaim(through: sequence)
+        }
     }
 
     /// Seed runs from the stored minutes before `until` (section 24.6).

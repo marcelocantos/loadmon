@@ -18,9 +18,10 @@ let package = Package(
             name: "LoadmonKit",
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
+        .target(name: "LoadmonCRC"),
         .target(
             name: "LoadmonDaemonKit",
-            dependencies: ["LoadmonKit"],
+            dependencies: ["LoadmonKit", "LoadmonCRC"],
             swiftSettings: [.swiftLanguageMode(.v5)],
             linkerSettings: [
                 .linkedLibrary("sqlite3"),
