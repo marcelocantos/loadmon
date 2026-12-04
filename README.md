@@ -80,7 +80,7 @@ At startup, the daemon requests access to protected folders and mounted volumes 
 
 ## Local API
 
-`loadmon-api` is the daemon. launchd keeps it up, and it serves `127.0.0.1:18746`. It samples the machine and every process the user can read every five seconds, and it is the only writer of `~/Library/Application Support/Loadmon/loadmon.sqlite`. Each process has CPU (its own, and the CPU of children too short-lived to sample, credited when it reaps them), memory footprint, disk bytes read and written, GPU time, and network bytes while the popover is open. The machine adds memory used, memory pressure, swap and free disk space. Five-second system rows are kept eight days; minute rows sixty days for the system and eight days per process; hourly rows longer. The design is [docs/design.md](docs/design.md).
+`loadmon-api` is the daemon. launchd keeps it up, and it serves `127.0.0.1:18746`. It samples the machine and every process the user can read every five seconds, and it is the only writer of `~/Library/Application Support/Loadmon/loadmon.sqlite`. Each process has CPU (its own, and the CPU of children too short-lived to sample, credited when it reaps them), memory footprint, disk bytes read and written, GPU time, and network bytes while the popover is open. The machine adds memory used, memory pressure, swap and free disk space. Five-second system rows are kept eight days; minute rows sixty days for the system and eight days per process; hourly rows longer. System ticks and completed workload folds are appended to checksummed capture files and indexed independently in SQLite. After a daemon restart, Loadmon replays complete captures. The open workload minute is accumulated in memory. The design is [docs/design.md](docs/design.md).
 
 The older root helper `loadmond` and its `metrics.sqlite` are no longer read. If the helper is still installed, it can be removed (see "Removing the old root helper" below).
 
@@ -90,7 +90,7 @@ Every request must carry `Host: 127.0.0.1:<port>` or `localhost:<port>`. A POST 
 
 | Method | Path | Body |
 | --- | --- | --- |
-| GET | `/health` | One plain-text line: `ok`, `stale` or `empty`, then the latest CPU, GPU, network and disk percentages, the age of the sample, `writer=user`, memory used, the schema version, when the running binary was installed, the rows written by the last write, the pressure level and the number of open incidents. `config=bad` is appended while `config.json` is invalid. `stale` means no sample for fifteen seconds or no database write for ten minutes. |
+| GET | `/health` | One plain-text line: `ok`, `stale` or `empty`, then the latest CPU, GPU, network and disk percentages, the age of the sample, `writer=user`, memory used, the schema version, when the running binary was installed, the rows written by the last write, the pressure level and the number of open incidents. `config=bad` is appended while `config.json` is invalid. `stale` means a capture or indexing failure, no sample for fifteen seconds, or no database write for ten minutes. |
 | GET | `/v1` | The route list. |
 | GET | `/v1/latest` | Latest system sample, process ranking, and directory ranking. |
 | GET | `/v1/samples?from=&to=&limit=` | System samples with `from < ts <= to`, in Unix seconds. The default window is the last hour. `limit` defaults to 720 and stops at 4096. Rows are oldest first. `next_from` is set when more rows remain; pass it back as `from`. |
