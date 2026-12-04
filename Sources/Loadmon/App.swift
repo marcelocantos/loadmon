@@ -927,7 +927,7 @@ struct Dashboard: View {
             }
             footer
         }
-        .padding(16)
+        .padding(Panel.padding)
         .frame(width: Panel.width, height: Panel.height(focused: model.focus != nil), alignment: .topLeading)
     }
 
@@ -1194,8 +1194,9 @@ private enum TreeIndent {
     static let step: CGFloat = 16
 }
 
-private enum Panel {
-    static let width: CGFloat = 560
+enum Panel {
+    static let width: CGFloat = 608
+    static let padding: CGFloat = 16
     static let base: CGFloat = 660
     /// The process graph added under the system graph: title, legend, plot, axis, caption.
     static let focusExtra: CGFloat = 250

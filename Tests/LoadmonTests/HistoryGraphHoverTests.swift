@@ -45,8 +45,8 @@ private func changedColumns(_ a: NSBitmapImageRep, _ b: NSBitmapImageRep, xs: Cl
 @MainActor
 @Test func groupedSystemLegendKeepsItsLayoutAsReadingsChange() throws {
     let model = DashboardModel()
-    let width: CGFloat = 528
-    func renderLegend(_ value: Double?) throws -> CGImage {
+    let width = Panel.width - 2 * Panel.padding
+    func renderLegend(_ value: Double?, proposedWidth: CGFloat? = nil) throws -> CGImage {
         model.reading = value.map {
             DaemonStatus(cpu: $0, gpu: $0, net: $0, diskIO: $0, mem: $0, diskUsed: $0,
                          netBytesPerSec: 0, diskBytesPerSec: 0, linkMbps: 0, interface: "", diskDevice: "",
@@ -56,7 +56,7 @@ private func changedColumns(_ a: NSBitmapImageRep, _ b: NSBitmapImageRep, xs: Cl
             .environment(\.colorScheme, .light)
             .background(Color.white)
         let renderer = ImageRenderer(content: legend)
-        renderer.proposedSize = ProposedViewSize(width: width, height: nil)
+        renderer.proposedSize = ProposedViewSize(width: proposedWidth, height: nil)
         renderer.scale = 2
         return try #require(renderer.cgImage)
     }
@@ -71,12 +71,15 @@ private func changedColumns(_ a: NSBitmapImageRep, _ b: NSBitmapImageRep, xs: Cl
             }
         }
     }
-    let image = try renderLegend(0)
+    let ideal = try renderLegend(0)
+    let image = try renderLegend(0, proposedWidth: width)
     let markers = markerColumns(image)
-    #expect(image.width <= Int(width * 2))
+    #expect(image.width == ideal.width)
+    #expect(image.height == ideal.height)
+    #expect(Int(width * 2) - ideal.width >= 24)
     #expect(!markers.isEmpty)
     for reading in [100.0, 20.0, 1.5, nil] {
-        let variant = try renderLegend(reading)
+        let variant = try renderLegend(reading, proposedWidth: width)
         #expect(variant.width == image.width)
         #expect(variant.height == image.height)
         #expect(markerColumns(variant) == markers)
