@@ -31,7 +31,8 @@ enum Schema {
           last_seen INTEGER NOT NULL,
           ended INTEGER
         );
-        INSERT INTO workload_rebuilt SELECT * FROM workload;
+        INSERT INTO workload_rebuilt (id, key, kind, rule, title, first_seen, last_seen, ended)
+        SELECT id, key, kind, rule, title, first_seen, last_seen, ended FROM workload;
         DROP TABLE workload;
         ALTER TABLE workload_rebuilt RENAME TO workload;
 
@@ -43,7 +44,8 @@ enum Schema {
           mem_mb_seconds INTEGER NOT NULL,
           PRIMARY KEY (ts, rule)
         ) WITHOUT ROWID;
-        INSERT INTO rule_1m_rebuilt SELECT * FROM rule_1m;
+        INSERT INTO rule_1m_rebuilt (ts, rule, cpu_ms, written_kb, mem_mb_seconds)
+        SELECT ts, rule, cpu_ms, written_kb, mem_mb_seconds FROM rule_1m;
         DROP TABLE rule_1m;
         ALTER TABLE rule_1m_rebuilt RENAME TO rule_1m;
         """
