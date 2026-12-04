@@ -43,20 +43,44 @@ private func changedColumns(_ a: NSBitmapImageRep, _ b: NSBitmapImageRep, xs: Cl
 }
 
 @MainActor
-@Test func groupedSystemLegendFitsThePopover() throws {
+@Test func groupedSystemLegendKeepsItsLayoutAsReadingsChange() throws {
     let model = DashboardModel()
-    model.reading = DaemonStatus(cpu: 100, gpu: 100, net: 0.99, diskIO: 0.99, mem: 100, diskUsed: 100,
-                                 netBytesPerSec: 0, diskBytesPerSec: 0, linkMbps: 0, interface: "", diskDevice: "",
-                                 api: 2, externalDiskIO: 0.99, internalDiskUsed: 100, externalDiskUsed: 100)
     let width: CGFloat = 528
-    let legend = Dashboard(model: model).graphLegend
-        .environment(\.colorScheme, .light)
-        .background(Color.white)
-    let renderer = ImageRenderer(content: legend)
-    renderer.proposedSize = ProposedViewSize(width: width, height: nil)
-    renderer.scale = 2
-    let image = try #require(renderer.cgImage)
-    #expect(image.width <= Int(width * renderer.scale))
+    func renderLegend(_ value: Double?) throws -> CGImage {
+        model.reading = value.map {
+            DaemonStatus(cpu: $0, gpu: $0, net: $0, diskIO: $0, mem: $0, diskUsed: $0,
+                         netBytesPerSec: 0, diskBytesPerSec: 0, linkMbps: 0, interface: "", diskDevice: "",
+                         api: 2, externalDiskIO: $0, internalDiskUsed: $0, externalDiskUsed: $0)
+        }
+        let legend = Dashboard(model: model).graphLegend
+            .environment(\.colorScheme, .light)
+            .background(Color.white)
+        let renderer = ImageRenderer(content: legend)
+        renderer.proposedSize = ProposedViewSize(width: width, height: nil)
+        renderer.scale = 2
+        return try #require(renderer.cgImage)
+    }
+    func markerColumns(_ image: CGImage) -> [Int] {
+        let bitmap = NSBitmapImageRep(cgImage: image)
+        return (0..<image.width).filter { x in
+            (0..<image.height).contains { y in
+                guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { return false }
+                let light = max(color.redComponent, color.greenComponent, color.blueComponent)
+                let dark = min(color.redComponent, color.greenComponent, color.blueComponent)
+                return light - dark > 0.12
+            }
+        }
+    }
+    let image = try renderLegend(0)
+    let markers = markerColumns(image)
+    #expect(image.width <= Int(width * 2))
+    #expect(!markers.isEmpty)
+    for reading in [100.0, 20.0, 1.5, nil] {
+        let variant = try renderLegend(reading)
+        #expect(variant.width == image.width)
+        #expect(variant.height == image.height)
+        #expect(markerColumns(variant) == markers)
+    }
     if let dir = ProcessInfo.processInfo.environment["LOADMON_RENDER_DIR"],
        let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) {
         try png.write(to: URL(fileURLWithPath: dir).appendingPathComponent("system-legend.png"))

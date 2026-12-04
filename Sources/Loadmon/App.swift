@@ -1030,7 +1030,7 @@ struct Dashboard: View {
                     .fill(hidden.contains(index) ? Color.secondary.opacity(0.3) : Palette.colors[index])
                     .frame(width: 7, height: 7)
                 Text(name).font(.caption)
-                Text(percent).font(.caption.monospacedDigit())
+                legendReading(percent)
             }
             .fixedSize()
             .opacity(hidden.contains(index) ? 0.45 : 1)
@@ -1039,6 +1039,14 @@ struct Dashboard: View {
         .accessibilityLabel(label ?? name)
         .accessibilityValue(percent)
         .help(label ?? "Show or hide \(name)")
+    }
+
+    private func legendReading(_ percent: String) -> some View {
+        Text("0.00%")
+            .hidden()
+            .overlay(alignment: .trailing) { Text(percent) }
+            .font(.caption.monospacedDigit())
+            .accessibilityLabel(percent)
     }
 
     private func legendPair<Content: View>(_ heading: String, @ViewBuilder buttons: () -> Content) -> some View {
@@ -1070,8 +1078,7 @@ struct Dashboard: View {
                     HStack(spacing: 4) {
                         Circle().fill(Palette.colors[index]).frame(width: 8, height: 8)
                         Text(channel.name).font(.caption)
-                        Text(focusPercent(focus, index))
-                            .font(.caption.monospacedDigit())
+                        legendReading(focusPercent(focus, index))
                     }
                 }
             }
