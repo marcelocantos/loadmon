@@ -158,14 +158,16 @@ public final class Database: @unchecked Sendable {
             try writer.run(
                 """
                 INSERT INTO sys_5s (ts, cpu, gpu, net, disk_io, mem, mem_pressure, swap_bytes, disk_free_bytes, net_bytes, disk_bytes,
-                                    swap_allocated_bytes, external_disk_io, internal_disk_used, external_disk_used)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                    swap_allocated_bytes, external_disk_io, internal_disk_used, external_disk_used,
+                                    storage_writable_space)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
                 ON CONFLICT (ts) DO UPDATE SET
                     cpu = excluded.cpu, gpu = excluded.gpu, net = excluded.net, disk_io = excluded.disk_io,
                     mem = excluded.mem, mem_pressure = excluded.mem_pressure, swap_bytes = excluded.swap_bytes,
                     disk_free_bytes = excluded.disk_free_bytes, swap_allocated_bytes = excluded.swap_allocated_bytes,
                     external_disk_io = excluded.external_disk_io,
                     internal_disk_used = excluded.internal_disk_used, external_disk_used = excluded.external_disk_used,
+                    storage_writable_space = excluded.storage_writable_space,
                     net_bytes = sys_5s.net_bytes + excluded.net_bytes, disk_bytes = sys_5s.disk_bytes + excluded.disk_bytes
                 """,
                 [.int(sample.ts), .double(sample.cpu), .double(sample.gpu), .double(sample.net), .double(sample.diskIO),
@@ -398,7 +400,7 @@ public final class Database: @unchecked Sendable {
             try db.run(
                 """
                 SELECT ts, cpu, gpu, net, disk_io, mem, mem_pressure, swap_bytes, disk_free_bytes, net_bytes, disk_bytes,
-                       swap_allocated_bytes, external_disk_io, internal_disk_used, external_disk_used
+                       swap_allocated_bytes, external_disk_io, internal_disk_used, external_disk_used, storage_writable_space
                 FROM sys_5s
                 WHERE ts > ? AND ts <= ?
                 ORDER BY ts
@@ -418,7 +420,7 @@ public final class Database: @unchecked Sendable {
             try db.run(
                 """
                 SELECT ts, cpu, gpu, net, disk_io, mem, mem_pressure, swap_bytes, disk_free_bytes, net_bytes, disk_bytes,
-                       swap_allocated_bytes, external_disk_io, internal_disk_used, external_disk_used
+                       swap_allocated_bytes, external_disk_io, internal_disk_used, external_disk_used, storage_writable_space
                 FROM sys_5s
                 WHERE ts > ?
                 ORDER BY ts
@@ -857,8 +859,8 @@ public final class Database: @unchecked Sendable {
             diskFreeBytes: UInt64(max(0, row.int(8))), diskUsed: 0, netBytes: UInt64(max(0, row.int(9))),
             diskBytes: UInt64(max(0, row.int(10))),
             externalDiskIO: row.isNull(12) ? nil : row.double(12),
-            internalDiskUsed: row.isNull(13) ? nil : row.double(13),
-            externalDiskUsed: row.isNull(14) ? nil : row.double(14)
+            internalDiskUsed: row.int(15) == 1 && !row.isNull(13) ? row.double(13) : nil,
+            externalDiskUsed: row.int(15) == 1 && !row.isNull(14) ? row.double(14) : nil
         )
     }
 }

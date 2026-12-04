@@ -13,7 +13,7 @@ The graph's vertical axis is 0–100%. The horizontal axis is logarithmic in age
 - **Network** — bytes on the default-route interface against its current link rate. Wi-Fi is treated as half duplex (`in + out`). The legend shows the rate in MB/s, because a quiet link is a small percent of a multi-gigabit PHY.
 - **Disk** — the menu-bar meter shows internal drive activity. The popover's shared graph has an orange line for the internal drive and a brown line for all external physical drives combined. Both show command service time capped at 100%. The popover also shows the internal transfer rate in MB/s.
 - **Mem** — RAM in use, against all of RAM. The daemon also records the kernel's memory-pressure level and swap in use.
-- **Storage Int / Ext** — allocated space as a share of capacity on mounted internal and external physical storage. Each APFS container is counted once, including its reserved allocations. The lines are blank before the first measurement.
+- **Storage Int / Ext** — used capacity on mounted internal and external physical storage. Each APFS container's shared free space is counted once. Space still writable within a volume's reservation counts as free. Older readings based on allocated capacity are blank.
 
 ## Process score
 

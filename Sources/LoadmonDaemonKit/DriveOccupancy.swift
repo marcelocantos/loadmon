@@ -9,11 +9,11 @@ struct DriveOccupancy: Sendable {
     var internalPercent: Double?
     var externalPercent: Double?
 
-    /// APFS volumes share their container's capacity. Read it once per container,
-    /// including allocations reserved for volumes, regardless of per-volume quotas.
+    /// APFS volumes share their container's capacity. Read it once per container.
     struct APFS: Decodable {
         struct Device: Decodable {
             let DeviceIdentifier: String
+            let CapacityReserve: UInt64?
         }
 
         struct Container: Decodable {
@@ -31,6 +31,7 @@ struct DriveOccupancy: Sendable {
         let isAPFS: Bool
         let totalBytes: UInt64
         let freeBytes: UInt64
+        let availableBytes: UInt64
     }
 
     static func measure(home: String) -> DriveOccupancy {
@@ -55,7 +56,8 @@ struct DriveOccupancy: Sendable {
             }
             let block = UInt64(mount.f_bsize)
             return Mount(device: String(source.dropFirst("/dev/".count)), isAPFS: fileSystem == "apfs",
-                         totalBytes: mount.f_blocks * block, freeBytes: mount.f_bfree * block)
+                         totalBytes: mount.f_blocks * block, freeBytes: mount.f_bfree * block,
+                         availableBytes: mount.f_bavail * block)
         }
         return summarize(apfs: apfs, mounts: mounts) { device in
             guard let match = IOBSDNameMatching(kIOMainPortDefault, 0, device) else { return nil }
@@ -74,15 +76,24 @@ struct DriveOccupancy: Sendable {
             totals[kind] = (previous.used + Double(total - free), previous.capacity + Double(total))
         }
 
-        let mounted = Set(mounts.map(\.device))
-        for container in apfs.Containers where container.Volumes.contains(where: { mounted.contains($0.DeviceIdentifier) }) {
+        let mounted = Dictionary(mounts.map { ($0.device, $0) }, uniquingKeysWith: { first, _ in first })
+        for container in apfs.Containers where container.Volumes.contains(where: { mounted[$0.DeviceIdentifier] != nil }) {
             let locations = container.PhysicalStores.map { location($0.DeviceIdentifier) }
             // Mixed-location or unknown stores share one capacity figure that cannot be split.
             guard let first = locations.first, let kind = first, locations.allSatisfy({ $0 == kind }) else { continue }
-            add(kind, total: container.CapacityCeiling, free: container.CapacityFree)
+            let shared = container.CapacityFree
+            guard shared <= container.CapacityCeiling else { continue }
+            var free = shared
+            for volume in container.Volumes {
+                guard let reserved = volume.CapacityReserve, reserved > 0,
+                      let mount = mounted[volume.DeviceIdentifier], mount.availableBytes > shared else { continue }
+                // Avail includes the common pool. Only the additional headroom,
+                // bounded by this volume's reservation, belongs to this volume.
+                free += min(reserved, mount.availableBytes - shared, container.CapacityCeiling - free)
+            }
+            add(kind, total: container.CapacityCeiling, free: free)
         }
-        var seen: Set<String> = []
-        for mount in mounts where !mount.isAPFS && seen.insert(mount.device).inserted {
+        for mount in mounted.values where !mount.isAPFS {
             add(location(mount.device), total: mount.totalBytes, free: mount.freeBytes)
         }
         return DriveOccupancy(internalPercent: totals["Internal"].map { 100 * $0.used / $0.capacity },

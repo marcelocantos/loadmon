@@ -166,6 +166,11 @@ func retryingRolledBackFoldsDoesNotReuseUncommittedTextIDs(reusedIDs: Int) throw
     current.externalDiskUsed = 100
     try db.writeMinute(samples: [sample(50), current], batch: FoldBatch(minute: 0))
     let path = db.path
+    do {
+        let sql = try SQLiteDB(path: path)
+        defer { sql.close() }
+        try sql.run("UPDATE sys_5s SET internal_disk_used = 100, external_disk_used = 100, storage_writable_space = 0 WHERE ts = 50")
+    }
     db.close()
     let reopened = try Database(path: path)
     defer { reopened.close() }
@@ -179,7 +184,7 @@ func retryingRolledBackFoldsDoesNotReuseUncommittedTextIDs(reusedIDs: Int) throw
 }
 
 @Test func storageCapacityCountsSharedContainersOnceAndWeightsByCapacity() {
-    let drive = DriveOccupancy.APFS.Device.init(DeviceIdentifier:)
+    let drive = { DriveOccupancy.APFS.Device(DeviceIdentifier: $0, CapacityReserve: nil) }
     let apfs = DriveOccupancy.APFS(Containers: [
         .init(CapacityCeiling: 1_000, CapacityFree: 100, PhysicalStores: [drive("internal")],
               Volumes: [drive("system"), drive("data")]),
@@ -191,13 +196,33 @@ func retryingRolledBackFoldsDoesNotReuseUncommittedTextIDs(reusedIDs: Int) throw
               Volumes: [drive("mixed")]),
     ])
     let mounts = ["system", "data", "storage", "backup", "mixed"].map {
-        DriveOccupancy.Mount(device: $0, isAPFS: true, totalBytes: 50, freeBytes: 20)
-    } + [.init(device: "usb", isAPFS: false, totalBytes: 1_000, freeBytes: 500)]
+        DriveOccupancy.Mount(device: $0, isAPFS: true, totalBytes: 50, freeBytes: 20, availableBytes: 20)
+    } + [.init(device: "usb", isAPFS: false, totalBytes: 1_000, freeBytes: 500, availableBytes: 500)]
     let occupancy = DriveOccupancy.summarize(apfs: apfs, mounts: mounts) { device in
         device == "internal" ? "Internal" : "External"
     }
     #expect(occupancy.internalPercent == 90)
     #expect(occupancy.externalPercent == 90)
+}
+
+@Test(arguments: [UInt64(0), 100])
+func storageCountsUnusedReservationsWithoutDoubleCountingSharedSpace(shared: UInt64) {
+    let apfs = DriveOccupancy.APFS(Containers: [
+        .init(CapacityCeiling: 4_000, CapacityFree: shared,
+              PhysicalStores: [.init(DeviceIdentifier: "external", CapacityReserve: nil)],
+              Volumes: [
+                .init(DeviceIdentifier: "storage", CapacityReserve: 1_000),
+                .init(DeviceIdentifier: "backup", CapacityReserve: 2_000),
+                .init(DeviceIdentifier: "unreserved", CapacityReserve: 0),
+              ]),
+    ])
+    let mounts: [DriveOccupancy.Mount] = [
+        .init(device: "storage", isAPFS: true, totalBytes: 1_000, freeBytes: 500 + shared, availableBytes: 500 + shared),
+        .init(device: "backup", isAPFS: true, totalBytes: 2_000, freeBytes: 300 + shared, availableBytes: 300 + shared),
+        .init(device: "unreserved", isAPFS: true, totalBytes: 1_000, freeBytes: shared, availableBytes: shared),
+    ]
+    let occupancy = DriveOccupancy.summarize(apfs: apfs, mounts: mounts) { _ in "External" }
+    #expect(occupancy.externalPercent == (shared == 0 ? 80 : 77.5))
 }
 
 @Test func schemaSixKeepsIncidentsAndDropsTheNotifier() throws {
