@@ -16,6 +16,7 @@ final class Burn {
     let process = Process()
     private let pipe = Pipe()
     private var lines: [String] = []
+    private var partialLine = Data()
     private let lock = NSLock()
 
     init(_ arguments: [String]) throws {
@@ -25,9 +26,13 @@ final class Burn {
         process.standardError = FileHandle.nullDevice
         pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
-            guard let self, !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
+            guard let self, !data.isEmpty else { return }
             self.lock.lock()
-            self.lines.append(contentsOf: text.split(separator: "\n").map(String.init))
+            self.partialLine.append(data)
+            while let newline = self.partialLine.firstIndex(of: 0x0a) {
+                self.lines.append(String(decoding: self.partialLine[..<newline], as: UTF8.self))
+                self.partialLine.removeSubrange(...newline)
+            }
             self.lock.unlock()
         }
         try process.run()
