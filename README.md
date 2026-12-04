@@ -17,6 +17,14 @@ The graph's vertical axis is 0–100%. The horizontal axis is logarithmic in age
 
 ## Process score
 
+To identify jobs started by a queue or supervisor, set `attribution.orchestrators`
+in the daemon's `config.json`. For Pueue, use `{"pueued": "pueue"}` for that
+mapping. The process tree shows each job as a separate `[pueue]` branch. A
+recognised `T3CODE_THREAD_ID`, `CLAUDE_CODE_SESSION_ID`, or `LOADMON_OWNER`
+stamp in the job root's readable environment charges that initiator's workload.
+Jobs without a readable stamp get their own workload for the lifetime of the
+job's root process.
+
 Processes are sorted by
 
 ```

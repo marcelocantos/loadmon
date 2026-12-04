@@ -150,6 +150,9 @@ final class Entry {
     var facts: ProcFacts
     var workload: String
     var workloadRef = WorkloadRef(key: "", kind: "", rule: 8)
+    var jobTag: String?
+    var jobRoot = false
+    var presentationName: String { jobTag.map { "[\($0)] \(displayName)" } ?? displayName }
     /// The rule that assigned this process: its workload's rule when it created it, 5 when inherited.
     var ownRule = 8
     let firstSeen: Double
@@ -308,6 +311,7 @@ public struct LiveProcess: Equatable, Sendable {
     public var measured: Bool
     public var firstSeen: Double
     public var usage: TickUsage
+    var jobRoot = false
 }
 
 public struct LedgerTick: Sendable {
@@ -493,7 +497,7 @@ public final class Ledger {
                         // An exec may give the process a stamp or an agent name. It moves at most once,
                         // and only from an inherited or program-named workload to an agent one.
                         let result = attribute(entry, live: currentByPid)
-                        if result.creates, result.workload.rule <= 4, entry.ownRule >= 5,
+                        if entry.jobTag == nil, result.creates, result.workload.rule <= 4, entry.ownRule >= 5,
                            result.workload.key != entry.workload {
                             leave(entry)
                             join(entry, result, now: now)
@@ -614,7 +618,9 @@ public final class Ledger {
                 if entry.pending[index].amount == 0 { index += 1 }
             }
             entry.pending.removeFirst(index)
-            entry.usage.reapedNs = reaped
+            // A supervisor's unmatched reaped CPU could belong to any job.
+            // Keep it in the machine's unobserved share instead of charging the supervisor.
+            entry.usage.reapedNs = reaped > 0 && config.orchestratorTag(in: entry.names) != nil ? 0 : reaped
             // 6. Unmatched credit expires.
             entry.pending.removeAll { now - $0.at > LedgerLimits.pendingSeconds }
         }
@@ -646,7 +652,7 @@ public final class Ledger {
             if entry.measured {
                 measuredCPU &+= usage.cpuNs &+ usage.reapedNs
                 appendRing(id, point: RingPoint(ts: now, elapsed: elapsed, usage: usage))
-                ringOwners[id] = (entry.displayName, entry.facts.cwd, entry.workload, entry.parent)
+                ringOwners[id] = (entry.presentationName, entry.facts.cwd, entry.workload, entry.parent)
                 if let state = workloads[entry.workload] {
                     state.current.cpuNs &+= usage.cpuNs &+ usage.reapedNs
                     state.current.memBytes &+= usage.memBytes
@@ -666,13 +672,14 @@ public final class Ledger {
                 parentPid: parentPid,
                 parent: entry.parent,
                 uid: entry.uid,
-                name: entry.displayName,
+                name: entry.presentationName,
                 exe: entry.facts.exe,
                 cwd: entry.facts.cwd,
                 workload: entry.workload,
                 measured: entry.measured,
                 firstSeen: entry.firstSeen,
-                usage: usage
+                usage: usage,
+                jobRoot: entry.jobRoot
             ))
         }
         for state in workloads.values where state.live > 0 || state.current.procs > 0 {
@@ -939,7 +946,8 @@ public final class Ledger {
     private func attribute(_ entry: Entry, live: [Int32: ProcID]) -> Attribution {
         func relative(_ id: ProcID?) -> AttributionInput.Relative? {
             guard let id, let other = entries[id], !other.workload.isEmpty else { return nil }
-            return AttributionInput.Relative(pid: other.id.pid, names: other.names, workload: other.workloadRef)
+            return AttributionInput.Relative(pid: other.id.pid, names: other.names, workload: other.workloadRef,
+                                             jobTag: other.jobTag)
         }
         let responsible = entry.facts.responsible > 0 ? live[entry.facts.responsible] : nil
         let input = AttributionInput(
@@ -958,6 +966,8 @@ public final class Ledger {
     private func join(_ entry: Entry, _ result: Attribution, now: Double) {
         entry.workload = result.workload.key
         entry.workloadRef = result.workload
+        entry.jobTag = result.jobTag
+        entry.jobRoot = result.jobRoot
         entry.ownRule = result.creates ? result.workload.rule : 5
         let state: WorkloadState
         if let existing = workloads[result.workload.key] {
@@ -1076,7 +1086,7 @@ public final class Ledger {
         }
         guard !chain.isEmpty else { return known?.workload }
         var parent: AttributionInput.Relative? = known.map {
-            AttributionInput.Relative(pid: $0.id.pid, names: $0.names, workload: $0.workloadRef)
+            AttributionInput.Relative(pid: $0.id.pid, names: $0.names, workload: $0.workloadRef, jobTag: $0.jobTag)
         }
         var result: Attribution?
         for proc in chain.reversed() {
@@ -1086,7 +1096,8 @@ public final class Ledger {
                                          stamps: entry.facts.stamps, parent: parent, responsible: nil)
             let attributed = Attributor.attribute(input, config: config)
             result = attributed
-            parent = AttributionInput.Relative(pid: proc.pid, names: entry.names, workload: attributed.workload)
+            parent = AttributionInput.Relative(pid: proc.pid, names: entry.names, workload: attributed.workload,
+                                               jobTag: attributed.jobTag)
         }
         return result?.workload.key
     }

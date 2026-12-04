@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Foundation
+import LoadmonKit
 
 /// A workload as a process sees it: its key and the rule that created it.
 public struct WorkloadRef: Hashable, Sendable {
@@ -26,11 +27,13 @@ public struct AttributionInput: Sendable {
         public var pid: Int32
         public var names: [String]
         public var workload: WorkloadRef
+        public var jobTag: String?
 
-        public init(pid: Int32, names: [String], workload: WorkloadRef) {
+        public init(pid: Int32, names: [String], workload: WorkloadRef, jobTag: String? = nil) {
             self.pid = pid
             self.names = names
             self.workload = workload
+            self.jobTag = jobTag
         }
     }
 
@@ -60,11 +63,18 @@ public struct AttributionInput: Sendable {
 public struct AttributionConfig: Equatable, Sendable {
     public var agentExecutables: [String]
     public var transparentParents: [String]
+    public var orchestrators: [String: String]
 
     public init(agentExecutables: [String] = ["claude", "codex", "grok"],
-                transparentParents: [String] = ["supervisord"]) {
+                transparentParents: [String] = ["supervisord"], orchestrators: [String: String] = [:]) {
         self.agentExecutables = agentExecutables
         self.transparentParents = transparentParents
+        self.orchestrators = orchestrators
+    }
+
+    func orchestratorTag(in names: [String]) -> String? {
+        guard !orchestrators.isEmpty else { return nil }
+        return names.lazy.compactMap { orchestrators[$0] }.first
     }
 }
 
@@ -74,6 +84,8 @@ public struct Attribution: Equatable, Sendable {
     /// if the workload is new.
     public var creates: Bool
     public var title: String
+    public var jobTag: String? = nil
+    public var jobRoot = false
 }
 
 public enum Attributor {
@@ -82,7 +94,7 @@ public enum Attributor {
     /// `import:claudeAgent:<uuid>` and `mcp:launch:<hex>`.
     static let t3Prefixed = try! NSRegularExpression(pattern: "^[A-Za-z][A-Za-z0-9._-]{0,31}(:[A-Za-z0-9._-]{1,80}){1,3}$")
     static let owner = try! NSRegularExpression(pattern: "^[a-z][a-z0-9_]{0,15}:[A-Za-z0-9._@][A-Za-z0-9._@-]{0,119}$")
-    static let key = try! NSRegularExpression(pattern: "^(t3|claude|owner|agent|app|svc):[A-Za-z0-9._@:-]{1,160}$")
+    static let key = try! NSRegularExpression(pattern: "^(t3|claude|owner|agent|app|svc|job):[A-Za-z0-9._@:-]{1,160}$")
 
     static func matches(_ regex: NSRegularExpression, _ text: String) -> Bool {
         regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
@@ -103,9 +115,7 @@ public enum Attributor {
         }
     }
 
-    /// First match wins. Rules 1-4 beat inheritance; 5 and 6 inherit; 7 and 8 name the program.
-    public static func attribute(_ input: AttributionInput, config: AttributionConfig) -> Attribution {
-        let parentRule = input.parent?.workload.rule
+    private static func stamped(_ input: AttributionInput, parentRule: Int?) -> Attribution? {
         if let value = validStamp(StampKeys.owner, input.stamps[StampKeys.owner]) {
             return Attribution(workload: WorkloadRef(key: "owner:" + value, kind: "owner", rule: 1), creates: true, title: value)
         }
@@ -116,6 +126,28 @@ public enum Attributor {
            !(parentRule.map { [1, 2, 4].contains($0) } ?? false) {
             return Attribution(workload: WorkloadRef(key: "claude:" + value, kind: "claude", rule: 3), creates: true, title: "Claude session " + value.prefix(8))
         }
+        return nil
+    }
+
+    /// A supervisor starts a visible job boundary. Submission stamps determine
+    /// its accounting owner when present; all of the job's descendants inherit it.
+    public static func attribute(_ input: AttributionInput, config: AttributionConfig) -> Attribution {
+        if let parent = input.parent {
+            if let tag = config.orchestratorTag(in: parent.names) {
+                let key = JobWorkload.key(tag: tag, pid: input.pid, startUs: input.startUs)
+                var job = stamped(input, parentRule: nil) ?? Attribution(
+                    workload: WorkloadRef(key: key, kind: JobWorkload.kind, rule: 9),
+                    creates: true, title: "\(input.displayName) · pid \(input.pid)"
+                )
+                job.jobTag = tag
+                job.jobRoot = true
+                return job
+            }
+            if let tag = parent.jobTag {
+                return Attribution(workload: parent.workload, creates: false, title: "", jobTag: tag)
+            }
+        }
+        if let result = stamped(input, parentRule: input.parent?.workload.rule) { return result }
         if let agent = config.agentExecutables.first(where: { input.names.contains($0) }) {
             let key = "agent:\(WorkloadKey.sanitize(agent)):\(input.pid)-\(input.startUs)"
             return Attribution(workload: WorkloadRef(key: key, kind: "agent", rule: 4), creates: true, title: "\(agent) pid \(input.pid)")
@@ -125,6 +157,7 @@ public enum Attributor {
             return Attribution(workload: parent.workload, creates: false, title: "")
         }
         if let responsible = input.responsible, responsible.pid != 1, responsible.pid != input.pid,
+           responsible.jobTag == nil, config.orchestratorTag(in: responsible.names) == nil,
            transparent.isDisjoint(with: responsible.names) {
             return Attribution(workload: responsible.workload, creates: false, title: "")
         }

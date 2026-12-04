@@ -147,6 +147,39 @@ private func stamped(_ h: Harness, _ pid: Int32, parent: Int32, name: String = "
     #expect(thread?.view.live == 2)
 }
 
+@Test func supervisedJobsKeepTheirSubmissionOwnerAndNeverRollUpToTheSupervisor() {
+    let h = Harness()
+    h.ledger.config.orchestrators = ["queued": "queue"]
+    h.spawn(10, parent: 1, name: "queued")
+    stamped(h, 11, parent: 1, name: "agent", stamps: ["T3CODE_THREAD_ID": thread])
+    h.tick()
+    stamped(h, 20, parent: 10, name: "shell", stamps: ["T3CODE_THREAD_ID": thread])
+    stamped(h, 21, parent: 20, name: "worker", stamps: ["LOADMON_OWNER": "other:worker"])
+    h.spawn(22, parent: 10, name: "shell")
+    h.spawn(23, parent: 10, name: "shell")
+    stamped(h, 24, parent: 10, name: "shell", stamps: ["LOADMON_OWNER": "other:submitter"])
+    h.tick()
+    h.kernel.burn(11, 30 * ms)
+    h.kernel.burn(20, 40 * ms)
+    h.kernel.burn(21, 50 * ms)
+    h.kernel.burn(10, 10 * ms)
+    h.kernel.procs[10]!.child += 90 * ms
+    let tick = h.tick()
+    let processes = Dictionary(uniqueKeysWithValues: tick.processes.map { ($0.id.pid, $0) })
+    #expect(processes[20]?.jobRoot == true)
+    #expect(processes[20]?.name == "[queue] shell")
+    #expect(processes[21]?.jobRoot == false)
+    #expect(processes[21]?.name == "[queue] worker")
+    #expect(processes[20]?.workload == "t3:\(thread)")
+    #expect(processes[21]?.workload == "t3:\(thread)")
+    #expect(processes[24]?.workload == "owner:other:submitter")
+    #expect(processes[22]?.workload.hasPrefix("job:queue:22-") == true)
+    #expect(processes[23]?.workload.hasPrefix("job:queue:23-") == true)
+    let cpu = Dictionary(uniqueKeysWithValues: h.ledger.workloadTotals(since: 0).map { ($0.view.ref.key, $0.cpuNs) })
+    #expect(cpu["t3:\(thread)"] == 120 * ms)
+    #expect(cpu["svc:queued"] == 10 * ms)
+}
+
 @Test func anExecIntoAnAgentMovesTheProcessOnce() {
     let h = Harness()
     h.spawn(10, parent: 1, name: "zsh")

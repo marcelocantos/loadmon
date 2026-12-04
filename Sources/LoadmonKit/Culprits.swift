@@ -113,6 +113,7 @@ public struct WorkloadLoad: Codable, Equatable, Sendable {
 
     public var kindLabel: String {
         switch kind {
+        case JobWorkload.kind: return JobWorkload.tag(in: key).map { "[\($0)]" } ?? "Job"
         case "t3": return "T3"
         case "claude": return "Claude"
         case "agent": return "Agent"

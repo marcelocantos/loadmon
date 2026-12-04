@@ -34,6 +34,21 @@ public struct SeriesBin: Equatable, Sendable {
     public var isEmpty: Bool { count == 0 }
 }
 
+public enum JobWorkload {
+    public static let kind = "job"
+
+    public static func key(tag: String, pid: Int32, startUs: UInt64) -> String {
+        "job:\(tag):\(pid)-\(startUs)"
+    }
+
+    public static func tag(in key: String) -> Substring? {
+        guard key.hasPrefix("job:") else { return nil }
+        let remainder = key.dropFirst("job:".count)
+        guard let end = remainder.firstIndex(of: ":"), end != remainder.startIndex else { return nil }
+        return remainder[..<end]
+    }
+}
+
 public struct ProcessDemand: Equatable, Sendable {
     public var pid: Int32
     public var name: String
@@ -45,6 +60,8 @@ public struct ProcessDemand: Equatable, Sendable {
     public var id: Data
     /// Parent pid. Zero when the parent is init, missing, or this process itself.
     public var ppid: Int32
+    /// Draw the root of a supervised job independently of its kernel parent.
+    public var independentRoot: Bool
     /// Indent of this row in the ranked tree. Zero for a stored own-load row.
     public var depth: Int
     /// This process alone. `cpu`, `gpu`, `net`, and `score` on a ranked row include descendants.
@@ -67,7 +84,8 @@ public struct ProcessDemand: Equatable, Sendable {
         ownCPU: Double = 0,
         ownGPU: Double = 0,
         ownNet: Double = 0,
-        share: Double = 1
+        share: Double = 1,
+        independentRoot: Bool = false
     ) {
         self.pid = pid
         self.name = name
@@ -77,6 +95,7 @@ public struct ProcessDemand: Equatable, Sendable {
         self.score = score
         self.id = id
         self.ppid = ppid
+        self.independentRoot = independentRoot
         self.depth = depth
         self.ownCPU = ownCPU
         self.ownGPU = ownGPU

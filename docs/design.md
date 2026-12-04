@@ -522,6 +522,12 @@ The process that makes a rule create a workload is that workload's anchor.
 
 Notes:
 
+- A direct child of a configured `attribution.orchestrators` executable
+  starts a separate branch in the process tree. Its submission stamp, when
+  present, determines its accounting workload using rules 1–3. A job with
+  no recognised stamp gets rule 9, with key `job:<tag>:<pid>-<start-us>`.
+  Descendants inherit that workload and execution tag. Unmatched reaped CPU
+  at the orchestrator remains in the system's unobserved share.
 - Rules 1 and 2 beat inheritance, so a T3 thread started from another thread
   is its own workload. A stamp is inherited through the environment, so a
   child normally matches the same rule and lands in the same workload.
@@ -1394,7 +1400,8 @@ good configuration and is reported on `/health` as `config=bad`.
   "scope": {"only": [], "exempt": []},
   "attribution": {
     "agent_executables": ["claude", "codex", "grok"],
-    "transparent_parents": ["supervisord"]
+    "transparent_parents": ["supervisord"],
+    "orchestrators": {}
   },
   "rules": {
     "clear_after_seconds": 300,

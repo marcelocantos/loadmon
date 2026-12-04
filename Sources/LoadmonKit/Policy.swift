@@ -217,7 +217,7 @@ public final class RunningTree: @unchecked Sendable {
         var seen = Set<Int32>()
         for load in loads where load.pid > 0 {
             seen.insert(load.pid)
-            let ppid = load.ppid > 0 && load.ppid != load.pid ? load.ppid : 0
+            let ppid = !load.independentRoot && load.ppid > 0 && load.ppid != load.pid ? load.ppid : 0
             var slot = slots[load.pid] ?? Slot(
                 pid: load.pid,
                 ppid: ppid,

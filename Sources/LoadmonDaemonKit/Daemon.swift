@@ -705,7 +705,8 @@ public final class Daemon: @unchecked Sendable {
                 net: net,
                 score: DemandScore.process(cpu: cpu, gpu: gpu, net: net),
                 id: process.id.key.bytes,
-                ppid: process.parentPid
+                ppid: process.parentPid,
+                independentRoot: process.jobRoot
             ))
         }
         // The process sum cannot claim more GPU than the device reports.

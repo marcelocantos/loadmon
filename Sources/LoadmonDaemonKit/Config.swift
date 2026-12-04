@@ -124,6 +124,14 @@ public struct DaemonConfig: Equatable, Sendable {
         if let attribution = try reader.object("attribution") {
             if let names = try attribution.strings("agent_executables") { config.attribution.agentExecutables = names }
             if let names = try attribution.strings("transparent_parents") { config.attribution.transparentParents = names }
+            if let orchestrators = try attribution.object("orchestrators") {
+                for executable in orchestrators.keys {
+                    guard !executable.isEmpty, let tag = try orchestrators.string(executable),
+                          !tag.isEmpty, tag.count <= 32, WorkloadKey.sanitize(tag) == tag
+                    else { throw ConfigError.bad("attribution.orchestrators.\(executable)") }
+                    config.attribution.orchestrators[executable] = tag
+                }
+            }
         }
         if let rules = try reader.object("rules") {
             var r = config.rules
