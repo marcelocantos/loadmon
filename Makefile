@@ -1,4 +1,4 @@
-.PHONY: build test journey app run supervise release-dist
+.PHONY: build test journey app run supervise release-dist release-tap
 
 build:
 	swift build -c release
@@ -35,3 +35,8 @@ supervise:
 
 release-dist:
 	scripts/release-package.sh "$(VERSION)"
+
+# Tapper writes the tap and attaches checksum.txt to the Loadmon release.
+# Use a GitHub login that can write to both repositories.
+release-tap:
+	@token=$$(gh auth token) && TAPPER_GITHUB_TOKEN="$$token" tapper push --version "$(VERSION)"
