@@ -369,6 +369,30 @@ func journeyAWorseDiskLevelStartsACensus() throws {
     #expect((disk?["burst"] as? [String: Any])?["projection_seconds"] as? NSNumber == 300)
 }
 
+@Test(.enabled(if: enabled), .timeLimit(.minutes(1)))
+func journeyRestartKeepsTheLastDiskCensus() throws {
+    let journey = try Journey(config: [:])
+    defer { journey.stop() }
+    let walked = journey.root.appendingPathComponent("walked")
+    try FileManager.default.createDirectory(at: walked, withIntermediateDirectories: true)
+    try Data(repeating: 0x5a, count: 1 << 20).write(to: walked.appendingPathComponent("first"))
+    try journey.start(walk: walked)
+    try #require(waitUntil(20) { journey.daemonLog.contains("volume census settled") })
+    let before = try #require(journey.object("/v1/directories/problems"))
+    let measuredAt = try #require(before["measured_at"] as? Double)
+    journey.halt()
+
+    // A repeat walk would count a different tree and set a new timestamp.
+    try Data(repeating: 0x5a, count: 2 << 20).write(to: walked.appendingPathComponent("second"))
+    try journey.start(walk: walked)
+    try #require(waitUntil(10) { journey.daemonLog.contains("restored volume census") })
+    let after = try #require(journey.object("/v1/directories/problems"))
+    #expect(after["measured_at"] as? Double == measuredAt)
+    #expect(after["bytes"] as? UInt64 == before["bytes"] as? UInt64)
+    #expect(after["scanning"] as? Bool == false)
+    #expect(!journey.daemonLog.contains("volume census started"))
+}
+
 // MARK: Profiles (section 22)
 
 /// A directory that is a git repository's main working tree, as the kernel reports cwds.

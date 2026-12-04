@@ -90,7 +90,7 @@ public struct ProcessDemand: Equatable, Sendable {
 }
 
 /// Bytes of file I/O charged to one directory over the ranking window.
-public struct DirectoryObservation: Equatable, Sendable {
+public struct DirectoryObservation: Codable, Equatable, Sendable {
     public var directory: String
     public var bytes: UInt64
     public var hottestFile: String?
@@ -161,7 +161,7 @@ public struct AxisTick: Equatable, Sendable {
     }
 }
 
-public struct OccupancyNode: Equatable, Sendable {
+public struct OccupancyNode: Codable, Equatable, Sendable {
     public var path: String
     public var bytes: UInt64
     public var share: Double
@@ -178,7 +178,7 @@ public struct OccupancyNode: Equatable, Sendable {
 }
 
 /// One row of a census excerpt ranked by size alone.
-public struct DirectoryLargest: Equatable, Sendable {
+public struct DirectoryLargest: Codable, Equatable, Sendable {
     public var path: String
     public var bytes: UInt64
     /// Levels below the excerpt's base.
@@ -191,7 +191,7 @@ public struct DirectoryLargest: Equatable, Sendable {
     }
 }
 
-public struct OccupancyView: Equatable, Sendable {
+public struct OccupancyView: Codable, Equatable, Sendable {
     /// The largest directories below each base, unpruned, computed once per walk.
     public var largest: [String: [DirectoryLargest]] = [:]
     /// When the last walk's memory was freed, after it was published.

@@ -1259,9 +1259,11 @@ already reports (`/System/Volumes/Data/…`).
   one directory instead of the volume, and `--census-request-gap <s>`
   shortens the 30 minutes between requested walks. All three are for
   development runs and journeys.
-- The walk runs at start, then daily, and when the disk level gets worse
-  (section 9.1). Its root is the Data volume's, so `/private/tmp` and
-  `/private/var/folders` are inside it.
+- The daemon restores the last completed census at start and resumes any
+  checkpointed walk. Without either it starts a fresh walk. A completed walk
+  refreshes after a day or when the disk level gets worse (section 9.1).
+  Its root is the Data volume's, so `/private/tmp` and `/private/var/folders`
+  are inside it.
 
 ### 16.3 Keeping it current
 
@@ -1632,6 +1634,12 @@ process against a temporary socket. **Gate G5:** the owner installs it.
 
 Add a dated line here whenever the build departs from this document or a
 "measure and record" item is measured.
+
+- 2026-12-04: the pre-FSEvents census caches the finished ranked tree and
+  checkpoints the live traversal in atomic chunks about every 30 seconds.
+  Checkpoints are scoped to the same mount and root. This preserves the daily
+  refresh deadline across daemon restarts and keeps the last finished result
+  visible during a refresh. It does not read an APFS snapshot.
 
 - 2026-11-14: revised after an independent review by the executing model.
   Changed: the reaped-children algorithm (same-tick exits, mid-life first

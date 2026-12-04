@@ -6,7 +6,7 @@ import Foundation
 import LoadmonKit
 
 /// Identity of one mounted file system. A walk does not enter a different one.
-public struct VolumeID: Equatable, Sendable {
+public struct VolumeID: Codable, Equatable, Sendable {
     public var a: Int32
     public var b: Int32
 
@@ -16,7 +16,7 @@ public struct VolumeID: Equatable, Sendable {
     }
 }
 
-public struct VolumeEntry: Equatable, Sendable {
+public struct VolumeEntry: Codable, Equatable, Sendable {
     public var name: String
     public var bytes: UInt64
     public var isDirectory: Bool
@@ -70,66 +70,96 @@ public enum VolumeWalk {
 
     /// Lists `root` and stays on `volumeID`. A different id is a mount and is not entered.
     public static func list(root: String, volumeID: VolumeID, fs: VolumeFS) -> VolumeCensus {
-        var observations: [DirectoryObservation] = []
+        var walk = Progress(root: root)
+        while walk.advance(volumeID: volumeID, fs: fs) {}
+        return walk.census
+    }
+
+    /// The active ancestors and their pending entries, in the same depth-first
+    /// order used for hard links. A directory read need not be repeated to resume.
+    struct Frame: Codable {
+        var path: String
+        var entries: [VolumeEntry]? = nil
+        var next = 0
+        var own: UInt64 = 0
+    }
+
+    struct Cursor: Codable {
+        var stack: [Frame]
         var blocked: [String] = []
         var blockedCount = 0
         var mounts: [String] = []
         var directories = 0
         var files = 0
-        var countedLinks = Set<ino_t>()
+    }
 
-        func noteBlocked(_ path: String) {
-            blockedCount += 1
-            if blocked.count < blockedSample {
-                blocked.append(path)
+    struct Progress {
+        var cursor: Cursor
+        var observations: [DirectoryObservation] = []
+        var countedLinks: Set<ino_t> = []
+        var newLinks: [ino_t] = []
+
+        init(root: String) {
+            cursor = Cursor(stack: [Frame(path: root)])
+        }
+
+        var census: VolumeCensus {
+            VolumeCensus(observations: observations, blocked: cursor.blocked, blockedCount: cursor.blockedCount,
+                         mounts: cursor.mounts.sorted(), directories: cursor.directories, files: cursor.files)
+        }
+
+        private mutating func noteBlocked(_ path: String) {
+            cursor.blockedCount += 1
+            if cursor.blocked.count < VolumeWalk.blockedSample {
+                cursor.blocked.append(path)
             }
         }
 
-        func walk(_ path: String) {
-            guard let id = fs.volumeID(path) else {
-                noteBlocked(path)
-                return
+        mutating func advance(volumeID: VolumeID, fs: VolumeFS) -> Bool {
+            guard var frame = cursor.stack.popLast() else { return false }
+            if frame.entries == nil {
+                guard let id = fs.volumeID(frame.path) else {
+                    noteBlocked(frame.path)
+                    return true
+                }
+                if id != volumeID {
+                    cursor.mounts.append(frame.path)
+                    return true
+                }
+                guard let entries = fs.readDir(frame.path) else {
+                    noteBlocked(frame.path)
+                    return true
+                }
+                cursor.directories += 1
+                frame.entries = entries.sorted { $0.name < $1.name }
             }
-            if path != root, id != volumeID {
-                mounts.append(path)
-                return
-            }
-            guard let entries = fs.readDir(path) else {
-                noteBlocked(path)
-                return
-            }
-            directories += 1
-            var own: UInt64 = 0
-            for entry in entries.sorted(by: { $0.name < $1.name }) {
-                let child = path == "/" ? "/" + entry.name : path + "/" + entry.name
+            guard let entries = frame.entries else { return true }
+            let prefix = frame.path == "/" ? "/" : frame.path + "/"
+            while frame.next < entries.count {
+                let entry = entries[frame.next]
+                frame.next += 1
                 if entry.blocked {
-                    noteBlocked(child)
+                    noteBlocked(prefix + entry.name)
                     continue
                 }
                 if entry.isDirectory {
-                    walk(child)
-                    continue
+                    cursor.stack.append(frame)
+                    cursor.stack.append(Frame(path: prefix + entry.name))
+                    return true
                 }
-                files += 1
-                // The walk stays on a single volume. Lexical traversal charges the first name.
-                if let inode = entry.hardLinkInode, !countedLinks.insert(inode).inserted { continue }
-                own += entry.bytes
+                cursor.files += 1
+                // Lexical traversal charges the first name of a hard link.
+                if let inode = entry.hardLinkInode {
+                    guard countedLinks.insert(inode).inserted else { continue }
+                    newLinks.append(inode)
+                }
+                frame.own += entry.bytes
             }
-            if own > 0 {
-                observations.append(DirectoryObservation(directory: path, bytes: own))
+            if frame.own > 0 {
+                observations.append(DirectoryObservation(directory: frame.path, bytes: frame.own))
             }
+            return true
         }
-
-        walk(root)
-        mounts.sort()
-        return VolumeCensus(
-            observations: observations,
-            blocked: blocked,
-            blockedCount: blockedCount,
-            mounts: mounts,
-            directories: directories,
-            files: files
-        )
     }
 }
 
@@ -241,6 +271,21 @@ public final class OccupancyTree: @unchecked Sendable {
         lock.unlock()
     }
 
+    func restore(_ view: OccupancyView) {
+        lock.lock()
+        defer { lock.unlock() }
+        published = view
+        published.scanning = false
+        published.windowSeconds = 0
+        if let tree = view.tree {
+            published.tree = rate(tree, growth: [], window: 0)
+        }
+        measuredAt = view.measuredAt
+        partial = view.partial
+        blocked = view.blocked
+        blockedCount = view.blockedCount
+    }
+
     /// A finished pass replaces the tree. Ranking happens before the lock, so a reader
     /// keeps the previous tree instead of waiting. A cancelled pass must not call this.
     public func replace(census: VolumeCensus, at: Double) {
@@ -332,10 +377,11 @@ public final class OccupancyTree: @unchecked Sendable {
 }
 
 /// Walks the home volume on a background thread and publishes into `OccupancyTree`.
-/// Once at start, then once a day, and on request when the disk level gets worse (🎯T11).
+/// Reuses its last census on start, then walks daily or when disk pressure worsens (🎯T11).
 /// The menu bar does not walk.
 public final class OccupancyWalker: @unchecked Sendable {
     public static let interval: TimeInterval = 24 * 60 * 60
+    private static let checkpointSeconds: TimeInterval = 30
     /// A requested walk starts at most this long after the previous one started.
     public nonisolated(unsafe) static var requestGap: TimeInterval = 30 * 60
 
@@ -343,27 +389,48 @@ public final class OccupancyWalker: @unchecked Sendable {
     private let root: String
     private let volumeID: VolumeID
     private let fs: VolumeFS
+    private let store: CensusStore?
     private var stopped = false
     private let lock = NSLock()
+    private let completion = DispatchGroup()
     private var requested: String?
     private var lastStarted: Date?
 
-    public init(tree: OccupancyTree, root: String, volumeID: VolumeID) {
+    public init(tree: OccupancyTree, root: String, volumeID: VolumeID, cacheDirectory: URL? = nil) {
         self.tree = tree
         self.root = root
         self.volumeID = volumeID
         self.fs = OSVolumeFS()
+        self.store = cacheDirectory.map { CensusStore(directory: $0, identity: .init(root: root, volume: volumeID)) }
     }
 
     public func start() {
-        let thread = Thread { [weak self] in self?.loop() }
+        completion.enter()
+        let thread = Thread { [weak self, completion] in
+            defer { completion.leave() }
+            self?.loop()
+        }
         thread.name = "loadmon-volume"
         thread.qualityOfService = .utility
         thread.start()
     }
 
     public func stop() {
+        lock.lock()
         stopped = true
+        lock.unlock()
+    }
+
+    /// Give a cooperative stop time to save its latest chunk, but let launchd
+    /// finish stopping even when a volume read is stuck.
+    public func waitForStop() {
+        _ = completion.wait(timeout: .now() + 2)
+    }
+
+    private var isStopping: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return stopped
     }
 
     /// Asks for a walk now. Ignored while one runs or within `requestGap` of the last start:
@@ -389,47 +456,89 @@ public final class OccupancyWalker: @unchecked Sendable {
     private func loop() {
         // A full-volume walk is large. Keep it behind interactive reads and the menu.
         _ = setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, IOPOL_THROTTLE)
-        var reason = "start"
-        while !stopped {
-            fputs("loadmon: volume census started (\(reason))\n", stderr)
-            pass()
-            let deadline = Date().addingTimeInterval(Self.interval)
-            reason = "daily"
-            while !stopped, Date() < deadline {
-                if let asked = takeRequest() {
-                    reason = asked
-                    break
+        let snapshot: CensusStore.Snapshot?
+        do {
+            snapshot = try store?.loadSnapshot()
+        } catch {
+            snapshot = nil
+            fputs("loadmon: cannot restore census: \(error)\n", stderr)
+        }
+        var deadline = Date()
+        if let snapshot, let measuredAt = snapshot.view.measuredAt {
+            tree.restore(snapshot.view)
+            lastStarted = snapshot.startedAt
+            deadline = Date(timeIntervalSince1970: measuredAt).addingTimeInterval(Self.interval)
+            fputs("loadmon: restored volume census\n", stderr)
+        }
+        var resume: CensusStore.Walk?
+        do {
+            resume = try store?.loadWalk(completed: snapshot?.walkID)
+        } catch {
+            fputs("loadmon: cannot resume census: \(error)\n", stderr)
+        }
+        var reason = snapshot == nil ? "start" : "daily"
+        if resume != nil { reason = "resume" }
+        while !isStopping {
+            if resume == nil, Date() < deadline {
+                guard let asked = takeRequest() else {
+                    Thread.sleep(forTimeInterval: 1)
+                    continue
                 }
-                Thread.sleep(forTimeInterval: 1)
+                reason = asked
+            }
+            fputs("loadmon: volume census started (\(reason))\n", stderr)
+            guard let completed = walk(resuming: &resume) else { break }
+            // The observations are freed when walk returns. Keep the published
+            // result once that work has settled.
+            let settled = Date().timeIntervalSince1970
+            tree.setSettled(settled)
+            let view = tree.view()
+            do {
+                try store?.saveSnapshot(view, walkID: completed.id, startedAt: completed.startedAt)
+            } catch {
+                fputs("loadmon: cannot save census: \(error)\n", stderr)
+            }
+            fputs(String(format: "loadmon: volume census settled %.1f s after it was published\n",
+                         settled - (view.measuredAt ?? settled)), stderr)
+            deadline = Date(timeIntervalSince1970: view.measuredAt ?? settled).addingTimeInterval(Self.interval)
+            reason = "daily"
+        }
+    }
+
+    private func walk(resuming resume: inout CensusStore.Walk?) -> (id: UUID, startedAt: Date)? {
+        tree.setScanning(true)
+        var cache = store
+        if resume == nil {
+            do {
+                try cache?.clearProgress()
+            } catch {
+                cache = nil
+                fputs("loadmon: cannot reset census progress: \(error)\n", stderr)
             }
         }
-    }
-
-    private func pass() {
-        walk()
-        // The census (millions of records) is freed when `walk` returns; that takes CPU too, so the
-        // pass is settled only now. `selfcheck` waits for it (🎯T5).
-        let settled = Date().timeIntervalSince1970
-        tree.setSettled(settled)
-        fputs(String(format: "loadmon: volume census settled %.1f s after it was published\n",
-                     settled - (tree.view().measuredAt ?? settled)), stderr)
-    }
-
-    private func walk() {
-        tree.setScanning(true)
-        let started = Date()
+        var walk = resume ?? CensusStore.Walk(startedAt: Date(), progress: VolumeWalk.Progress(root: root))
+        resume = nil
         lock.lock()
-        lastStarted = started
+        lastStarted = walk.startedAt
         requested = nil
         lock.unlock()
-        let census = VolumeWalk.list(root: root, volumeID: volumeID, fs: fs)
-        if stopped {
-            tree.setScanning(false)
-            return
+        var nextCheckpoint = ProcessInfo.processInfo.systemUptime + Self.checkpointSeconds
+        while !isStopping, walk.progress.advance(volumeID: volumeID, fs: fs) {
+            if cache != nil, ProcessInfo.processInfo.systemUptime >= nextCheckpoint {
+                checkpoint(&walk, cache: cache)
+                nextCheckpoint = ProcessInfo.processInfo.systemUptime + Self.checkpointSeconds
+            }
         }
+        // The final cursor is also useful if shutdown interrupts ranking.
+        checkpoint(&walk, cache: cache)
+        if isStopping {
+            tree.setScanning(false)
+            return nil
+        }
+        let census = walk.progress.census
         tree.replace(census: census, at: Date().timeIntervalSince1970)
         let bytes = census.observations.reduce(UInt64(0)) { $0 + $1.bytes }
-        let duration = Date().timeIntervalSince(started)
+        let duration = Date().timeIntervalSince(walk.startedAt)
         fputs(
             String(
                 format: "loadmon: volume census root=%@ bytes=%llu dirs=%d files=%d blocked=%d mounts=%d duration=%.1fs\n",
@@ -443,5 +552,14 @@ public final class OccupancyWalker: @unchecked Sendable {
             ),
             stderr
         )
+        return (walk.id, walk.startedAt)
+    }
+
+    private func checkpoint(_ walk: inout CensusStore.Walk, cache: CensusStore?) {
+        do {
+            try cache?.checkpoint(&walk)
+        } catch {
+            fputs("loadmon: cannot checkpoint census: \(error)\n", stderr)
+        }
     }
 }

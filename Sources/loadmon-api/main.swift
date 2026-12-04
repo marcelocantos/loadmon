@@ -105,7 +105,9 @@ if !CommandLine.arguments.contains("--no-disk-walk") {
     // requested census that is not held back by the one at start.
     if let gap = argumentValue("--census-request-gap").flatMap(Double.init), gap >= 0 { OccupancyWalker.requestGap = gap }
     if let volume = VolumeMount.containing(walkRoot ?? home) {
-        let started = OccupancyWalker(tree: occupancy, root: walkRoot ?? volume.mount, volumeID: volume.id)
+        let cache = URL(fileURLWithPath: dataDirectory, isDirectory: true).appendingPathComponent("census", isDirectory: true)
+        let started = OccupancyWalker(tree: occupancy, root: walkRoot ?? volume.mount, volumeID: volume.id,
+                                      cacheDirectory: cache)
         walker = started
         daemon.detector.onDiskWorse { level in started.request(reason: "disk level \(level.rawValue)") }
     } else {
@@ -169,7 +171,9 @@ for number in [SIGTERM, SIGINT] {
     let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
     source.setEventHandler {
         server.stop()
+        walker?.stop()
         daemon.stop()
+        walker?.waitForStop()
         exit(0)
     }
     source.resume()

@@ -131,3 +131,44 @@ private struct MemVolume: VolumeFS {
     #expect(linked.files == 2)
     #expect(linked.observations.map(\.bytes) == [allocated])
 }
+
+@Test func aCheckpointResumesAtTheNextDirectoryAndRemembersHardLinks() throws {
+    let cache = FileManager.default.temporaryDirectory.appendingPathComponent("loadmon-census-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: cache) }
+    let volume = VolumeID(a: 1, b: 1)
+    var hardLink = VolumeEntry(name: "shared", bytes: 128, isDirectory: false)
+    hardLink.hardLinkInode = 42
+    let fs = MemVolume(
+        id: ["/vol": volume, "/vol/a": volume, "/vol/b": volume],
+        entries: ["/vol": [
+            VolumeEntry(name: "a", bytes: 0, isDirectory: true),
+            VolumeEntry(name: "b", bytes: 0, isDirectory: true),
+            VolumeEntry(name: "note", bytes: 8, isDirectory: false),
+        ], "/vol/a": [hardLink], "/vol/b": [hardLink]],
+        blocked: []
+    )
+    let store = CensusStore(directory: cache, identity: .init(root: "/vol", volume: volume))
+    var walk = CensusStore.Walk(startedAt: Date(), progress: VolumeWalk.Progress(root: "/vol"))
+    let entered = walk.progress.advance(volumeID: volume, fs: fs)
+    #expect(entered)
+    try store.checkpoint(&walk)
+    let visited = walk.progress.advance(volumeID: volume, fs: fs)
+    let queued = walk.progress.advance(volumeID: volume, fs: fs)
+    #expect(visited && queued)
+    try store.checkpoint(&walk)
+    let saved = try store.loadWalk(completed: nil)
+    var resumed = try #require(saved)
+    let different = CensusStore(directory: cache, identity: .init(root: "/vol", volume: VolumeID(a: 2, b: 2)))
+    #expect(try different.loadWalk(completed: nil) == nil)
+    #expect(resumed.progress.cursor.stack.last?.path == "/vol/b")
+    var remaining = fs
+    remaining.blocked = ["/vol", "/vol/a"]
+    while resumed.progress.advance(volumeID: volume, fs: remaining) {}
+    let complete = VolumeWalk.list(root: "/vol", volumeID: volume, fs: fs)
+    #expect(resumed.progress.census == complete)
+    let tree = OccupancyTree()
+    tree.replace(census: resumed.progress.census, at: 30)
+    try store.saveSnapshot(tree.view(), walkID: resumed.id, startedAt: resumed.startedAt)
+    #expect(try store.loadSnapshot()?.view == tree.view())
+    #expect(try store.loadWalk(completed: resumed.id) == nil)
+}
