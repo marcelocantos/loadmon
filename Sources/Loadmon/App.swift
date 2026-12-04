@@ -985,29 +985,37 @@ struct Dashboard: View {
     var graphLegend: some View {
         ViewThatFits(in: .horizontal) {
             HStack(alignment: .bottom, spacing: 10) {
-                otherLegendButtons
+                computeAndSystemLegend
                 driveLegendPairs
             }
             VStack(alignment: .leading, spacing: 4) {
-                otherLegendButtons
+                computeAndSystemLegend
                 driveLegendPairs
             }
         }
     }
 
-    private var otherLegendButtons: some View {
-        HStack(spacing: 10) {
-            legendButton(0)
-            legendButton(1)
-            legendButton(2)
+    private var computeAndSystemLegend: some View {
+        HStack(alignment: .bottom, spacing: 10) {
+            legendPair("Compute") {
+                legendButton(0)
+                legendButton(1)
+            }
             legendButton(4)
+            legendButton(2)
         }
     }
 
     private var driveLegendPairs: some View {
         HStack(alignment: .bottom, spacing: 10) {
-            legendPair("Disk I/O", internalIndex: 3, externalIndex: 6)
-            legendPair("Storage", internalIndex: 5, externalIndex: 7)
+            legendPair("Disk I/O") {
+                legendButton(3, label: "Internal Disk I/O")
+                legendButton(6, label: "External Disk I/O")
+            }
+            legendPair("Storage") {
+                legendButton(5, label: "Internal Storage")
+                legendButton(7, label: "External Storage")
+            }
         }
     }
 
@@ -1033,14 +1041,11 @@ struct Dashboard: View {
         .help(label ?? "Show or hide \(name)")
     }
 
-    private func legendPair(_ heading: String, internalIndex: Int, externalIndex: Int) -> some View {
+    private func legendPair<Content: View>(_ heading: String, @ViewBuilder buttons: () -> Content) -> some View {
         VStack(spacing: 2) {
             Text(heading).font(.caption2.weight(.medium)).foregroundStyle(.secondary)
             Rectangle().fill(Color.secondary.opacity(0.35)).frame(height: 1)
-            HStack(spacing: 6) {
-                legendButton(internalIndex, label: "Internal \(heading)")
-                legendButton(externalIndex, label: "External \(heading)")
-            }
+            HStack(spacing: 6, content: buttons)
         }
         .fixedSize()
     }
