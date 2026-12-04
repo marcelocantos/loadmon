@@ -115,7 +115,7 @@ final class SubtreeSource: ProcessSource {
     // the probe to the process's own getrusage to verify the unit conversion.
     let burn = try Burn(["--cpu", "1", "--cpu-seconds", "1", "--seconds", "0", "--hold", "5"])
     defer { burn.finish() }
-    let reported = try #require(selfReport(burn.wait(for: "done")))
+    let reported = try #require(selfReport(burn.wait(for: "done", timeout: 120)))
     let usage = try #require(KernelProbe().usage(burn.pid))
     let seconds = Double(usage.ownNs) / Double(second)
     #expect(reported.own > 0.2, "the burn used only \(reported.own) s")
@@ -155,7 +155,10 @@ final class SubtreeSource: ProcessSource {
     var last = Date().timeIntervalSince1970
     _ = ledger.tick(now: last, elapsed: 1, source: source)
     var report: (own: Double, children: Double)?
-    for _ in 0..<30 {
+    // The children run for fixed CPU time. On a saturated host it can take
+    // substantially longer than their CPU budget to schedule all ten.
+    let deadline = ContinuousClock.now + .seconds(120)
+    while ContinuousClock.now < deadline {
         Thread.sleep(forTimeInterval: 1)
         let now = Date().timeIntervalSince1970
         let result = try #require(ledger.tick(now: now, elapsed: now - last, source: source))

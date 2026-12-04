@@ -125,7 +125,7 @@ final class SamplerFixture {
 }
 
 @Test(arguments: [false, true])
-func samplerRetriesRolledBackFolds(atShutdown: Bool) async throws {
+func samplerRetriesWorkloadFoldsWhileSystemHistoryAdvances(atShutdown: Bool) async throws {
     let fixture = try SamplerFixture()
     defer { fixture.close() }
     let path = fixture.daemon.options.databasePath
@@ -133,7 +133,7 @@ func samplerRetriesRolledBackFolds(atShutdown: Bool) async throws {
     defer { sql.close() }
     let start = Int64(fixture.start)
     try sql.exec("""
-        CREATE TRIGGER reject_fold BEFORE INSERT ON sys_5s WHEN NEW.ts = \(start + 5)
+        CREATE TRIGGER reject_fold BEFORE INSERT ON proc_1m
         BEGIN SELECT RAISE(ABORT, 'injected write failure'); END;
         """)
     fixture.tick(0)
@@ -149,6 +149,8 @@ func samplerRetriesRolledBackFolds(atShutdown: Bool) async throws {
     }
     try #require(fixture.daemon.snapshot().foldError?.contains("injected write failure") == true)
     #expect(fixture.daemon.database.storedProc(id) == nil)
+    let system = fixture.daemon.database.sysSamples(from: start, to: start + Defaults.foldSeconds, limit: 10)
+    #expect(system.rows.first?.ts == start + 5)
     try sql.exec("DROP TRIGGER reject_fold")
 
     let lastMinute = Defaults.foldsPerWrite * (atShutdown ? 1 : 2)
@@ -681,7 +683,9 @@ func memoryAndRateUnitsAgreeAcrossAPIConsumers(elapsed: Double) throws {
     try #require(afterWrite.foldError?.contains("injected hourly failure") == true)
     #expect(afterWrite.lastFoldAt != nil)
     #expect(afterWrite.lastFoldRows > 0)
-    #expect(try sql.scalarInt("SELECT count(*) FROM sys_1m") == 2)
+    let start = Int64(fixture.start)
+    #expect(try sql.scalarInt("SELECT count(*) FROM sys_1m WHERE ts < ?", [.int(start + 3600)]) == 2)
+    #expect(try sql.scalarInt("SELECT count(*) FROM sys_1m WHERE ts = ?", [.int(start + 3600)]) == 1)
     #expect(try sql.scalarInt("SELECT count(*) FROM sys_1h") == 0)
 
     try sql.exec("DROP TRIGGER reject_hour")
