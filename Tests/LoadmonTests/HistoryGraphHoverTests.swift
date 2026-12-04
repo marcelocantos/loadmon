@@ -10,11 +10,11 @@ import Testing
 private let size = CGSize(width: 520, height: 160)
 
 @MainActor
-private func render(hoverX: CGFloat?) throws -> NSBitmapImageRep {
-    let bins = (0..<TimeScale.columns).map { i in
+private func render(hoverX: CGFloat?, bins: [SeriesBin]? = nil, hidden: Set<Int> = []) throws -> NSBitmapImageRep {
+    let samples = bins ?? (0..<TimeScale.columns).map { i in
         SeriesBin(cpu: 30 + 20 * sin(Double(i) / 20), mem: 60, count: 1)
     }
-    let view = HistoryGraph(bins: bins, hoverX: hoverX)
+    let view = HistoryGraph(bins: samples, hidden: hidden, hoverX: hoverX)
         .frame(width: size.width, height: size.height)
         .environment(\.colorScheme, .light)
     let renderer = ImageRenderer(content: view)
@@ -22,7 +22,7 @@ private func render(hoverX: CGFloat?) throws -> NSBitmapImageRep {
     let image = try #require(renderer.cgImage)
     let rep = NSBitmapImageRep(cgImage: image)
     // LOADMON_RENDER_DIR keeps the images for a look.
-    if let dir = ProcessInfo.processInfo.environment["LOADMON_RENDER_DIR"],
+    if bins == nil, let dir = ProcessInfo.processInfo.environment["LOADMON_RENDER_DIR"],
        let png = rep.representation(using: .png, properties: [:]) {
         let name = hoverX.map { "graph-hover-\(Int($0)).png" } ?? "graph.png"
         try png.write(to: URL(fileURLWithPath: dir).appendingPathComponent(name))
@@ -40,6 +40,18 @@ private func changedColumns(_ a: NSBitmapImageRep, _ b: NSBitmapImageRep, xs: Cl
         }
     }
     return out
+}
+
+@MainActor
+@Test func sharedHistoryRendersBothDiskLinesIndependently() throws {
+    let bins = Array(repeating: SeriesBin(disk: 29, count: 1, externalDiskIO: 71), count: TimeScale.columns)
+    let both = try render(hoverX: nil, bins: bins)
+    let internalOnly = try render(hoverX: nil, bins: bins, hidden: [6])
+    let externalOnly = try render(hoverX: nil, bins: bins, hidden: [3])
+    let external = changedColumns(both, internalOnly, xs: 50...470, rows: 20...75)
+    let internalDisk = changedColumns(both, externalOnly, xs: 50...470, rows: 85...140)
+    #expect(external.count > 400)
+    #expect(internalDisk.count > 400)
 }
 
 @MainActor

@@ -983,23 +983,11 @@ struct Dashboard: View {
                     .help("Show or hide this series")
                 }
             }
-            HistoryGraph(bins: model.bins, hidden: hidden, channels: [0, 1, 2, 4, 5])
-                .frame(height: 108)
-            HistoryGraph(bins: model.bins, hidden: hidden, channels: [3])
-                .frame(height: 52)
-                .overlay(alignment: .topTrailing) {
-                    Text("Internal disk").font(.caption2).padding(.trailing, 8)
-                }
-                .accessibilityLabel("Internal disk I/O history")
-            HistoryGraph(bins: model.bins, hidden: hidden, channels: [6])
-                .frame(height: 52)
-                .overlay(alignment: .topTrailing) {
-                    Text("External disks").font(.caption2).padding(.trailing, 8)
-                }
-                .accessibilityLabel("External disk I/O history")
+            HistoryGraph(bins: model.bins, hidden: hidden)
+                .frame(height: 200)
             timeAxis
             if let reading = model.reading, !model.daemonDown {
-                Text("Net \(RateFormat.bytesPerSecond(reading.netBytesPerSec)) · Internal \(RateFormat.bytesPerSecond(reading.diskBytesPerSec)) · Disk graphs show I/O time")
+                Text("Net \(RateFormat.bytesPerSecond(reading.netBytesPerSec)) · Internal \(RateFormat.bytesPerSecond(reading.diskBytesPerSec)) · Disk lines show I/O time")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -1034,7 +1022,7 @@ struct Dashboard: View {
                     }
                 }
             }
-            HistoryGraph(bins: model.focusBins, hidden: [2, 3, 5], focused: true)
+            HistoryGraph(bins: model.focusBins, hidden: [2, 3, 5, 6], focused: true)
                 .frame(height: 150)
             timeAxis
             Text("CPU (including children it reaped), GPU and memory for this process. Select the row again to close this graph.")
@@ -1484,17 +1472,14 @@ struct HistoryGraph: View {
     /// Indexes into `Palette.channels` that are not drawn.
     var hidden: Set<Int> = []
     var focused = false
-    var channels: Set<Int>
     /// Pointer x while it is over the graph.
     @State private var hoverX: CGFloat?
 
     /// `hoverX` places the hover line at once, for rendering the graph without a pointer.
-    init(bins: [SeriesBin], hidden: Set<Int> = [], focused: Bool = false, hoverX: CGFloat? = nil,
-         channels: Set<Int> = [0, 1, 2, 3, 4, 5]) {
+    init(bins: [SeriesBin], hidden: Set<Int> = [], focused: Bool = false, hoverX: CGFloat? = nil) {
         self.bins = bins
         self.hidden = hidden
         self.focused = focused
-        self.channels = channels
         _hoverX = State(initialValue: hoverX)
     }
 
@@ -1506,8 +1491,7 @@ struct HistoryGraph: View {
     var body: some View {
         Canvas { context, size in
             let plot = Self.plotRect(size)
-            let marks = size.height < 72 ? [0.0, 0.5, 1.0] : [0.0, 0.25, 0.5, 0.75, 1.0]
-            for mark in marks {
+            for mark in [0.0, 0.25, 0.5, 0.75, 1.0] {
                 let y = plot.maxY - plot.height * mark
                 var line = Path()
                 line.move(to: CGPoint(x: plot.minX, y: y))
@@ -1528,7 +1512,7 @@ struct HistoryGraph: View {
             let values: [(SeriesBin) -> Double?] = [
                 { $0.cpu }, { $0.gpu }, { $0.net }, { $0.disk }, { $0.mem }, { $0.diskUsed }, { $0.externalDiskIO },
             ]
-            for channel in values.indices.reversed() where channels.contains(channel) && !hidden.contains(channel) {
+            for channel in values.indices.reversed() where !hidden.contains(channel) {
                 let color = Palette.colors[channel]
                 var path = Path()
                 var drawing = false

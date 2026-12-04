@@ -11,7 +11,7 @@ The graph's vertical axis is 0–100%. The horizontal axis is logarithmic in age
 - **CPU** — fraction of host CPU time that is not idle, across every core.
 - **GPU** — Apple GPU `Device Utilization %`.
 - **Network** — bytes on the default-route interface against its current link rate. Wi-Fi is treated as half duplex (`in + out`). The legend shows the rate in MB/s, because a quiet link is a small percent of a multi-gigabit PHY.
-- **Disk** — the menu-bar meter shows internal drive activity. The popover has separate graphs for the internal drive and all external physical drives combined. Each graph shows command service time capped at 100%. The popover also shows the internal transfer rate in MB/s.
+- **Disk** — the menu-bar meter shows internal drive activity. The popover's shared graph has an orange line for the internal drive and a brown line for all external physical drives combined. Both show command service time capped at 100%. The popover also shows the internal transfer rate in MB/s.
 - **Mem** — RAM in use, against all of RAM. The daemon also records the kernel's memory-pressure level and swap in use.
 - **Used** — space taken on the home volume.
 
