@@ -17,6 +17,8 @@ public struct DaemonStatus: Equatable, Sendable {
     public var net: Double
     public var diskIO: Double
     public var externalDiskIO: Double?
+    public var internalDiskUsed: Double?
+    public var externalDiskUsed: Double?
     public var mem: Double
     public var diskUsed: Double
     public var netBytesPerSec: Double
@@ -29,12 +31,15 @@ public struct DaemonStatus: Equatable, Sendable {
 
     public init(cpu: Double, gpu: Double, net: Double, diskIO: Double, mem: Double, diskUsed: Double,
                 netBytesPerSec: Double, diskBytesPerSec: Double, linkMbps: Double, interface: String,
-                diskDevice: String, api: Int, rootProbe: Bool = false, externalDiskIO: Double? = nil) {
+                diskDevice: String, api: Int, rootProbe: Bool = false, externalDiskIO: Double? = nil,
+                internalDiskUsed: Double? = nil, externalDiskUsed: Double? = nil) {
         self.cpu = cpu
         self.gpu = gpu
         self.net = net
         self.diskIO = diskIO
         self.externalDiskIO = externalDiskIO
+        self.internalDiskUsed = internalDiskUsed
+        self.externalDiskUsed = externalDiskUsed
         self.mem = mem
         self.diskUsed = diskUsed
         self.netBytesPerSec = netBytesPerSec
@@ -112,7 +117,9 @@ public enum DaemonClient {
             diskDevice: object["disk_device"] as? String ?? "",
             api: api,
             rootProbe: object["root_probe"] as? Bool ?? false,
-            externalDiskIO: (object["external_disk_io"] as? NSNumber)?.doubleValue
+            externalDiskIO: (object["external_disk_io"] as? NSNumber)?.doubleValue,
+            internalDiskUsed: (object["internal_disk_used"] as? NSNumber)?.doubleValue,
+            externalDiskUsed: (object["external_disk_used"] as? NSNumber)?.doubleValue
         )
     }
 
@@ -141,6 +148,8 @@ public enum DaemonClient {
         let mem = values("mem")
         let used = values("disk_used")
         let externalDisk = values("external_disk_io")
+        let internalUsed = values("internal_disk_used")
+        let externalUsed = values("external_disk_used")
         func at(_ list: [Double?], _ index: Int) -> Double { index < list.count ? (list[index] ?? 0) : 0 }
         return (0..<columns).map { index in
             guard index < cpu.count, cpu[index] != nil else { return SeriesBin() }
@@ -152,7 +161,9 @@ public enum DaemonClient {
                 mem: at(mem, index),
                 diskUsed: at(used, index),
                 count: 1,
-                externalDiskIO: externalDisk.indices.contains(index) ? externalDisk[index] : nil
+                externalDiskIO: externalDisk.indices.contains(index) ? externalDisk[index] : nil,
+                internalDiskUsed: internalUsed.indices.contains(index) ? internalUsed[index] : nil,
+                externalDiskUsed: externalUsed.indices.contains(index) ? externalUsed[index] : nil
             )
         }
     }

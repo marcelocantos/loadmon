@@ -91,7 +91,7 @@ struct GraphPoint {
 
 public enum GraphSeriesName {
     static let legacy = ["cpu", "gpu", "net", "disk_io", "mem", "disk_used"]
-    public static let system = legacy + ["external_disk_io"]
+    public static let system = legacy + ["external_disk_io", "internal_disk_used", "external_disk_used"]
 }
 
 public final class Daemon: @unchecked Sendable {
@@ -138,6 +138,8 @@ public final class Daemon: @unchecked Sendable {
     private var previous: SystemReading?
     private var previousCPU: (busy: UInt32, total: UInt32)?
     private var thread: Thread?
+    private var driveOccupancyTimer: DispatchSourceTimer?
+    private var driveOccupancy = DriveOccupancy()
     private var stopping = false
     private var volumeTotal: UInt64 = 0
     private let resolver: ProjectResolver
@@ -255,6 +257,18 @@ public final class Daemon: @unchecked Sendable {
     }
 
     public func start() {
+        // Disk Arbitration can wait on devices. Keep its reads off the sampler.
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "loadmon-drive-occupancy", qos: .utility))
+        timer.schedule(deadline: .now(), repeating: .seconds(60), leeway: .seconds(5))
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            let measured = DriveOccupancy.measure(home: self.options.home)
+            self.stateLock.lock()
+            self.driveOccupancy = measured
+            self.stateLock.unlock()
+        }
+        timer.activate()
+        driveOccupancyTimer = timer
         dbQueue.async { [database] in
             do {
                 try database.hourly(now: Int64(Date().timeIntervalSince1970))
@@ -271,6 +285,7 @@ public final class Daemon: @unchecked Sendable {
 
     /// Writes what is buffered and closes the database. Called on SIGTERM.
     public func stop() {
+        driveOccupancyTimer?.cancel()
         stateLock.lock()
         stopping = true
         stateLock.unlock()
@@ -609,6 +624,9 @@ public final class Daemon: @unchecked Sendable {
         ledgerLock.unlock()
 
         let lastVolume = volume == nil ? snapshot().tick?.sample : nil
+        stateLock.lock()
+        let occupancy = driveOccupancy
+        stateLock.unlock()
         let sample = SysSample(
             ts: Int64(now),
             cpu: cpu,
@@ -624,7 +642,9 @@ public final class Daemon: @unchecked Sendable {
             netBytes: UInt64(netBytes),
             diskBytes: diskBytes,
             externalDiskIO: Self.externalDiskIO(current: reading.externalDiskServiceTime,
-                                                previous: prior.externalDiskServiceTime, wall: wall)
+                                                previous: prior.externalDiskServiceTime, wall: wall),
+            internalDiskUsed: occupancy.internalPercent,
+            externalDiskUsed: occupancy.externalPercent
         )
         let systemTick = SystemTick(
             sample: sample,
@@ -874,7 +894,8 @@ public final class Daemon: @unchecked Sendable {
         } else {
             used = 0
         }
-        return [sample.cpu, sample.gpu, sample.net, sample.diskIO, sample.mem, used, sample.externalDiskIO ?? .nan]
+        return [sample.cpu, sample.gpu, sample.net, sample.diskIO, sample.mem, used, sample.externalDiskIO ?? .nan,
+                sample.internalDiskUsed ?? .nan, sample.externalDiskUsed ?? .nan]
     }
 
     /// Averages the points that fall in each log column. A column narrower than one

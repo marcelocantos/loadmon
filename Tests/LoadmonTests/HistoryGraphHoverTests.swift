@@ -43,6 +43,27 @@ private func changedColumns(_ a: NSBitmapImageRep, _ b: NSBitmapImageRep, xs: Cl
 }
 
 @MainActor
+@Test func groupedSystemLegendFitsThePopover() throws {
+    let model = DashboardModel()
+    model.reading = DaemonStatus(cpu: 100, gpu: 100, net: 0.99, diskIO: 0.99, mem: 100, diskUsed: 100,
+                                 netBytesPerSec: 0, diskBytesPerSec: 0, linkMbps: 0, interface: "", diskDevice: "",
+                                 api: 2, externalDiskIO: 0.99, internalDiskUsed: 100, externalDiskUsed: 100)
+    let width: CGFloat = 528
+    let legend = Dashboard(model: model).graphLegend
+        .environment(\.colorScheme, .light)
+        .background(Color.white)
+    let renderer = ImageRenderer(content: legend)
+    renderer.proposedSize = ProposedViewSize(width: width, height: nil)
+    renderer.scale = 2
+    let image = try #require(renderer.cgImage)
+    #expect(image.width <= Int(width * renderer.scale))
+    if let dir = ProcessInfo.processInfo.environment["LOADMON_RENDER_DIR"],
+       let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) {
+        try png.write(to: URL(fileURLWithPath: dir).appendingPathComponent("system-legend.png"))
+    }
+}
+
+@MainActor
 @Test func sharedHistoryRendersBothDiskLinesIndependently() throws {
     let bins = Array(repeating: SeriesBin(disk: 29, count: 1, externalDiskIO: 71), count: TimeScale.columns)
     let both = try render(hoverX: nil, bins: bins)

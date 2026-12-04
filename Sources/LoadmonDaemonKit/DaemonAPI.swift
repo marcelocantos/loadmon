@@ -176,6 +176,8 @@ public struct DaemonAPI {
             body["external_disk_io"] = sample.externalDiskIO.map { $0 as Any } ?? NSNull()
             body["mem"] = sample.mem
             body["disk_used"] = sample.diskUsed
+            body["internal_disk_used"] = sample.internalDiskUsed.map { $0 as Any } ?? NSNull()
+            body["external_disk_used"] = sample.externalDiskUsed.map { $0 as Any } ?? NSNull()
             body["mem_pressure"] = sample.memPressure
             body["net_bytes_per_sec"] = tick.netBytesPerSec
             body["disk_bytes_per_sec"] = tick.diskBytesPerSec
@@ -265,6 +267,8 @@ public struct DaemonAPI {
             "swap_allocated_bytes": tick.sample.swapAllocatedBytes.map { NSNumber(value: $0) as Any } ?? NSNull(),
             "disk_free_bytes": NSNumber(value: tick.sample.diskFreeBytes),
             "disk_used": tick.sample.diskUsed,
+            "internal_disk_used": tick.sample.internalDiskUsed.map { $0 as Any } ?? NSNull(),
+            "external_disk_used": tick.sample.externalDiskUsed.map { $0 as Any } ?? NSNull(),
             "net_bytes_per_sec": tick.netBytesPerSec,
             "disk_bytes_per_sec": tick.diskBytesPerSec,
             "link_mbps": tick.linkMbps,

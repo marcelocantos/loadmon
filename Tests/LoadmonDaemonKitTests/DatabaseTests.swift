@@ -162,6 +162,8 @@ func retryingRolledBackFoldsDoesNotReuseUncommittedTextIDs(reusedIDs: Int) throw
     defer { try? FileManager.default.removeItem(at: root) }
     var current = sample(55)
     current.externalDiskIO = measured
+    current.internalDiskUsed = 70
+    current.externalDiskUsed = 100
     try db.writeMinute(samples: [sample(50), current], batch: FoldBatch(minute: 0))
     let path = db.path
     db.close()
@@ -171,9 +173,31 @@ func retryingRolledBackFoldsDoesNotReuseUncommittedTextIDs(reusedIDs: Int) throw
         GraphPoint(ts: Double($0.ts), values: Daemon.graphValues($0, total: 0))
     }
     #expect(history.count == 2)
-    #expect(history.first?.values.last?.isNaN == true)
-    #expect(history.last?.values.last == 40)
-    #expect(Daemon.bin(history, now: 60, columns: 1, series: 7).first??.last == 40)
+    #expect(history.first?.values.suffix(3).allSatisfy(\.isNaN) == true)
+    #expect(history.last?.values.suffix(3) == [40, 70, 100])
+    #expect(Daemon.bin(history, now: 60, columns: 1, series: GraphSeriesName.system.count).first??.suffix(3) == [40, 70, 100])
+}
+
+@Test func storageCapacityCountsSharedContainersOnceAndWeightsByCapacity() {
+    let drive = DriveOccupancy.APFS.Device.init(DeviceIdentifier:)
+    let apfs = DriveOccupancy.APFS(Containers: [
+        .init(CapacityCeiling: 1_000, CapacityFree: 100, PhysicalStores: [drive("internal")],
+              Volumes: [drive("system"), drive("data")]),
+        .init(CapacityCeiling: 4_000, CapacityFree: 0, PhysicalStores: [drive("external")],
+              Volumes: [drive("storage"), drive("backup")]),
+        .init(CapacityCeiling: 1_000, CapacityFree: 0, PhysicalStores: [drive("external")],
+              Volumes: [drive("unmounted")]),
+        .init(CapacityCeiling: 1_000, CapacityFree: 0, PhysicalStores: [drive("internal"), drive("external")],
+              Volumes: [drive("mixed")]),
+    ])
+    let mounts = ["system", "data", "storage", "backup", "mixed"].map {
+        DriveOccupancy.Mount(device: $0, isAPFS: true, totalBytes: 50, freeBytes: 20)
+    } + [.init(device: "usb", isAPFS: false, totalBytes: 1_000, freeBytes: 500)]
+    let occupancy = DriveOccupancy.summarize(apfs: apfs, mounts: mounts) { device in
+        device == "internal" ? "Internal" : "External"
+    }
+    #expect(occupancy.internalPercent == 90)
+    #expect(occupancy.externalPercent == 90)
 }
 
 @Test func schemaSixKeepsIncidentsAndDropsTheNotifier() throws {

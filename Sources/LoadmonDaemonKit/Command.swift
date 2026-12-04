@@ -18,10 +18,10 @@ public enum CommandRunner {
     public static let outputLimit = 2048
 
     /// Runs an argv (never a shell string) with a reduced environment, the message on stdin,
-    /// and a timeout. Output is cut to 2 KiB.
+    /// and a timeout. Output defaults to 2 KiB.
     /// `extraPath`: directories searched after the standard ones.
     public static func run(_ argv: [String], stdin input: String?, timeout: Double, home: String,
-                           extraPath: [String] = []) -> CommandResult {
+                           extraPath: [String] = [], stdoutLimit: Int = outputLimit) -> CommandResult {
         guard let executable = argv.first else { return CommandResult(status: -1, stdout: "", stderr: "empty argv", timedOut: false) }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
@@ -67,9 +67,9 @@ public enum CommandRunner {
             _ = done.wait(timeout: .now() + 2)
         }
         _ = group.wait(timeout: .now() + 2)
-        func cut(_ data: Data) -> String { String(decoding: data.prefix(outputLimit), as: UTF8.self) }
-        return CommandResult(status: process.isRunning ? -1 : process.terminationStatus, stdout: cut(out),
-                             stderr: cut(err), timedOut: timedOut)
+        return CommandResult(status: process.isRunning ? -1 : process.terminationStatus,
+                             stdout: String(decoding: out.prefix(stdoutLimit), as: UTF8.self),
+                             stderr: String(decoding: err.prefix(outputLimit), as: UTF8.self), timedOut: timedOut)
     }
 }
 

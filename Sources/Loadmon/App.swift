@@ -14,10 +14,11 @@ enum Palette {
         ("CPU", 0.30, 0.55, 1.0),
         ("GPU", 0.69, 0.42, 1.0),
         ("Net", 0.24, 0.72, 0.60),
-        ("Internal", 0.88, 0.64, 0.23),
+        ("Int", 0.88, 0.64, 0.23),
         ("Mem", 0.93, 0.36, 0.45),
-        ("Used", 0.60, 0.60, 0.62),
-        ("External", 0.60, 0.30, 0.13),
+        ("Int", 0.60, 0.60, 0.62),
+        ("Ext", 0.60, 0.30, 0.13),
+        ("Ext", 0.36, 0.48, 0.64),
     ]
     static let meters = 4
 
@@ -165,8 +166,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         statusItem?.button?.image = MeterImage.make(values: values, offline: model.daemonDown)
         let text = model.daemonDown
             ? "Loadmon daemon is not running"
-            : zip(Palette.channels, values)
-                .map { "\($0.0.name) \(RateFormat.percent($0.1))" }
+            : zip(["CPU", "GPU", "Net", "Internal disk I/O"], values)
+                .map { "\($0.0) \(RateFormat.percent($0.1))" }
                 .joined(separator: ", ")
         toolTip.text = text
         if let button = statusItem?.button {
@@ -966,25 +967,7 @@ struct Dashboard: View {
 
     private var graph: some View {
         VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 12) {
-                ForEach(Array(Palette.channels.enumerated()), id: \.offset) { index, channel in
-                    Button {
-                        if hidden.contains(index) { hidden.remove(index) } else { hidden.insert(index) }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Circle()
-                                .fill(hidden.contains(index) ? Color.secondary.opacity(0.3) : Palette.colors[index])
-                                .frame(width: 8, height: 8)
-                            Text(channel.name).font(.caption)
-                            Text(legendPercent(index))
-                                .font(.caption.monospacedDigit())
-                        }
-                        .opacity(hidden.contains(index) ? 0.45 : 1)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Show or hide this series")
-                }
-            }
+            graphLegend
             HistoryGraph(bins: model.bins, hidden: hidden)
                 .frame(height: 200)
             timeAxis
@@ -997,6 +980,69 @@ struct Dashboard: View {
                 processGraph(focus)
             }
         }
+    }
+
+    var graphLegend: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .bottom, spacing: 10) {
+                otherLegendButtons
+                driveLegendPairs
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                otherLegendButtons
+                driveLegendPairs
+            }
+        }
+    }
+
+    private var otherLegendButtons: some View {
+        HStack(spacing: 10) {
+            legendButton(0)
+            legendButton(1)
+            legendButton(2)
+            legendButton(4)
+        }
+    }
+
+    private var driveLegendPairs: some View {
+        HStack(alignment: .bottom, spacing: 10) {
+            legendPair("Disk I/O", internalIndex: 3, externalIndex: 6)
+            legendPair("Storage", internalIndex: 5, externalIndex: 7)
+        }
+    }
+
+    private func legendButton(_ index: Int, label: String? = nil) -> some View {
+        let name = Palette.channels[index].name
+        let percent = legendPercent(index)
+        return Button {
+            if hidden.contains(index) { hidden.remove(index) } else { hidden.insert(index) }
+        } label: {
+            HStack(spacing: 3) {
+                Circle()
+                    .fill(hidden.contains(index) ? Color.secondary.opacity(0.3) : Palette.colors[index])
+                    .frame(width: 7, height: 7)
+                Text(name).font(.caption)
+                Text(percent).font(.caption.monospacedDigit())
+            }
+            .fixedSize()
+            .opacity(hidden.contains(index) ? 0.45 : 1)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label ?? name)
+        .accessibilityValue(percent)
+        .help(label ?? "Show or hide \(name)")
+    }
+
+    private func legendPair(_ heading: String, internalIndex: Int, externalIndex: Int) -> some View {
+        VStack(spacing: 2) {
+            Text(heading).font(.caption2.weight(.medium)).foregroundStyle(.secondary)
+            Rectangle().fill(Color.secondary.opacity(0.35)).frame(height: 1)
+            HStack(spacing: 6) {
+                legendButton(internalIndex, label: "Internal \(heading)")
+                legendButton(externalIndex, label: "External \(heading)")
+            }
+        }
+        .fixedSize()
     }
 
     private func processGraph(_ focus: ProcessFocus) -> some View {
@@ -1024,7 +1070,7 @@ struct Dashboard: View {
                     }
                 }
             }
-            HistoryGraph(bins: model.focusBins, hidden: [2, 3, 5, 6], focused: true)
+            HistoryGraph(bins: model.focusBins, hidden: [2, 3, 5, 6, 7], focused: true)
                 .frame(height: 150)
             timeAxis
             Text("CPU (including children it reaped), GPU and memory for this process. Select the row again to close this graph.")
@@ -1036,9 +1082,11 @@ struct Dashboard: View {
 
     private func legendPercent(_ index: Int) -> String {
         guard let reading = model.reading, !model.daemonDown else { return "—" }
-        if index == 6 { return reading.externalDiskIO.map { RateFormat.percent($0) } ?? "—" }
-        let values = [reading.cpu, reading.gpu, reading.net, reading.diskIO, reading.mem, reading.diskUsed]
-        return index < values.count ? RateFormat.percent(values[index]) : "—"
+        let values: [Double?] = [
+            reading.cpu, reading.gpu, reading.net, reading.diskIO, reading.mem, reading.internalDiskUsed,
+            reading.externalDiskIO, reading.externalDiskUsed,
+        ]
+        return values[index].map { RateFormat.percent($0) } ?? "—"
     }
 
     private func focusPercent(_ focus: ProcessFocus, _ index: Int) -> String {
@@ -1512,7 +1560,8 @@ struct HistoryGraph: View {
             guard !bins.isEmpty else { return }
             // Drawn back to front, so CPU ends on top.
             let values: [(SeriesBin) -> Double?] = [
-                { $0.cpu }, { $0.gpu }, { $0.net }, { $0.disk }, { $0.mem }, { $0.diskUsed }, { $0.externalDiskIO },
+                { $0.cpu }, { $0.gpu }, { $0.net }, { $0.disk }, { $0.mem }, { $0.internalDiskUsed },
+                { $0.externalDiskIO }, { $0.externalDiskUsed },
             ]
             for channel in values.indices.reversed() where !hidden.contains(channel) {
                 let color = Palette.colors[channel]

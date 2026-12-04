@@ -11,6 +11,8 @@ public struct SysSample: Equatable, Sendable {
     public var net: Double
     public var diskIO: Double
     public var externalDiskIO: Double?
+    public var internalDiskUsed: Double?
+    public var externalDiskUsed: Double?
     public var mem: Double
     public var memPressure: Int
     public var swapBytes: UInt64
@@ -23,13 +25,16 @@ public struct SysSample: Equatable, Sendable {
 
     public init(ts: Int64, cpu: Double, gpu: Double, net: Double, diskIO: Double, mem: Double, memPressure: Int,
                 swapBytes: UInt64, swapAllocatedBytes: UInt64? = nil, diskFreeBytes: UInt64, diskUsed: Double,
-                netBytes: UInt64, diskBytes: UInt64, externalDiskIO: Double? = nil) {
+                netBytes: UInt64, diskBytes: UInt64, externalDiskIO: Double? = nil,
+                internalDiskUsed: Double? = nil, externalDiskUsed: Double? = nil) {
         self.ts = ts
         self.cpu = cpu
         self.gpu = gpu
         self.net = net
         self.diskIO = diskIO
         self.externalDiskIO = externalDiskIO
+        self.internalDiskUsed = internalDiskUsed
+        self.externalDiskUsed = externalDiskUsed
         self.mem = mem
         self.memPressure = memPressure
         self.swapBytes = swapBytes
@@ -153,19 +158,21 @@ public final class Database: @unchecked Sendable {
             try writer.run(
                 """
                 INSERT INTO sys_5s (ts, cpu, gpu, net, disk_io, mem, mem_pressure, swap_bytes, disk_free_bytes, net_bytes, disk_bytes,
-                                    swap_allocated_bytes, external_disk_io)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                    swap_allocated_bytes, external_disk_io, internal_disk_used, external_disk_used)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (ts) DO UPDATE SET
                     cpu = excluded.cpu, gpu = excluded.gpu, net = excluded.net, disk_io = excluded.disk_io,
                     mem = excluded.mem, mem_pressure = excluded.mem_pressure, swap_bytes = excluded.swap_bytes,
                     disk_free_bytes = excluded.disk_free_bytes, swap_allocated_bytes = excluded.swap_allocated_bytes,
                     external_disk_io = excluded.external_disk_io,
+                    internal_disk_used = excluded.internal_disk_used, external_disk_used = excluded.external_disk_used,
                     net_bytes = sys_5s.net_bytes + excluded.net_bytes, disk_bytes = sys_5s.disk_bytes + excluded.disk_bytes
                 """,
                 [.int(sample.ts), .double(sample.cpu), .double(sample.gpu), .double(sample.net), .double(sample.diskIO),
                  .double(sample.mem), .int(sample.memPressure), .int(sample.swapBytes), .int(sample.diskFreeBytes),
                  .int(sample.netBytes), .int(sample.diskBytes), sample.swapAllocatedBytes.map { .int($0) } ?? .null,
-                 sample.externalDiskIO.map { .double($0) } ?? .null]
+                 sample.externalDiskIO.map { .double($0) } ?? .null,
+                 sample.internalDiskUsed.map { .double($0) } ?? .null, sample.externalDiskUsed.map { .double($0) } ?? .null]
             )
             rows += 1
         }
@@ -391,7 +398,7 @@ public final class Database: @unchecked Sendable {
             try db.run(
                 """
                 SELECT ts, cpu, gpu, net, disk_io, mem, mem_pressure, swap_bytes, disk_free_bytes, net_bytes, disk_bytes,
-                       swap_allocated_bytes, external_disk_io
+                       swap_allocated_bytes, external_disk_io, internal_disk_used, external_disk_used
                 FROM sys_5s
                 WHERE ts > ? AND ts <= ?
                 ORDER BY ts
@@ -411,7 +418,7 @@ public final class Database: @unchecked Sendable {
             try db.run(
                 """
                 SELECT ts, cpu, gpu, net, disk_io, mem, mem_pressure, swap_bytes, disk_free_bytes, net_bytes, disk_bytes,
-                       swap_allocated_bytes, external_disk_io
+                       swap_allocated_bytes, external_disk_io, internal_disk_used, external_disk_used
                 FROM sys_5s
                 WHERE ts > ?
                 ORDER BY ts
@@ -849,7 +856,9 @@ public final class Database: @unchecked Sendable {
             swapAllocatedBytes: row.isNull(11) ? nil : UInt64(max(0, row.int(11))),
             diskFreeBytes: UInt64(max(0, row.int(8))), diskUsed: 0, netBytes: UInt64(max(0, row.int(9))),
             diskBytes: UInt64(max(0, row.int(10))),
-            externalDiskIO: row.isNull(12) ? nil : row.double(12)
+            externalDiskIO: row.isNull(12) ? nil : row.double(12),
+            internalDiskUsed: row.isNull(13) ? nil : row.double(13),
+            externalDiskUsed: row.isNull(14) ? nil : row.double(14)
         )
     }
 }

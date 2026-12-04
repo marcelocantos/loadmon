@@ -7,7 +7,12 @@ import Foundation
 /// Never edit a step that has shipped; add the next one.
 enum Schema {
     static let steps: [String] = [stepOne, stepTwo, stepThree, stepFour, stepFive, stepSix, stepSeven, stepEight, stepNine,
-                                  "ALTER TABLE sys_5s ADD COLUMN external_disk_io REAL;"]
+                                  "ALTER TABLE sys_5s ADD COLUMN external_disk_io REAL;", stepEleven]
+
+    private static let stepEleven = """
+        ALTER TABLE sys_5s ADD COLUMN internal_disk_used REAL;
+        ALTER TABLE sys_5s ADD COLUMN external_disk_used REAL;
+        """
 
     static var version: Int { steps.count }
 

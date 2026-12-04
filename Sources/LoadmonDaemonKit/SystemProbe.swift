@@ -182,7 +182,7 @@ public final class SystemProbe {
         defer { IOObjectRelease(entry) }
         for _ in 0..<8 {
             if IOObjectConformsTo(entry, "IOBlockStorageDriver") != 0 {
-                if storageLocation(entry) == "External" {
+                if Self.storageLocation(entry) == "External" {
                     diskBSD = largestBlockDevice() ?? ""
                     return (0, 0, 0, 0, "")
                 }
@@ -200,7 +200,7 @@ public final class SystemProbe {
         return (0, 0, 0, 0, bsd)
     }
 
-    private func storageLocation(_ driver: io_registry_entry_t) -> String? {
+    static func storageLocation(_ driver: io_registry_entry_t) -> String? {
         let protocolInfo = IORegistryEntrySearchCFProperty(
             driver, kIOServicePlane, "Protocol Characteristics" as CFString, kCFAllocatorDefault,
             IOOptionBits(kIORegistryIterateRecursively | kIORegistryIterateParents)
@@ -218,7 +218,7 @@ public final class SystemProbe {
         while case let driver = IOIteratorNext(iter), driver != 0 {
             defer { IOObjectRelease(driver) }
             var id: UInt64 = 0
-            guard storageLocation(driver) == "External",
+            guard Self.storageLocation(driver) == "External",
                   IORegistryEntryGetRegistryEntryID(driver, &id) == KERN_SUCCESS,
                   let stats = registryProperty(driver, "Statistics") as? NSDictionary,
                   let read = stats["Total Time (Read)"] as? NSNumber,
@@ -270,7 +270,7 @@ public final class SystemProbe {
         var best: String?
         var service = IOIteratorNext(iter)
         while service != 0 {
-            if storageLocation(service) == "Internal", let props = registryProperties(service),
+            if Self.storageLocation(service) == "Internal", let props = registryProperties(service),
                let stats = props["Statistics"] as? NSDictionary {
                 let bytes = ((stats["Bytes (Read)"] as? NSNumber)?.uint64Value ?? 0)
                     &+ ((stats["Bytes (Write)"] as? NSNumber)?.uint64Value ?? 0)
