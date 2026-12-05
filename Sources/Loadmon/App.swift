@@ -957,6 +957,8 @@ struct Dashboard: View {
     @ObservedObject var model: DashboardModel
     var onConfigureSystemProbe: () -> Void = {}
     @State private var tab = BoardTab.culprits
+    @AppStorage("historySmoothingPreview") private var smoothHistory = true
+    @AppStorage("historySmoothingPixels") private var smoothingPixels = 2.0
     /// Series switched off in the legend, by index into `Palette.channels`.
     @State private var hidden: Set<Int> = []
 
@@ -1032,9 +1034,22 @@ struct Dashboard: View {
     private var graph: some View {
         VStack(alignment: .leading, spacing: 4) {
             graphLegend
-            HistoryGraph(bins: model.bins, hidden: hidden)
+            HistoryGraph(bins: model.bins, hidden: hidden, smoothingPixels: smoothHistory ? smoothingPixels : 0)
                 .frame(height: 200)
             timeAxis
+            HStack(spacing: 8) {
+                Toggle("Smoothing", isOn: $smoothHistory)
+                    .toggleStyle(.checkbox)
+                Slider(value: $smoothingPixels, in: 0.5...5, step: 0.1) {
+                    Text("Gaussian standard deviation in pixels")
+                }
+                .labelsHidden()
+                .disabled(!smoothHistory)
+                Text("\(smoothingPixels, specifier: "%.1f") px")
+                    .monospacedDigit()
+                    .frame(width: 40, alignment: .trailing)
+            }
+            .font(.caption)
             if let reading = model.reading, !model.daemonDown {
                 Text("Net \(RateFormat.bytesPerSecond(reading.netBytesPerSec)) · Internal \(RateFormat.bytesPerSecond(reading.diskBytesPerSec)) · Disk lines show I/O time")
                     .font(.caption2)
@@ -1146,7 +1161,8 @@ struct Dashboard: View {
                     }
                 }
             }
-            HistoryGraph(bins: model.focusBins, hidden: [2, 3, 5, 6, 7], focused: true)
+            HistoryGraph(bins: model.focusBins, hidden: [2, 3, 5, 6, 7], focused: true,
+                         smoothingPixels: smoothHistory ? smoothingPixels : 0)
                 .frame(height: 150)
             timeAxis
             Text("CPU (including children it reaped), GPU and memory for this process. Select the row again to close this graph.")
@@ -1599,15 +1615,46 @@ struct HistoryGraph: View {
     /// Indexes into `Palette.channels` that are not drawn.
     var hidden: Set<Int> = []
     var focused = false
+    var smoothingPixels: Double
+    @Environment(\.displayScale) private var displayScale
     /// Pointer x while it is over the graph.
     @State private var hoverX: CGFloat?
 
     /// `hoverX` places the hover line at once, for rendering the graph without a pointer.
-    init(bins: [SeriesBin], hidden: Set<Int> = [], focused: Bool = false, hoverX: CGFloat? = nil) {
+    init(bins: [SeriesBin], hidden: Set<Int> = [], focused: Bool = false,
+         smoothingPixels: Double = 0, hoverX: CGFloat? = nil) {
         self.bins = bins
         self.hidden = hidden
         self.focused = focused
+        self.smoothingPixels = smoothingPixels
         _hoverX = State(initialValue: hoverX)
+    }
+
+    // Weights are indexed by distance from the centre in graph columns.
+    static func gaussianWeights(sigma: Double) -> [Double] {
+        guard sigma > 0, sigma.isFinite else { return [1] }
+        return (0...Int(ceil(3 * sigma))).map { offset in
+            let distance = Double(offset) / sigma
+            return exp(-0.5 * distance * distance)
+        }
+    }
+
+    static func smoothed(_ samples: [Double?], weights: [Double]) -> [Double?] {
+        guard weights.count > 1 else { return samples }
+        return samples.indices.map { index in
+            guard let centre = samples[index] else { return nil }
+            var sum = centre, weight = 1.0
+            // Stop each half-kernel at a gap, and normalize truncated kernels.
+            for direction in [-1, 1] {
+                for offset in 1..<weights.count {
+                    let neighbor = index + direction * offset
+                    guard samples.indices.contains(neighbor), let value = samples[neighbor] else { break }
+                    sum += value * weights[offset]
+                    weight += weights[offset]
+                }
+            }
+            return sum / weight
+        }
     }
 
     /// Vertical inset keeps the 0 and 100 captions inside the rounded clip.
@@ -1635,6 +1682,8 @@ struct HistoryGraph: View {
                 context.stroke(line, with: .color(.primary.opacity(0.16)), lineWidth: 1)
             }
             guard !bins.isEmpty else { return }
+            let pixelsPerColumn = Double(max(1, plot.width) * displayScale) / Double(bins.count)
+            let weights = Self.gaussianWeights(sigma: smoothingPixels / pixelsPerColumn)
             // Drawn back to front, so CPU ends on top.
             let values: [(SeriesBin) -> Double?] = [
                 { $0.cpu }, { $0.gpu }, { $0.net }, { $0.disk }, { $0.mem }, { $0.internalDiskUsed },
@@ -1644,10 +1693,11 @@ struct HistoryGraph: View {
                 let color = Palette.colors[channel]
                 var path = Path()
                 var drawing = false
-                for index in bins.indices {
-                    let bin = bins[index]
-                    let x = plot.minX + plot.width * (CGFloat(index) + 0.5) / CGFloat(bins.count)
-                    guard !bin.isEmpty, let value = values[channel](bin) else {
+                let channelValues = bins.map { $0.isEmpty ? nil : values[channel]($0) }
+                let curve = Self.smoothed(channelValues, weights: weights)
+                for index in curve.indices {
+                    let x = plot.minX + plot.width * (CGFloat(index) + 0.5) / CGFloat(curve.count)
+                    guard let value = curve[index] else {
                         drawing = false
                         continue
                     }

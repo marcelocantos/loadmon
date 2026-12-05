@@ -128,3 +128,15 @@ private func changedColumns(_ a: NSBitmapImageRep, _ b: NSBitmapImageRep, xs: Cl
     let hovered = try render(hoverX: 10)
     #expect(changedColumns(plain, hovered, xs: 0...519, rows: 0...159).isEmpty)
 }
+
+@Test func gaussianPreviewSoftensSpikesWithoutJoiningGaps() {
+    let weights = HistoryGraph.gaussianWeights(sigma: 1)
+    let values: [Double?] = [0, 100, 0, nil, 50, 50]
+    let smoothed = HistoryGraph.smoothed(values, weights: weights)
+    #expect((smoothed[0] ?? 0) > 0)
+    #expect((smoothed[1] ?? 100) < 100)
+    #expect(smoothed[3] == nil)
+    #expect(smoothed[4] == 50)
+    #expect(smoothed[5] == 50)
+    #expect(HistoryGraph.smoothed(values, weights: HistoryGraph.gaussianWeights(sigma: 0)) == values)
+}
