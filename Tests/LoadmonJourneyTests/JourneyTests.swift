@@ -739,7 +739,7 @@ func journeyLoadmonReportsRealOrbStackContainerCounters() throws {
         let reply = try journey.ctl(["--json", "containers"])
         try #require(reply.status == 0)
         let object = try #require(JSONSerialization.jsonObject(with: Data(reply.output.utf8)) as? [String: Any])
-        try #require(object["available"] as? Bool == true)
+        guard object["available"] as? Bool == true else { throw URLError(.resourceUnavailable) }
         return try #require(object["containers"] as? [[String: Any]])
     }
     try #require(waitUntil(15) {
@@ -755,7 +755,7 @@ func journeyLoadmonReportsRealOrbStackContainerCounters() throws {
     let stopped = try docker(["rm", "-f", id])
     try #require(stopped.status == 0)
     removed = true
-    try #require(waitUntil(12) {
+    try #require(waitUntil(20) {
         (try? rows())?.allSatisfy { $0["id"] as? String != id } == true
     }, "Loadmon did not refresh the inventory after removal")
 }

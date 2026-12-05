@@ -3,31 +3,43 @@
 
 import Foundation
 
-/// Docker's local Engine API, queried only when a client asks for containers.
+/// Samples Docker's local Engine API independently of HTTP requests.
 final class DockerContainers {
-    private static let snapshotSeconds = 5.0
+    private static let snapshotSeconds = 10
     private static let maxStats = 24
     private static let statsConcurrency = 8
     private static let responseLimit = 2 * 1024 * 1024
     private let home: String
     private let sockets: [String]
     private let lock = NSLock()
-    private var cached: (until: Double, document: [String: Any])?
+    private var latest: [String: Any] = ["available": false, "containers": []]
+    private let timer = DispatchSource.makeTimerSource(
+        queue: DispatchQueue(label: "loadmon-docker", qos: .utility)
+    )
 
     init(home: String, sockets: [String]? = nil) {
         self.home = home
         self.sockets = sockets ?? [
             "/var/run/docker.sock", home + "/.orbstack/run/docker.sock", home + "/.docker/run/docker.sock"
         ]
+        timer.schedule(deadline: .now(), repeating: .seconds(Self.snapshotSeconds), leeway: .seconds(1))
+        timer.setEventHandler { [weak self] in self?.refresh() }
+        timer.activate()
     }
+
+    deinit { timer.cancel() }
 
     func snapshot() -> [String: Any] {
         lock.lock()
         defer { lock.unlock() }
-        if let cached, ProcessInfo.processInfo.systemUptime < cached.until { return cached.document }
+        return latest
+    }
+
+    private func refresh() {
         let document = read()
-        cached = (ProcessInfo.processInfo.systemUptime + Self.snapshotSeconds, document)
-        return document
+        lock.lock()
+        latest = document
+        lock.unlock()
     }
 
     private struct Container: Decodable {

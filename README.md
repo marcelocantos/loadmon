@@ -152,7 +152,8 @@ Run `loadmonctl containers` or `loadmonctl --json containers` to inspect
 running containers on the local Docker Engine, including OrbStack.
 The daemon reads the first reachable Unix socket from the system Docker
 socket, OrbStack's per-user socket, and Docker Desktop's per-user socket.
-It samples on request and briefly reuses the latest snapshot.
+The daemon detects a running engine automatically and refreshes its snapshot
+every ten seconds, even with the app closed. The API serves the latest snapshot.
 
 CPU is measured in cores. Memory is working set and limit, and network and
 block I/O are cumulative byte counters. Unavailable metrics are shown as
