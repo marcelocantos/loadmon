@@ -1639,21 +1639,33 @@ struct HistoryGraph: View {
         }
     }
 
-    static func smoothed(_ samples: [Double?], weights: [Double]) -> [Double?] {
+    static func columnDurations(count: Int) -> [Double] {
+        (0..<count).map { index in
+            TimeScale.age(fraction: Double(index) / Double(count))
+                - TimeScale.age(fraction: Double(index + 1) / Double(count))
+        }
+    }
+
+    static func smoothed(_ samples: [Double?], weights: [Double], durations: [Double]) -> [Double?] {
         guard weights.count > 1 else { return samples }
-        return samples.indices.map { index in
-            guard let centre = samples[index] else { return nil }
-            var sum = centre, weight = 1.0
-            // Stop each half-kernel at a gap, and normalize truncated kernels.
-            for direction in [-1, 1] {
-                for offset in 1..<weights.count {
-                    let neighbor = index + direction * offset
-                    guard samples.indices.contains(neighbor), let value = samples[neighbor] else { break }
-                    sum += value * weights[offset]
-                    weight += weights[offset]
-                }
+        let normalization = weights[0] + 2 * weights.dropFirst().reduce(0, +)
+        var transfers = Array(repeating: 0.0, count: samples.count)
+        for index in samples.indices {
+            guard let centre = samples[index] else { continue }
+            for offset in 1..<weights.count {
+                let neighbor = index + offset
+                guard samples.indices.contains(neighbor), let value = samples[neighbor] else { break }
+
+                // Exchange equal amounts of elapsed-time area. A shared time span
+                // bounds the exchange so both columns stay within their input range.
+                let sharedDuration = min(durations[index], durations[neighbor])
+                let area = (value - centre) * sharedDuration * weights[offset] / normalization
+                transfers[index] += area
+                transfers[neighbor] -= area
             }
-            return sum / weight
+        }
+        return samples.indices.map { index in
+            samples[index].map { $0 + transfers[index] / durations[index] }
         }
     }
 
@@ -1684,6 +1696,7 @@ struct HistoryGraph: View {
             guard !bins.isEmpty else { return }
             let pixelsPerColumn = Double(max(1, plot.width) * displayScale) / Double(bins.count)
             let weights = Self.gaussianWeights(sigma: smoothingPixels / pixelsPerColumn)
+            let durations = weights.count > 1 ? Self.columnDurations(count: bins.count) : []
             // Drawn back to front, so CPU ends on top.
             let values: [(SeriesBin) -> Double?] = [
                 { $0.cpu }, { $0.gpu }, { $0.net }, { $0.disk }, { $0.mem }, { $0.internalDiskUsed },
@@ -1694,7 +1707,7 @@ struct HistoryGraph: View {
                 var path = Path()
                 var drawing = false
                 let channelValues = bins.map { $0.isEmpty ? nil : values[channel]($0) }
-                let curve = Self.smoothed(channelValues, weights: weights)
+                let curve = Self.smoothed(channelValues, weights: weights, durations: durations)
                 for index in curve.indices {
                     let x = plot.minX + plot.width * (CGFloat(index) + 0.5) / CGFloat(curve.count)
                     guard let value = curve[index] else {

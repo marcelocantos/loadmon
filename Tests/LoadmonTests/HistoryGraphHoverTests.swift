@@ -129,14 +129,20 @@ private func changedColumns(_ a: NSBitmapImageRep, _ b: NSBitmapImageRep, xs: Cl
     #expect(changedColumns(plain, hovered, xs: 0...519, rows: 0...159).isEmpty)
 }
 
-@Test func gaussianPreviewSoftensSpikesWithoutJoiningGaps() {
+@Test func gaussianPreviewConservesElapsedTimeAreaWithoutJoiningGaps() {
     let weights = HistoryGraph.gaussianWeights(sigma: 1)
     let values: [Double?] = [0, 100, 0, nil, 50, 50]
-    let smoothed = HistoryGraph.smoothed(values, weights: weights)
+    let durations = HistoryGraph.columnDurations(count: values.count)
+    let smoothed = HistoryGraph.smoothed(values, weights: weights, durations: durations)
+    func area(_ curve: [Double?]) -> Double {
+        zip(curve, durations).reduce(0) { $0 + ($1.0 ?? 0) * $1.1 }
+    }
+    #expect(abs(area(smoothed) - area(values)) <= area(values) * 1e-12)
+    #expect(smoothed.compactMap { $0 }.allSatisfy { (0...100).contains($0) })
     #expect((smoothed[0] ?? 0) > 0)
     #expect((smoothed[1] ?? 100) < 100)
     #expect(smoothed[3] == nil)
     #expect(smoothed[4] == 50)
     #expect(smoothed[5] == 50)
-    #expect(HistoryGraph.smoothed(values, weights: HistoryGraph.gaussianWeights(sigma: 0)) == values)
+    #expect(HistoryGraph.smoothed(values, weights: HistoryGraph.gaussianWeights(sigma: 0), durations: durations) == values)
 }
