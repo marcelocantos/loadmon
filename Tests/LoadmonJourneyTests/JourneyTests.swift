@@ -703,3 +703,59 @@ func journeyRecoversCapturedSystemTickAfterKill() throws {
         journey.halt()
     }
 }
+
+@Test(.enabled(if: ProcessInfo.processInfo.environment["LOADMON_DOCKER_JOURNEY"] == "1"),
+      .timeLimit(.minutes(1)))
+func journeyLoadmonReportsRealOrbStackContainerCounters() throws {
+    let socket = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent(".orbstack/run/docker.sock").path
+    func docker(_ arguments: [String]) throws -> (status: Int32, output: String) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        process.arguments = ["docker", "--host", "unix://\(socket)"] + arguments
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        try process.run()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return (process.terminationStatus, String(decoding: data, as: UTF8.self).trimmingCharacters(in: .newlines))
+    }
+
+    let name = "loadmon-journey-\(UUID().uuidString.lowercased())"
+    let started = try docker([
+        "run", "--detach", "--pull", "never", "--name", name, "--label", "com.marcelocantos.loadmon.test=docker-stats",
+        "--cpus", "0.5", "--memory", "64m", "ubuntu:24.04", "sh", "-c",
+        "dd if=/dev/zero of=/tmp/loadmon-probe bs=1M count=16 conv=fsync && exec yes > /dev/null"
+    ])
+    try #require(started.status == 0)
+    let id = started.output
+    var removed = false
+    defer { if !removed { _ = try? docker(["rm", "-f", id]) } }
+    let journey = try Journey(config: [:])
+    defer { journey.stop() }
+    try journey.start()
+
+    func rows() throws -> [[String: Any]] {
+        let reply = try journey.ctl(["--json", "containers"])
+        try #require(reply.status == 0)
+        let object = try #require(JSONSerialization.jsonObject(with: Data(reply.output.utf8)) as? [String: Any])
+        try #require(object["available"] as? Bool == true)
+        return try #require(object["containers"] as? [[String: Any]])
+    }
+    try #require(waitUntil(15) {
+        guard let row = (try? rows())?.first(where: { $0["id"] as? String == id }),
+              row["name"] as? String == name, let stats = row["stats"] as? [String: Any] else { return false }
+        return (stats["cpu_cores"] as? Double ?? 0) > 0
+            && (stats["memory_bytes"] as? Int ?? 0) > 0
+            && stats["memory_limit_bytes"] as? Int == 64 << 20
+            && stats["network_rx_bytes"] is NSNumber && stats["network_tx_bytes"] is NSNumber
+            && (stats["block_write_bytes"] as? Int ?? 0) >= 16 << 20
+            && (stats["pids"] as? Int ?? 0) >= 1
+    }, "Loadmon did not report the live workload's container counters")
+    let stopped = try docker(["rm", "-f", id])
+    try #require(stopped.status == 0)
+    removed = true
+    try #require(waitUntil(12) {
+        (try? rows())?.allSatisfy { $0["id"] as? String != id } == true
+    }, "Loadmon did not refresh the inventory after removal")
+}

@@ -95,6 +95,7 @@ Every request must carry `Host: 127.0.0.1:<port>` or `localhost:<port>`. A POST 
 | GET | `/v1` | The route list. |
 | GET | `/v1/latest` | Latest system sample, process ranking, and directory ranking. |
 | GET | `/v1/samples?from=&to=&limit=` | System samples with `from < ts <= to`, in Unix seconds. The default window is the last hour. `limit` defaults to 720 and stops at 4096. Rows are oldest first. `next_from` is set when more rows remain; pass it back as `from`. |
+| GET | `/v1/containers` | Local Docker inventory and recent resource stats, with full container IDs and a snapshot timestamp when available. |
 | GET | `/v1/processes` | Current process tree, flattened. `cpu`, `gpu`, `net`, and `score` include descendants. `own_cpu`, `own_gpu`, and `own_net` are that process alone. Children are indented by `depth` and kept, largest first, until they cover 60% of the level. |
 | GET | `/v1/processes/tree?cutoff=&depth=&limit=&pid=&hidden=` | The same tree, nested. `cutoff` defaults to `0.6`. `depth=1` returns that level only: each node has an empty `children` and `omitted` equal to how many children it has. `pid` asks for that process's children. A child that would sit above a heavier row later in the tree is left out of the default reply and counted in the top-level `omitted`; `hidden=1` returns those instead. Absent `depth` and `pid` return the full cutoff tree. `measure` is `process_subtree`. |
 | GET | `/v1/processes/{id}` | That process's life, and its own current demand if it is stored. This is the process alone, not its children. |
@@ -144,6 +145,24 @@ If you already run the Loadmon LaunchAgent installed by `make supervise`,
 keep using that agent or stop it before starting the Homebrew service.
 Both listen on the same loopback port and use the same data directory.
 The formula also installs the optional `loadmond` binary.
+
+## Docker containers
+
+Run `loadmonctl containers` or `loadmonctl --json containers` to inspect
+running containers on the local Docker Engine, including OrbStack.
+The daemon reads the first reachable Unix socket from the system Docker
+socket, OrbStack's per-user socket, and Docker Desktop's per-user socket.
+It samples on request and briefly reuses the latest snapshot.
+
+CPU is measured in cores. Memory is working set and limit, and network and
+block I/O are cumulative byte counters. Unavailable metrics are shown as
+dashes (JSON null). Container usage is separate from the host's disk I/O
+and filesystem occupancy. The endpoint returns up to 24 running containers
+and includes the total running count. Docker is optional.
+
+To run the OrbStack journey, have the local `ubuntu:24.04` image available
+and run `LOADMON_DOCKER_JOURNEY=1 swift test --filter journeyLoadmonReportsRealOrbStackContainerCounters`.
+It starts and removes one resource-capped test container.
 
 ## Build
 

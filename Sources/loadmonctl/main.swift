@@ -40,6 +40,7 @@ let usage = """
 
     Commands:
       status                              health line, pressure and open incidents
+      containers                          live Docker container resource usage
       pressure                            machine pressure; exit 0 ok, 1 busy, 2 critical
       me                                  the workload this command runs in; exit 3 when unresolved
       workloads [--window 15m] [--sort cpu|mem|written|net|gpu] [--limit N]
@@ -296,6 +297,35 @@ case "status":
         incidentRows(incidents["incidents"] as? [[String: Any]] ?? [])
     }
     exit(health.status == 200 ? Exit.ok : Exit.fail)
+
+case "containers":
+    let snapshot = getObject("/v1/containers")
+    if json {
+        printJSON(snapshot)
+    } else if snapshot["available"] as? Bool != true {
+        print("Docker Engine unavailable")
+    } else {
+        let rows = snapshot["containers"] as? [[String: Any]] ?? []
+        if rows.isEmpty { print("No running Docker containers") }
+        for row in rows {
+            let name = row["name"] as? String ?? "?"
+            let id = String((row["id"] as? String ?? "").prefix(12))
+            guard let stats = row["stats"] as? [String: Any] else {
+                print("\(name) [\(id)]  stats unavailable")
+                continue
+            }
+            func size(_ key: String) -> String { stats[key] is NSNumber ? bytes(stats[key]) : "—" }
+            let cpu = (stats["cpu_cores"] as? NSNumber).map { String(format: "%.2f", $0.doubleValue) } ?? "—"
+            let pids = (stats["pids"] as? NSNumber)?.stringValue ?? "—"
+            print("\(name) [\(id)]  CPU \(cpu) cores  Mem \(size("memory_bytes")) / \(size("memory_limit_bytes"))  "
+                  + "Net ↓ \(size("network_rx_bytes")) ↑ \(size("network_tx_bytes"))  "
+                  + "Block R \(size("block_read_bytes")) W \(size("block_write_bytes"))  PIDs \(pids)")
+        }
+        if Int(number(snapshot["container_count"])) > rows.count {
+            print("Showing \(rows.count) of \(Int(number(snapshot["container_count"]))) containers")
+        }
+    }
+    exit(Exit.ok)
 
 case "pressure":
     let pressure = getObject("/v1/pressure")

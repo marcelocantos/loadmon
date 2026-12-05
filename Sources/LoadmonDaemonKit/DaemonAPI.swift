@@ -16,10 +16,12 @@ public struct DaemonAPI {
 
     public let daemon: Daemon
     public let disk: () -> OccupancyView?
+    private let docker: DockerContainers
 
     public init(daemon: Daemon, disk: @escaping () -> OccupancyView?) {
         self.daemon = daemon
         self.disk = disk
+        self.docker = DockerContainers(home: daemon.options.home)
     }
 
     public func reply(_ request: HTTPRequest, now: Double = Date().timeIntervalSince1970) -> APIReply {
@@ -51,6 +53,8 @@ public struct DaemonAPI {
             return LoadmonAPI.jsonOK(["processes": snap.ranked.map(processJSON)])
         case "/v1/processes/tree":
             return LoadmonAPI.reply(method: method, target: target, tree: snap.tree, now: now)
+        case "/v1/containers":
+            return LoadmonAPI.jsonOK(docker.snapshot())
         case "/v1/lives":
             return lives(query: query)
         case "/v1/graph":
@@ -230,6 +234,7 @@ public struct DaemonAPI {
                 "/v1/processes/{id}",
                 "/v1/processes/{id}/samples",
                 "/v1/lives",
+                "/v1/containers",
                 "/v1/culprits?window=&limit=",
                 "/v1/workloads?window=&sort=&limit=",
                 "/v1/workloads/{key}?window=",
