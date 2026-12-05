@@ -172,6 +172,24 @@ To run the OrbStack journey, have the local `ubuntu:24.04` image available
 and run `LOADMON_DOCKER_JOURNEY=1 swift test --filter journeyLoadmonReportsRealOrbStackContainerCounters`.
 It starts and removes one resource-capped test container.
 
+## Windows guest collector
+
+The headless collector emits one JSON object per line on stdout. Build it
+with `dotnet publish Sources/LoadmonWindows -c Release -r win-arm64 --self-contained false`.
+Run the resulting `LoadmonWindows.exe <guest UUID>` with the .NET 10
+runtime installed. It samples every five seconds. Optional second and
+third arguments set the interval in seconds and the number of samples.
+
+Each frame carries the configured guest UUID, a run UUID, a UTC Unix
+millisecond timestamp, and the guest's logical processor count. Process
+identity is the PID and start time together. Start time is in .NET UTC
+ticks and cumulative CPU is in 100 ns ticks. Working set is resident bytes
+as seen by Windows and can include shared pages. Processes that exit
+during sampling or whose counters are inaccessible may be absent.
+
+The stream is ready for a consumer. Automatic startup, transport, and
+macOS attribution are tracked under 🎯T48.
+
 ## Build
 
 ```
