@@ -958,7 +958,7 @@ struct Dashboard: View {
     var onConfigureSystemProbe: () -> Void = {}
     @State private var tab = BoardTab.culprits
     @AppStorage("historySmoothingPreview") private var smoothHistory = true
-    @AppStorage("historySmoothingPixels") private var smoothingPixels = 2.0
+    @AppStorage("historySmoothingPixels") private var smoothingPixels = 2.5
     /// Series switched off in the legend, by index into `Palette.channels`.
     @State private var hidden: Set<Int> = []
 
