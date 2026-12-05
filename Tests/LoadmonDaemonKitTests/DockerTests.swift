@@ -32,9 +32,10 @@ import Testing
 @Test func dockerCPUTransfersOnlyOverlappingMeasuredRuntimeCPU() throws {
     var history = DockerCPUHistory()
     let runtime = "app:OrbStack"
-    history.record([.init(id: "a", name: "build", time: 10, ns: 0)], runtime: runtime, now: 10)
-    history.record([.init(id: "a", name: "build", time: 20, ns: 5_000_000_000)], runtime: runtime, now: 20)
-    history.record([.init(id: "a", name: "build", time: 30, ns: 0)], runtime: runtime, now: 30)
+    history.record([.init(id: "a", name: "build", time: 10, ns: 0)], listed: ["a"], runtime: runtime, now: 10)
+    history.record([], listed: ["a"], runtime: runtime, now: 15)
+    history.record([.init(id: "a", name: "build", time: 20, ns: 5_000_000_000)], listed: ["a"], runtime: runtime, now: 20)
+    history.record([.init(id: "a", name: "build", time: 30, ns: 0)], listed: ["a"], runtime: runtime, now: 30)
     let host = WorkloadLoad(key: runtime, kind: "app", title: "OrbStack", cores: 1, memBytes: 100)
     let split = history.attribute([host], since: 15, until: 35)
     #expect(split.first?.cores == 0.875)

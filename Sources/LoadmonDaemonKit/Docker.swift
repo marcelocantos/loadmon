@@ -42,13 +42,15 @@ final class DockerContainers {
         let (document, runtime) = read()
         lock.lock()
         latest = document
-        let observations = (document["containers"] as? [[String: Any]] ?? []).compactMap { row -> DockerCPUHistory.Observation? in
+        let rows = document["containers"] as? [[String: Any]] ?? []
+        let observations = rows.compactMap { row -> DockerCPUHistory.Observation? in
             guard let id = row["id"] as? String, let name = row["name"] as? String,
                   let stats = row["stats"] as? [String: Any], let ns = stats["cpu_total_ns"] as? UInt64,
                   let time = stats["sampled_at"] as? Double else { return nil }
             return .init(id: id, name: name, time: time, ns: ns)
         }
-        cpu.record(observations, runtime: runtime, now: Date().timeIntervalSince1970)
+        cpu.record(observations, listed: Set(rows.compactMap { $0["id"] as? String }),
+                   runtime: runtime, now: Date().timeIntervalSince1970)
         lock.unlock()
     }
 
@@ -204,21 +206,23 @@ struct DockerCPUHistory {
     private var previous: [String: Observation] = [:]
     private var slices: [Slice] = []
 
-    mutating func record(_ observations: [Observation], runtime: String?, now: Double) {
+    mutating func record(_ observations: [Observation], listed: Set<String>, runtime: String?, now: Double) {
         if let runtime, runtime != self.runtime {
             self.runtime = runtime
             previous.removeAll()
             slices.removeAll()
         }
-        // Missing samples break the chain. Retain completed intervals through
-        // temporary disconnects and after a container exits.
+        // A cumulative counter can bridge a brief failed stats call for a
+        // container still in the inventory. Drop baselines for departed rows.
+        previous = previous.filter { id, sample in
+            runtime != nil && listed.contains(id) && now - sample.time <= DockerContainers.maximumCPUGap
+        }
         for sample in observations where runtime != nil {
-            guard let before = previous[sample.id], sample.ns > before.ns,
+            let before = previous.updateValue(sample, forKey: sample.id)
+            guard let before, sample.ns > before.ns,
                   sample.time > before.time, sample.time - before.time <= DockerContainers.maximumCPUGap else { continue }
             slices.append(Slice(sample: sample, start: before.time, coreSeconds: Double(sample.ns - before.ns) / 1e9))
         }
-        previous = runtime == nil ? [:]
-            : Dictionary(observations.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
         slices.removeAll { $0.sample.time <= now - DaemonAPI.ringWindow }
     }
 
