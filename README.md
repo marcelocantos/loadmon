@@ -161,6 +161,13 @@ dashes (JSON null). Container usage is separate from the host's disk I/O
 and filesystem occupancy. The endpoint returns up to 24 running containers
 and includes the total running count. Docker is optional.
 
+Culprits lists container CPU separately when Loadmon can match the local
+socket to OrbStack or Docker Desktop and measure that runtime's host CPU.
+Loadmon transfers the container's share out of the runtime's workload total
+for the selected window, up to the CPU measured on the host. Process details
+show raw macOS measurements. The transfer uses recent samples collected
+since the daemon started and builds up as the daemon samples the engine.
+
 To run the OrbStack journey, have the local `ubuntu:24.04` image available
 and run `LOADMON_DOCKER_JOURNEY=1 swift test --filter journeyLoadmonReportsRealOrbStackContainerCounters`.
 It starts and removes one resource-capped test container.

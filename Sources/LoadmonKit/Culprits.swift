@@ -69,7 +69,7 @@ public struct MachineLoad: Codable, Equatable, Sendable {
 /// One workload's use over the window.
 public struct WorkloadLoad: Codable, Equatable, Sendable {
     public var key: String
-    /// `t3`, `claude`, `agent`, `owner`, `app` or `svc`.
+    /// `t3`, `claude`, `agent`, `owner`, `app`, `svc` or `container`.
     public var kind: String
     public var title: String
     /// The T3 thread's own title, once T3 has been asked.
@@ -119,6 +119,7 @@ public struct WorkloadLoad: Codable, Equatable, Sendable {
         case "agent": return "Agent"
         case "owner": return "Owner"
         case "app": return "App"
+        case "container": return "Container"
         default: return "Service"
         }
     }

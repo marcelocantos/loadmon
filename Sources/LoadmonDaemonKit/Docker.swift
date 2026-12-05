@@ -2,10 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Foundation
+import LoadmonKit
 
 /// Samples Docker's local Engine API independently of HTTP requests.
 final class DockerContainers {
     private static let snapshotSeconds = 10
+    static let maximumCPUGap = Double(3 * snapshotSeconds)
     private static let maxStats = 24
     private static let statsConcurrency = 8
     private static let responseLimit = 2 * 1024 * 1024
@@ -13,6 +15,7 @@ final class DockerContainers {
     private let sockets: [String]
     private let lock = NSLock()
     private var latest: [String: Any] = ["available": false, "containers": []]
+    private var cpu = DockerCPUHistory()
     private let timer = DispatchSource.makeTimerSource(
         queue: DispatchQueue(label: "loadmon-docker", qos: .utility)
     )
@@ -36,10 +39,24 @@ final class DockerContainers {
     }
 
     private func refresh() {
-        let document = read()
+        let (document, runtime) = read()
         lock.lock()
         latest = document
+        let observations = (document["containers"] as? [[String: Any]] ?? []).compactMap { row -> DockerCPUHistory.Observation? in
+            guard let id = row["id"] as? String, let name = row["name"] as? String,
+                  let stats = row["stats"] as? [String: Any], let ns = stats["cpu_total_ns"] as? UInt64,
+                  let time = stats["sampled_at"] as? Double else { return nil }
+            return .init(id: id, name: name, time: time, ns: ns)
+        }
+        cpu.record(observations, runtime: runtime, now: Date().timeIntervalSince1970)
         lock.unlock()
+    }
+
+    func attributeCPU(_ loads: [WorkloadLoad], since: Double, until: Double) -> [WorkloadLoad] {
+        lock.lock()
+        let history = cpu
+        lock.unlock()
+        return history.attribute(loads, since: since, until: until)
     }
 
     private struct Container: Decodable {
@@ -48,7 +65,7 @@ final class DockerContainers {
         let Image: String
     }
 
-    private func read() -> [String: Any] {
+    private func read() -> ([String: Any], String?) {
         var connected: (socket: String, containers: [Container])?
         for socket in sockets where FileManager.default.fileExists(atPath: socket) {
             if let data = get("/containers/json", socket: socket),
@@ -58,7 +75,7 @@ final class DockerContainers {
             }
         }
         guard let (socket, inventory) = connected else {
-            return ["available": false, "containers": []]
+            return (["available": false, "containers": []], nil)
         }
         let rows = inventory.prefix(Self.maxStats).map { container -> [String: Any] in
             [
@@ -79,17 +96,27 @@ final class DockerContainers {
                 let id = inventory[index].Id
                 guard id.utf8.count == 64, id.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
                       let data = get("/containers/\(id)/stats?stream=false", socket: socket),
-                      let stats = Self.stats(data) else { return }
+                      var stats = Self.stats(data) else { return }
+                stats["sampled_at"] = Date().timeIntervalSince1970
                 results.lock()
                 sampled[index]["stats"] = stats
                 results.unlock()
             }
         }
-        return [
+        // The default socket may be a symlink into one of these runtimes.
+        let resolved = URL(fileURLWithPath: socket).resolvingSymlinksInPath()
+        let homeURL = URL(fileURLWithPath: home).resolvingSymlinksInPath()
+        let runtime: String?
+        switch resolved.path {
+        case homeURL.appendingPathComponent(".orbstack/run/docker.sock").path: runtime = "app:OrbStack"
+        case homeURL.appendingPathComponent(".docker/run/docker.sock").path: runtime = "app:Docker"
+        default: runtime = nil
+        }
+        return ([
             "available": true, "sampled_at": Date().timeIntervalSince1970,
             "stats_limit": Self.maxStats, "container_count": inventory.count,
             "containers": sampled
-        ]
+        ], runtime)
     }
 
     private func get(_ path: String, socket: String) -> Data? {
@@ -124,7 +151,8 @@ final class DockerContainers {
         let online = counter(cpu, "online_cpus")
         let perCPU = (cpu?["cpu_usage"] as? [String: Any])?["percpu_usage"] as? [Any]
         let cpuCount = online.flatMap { $0 > 0 ? $0 : nil } ?? UInt64(perCPU?.count ?? 0)
-        if let total = counter(cpu?["cpu_usage"] as? [String: Any], "total_usage"),
+        let total = counter(cpu?["cpu_usage"] as? [String: Any], "total_usage")
+        if let total,
            let before = counter(prior?["cpu_usage"] as? [String: Any], "total_usage"),
            let system = counter(cpu, "system_cpu_usage"),
            let priorSystem = counter(prior, "system_cpu_usage"),
@@ -146,6 +174,7 @@ final class DockerContainers {
 
         return [
             "cpu_cores": cores as Any? ?? NSNull(),
+            "cpu_total_ns": total as Any? ?? NSNull(),
             "memory_bytes": used as Any? ?? NSNull(),
             "memory_limit_bytes": counter(memory, "limit") as Any? ?? NSNull(),
             "network_rx_bytes": networks.flatMap { sum($0.values.compactMap { counter($0, "rx_bytes") }) } as Any? ?? NSNull(),
@@ -154,5 +183,70 @@ final class DockerContainers {
             "block_write_bytes": blockBytes("write") as Any? ?? NSNull(),
             "pids": counter(body["pids_stats"] as? [String: Any], "current") as Any? ?? NSNull()
         ]
+    }
+}
+
+struct DockerCPUHistory {
+    struct Observation {
+        let id: String
+        let name: String
+        let time: Double
+        let ns: UInt64
+    }
+
+    private struct Slice {
+        let sample: Observation
+        let start: Double
+        let coreSeconds: Double
+    }
+
+    private var runtime: String?
+    private var previous: [String: Observation] = [:]
+    private var slices: [Slice] = []
+
+    mutating func record(_ observations: [Observation], runtime: String?, now: Double) {
+        if let runtime, runtime != self.runtime {
+            self.runtime = runtime
+            previous.removeAll()
+            slices.removeAll()
+        }
+        // Missing samples break the chain. Retain completed intervals through
+        // temporary disconnects and after a container exits.
+        for sample in observations where runtime != nil {
+            guard let before = previous[sample.id], sample.ns > before.ns,
+                  sample.time > before.time, sample.time - before.time <= DockerContainers.maximumCPUGap else { continue }
+            slices.append(Slice(sample: sample, start: before.time, coreSeconds: Double(sample.ns - before.ns) / 1e9))
+        }
+        previous = runtime == nil ? [:]
+            : Dictionary(observations.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
+        slices.removeAll { $0.sample.time <= now - DaemonAPI.ringWindow }
+    }
+
+    func attribute(_ loads: [WorkloadLoad], since: Double, until: Double) -> [WorkloadLoad] {
+        guard let runtime, let index = loads.firstIndex(where: { $0.key == runtime }),
+              loads[index].cores > 0, until > since else { return loads }
+        var containers: [String: WorkloadLoad] = [:]
+        for slice in slices {
+            let overlap = min(until, slice.sample.time) - max(since, slice.start)
+            guard overlap > 0 else { continue }
+            let key = "container:" + slice.sample.id
+            var load = containers[key] ?? WorkloadLoad(key: key, kind: "container", title: slice.sample.name)
+            load.title = slice.sample.name
+            load.cores += slice.coreSeconds * overlap / (slice.sample.time - slice.start) / (until - since)
+            containers[key] = load
+        }
+        let total = containers.values.reduce(0) { $0 + $1.cores }
+        guard total > 0 else { return loads }
+        // Guest and host clocks measure different things. Transfer at most
+        // the CPU that the host actually charged to this runtime.
+        let transferred = min(total, loads[index].cores)
+        var result = loads
+        result[index].cores -= transferred
+        result += containers.values.map { value in
+            var load = value
+            load.cores *= transferred / total
+            return load
+        }
+        return result
     }
 }

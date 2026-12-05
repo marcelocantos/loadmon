@@ -16,7 +16,7 @@ public struct DaemonAPI {
 
     public let daemon: Daemon
     public let disk: () -> OccupancyView?
-    private let docker: DockerContainers
+    let docker: DockerContainers
 
     public init(daemon: Daemon, disk: @escaping () -> OccupancyView?) {
         self.daemon = daemon

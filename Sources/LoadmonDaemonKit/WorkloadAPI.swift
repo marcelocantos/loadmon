@@ -278,7 +278,7 @@ extension DaemonAPI {
         }
         let computed = totals(window: requested, now: now)
         let seconds = computed.seconds
-        let loads = computed.rows.map { row -> WorkloadLoad in
+        let hostLoads = computed.rows.map { row -> WorkloadLoad in
             let driver = row["driver"] as? [String: Any]
             return WorkloadLoad(
                 key: row["key"] as? String ?? "", kind: row["kind"] as? String ?? "", title: row["title"] as? String ?? "",
@@ -289,6 +289,7 @@ extension DaemonAPI {
                 readBytes: DaemonAPI.number(row, "read_bytes"),
                 liveProcesses: (row["live_processes"] as? Int) ?? 0, incidentsOpen: (row["incidents_open"] as? Int) ?? 0)
         }
+        let loads = docker.attributeCPU(hostLoads, since: now - seconds, until: now)
         let system = daemon.systemTotals(since: now - seconds)
         let usedCores = system.coreSeconds / seconds
         let state = daemon.detector.pressure

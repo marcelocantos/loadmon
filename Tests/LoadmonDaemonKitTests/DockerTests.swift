@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Foundation
+import LoadmonKit
 import Testing
 @testable import LoadmonDaemonKit
 
@@ -18,6 +19,7 @@ import Testing
     """.utf8)
     let stats = try #require(DockerContainers.stats(data))
     #expect(stats["cpu_cores"] as? Double == 2)
+    #expect(stats["cpu_total_ns"] as? UInt64 == 900)
     #expect(stats["memory_bytes"] as? UInt64 == 700)
     #expect(stats["memory_limit_bytes"] as? UInt64 == 1000)
     #expect(stats["network_rx_bytes"] as? UInt64 == 79)
@@ -25,6 +27,27 @@ import Testing
     #expect(stats["block_read_bytes"] as? UInt64 == 24)
     #expect(stats["block_write_bytes"] as? UInt64 == 12)
     #expect(stats["pids"] as? UInt64 == 3)
+}
+
+@Test func dockerCPUTransfersOnlyOverlappingMeasuredRuntimeCPU() throws {
+    var history = DockerCPUHistory()
+    let runtime = "app:OrbStack"
+    history.record([.init(id: "a", name: "build", time: 10, ns: 0)], runtime: runtime, now: 10)
+    history.record([.init(id: "a", name: "build", time: 20, ns: 5_000_000_000)], runtime: runtime, now: 20)
+    history.record([.init(id: "a", name: "build", time: 30, ns: 0)], runtime: runtime, now: 30)
+    let host = WorkloadLoad(key: runtime, kind: "app", title: "OrbStack", cores: 1, memBytes: 100)
+    let split = history.attribute([host], since: 15, until: 35)
+    #expect(split.first?.cores == 0.875)
+    #expect(split.first?.memBytes == 100)
+    #expect(split.last?.key == "container:a")
+    #expect(split.last?.cores == 0.125)
+
+    var smallerHost = host
+    smallerHost.cores = 0.25
+    let capped = history.attribute([smallerHost], since: 10, until: 20)
+    #expect(capped.first?.cores == 0)
+    #expect(capped.last?.cores == 0.25)
+    #expect(history.attribute([], since: 10, until: 20).isEmpty)
 }
 
 @Test func dockerStatsKeepsUnavailableMetricsDistinctFromMeasuredZero() throws {

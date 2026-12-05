@@ -216,7 +216,9 @@ struct CulpritsView: View {
             parts.append(CulpritFormat.place(cwd, home: home))
         }
         if let top { parts.append("mostly \(top.name)") }
-        parts.append("\(load.liveProcesses) process\(load.liveProcesses == 1 ? "" : "es")")
+        if load.kind != "container" {
+            parts.append("\(load.liveProcesses) process\(load.liveProcesses == 1 ? "" : "es")")
+        }
         return parts.joined(separator: " · ")
     }
 

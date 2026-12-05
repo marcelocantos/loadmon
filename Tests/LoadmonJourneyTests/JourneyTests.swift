@@ -742,16 +742,27 @@ func journeyLoadmonReportsRealOrbStackContainerCounters() throws {
         guard object["available"] as? Bool == true else { throw URLError(.resourceUnavailable) }
         return try #require(object["containers"] as? [[String: Any]])
     }
-    try #require(waitUntil(15) {
+    var lastContainer: [String: Any]?
+    let countersReported = waitUntil(25) {
         guard let row = (try? rows())?.first(where: { $0["id"] as? String == id }),
               row["name"] as? String == name, let stats = row["stats"] as? [String: Any] else { return false }
+        lastContainer = row
         return (stats["cpu_cores"] as? Double ?? 0) > 0
             && (stats["memory_bytes"] as? Int ?? 0) > 0
             && stats["memory_limit_bytes"] as? Int == 64 << 20
             && stats["network_rx_bytes"] is NSNumber && stats["network_tx_bytes"] is NSNumber
             && (stats["block_write_bytes"] as? Int ?? 0) >= 16 << 20
             && (stats["pids"] as? Int ?? 0) >= 1
-    }, "Loadmon did not report the live workload's container counters")
+    }
+    try #require(countersReported, "Loadmon did not report the live workload's container counters: \(String(describing: lastContainer))")
+    try #require(waitUntil(25) {
+        let workloads = journey.object("/v1/culprits?window=60&limit=100")?["workloads"] as? [[String: Any]]
+        return workloads?.contains { row in
+            guard let load = row["load"] as? [String: Any] else { return false }
+            return load["key"] as? String == "container:" + id
+                && load["title"] as? String == name && (load["cores"] as? Double ?? 0) > 0
+        } == true
+    }, "The busy container did not appear in Culprits")
     let stopped = try docker(["rm", "-f", id])
     try #require(stopped.status == 0)
     removed = true
