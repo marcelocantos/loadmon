@@ -190,6 +190,11 @@ during sampling or whose counters are inaccessible may be absent.
 The stream is ready for a consumer. Automatic startup, transport, and
 macOS attribution are tracked under 🎯T48.
 
+The C++ collector emits the same versioned frames and takes the same
+arguments, using the canonical hyphenated guest UUID. Cross-build the
+Windows ARM64 executable with
+`zig c++ -target aarch64-windows-gnu -std=c++20 -O2 Sources/LoadmonWindowsNative/main.cpp -lole32 -o LoadmonWindowsNative.exe`.
+
 ## Build
 
 ```
