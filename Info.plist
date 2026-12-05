@@ -28,5 +28,14 @@
 	<true/>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key>
+            <string>com.marcelocantos.loadmon.panel</string>
+            <key>CFBundleURLSchemes</key>
+            <array><string>loadmon</string></array>
+        </dict>
+    </array>
 </dict>
 </plist>

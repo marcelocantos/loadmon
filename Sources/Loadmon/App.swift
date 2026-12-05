@@ -69,6 +69,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let systemProbe = SystemProbeController()
     private var timer: Timer?
     private let toolTip = StatusToolTip()
+    private var pendingURLs: [URL] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let item = NSStatusBar.system.statusItem(withLength: 28)
@@ -95,6 +96,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         model.refresh()
         try? SMAppService.mainApp.register()
+        let urls = pendingURLs
+        pendingURLs.removeAll()
+        application(NSApp, open: urls)
     }
 
     func popoverDidClose(_ notification: Notification) {
@@ -136,12 +140,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
-    private func togglePopover() {
-        guard let button = statusItem?.button, let popover else { return }
-        if popover.isShown {
-            popover.performClose(nil)
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard popover != nil else {
+            pendingURLs.append(contentsOf: urls)
             return
         }
+        for url in urls where url.scheme == "loadmon" {
+            let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            switch url.host {
+            case "open":
+                showPopover()
+            case "focus":
+                guard let value = query.first(where: { $0.name == "pid" })?.value,
+                      let pid = Int32(value), pid > 0 else { continue }
+                showPopover()
+                model.focusProcess(pid: pid)
+            case "window":
+                guard let value = query.first(where: { $0.name == "seconds" })?.value,
+                      let seconds = Double(value),
+                      CulpritWindow.choices.contains(where: { $0.seconds == seconds }) else { continue }
+                model.culpritWindow = seconds
+            default:
+                break
+            }
+        }
+    }
+
+    private func togglePopover() {
+        if popover?.isShown == true {
+            popover?.performClose(nil)
+        } else {
+            showPopover()
+        }
+    }
+
+    private func showPopover() {
+        guard let button = statusItem?.button, let popover, !popover.isShown else { return }
         NSApp.activate()
         model.setDetail(true)
         syncSystemProbeState()
@@ -359,6 +393,25 @@ final class DashboardModel: ObservableObject {
         status = ""
         if detail { refreshHistory() }
         onChange?()
+    }
+
+    private var focusRequest: URLSessionDataTask?
+
+    func focusProcess(pid: Int32) {
+        focusRequest?.cancel()
+        let url = URL(string: "http://127.0.0.1:18746/v1/processes")!
+        focusRequest = DaemonClient.session.dataTask(with: url) { [weak self] data, _, _ in
+            guard let data,
+                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let rows = object["processes"] as? [[String: Any]],
+                  let row = rows.first(where: { ($0["pid"] as? NSNumber)?.int32Value == pid }),
+                  let node = Self.decodeNode(row) else { return }
+            DispatchQueue.main.async {
+                guard let self, self.focus?.id != node.id else { return }
+                self.selectProcess(node)
+            }
+        }
+        focusRequest?.resume()
     }
 
     func selectProcess(_ node: ProcessNode) {
