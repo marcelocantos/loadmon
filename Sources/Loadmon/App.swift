@@ -157,6 +157,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             switch url.host {
             case "open":
                 showPopover()
+            case "close":
+                if popover?.isShown == true {
+                    popover?.performClose(nil)
+                }
             case "focus":
                 guard let value = query.first(where: { $0.name == "pid" })?.value,
                       let pid = Int32(value), pid > 0 else { continue }
