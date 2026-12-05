@@ -23,7 +23,7 @@ mapping. The process tree shows each job as a separate `[pueue]` branch. A
 recognised `T3CODE_THREAD_ID`, `CLAUDE_CODE_SESSION_ID`, or `LOADMON_OWNER`
 stamp in the job root's readable environment charges that initiator's workload.
 Jobs without a readable stamp get their own workload for the lifetime of the
-job's root process.
+job's root process, stored as `job:<tag>:<pid>-<start>` (rule 9).
 
 Processes are sorted by
 
@@ -45,6 +45,7 @@ Every process belongs to one workload: whatever drives it. The daemon reads thre
 4. A `claude`, `codex` or `grok` process started some other way is its own workload (`agent:<name>:<pid>-<start>`).
 5. Otherwise a process belongs to its parent's workload, recorded when it was first seen, so a dev server keeps its owner after its shell exits. A process started by supervisord is its own workload, not its parent's. A launchd job has pid 1 as its parent and is its own responsible process, so it is its own workload too.
 6. Failing that, to the process macOS holds responsible for it, then to the app bundle it runs from (`app:<name>`), then to its program name (`svc:<name>`).
+7. A job started by a configured orchestrator with no readable stamp is `job:<tag>:<pid>-<start>` (rule 9). Its descendants inherit that workload.
 
 `/v1/coverage` says how much of the machine's CPU, memory and writes those rules account for.
 

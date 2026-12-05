@@ -179,6 +179,55 @@ func samplerRetriesWorkloadFoldsWhileSystemHistoryAdvances(atShutdown: Bool) asy
     #expect(series.allSatisfy { $0.cpuMs == 1_000 })
 }
 
+@Test func rejectedWorkloadIndexKeepsDetectorLevelAndFreshGauges() async throws {
+    let fixture = try SamplerFixture()
+    defer { fixture.close() }
+    let sql = try SQLiteDB(path: fixture.daemon.options.databasePath)
+    defer { sql.close() }
+    try sql.exec("""
+        CREATE TRIGGER reject_fold BEFORE INSERT ON proc_1m
+        BEGIN SELECT RAISE(ABORT, 'injected write failure'); END;
+        """)
+    var reading = SystemReading(mono: 0, cpuBusy: 0, cpuTotal: 0, gpuDevice: 40, gpuTimeByPid: [:],
+                                diskReadTime: 0, diskWriteTime: 0, diskReadBytes: 0, diskWriteBytes: 0,
+                                diskDevice: "disk0", netRx: 0, netTx: 0, netIface: "en0", linkMbps: 1_000, wifi: false)
+    let disk = VolumeSpace(freeBytes: 50 << 30, totalBytes: 100 << 30, usedPercent: 50)
+    func tick(_ minute: Int) {
+        let seconds = UInt64(minute) * UInt64(Defaults.foldSeconds)
+        reading.mono = seconds * 1_000_000_000
+        reading.cpuBusy = UInt32(minute * 25)
+        reading.cpuTotal = UInt32(minute * 100)
+        reading.gpuDevice = 40
+        reading.diskReadTime = seconds * 1_000_000_000 / 5
+        reading.netRx = seconds * 12_500_000
+        fixture.kernel.burn(fixture.pid, minute == 0 ? 0 : 1_000_000_000)
+        fixture.daemon.tick(reading: reading, now: fixture.start + Double(seconds), source: fixture.kernel) { _ in disk }
+    }
+    for minute in 0...Defaults.foldsPerWrite { tick(minute) }
+    let deadline = ContinuousClock.now + .seconds(10)
+    while fixture.daemon.snapshot().foldError == nil, ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    let snap = fixture.daemon.snapshot()
+    let sample = try #require(snap.tick?.sample)
+    // lastFoldAt is the real clock; the fixture's tick time is not. Judge the line at the write.
+    let now = try #require(snap.lastFoldAt)
+    let line = DaemonAPI.healthLine(snap, schema: fixture.daemon.database.schemaVersion, now: now)
+    #expect(snap.foldError?.contains("injected write failure") == true)
+    #expect(DaemonAPI.staleReason(snap, now: now)?.hasPrefix("the last write failed:") == true)
+    #expect(line.hasPrefix("stale "))
+    #expect(sample.cpu == 25)
+    #expect(sample.gpu == 40)
+    #expect(abs(sample.net - 10) < 0.05)
+    #expect(abs(sample.diskIO - 20) < 0.05)
+    #expect(line.contains(String(format: "cpu=%.1f gpu=%.1f net=%.1f disk=%.1f", sample.cpu, sample.gpu, sample.net, sample.diskIO)))
+    #expect(snap.lastFoldRows > 0)
+    #expect(line.contains("rows=\(snap.lastFoldRows)"))
+    #expect(snap.level == fixture.daemon.detector.pressure.level)
+    #expect(["ok", "busy", "critical"].contains(snap.level.rawValue))
+    #expect(line.contains("level=\(snap.level.rawValue)"))
+}
+
 @Test func samplerWaitsForAFirstSuccessfulListing() throws {
     let fixture = try SamplerFixture()
     defer { fixture.close() }

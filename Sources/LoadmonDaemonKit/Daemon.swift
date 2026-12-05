@@ -16,7 +16,7 @@ public enum Defaults {
     public static let graphSeconds = TimeScale.distantAge
     public static let detailRequestSeconds = 10.0
     public static let detailNetPercent = 50.0
-    /// No fold for this many fold periods means the writer is broken.
+    /// No committed capture index for this many write batches means the writer is broken.
     public static let staleFolds: Int64 = 2
 }
 

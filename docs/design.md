@@ -653,7 +653,7 @@ CREATE TABLE workload (
   id         INTEGER PRIMARY KEY,
   key        TEXT    NOT NULL UNIQUE,
   kind       TEXT    NOT NULL,
-  rule       INTEGER NOT NULL CHECK (rule IN (1, 2, 3, 4, 7, 8)),
+  rule       INTEGER NOT NULL CHECK (rule IN (1, 2, 3, 4, 7, 8, 9)),
   title      TEXT    NOT NULL DEFAULT '',
   first_seen INTEGER NOT NULL,
   last_seen  INTEGER NOT NULL,
@@ -729,6 +729,8 @@ CREATE TABLE incident_event (
   detail      TEXT    NOT NULL    -- JSON
 );
 ```
+
+Rule 9 is an unstamped orchestrator job (section 7.3). Shipped schema steps 1 and 2 do not allow it: step 1's `workload.rule` check and step 2's `rule_1m.rule` check stop at 8. Schema step 13 rebuilds `workload` and `rule_1m` so both checks allow 9.
 
 Disk tables are in section 16.
 
@@ -955,9 +957,13 @@ ok cpu=51.3 gpu=0.0 net=0.0 disk=3.9 age=0s writer=user mem=64.2 schema=6 instal
 
 `mem`, `schema`, `installed`, `rows` arrive in phase 1; `level`,
 `incidents` in phase 4 (`mode` went with the notifier in schema 6). `installed` is the modification time of the
-running executable, read once at startup. `rows` is the number of rows in
-the last fold's transaction; when no fold has committed for two fold
-periods the first word is `stale`. `config=bad` is appended while true.
+running executable, read once at startup. `rows` is the row-operation count from the
+most recent capture indexing pass that committed, including attempted inserts
+that made no change, and it is 0 until that pass commits in this process.
+System samples are indexed every fold, and workload folds are normally indexed
+every five. `stale` means the latest sample is over fifteen
+seconds old, the last capture index failed, or nothing has committed for two
+write batches plus one tick (605 seconds at the defaults). `config=bad` is appended while true.
 
 ### 13.3 Graph and status (for the app)
 

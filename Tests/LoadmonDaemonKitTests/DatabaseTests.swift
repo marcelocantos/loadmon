@@ -300,6 +300,48 @@ func storageCountsUnusedReservationsWithoutDoubleCountingSharedSpace(shared: UIn
     #expect(parent == 7)
 }
 
+@Test func schemaElevenMigratesExistingStorageAsUnknown() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("loadmon-db-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let path = root.appendingPathComponent("loadmon.sqlite").path
+    let prior: Int64 = 50
+    // A schema-11 database already has storage percentages, and no writable-space flag.
+    do {
+        let old = try SQLiteDB(path: path)
+        try old.exec("PRAGMA journal_mode = WAL")
+        try old.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID")
+        for step in Schema.steps.prefix(11) { try old.exec(step) }
+        try old.exec("""
+            INSERT INTO meta VALUES ('schema_version', '11');
+            INSERT INTO sys_5s (ts, cpu, gpu, net, disk_io, mem, mem_pressure, swap_bytes, disk_free_bytes,
+                                net_bytes, disk_bytes, swap_allocated_bytes, external_disk_io,
+                                internal_disk_used, external_disk_used)
+            VALUES (\(prior), 10, 1, 2, 3, 40, 1, 5, 100, 7, 9, 0, 4, 70, 80);
+            """)
+        old.close()
+    }
+    let db = try Database(path: path)
+    defer { db.close() }
+    #expect(db.schemaVersion == Schema.version)
+    let priorRow = try #require(db.sysSamples(from: prior - 1, to: prior, limit: 10).rows.first)
+    #expect(priorRow.internalDiskUsed == nil)
+    #expect(priorRow.externalDiskUsed == nil)
+    let check = try SQLiteDB(path: path, readOnly: true)
+    defer { check.close() }
+    #expect(try check.scalarInt("SELECT storage_writable_space FROM sys_5s WHERE ts = ?", [.int(prior)]) == 0)
+
+    let minute: Int64 = 60
+    var current = sample(minute + 5)
+    current.internalDiskUsed = 11
+    current.externalDiskUsed = 22
+    _ = try db.writeMinute(samples: [current], batch: FoldBatch(minute: minute))
+    let written = try #require(db.sysSamples(from: prior, to: minute + 5, limit: 10).rows.first)
+    #expect(written.internalDiskUsed == 11)
+    #expect(written.externalDiskUsed == 22)
+    #expect(try check.scalarInt("SELECT storage_writable_space FROM sys_5s WHERE ts = ?", [.int(minute + 5)]) == 1)
+}
+
 @Test func swapAllocationIsStoredPerSampleAndUnknownStaysNull() throws {
     let (db, root) = try tempDatabase()
     defer { db.close(); try? FileManager.default.removeItem(at: root) }
