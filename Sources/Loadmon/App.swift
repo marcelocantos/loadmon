@@ -957,8 +957,7 @@ struct Dashboard: View {
     @ObservedObject var model: DashboardModel
     var onConfigureSystemProbe: () -> Void = {}
     @State private var tab = BoardTab.culprits
-    @AppStorage("historySmoothingPreview") private var smoothHistory = true
-    @AppStorage("historySmoothingPixels") private var smoothingPixels = 2.5
+    private static let historySmoothingPixels = 2.5
     /// Series switched off in the legend, by index into `Palette.channels`.
     @State private var hidden: Set<Int> = []
 
@@ -1034,22 +1033,9 @@ struct Dashboard: View {
     private var graph: some View {
         VStack(alignment: .leading, spacing: 4) {
             graphLegend
-            HistoryGraph(bins: model.bins, hidden: hidden, smoothingPixels: smoothHistory ? smoothingPixels : 0)
+            HistoryGraph(bins: model.bins, hidden: hidden, smoothingPixels: Self.historySmoothingPixels)
                 .frame(height: 200)
             timeAxis
-            HStack(spacing: 8) {
-                Toggle("Smoothing", isOn: $smoothHistory)
-                    .toggleStyle(.checkbox)
-                Slider(value: $smoothingPixels, in: 0.5...5, step: 0.1) {
-                    Text("Gaussian standard deviation in pixels")
-                }
-                .labelsHidden()
-                .disabled(!smoothHistory)
-                Text("\(smoothingPixels, specifier: "%.1f") px")
-                    .monospacedDigit()
-                    .frame(width: 40, alignment: .trailing)
-            }
-            .font(.caption)
             if let reading = model.reading, !model.daemonDown {
                 Text("Net \(RateFormat.bytesPerSecond(reading.netBytesPerSec)) · Internal \(RateFormat.bytesPerSecond(reading.diskBytesPerSec)) · Disk lines show I/O time")
                     .font(.caption2)
@@ -1162,7 +1148,7 @@ struct Dashboard: View {
                 }
             }
             HistoryGraph(bins: model.focusBins, hidden: [2, 3, 5, 6, 7], focused: true,
-                         smoothingPixels: smoothHistory ? smoothingPixels : 0)
+                         smoothingPixels: Self.historySmoothingPixels)
                 .frame(height: 150)
             timeAxis
             Text("CPU (including children it reaped), GPU and memory for this process. Select the row again to close this graph.")
