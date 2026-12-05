@@ -101,6 +101,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         application(NSApp, open: urls)
     }
 
+    func popoverDidShow(_ notification: Notification) {
+        // Start keyboard navigation at the window rather than selecting a control on open.
+        if let window = popover?.contentViewController?.view.window {
+            window.makeFirstResponder(nil)
+        }
+    }
+
     func popoverDidClose(_ notification: Notification) {
         model.setDetail(false)
         popover?.contentViewController = nil
