@@ -625,3 +625,23 @@ func aLongShutdownPreservesUnfoldedProcessHoursWithinRetention(checkpointExists:
     _ = try db.indexWorkloadCapture(workloads.records())
     #expect(try sql.scalarInt("SELECT cpu_ms FROM rule_1m WHERE rule = 9") == 70)
 }
+
+@Test func fiveSecondSpikeKeepsItsAreaAcrossMovingLogColumns() {
+    let spikeEnd = 2_000.0
+    let samples = (1...800).map { tick in
+        let end = Double(tick) * 5
+        return GraphPoint(ts: end, values: [end == spikeEnd ? 80 : 0], elapsed: 5)
+    }
+    let columns = TimeScale.columns
+    for age in stride(from: 10, through: 300, by: 5) {
+        let now = spikeEnd + Double(age)
+        let curve = Daemon.bin(samples, now: now, columns: columns, series: 1)
+        var area = 0.0
+        for index in 0..<columns {
+            let duration = TimeScale.age(fraction: Double(index) / Double(columns))
+                - TimeScale.age(fraction: Double(index + 1) / Double(columns))
+            area += (curve[index]?.first ?? 0) * duration
+        }
+        #expect(abs(area - 400) < 1e-7, "Spike area at age \(age) seconds")
+    }
+}

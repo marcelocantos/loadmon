@@ -528,7 +528,7 @@ public final class Daemon: @unchecked Sendable {
                 let cpu = clamp(100 * Double(row.cpuMs + row.reapedMs) / 1000 / minute / ncpu)
                 let gpu = clamp(100 * Double(row.gpuMs) / 1000 / minute)
                 let mem = ram > 0 ? clamp(100 * Double(row.memMB << 20) / ram) : 0
-                points.append(GraphPoint(ts: Double(row.ts) + minute, values: [cpu, gpu, 0, 0, mem, 0]))
+                points.append(GraphPoint(ts: Double(row.ts) + minute, values: [cpu, gpu, 0, 0, mem, 0], elapsed: minute))
             }
         }
         // The ring is sparse: a tick with nothing moving is absent. Fill those ticks with zero
@@ -540,7 +540,7 @@ public final class Daemon: @unchecked Sendable {
             guard var at = cursor else { return }
             while at + step < ts - step / 2 {
                 at += step
-                points.append(GraphPoint(ts: at, values: [0, 0, 0, 0, lastMem, 0]))
+                points.append(GraphPoint(ts: at, values: [0, 0, 0, 0, lastMem, 0], elapsed: step))
             }
         }
         for point in ring {
@@ -550,7 +550,7 @@ public final class Daemon: @unchecked Sendable {
             let cpu = clamp(100 * Double(usage.cpuNs &+ usage.reapedNs) / tickNs / ncpu)
             let gpu = clamp(100 * Double(usage.gpuNs) / tickNs)
             lastMem = ram > 0 ? clamp(100 * Double(usage.memBytes) / ram) : 0
-            points.append(GraphPoint(ts: point.ts, values: [cpu, gpu, 0, 0, lastMem, 0]))
+            points.append(GraphPoint(ts: point.ts, values: [cpu, gpu, 0, 0, lastMem, 0], elapsed: point.elapsed))
             cursor = point.ts
         }
         if live { fill(until: now + step) }
@@ -971,33 +971,38 @@ public final class Daemon: @unchecked Sendable {
                 sample.internalDiskUsed ?? .nan, sample.externalDiskUsed ?? .nan]
     }
 
-    /// Averages the points that fall in each log column. A column narrower than one
-    /// tick repeats the tick that covers it, as `GraphSeries.bins` does.
+    /// A sample describes the interval ending at its timestamp. Average by the
+    /// measured seconds that overlap each column, preserving gaps in coverage.
     static func bin(_ points: [GraphPoint], now: Double, columns: Int, series: Int) -> [[Double]?] {
         guard columns > 0 else { return [] }
-        var edges = [Double](repeating: 0, count: columns + 1)
-        for index in 0...columns {
-            edges[index] = now - TimeScale.age(fraction: Double(index) / Double(columns))
-        }
+        let edges = (0...columns).map { now - TimeScale.age(fraction: Double($0) / Double(columns)) }
         var out = [[Double]?](repeating: nil, count: columns)
-        // Points are in time order, so one pass with a moving window is enough.
         var cursor = 0
         for column in 0..<columns {
-            let start = edges[column] - TimeScale.interval
+            let start = edges[column]
             let end = edges[column + 1]
             while cursor < points.count, points[cursor].ts <= start { cursor += 1 }
-            var sums = [Double](repeating: 0, count: series)
-            var counts = [Int](repeating: 0, count: series)
+            var areas = [Double](repeating: 0, count: series)
+            var covered = [Double](repeating: 0, count: series)
             var index = cursor
-            while index < points.count, points[index].ts <= end {
-                for s in 0..<series where points[index].values[s].isFinite {
-                    sums[s] += points[index].values[s]
-                    counts[s] += 1
+            while index < points.count {
+                let point = points[index]
+                // A delayed or rounded timestamp can put two measurements over
+                // the same instant. Count that instant only in the earlier one.
+                let previousEnd = index > 0 ? points[index - 1].ts : -.infinity
+                let sampleStart = max(previousEnd, point.ts - (point.elapsed ?? TimeScale.interval))
+                guard sampleStart < end else { break }
+                let overlap = min(end, point.ts) - max(start, sampleStart)
+                if overlap > 0 {
+                    for s in 0..<series where point.values[s].isFinite {
+                        areas[s] += point.values[s] * overlap
+                        covered[s] += overlap
+                    }
                 }
                 index += 1
             }
-            if index > cursor {
-                out[column] = zip(sums, counts).map { $1 == 0 ? .nan : $0 / Double($1) }
+            if covered.contains(where: { $0 > 0 }) {
+                out[column] = zip(areas, covered).map { $1 > 0 ? $0 / $1 : .nan }
             }
         }
         return out
