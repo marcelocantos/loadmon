@@ -35,6 +35,7 @@ struct CulpritsView: View {
     /// Opens a T3 thread in T3 Code.
     var open: (URL) -> Void = { NSWorkspace.shared.open($0) }
     @State private var expanded: Set<String>
+    @State private var hoveredIncident: String?
 
     init(report: CulpritReport?, window: Binding<Double>, home: String, rootProbe: Bool = false,
          expanded: Set<String> = [], open: @escaping (URL) -> Void = { NSWorkspace.shared.open($0) }) {
@@ -143,6 +144,8 @@ struct CulpritsView: View {
     private func row(_ culprit: Culprit, machine: MachineLoad, scale: ColumnScale) -> some View {
         let load = culprit.load
         let isOpen = expanded.contains(load.key)
+        let incidentHint = "\(load.incidentsOpen) open incident\(load.incidentsOpen == 1 ? "" : "s")"
+        let showsIncidentHint = hoveredIncident == load.key && load.incidentsOpen > 0
         return VStack(alignment: .leading, spacing: 3) {
             HStack(alignment: .top, spacing: 6) {
                 VStack(alignment: .leading, spacing: 1) {
@@ -171,12 +174,17 @@ struct CulpritsView: View {
                             Image(systemName: "exclamationmark.triangle.fill")
                                 .font(.caption2)
                                 .foregroundStyle(.orange)
-                                .help("\(load.incidentsOpen) open incident\(load.incidentsOpen == 1 ? "" : "s")")
+                                .contentShape(Rectangle())
+                                .accessibilityLabel(incidentHint)
+                                .onHover { hovering in
+                                    if hovering { hoveredIncident = load.key }
+                                    else if hoveredIncident == load.key { hoveredIncident = nil }
+                                }
                         }
                     }
-                    Text(subtitle(culprit))
+                    Text(showsIncidentHint ? incidentHint : subtitle(culprit))
                         .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(showsIncidentHint ? Color.primary : Color.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
                         .padding(.leading, 13)
