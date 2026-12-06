@@ -234,8 +234,8 @@ scope resolves to its current target. An unresolved scope compares the literal
 path and reports a null canonical path.
 
 The response includes process identity (PID and start time), workload,
-parent, recent counters, sample freshness, and coverage limits. A service
-candidate is a workload attribution heuristic. A missing match provides no
+parent, recent counters, sample freshness, and coverage limits. The workload
+key is Loadmon attribution. Service-manager status is unknown. A missing match provides no
 guarantee about captured processes, replaced executables, interpreter scripts,
 open files or mapped libraries. Consumers must recheck actual use immediately
 before a change. Capability flags identify unsupported evidence.
