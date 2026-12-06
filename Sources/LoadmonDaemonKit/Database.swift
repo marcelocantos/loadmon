@@ -66,6 +66,7 @@ public struct ProcSeriesRow: Equatable, Sendable {
 }
 
 public enum Retention {
+    public static let executableHistory: Int64 = 7 * 86_400
     public static let sys5s: Int64 = 8 * 86_400
     public static let sys1m: Int64 = 60 * 86_400
     public static let proc1m: Int64 = 8 * 86_400
@@ -364,6 +365,7 @@ public final class Database: @unchecked Sendable {
     static let pruneEndedProcs = """
         DELETE FROM proc
         WHERE ended IS NOT NULL
+          AND ended < ?
           AND NOT EXISTS (SELECT 1 FROM proc_1m WHERE proc_1m.proc_id = proc.id)
           AND NOT EXISTS (SELECT 1 FROM proc_1h WHERE proc_1h.proc_id = proc.id)
           AND NOT EXISTS (SELECT 1 FROM proc AS child WHERE child.parent_id = proc.id AND child.ended IS NULL)
@@ -448,7 +450,9 @@ public final class Database: @unchecked Sendable {
         try writer.transaction { try writer.run("DELETE FROM proc_1h WHERE ts < ?", [.int(now - Retention.proc1h)]) }
         try writer.transaction { try writer.run("DELETE FROM wl_1m WHERE ts < ?", [.int(now - Retention.wl1m)]) }
         try writer.transaction { try writer.run("DELETE FROM rule_1m WHERE ts < ?", [.int(now - Retention.wl1m)]) }
-        try writer.transaction { try writer.run(Database.pruneEndedProcs) }
+        try writer.transaction {
+            try writer.run(Database.pruneEndedProcs, [.int(now - Retention.executableHistory)])
+        }
         try writer.transaction { try writer.run(Database.pruneTextValues) }
         textIDs.removeAll()
         try writer.exec("PRAGMA optimize")
@@ -535,6 +539,34 @@ public final class Database: @unchecked Sendable {
             }
         }
         return (Array(rows.prefix(limit)), rows.count > limit)
+    }
+
+    /// First observations only. NULL ended is not proof the process still exists.
+    func executableLives(path: String, root: Bool, since: Int64, until: Int64,
+                         limit: Int) -> (rows: [[String: Any]], truncated: Bool)? {
+        var result: (rows: [[String: Any]], truncated: Bool)?
+        read { db in
+            var rows: [[String: Any]] = []
+            let prefix = path.hasSuffix("/") ? String(path.dropLast()) : path
+            // The range includes only slash-delimited children in SQLite's BINARY collation.
+            let filter = root ? "(exe.value = ? OR (exe.value >= ? AND exe.value < ?))" : "exe.value = ?"
+            let paths: [SQLValue] = root ? [.text(prefix), .text(prefix + "/"), .text(prefix + "0")] : [.text(path)]
+            try db.run("""
+                SELECT p.pid, p.start_us, p.first_seen, p.ended, exe.value
+                FROM text_value AS exe JOIN proc AS p ON p.exe_id = exe.id
+                WHERE \(filter) AND p.first_seen >= ? AND p.first_seen <= ?
+                ORDER BY p.first_seen DESC, p.id DESC LIMIT ?
+                """, paths + [.int(since), .int(until), .int(limit + 1)]) { row in
+                let process = ProcID(pid: Int32(truncatingIfNeeded: row.int(0)), startUs: UInt64(row.int(1)))
+                rows.append([
+                    "id": process.key.text, "pid": process.pid, "executable": row.text(4),
+                    "started_at": Double(process.startUs) / 1e6, "first_observed_at": row.int(2),
+                    "first_missing_at_or_restart": row.isNull(3) ? NSNull() as Any : row.int(3),
+                ])
+            }
+            result = (Array(rows.prefix(limit)), rows.count > limit)
+        }
+        return result
     }
 
     /// `hourly` false reads minute rows, true reads hour rows.

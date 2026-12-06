@@ -82,6 +82,7 @@ public struct DaemonConfig: Equatable, Sendable {
     public var senPath = "~/.local/bin/sen"
     public var profiles = ProfileConfig()
     public var locations = LocationConfig()
+    public var executableHistoryRoots: [String] = []
     public var tickSeconds = Defaults.tickSeconds
     public var foldSeconds = Defaults.foldSeconds
     public var dev = DevConfig()
@@ -115,6 +116,15 @@ public struct DaemonConfig: Equatable, Sendable {
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw ConfigError.notAnObject }
         var config = DaemonConfig.defaults(development: development, home: home)
         let reader = Reader(root)
+        if let roots = try reader.strings("executable_history_roots") {
+            guard roots.count <= 8, roots.allSatisfy({ $0.hasPrefix("/") && $0 != "/"
+                && !$0.hasSuffix("/") && !$0.contains("//")
+                && !$0.split(separator: "/").contains(where: { $0 == "." || $0 == ".." })
+                && !$0.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) }) else {
+                throw ConfigError.bad("executable_history_roots")
+            }
+            config.executableHistoryRoots = roots
+        }
         if let path = try reader.string("t3_path") { config.t3Path = expandTilde(path, home: home) }
         if let path = try reader.string("sen_path") { config.senPath = expandTilde(path, home: home) }
         if let scope = try reader.object("scope") {

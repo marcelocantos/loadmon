@@ -239,3 +239,19 @@ key is Loadmon attribution. Service-manager status is unknown. A missing match p
 guarantee about captured processes, replaced executables, interpreter scripts,
 open files or mapped libraries. Consumers must recheck actual use immediately
 before a change. Capability flags identify unsupported evidence.
+
+Set `executable_history_roots` in the daemon's JSON configuration to up to
+eight canonical directory roots. Loadmon then persists observed process
+identity at its normal workload fold cadence even for idle processes
+within those roots. Ended process metadata without resource rows is
+eligible for pruning after seven days. A query can include
+`--history-seconds 86400` or `history_seconds=86400` for up to 100 recent
+first observations per scope. The count is a lower bound. A process
+entirely between samples can be missed, and older records are subject
+to the previous notable-only policy. The recorded missing time may
+be a restart boundary. File replacements at the same path remain ambiguous.
+
+Use `--services` or `services=1` for a single on-demand launchd job listing.
+A PID match is rechecked against the sampled kernel start time. This finds
+job labels visible to Loadmon's bootstrap domain. A job label alone gives
+no assurance of KeepAlive, restart safety, or future demand.

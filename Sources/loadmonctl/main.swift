@@ -41,7 +41,7 @@ let usage = """
     Commands:
       status                              health line, pressure and open incidents
       containers                          live Docker container resource usage
-      executable-evidence <exe:PATH|root:PATH> ...  sampled executable use as JSON
+      executable-evidence [--history-seconds N] [--services] <exe:PATH|root:PATH> ...
       pressure                            machine pressure; exit 0 ok, 1 busy, 2 critical
       me                                  the workload this command runs in; exit 3 when unresolved
       workloads [--window 15m] [--sort cpu|mem|written|net|gpu] [--limit N]
@@ -300,6 +300,15 @@ case "status":
     exit(health.status == 200 ? Exit.ok : Exit.fail)
 
 case "executable-evidence":
+    let services = arguments.contains("--services")
+    if services { arguments.removeAll { $0 == "--services" } }
+    var history = ""
+    if let index = arguments.firstIndex(of: "--history-seconds") {
+        guard index + 1 < arguments.count, let seconds = Int(arguments[index + 1]),
+              (1...604800).contains(seconds) else { fail("expected --history-seconds 1 through 604800") }
+        history = "&history_seconds=\(seconds)"
+        arguments.removeSubrange(index...index + 1)
+    }
     let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._/")
     guard (1...8).contains(arguments.count) else { fail("expected 1 to 8 scopes") }
     let query = arguments.enumerated().map { index, argument -> String in
@@ -310,7 +319,7 @@ case "executable-evidence":
         }
         return "\(parts[0]).\(index)=\(path)"
     }.joined(separator: "&")
-    let target = "/v1/executables/evidence?" + query
+    let target = "/v1/executables/evidence?" + query + history + (services ? "&services=1" : "")
     guard target.count <= 512 else { fail("scope query exceeds 512 characters") }
     printJSON(getObject(target))
 case "containers":

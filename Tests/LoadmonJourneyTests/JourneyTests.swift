@@ -795,3 +795,64 @@ func journeyExecutableEvidenceMatchesLiveAliasAndKegWithoutBasenameCollision() t
     })
     #expect(journey.get("/v1/executables/evidence?exe.0=%2F%00") == nil)
 }
+
+@Test(.enabled(if: enabled), .timeLimit(.minutes(1)))
+func journeySampledExecutableHistorySurvivesDaemonRestart() throws {
+    let executable = binary("loadmon-burn").resolvingSymlinksInPath()
+    let journey = try Journey(config: ["executable_history_roots": [executable.deletingLastPathComponent().path]])
+    defer { journey.stop() }
+    try journey.start()
+    var observedPids = Set<Int>()
+    for _ in 0..<2 {
+        let process = try burn(["--hold", "4"], environment: [:])
+        let pid = Int(process.processIdentifier)
+        defer { if process.isRunning { process.terminate(); process.waitUntilExit() } }
+        try #require(waitUntil(6) {
+            let reply = try? journey.ctl(["executable-evidence", "exe:\(executable.path)"])
+            let object = reply.flatMap { (try? JSONSerialization.jsonObject(with: Data($0.output.utf8))) as? [String: Any] }
+            let scopes = object?["scopes"] as? [[String: Any]]
+            return (scopes?.first?["instances"] as? [[String: Any]])?.contains { $0["pid"] as? Int == pid } == true
+        })
+        observedPids.insert(pid)
+        process.waitUntilExit()
+    }
+    journey.halt()
+    try journey.start()
+    let reply = try journey.ctl(["executable-evidence", "--history-seconds", "3600", "exe:\(executable.path)"])
+    try #require(reply.status == 0)
+    let object = try #require(JSONSerialization.jsonObject(with: Data(reply.output.utf8)) as? [String: Any])
+    let scopes = try #require(object["scopes"] as? [[String: Any]])
+    let history = try #require(scopes.first?["history"] as? [String: Any])
+    let observations = try #require(history["observations"] as? [[String: Any]])
+    #expect(observedPids.isSubset(of: Set(observations.compactMap { $0["pid"] as? Int })))
+    #expect(history["exact_invocation_count"] is NSNull)
+    #expect(history["coverage_start"] is NSNull)
+}
+
+@Test(.enabled(if: enabled), .timeLimit(.minutes(1)))
+func journeyExecutableEvidenceIdentifiesLaunchdManagedJob() throws {
+    let journey = try Journey(config: [:])
+    defer { journey.stop() }
+    try journey.start()
+    let executable = binary("loadmon-burn").resolvingSymlinksInPath()
+    let label = "com.marcelocantos.loadmon-test." + UUID().uuidString.lowercased()
+    func launchctl(_ arguments: [String]) throws -> Int32 {
+        let command = Process()
+        command.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        command.arguments = arguments
+        try command.run()
+        command.waitUntilExit()
+        return command.terminationStatus
+    }
+    let status = try launchctl(["submit", "-l", label, "--", executable.path, "--hold", "25"])
+    try #require(status == 0)
+    defer { _ = try? launchctl(["remove", label]) }
+    try #require(waitUntil(15) {
+        let reply = try? journey.ctl(["executable-evidence", "--services", "exe:\(executable.path)"])
+        let object = reply.flatMap { (try? JSONSerialization.jsonObject(with: Data($0.output.utf8))) as? [String: Any] }
+        let scopes = object?["scopes"] as? [[String: Any]]
+        return (scopes?.first?["instances"] as? [[String: Any]])?.contains {
+            $0["role"] as? String == "managed_job_candidate" && ($0["launchd_labels"] as? [String]) == [label]
+        } == true
+    })
+}

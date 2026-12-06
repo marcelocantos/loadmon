@@ -334,7 +334,8 @@ public final class Daemon: @unchecked Sendable {
         }
         ledgerLock.lock()
         if let minute = currentMinute {
-            appendCapture(ledger.fold(minute: minute).capturePayload(), to: workloadCapture)
+            appendCapture(ledger.fold(minute: minute, historyRoots: configFile.config.executableHistoryRoots)
+                .capturePayload(), to: workloadCapture)
         }
         ledgerLock.unlock()
         locations.saveState()
@@ -770,7 +771,8 @@ public final class Daemon: @unchecked Sendable {
         repeat {
             let end = current + foldSeconds
             ledgerLock.lock()
-            let batch = ledger.fold(minute: current, until: Double(end))
+            let batch = ledger.fold(minute: current, until: Double(end),
+                                    historyRoots: configFile.config.executableHistoryRoots)
             ledgerLock.unlock()
             appendCapture(batch.capturePayload(), to: workloadCapture)
             runDetector(now: Double(end), seconds: Double(foldSeconds), batch: batch)

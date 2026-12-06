@@ -703,13 +703,17 @@ public final class Ledger {
     }
 
     /// Closes the minute: notable processes get a row, exited ones are written as ended.
-    public func fold(minute: Int64, until: Double = .infinity) -> FoldBatch {
+    public func fold(minute: Int64, until: Double = .infinity, historyRoots: [String] = []) -> FoldBatch {
         var batch = FoldBatch(minute: minute)
         batch.ended = pendingEnded
         pendingEnded = []
         let all = Array(entries.values) + Array(exited.values)
         for entry in all.sorted(by: { $0.id < $1.id }) {
             let acc = entry.minute.take(until: until)
+            if entry.dbID == nil, entry.firstSeen <= until,
+               historyRoots.contains(where: { CandidateRoot.covers($0, entry.facts.exe) }) {
+                _ = store(entry, batch: &batch, depth: 0)
+            }
             guard notable(entry, acc) else { continue }
             guard let dbID = store(entry, batch: &batch, depth: 0) else { continue }
             let memMB = Int64(acc.memMax >> 20)
