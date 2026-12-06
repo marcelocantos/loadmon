@@ -7,10 +7,11 @@ push:
   skip_checksum: false
   update_readme_table: true
 install: |
-  bin.install "loadmon-api", "loadmond"
+  bin.install "loadmon-api", "loadmonctl", "loadmond"
   prefix.install "Loadmon.app"
 test: |
   assert_match version.to_s, shell_output("#{bin}/loadmon-api --version")
+  assert_match version.to_s, shell_output("#{bin}/loadmonctl --version")
   system "/usr/bin/codesign", "--verify", "--strict", prefix/"Loadmon.app"
 formula_includes: |
   depends_on :macos
