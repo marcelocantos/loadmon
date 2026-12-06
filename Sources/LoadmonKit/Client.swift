@@ -72,8 +72,11 @@ public enum DaemonClient {
     }
 
     /// What is straining the machine over the last `window` seconds, and which workloads do it.
-    public static func culprits(window: Double, limit: Int) -> CulpritReport? {
-        guard let body = data("/v1/culprits?window=\(Int(window))&limit=\(limit)") else { return nil }
+    /// `at` asks for the one sample nearest that unix time instead of the window.
+    public static func culprits(window: Double, limit: Int, at: Double? = nil) -> CulpritReport? {
+        var path = "/v1/culprits?window=\(Int(window))&limit=\(limit)"
+        if let at { path += "&at=\(Int(at.rounded()))" }
+        guard let body = data(path) else { return nil }
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         return try? decoder.decode(CulpritReport.self, from: body)

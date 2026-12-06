@@ -319,6 +319,10 @@ final class DashboardModel: ObservableObject {
     @Published var diskLoading = false
     /// What is straining the machine and which workloads do it. Nil until the daemon answers.
     @Published var culprits: CulpritReport?
+    /// The list is one sample under the graph pointer, not the selected window.
+    @Published var culpritInstant = false
+    /// The pointer is older than the rings. The list says it cannot follow.
+    @Published var culpritUnavailable = false
     /// Combined state of the persistent root probe (`SMAppService`) and daemon connection.
     @Published var systemProbeState: SystemProbeState = .disabled
     @Published var culpritWindow = CulpritWindow.initial {
@@ -350,6 +354,8 @@ final class DashboardModel: ObservableObject {
     private var processWanted = false
     private var culpritFetch = false
     private var nextCulpritsAt = 0.0
+    /// Sample unix time the next culprits reply must match. Nil is the live window.
+    private var scrubAt: Double?
     private static let culpritEvery = 5.0
     private var loadedDisk: Set<String> = []
     private var hiddenDisk: [String: [DirectoryProblem]] = [:]
@@ -374,7 +380,7 @@ final class DashboardModel: ObservableObject {
         if detail, processWanted, now >= nextTreeAt {
             refreshProcessTree()
         }
-        if detail, now >= nextCulpritsAt {
+        if detail, scrubAt == nil, !culpritUnavailable, now >= nextCulpritsAt {
             refreshCulprits()
         }
         if diskWanted, detail, now >= nextDiskAt {
@@ -497,22 +503,49 @@ final class DashboardModel: ObservableObject {
         refreshProcessTree()
     }
 
+    /// The graph pointer moved. One culprits fetch stays in flight; a newer sample waits for it.
+    func scrubCulprits(age: Double?) {
+        guard detail else { return }
+        if let age {
+            if let at = CulpritScrub.instant(age: age, now: Date().timeIntervalSince1970) {
+                culpritUnavailable = false
+                guard scrubAt != at else { return }
+                scrubAt = at
+            } else {
+                guard !culpritUnavailable else { return }
+                culpritUnavailable = true
+                scrubAt = nil
+                return
+            }
+        } else {
+            let resume = scrubAt != nil || culpritUnavailable
+            scrubAt = nil
+            culpritUnavailable = false
+            guard resume else { return }
+        }
+        refreshCulprits()
+    }
+
     func refreshCulprits() {
-        guard detail, !culpritFetch else { return }
+        guard detail, !culpritFetch, !culpritUnavailable else { return }
         culpritFetch = true
         nextCulpritsAt = Date().timeIntervalSince1970 + DashboardModel.culpritEvery
         let window = culpritWindow
+        let at = scrubAt
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let report = DaemonClient.culprits(window: window, limit: CulpritWindow.rows)
+            let report = DaemonClient.culprits(window: window, limit: CulpritWindow.rows, at: at)
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.culpritFetch = false
-                // A reply for a window the user has since left is dropped.
-                guard window == self.culpritWindow else {
-                    self.nextCulpritsAt = 0
+                // The pointer or the window moved. One follow-up uses whatever is current.
+                guard window == self.culpritWindow, at == self.scrubAt, !self.culpritUnavailable else {
+                    self.refreshCulprits()
                     return
                 }
-                if let report { self.culprits = report }
+                if let report {
+                    self.culprits = report
+                    self.culpritInstant = at != nil
+                }
             }
         }
     }
@@ -923,15 +956,19 @@ final class DashboardModel: ObservableObject {
 
     func setDetail(_ enabled: Bool) {
         detail = enabled
-        if enabled {
-            historyTick = 0
-            nextTreeAt = 0
-            nextDiskAt = 0
-            nextCulpritsAt = 0
-            refreshCulprits()
-            if processWanted { refreshProcessTree() }
-            if diskWanted { refreshDiskTree() }
+        if !enabled {
+            scrubAt = nil
+            culpritUnavailable = false
+            culpritInstant = false
+            return
         }
+        historyTick = 0
+        nextTreeAt = 0
+        nextDiskAt = 0
+        nextCulpritsAt = 0
+        refreshCulprits()
+        if processWanted { refreshProcessTree() }
+        if diskWanted { refreshDiskTree() }
     }
 
     var home: String { NSHomeDirectory() }
@@ -986,6 +1023,7 @@ struct Dashboard: View {
                     switch tab {
                     case .culprits:
                         CulpritsView(report: model.culprits, window: $model.culpritWindow, home: model.home,
+                                     instant: model.culpritInstant, unavailable: model.culpritUnavailable,
                                      rootProbe: model.reading?.rootProbe ?? false, inspectIncidents: onInspectIncidents)
                     case .processes:
                         processSection
@@ -1038,7 +1076,8 @@ struct Dashboard: View {
     private var graph: some View {
         VStack(alignment: .leading, spacing: 4) {
             graphLegend
-            HistoryGraph(bins: model.bins, hidden: hidden, smoothingPixels: Self.historySmoothingPixels)
+            HistoryGraph(bins: model.bins, hidden: hidden, smoothingPixels: Self.historySmoothingPixels,
+                         onHoverAge: { model.scrubCulprits(age: $0) })
                 .frame(height: 200)
             timeAxis
             if let reading = model.reading, !model.daemonDown {
@@ -1607,17 +1646,20 @@ struct HistoryGraph: View {
     var hidden: Set<Int> = []
     var focused = false
     var smoothingPixels: Double
+    /// Age of the pointer, in seconds, or nil when it has left the plot.
+    var onHoverAge: ((Double?) -> Void)?
     @Environment(\.displayScale) private var displayScale
     /// Pointer x while it is over the graph.
     @State private var hoverX: CGFloat?
 
     /// `hoverX` places the hover line at once, for rendering the graph without a pointer.
     init(bins: [SeriesBin], hidden: Set<Int> = [], focused: Bool = false,
-         smoothingPixels: Double = 0, hoverX: CGFloat? = nil) {
+         smoothingPixels: Double = 0, hoverX: CGFloat? = nil, onHoverAge: ((Double?) -> Void)? = nil) {
         self.bins = bins
         self.hidden = hidden
         self.focused = focused
         self.smoothingPixels = smoothingPixels
+        self.onHoverAge = onHoverAge
         _hoverX = State(initialValue: hoverX)
     }
 
@@ -1666,6 +1708,7 @@ struct HistoryGraph: View {
     }
 
     var body: some View {
+        GeometryReader { geo in
         Canvas { context, size in
             let plot = Self.plotRect(size)
             for mark in [0.0, 0.25, 0.5, 0.75, 1.0] {
@@ -1747,12 +1790,23 @@ struct HistoryGraph: View {
             }
         }
         .onContinuousHover { phase in
+            let plot = Self.plotRect(geo.size)
             switch phase {
-            case .active(let location): hoverX = location.x
-            case .ended: hoverX = nil
+            case .active(let location):
+                hoverX = location.x
+                guard plot.width > 0, location.x >= plot.minX, location.x <= plot.maxX else {
+                    onHoverAge?(nil)
+                    return
+                }
+                let fraction = Double((location.x - plot.minX) / plot.width)
+                onHoverAge?(TimeScale.age(fraction: fraction))
+            case .ended:
+                hoverX = nil
+                onHoverAge?(nil)
             }
         }
         .background(focused ? Color.accentColor.opacity(0.08) : Color.primary.opacity(0.03))
         .clipShape(RoundedRectangle(cornerRadius: 8))
+        }
     }
 }

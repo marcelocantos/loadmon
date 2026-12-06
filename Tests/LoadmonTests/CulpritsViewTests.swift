@@ -199,3 +199,13 @@ private func render(_ report: CulpritReport?, expanded: Set<String> = [], width:
     #expect(text.contains("Unity (PID 9926)"))
     #expect(text.contains("/work/example"))
 }
+
+@Test func aHoverSnapsToAFiveSecondSampleInsideTheHour() {
+    let now = 1_800_000_000.0
+    #expect(CulpritScrub.instant(age: 0, now: now) == now)
+    #expect(CulpritScrub.instant(age: 2, now: now) == now)
+    #expect(CulpritScrub.instant(age: 3, now: now) == now - 5)
+    #expect(CulpritScrub.instant(age: CulpritScrub.horizon, now: now) == now - CulpritScrub.horizon)
+    #expect(CulpritScrub.instant(age: CulpritScrub.horizon + 1, now: now) == nil)
+    #expect(CulpritScrub.instant(age: .infinity, now: now) == nil)
+}

@@ -892,3 +892,43 @@ func memoryAndRateUnitsAgreeAcrossAPIConsumers(elapsed: Double) throws {
     #expect(api.reply(method: "GET", target: "/v1/culprits?window=7200", now: fixture.start + 60).status == 400)
     #expect(api.reply(method: "GET", target: "/v1/culprits?limit=0", now: fixture.start + 60).status == 400)
 }
+
+@Test func culpritsAtASampleUseThatTick() throws {
+    let fixture = try SamplerFixture()
+    defer { fixture.close() }
+    let other: Int32 = 43
+    fixture.kernel.spawn(other, parent: 1, name: "helper")
+    fixture.tick(0)
+    fixture.kernel.burn(fixture.pid, 4_000_000_000)
+    fixture.tick(5)
+    fixture.kernel.burn(other, 5_000_000_000)
+    fixture.tick(10)
+
+    let api = DaemonAPI(daemon: fixture.daemon, disk: { nil })
+    let now = fixture.start + 10
+    func report(_ target: String) throws -> CulpritReport {
+        let reply = api.reply(method: "GET", target: target, now: now)
+        #expect(reply.status == 200)
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try decoder.decode(CulpritReport.self, from: reply.body)
+    }
+    let early = try report("/v1/culprits?at=\(Int(fixture.start + 5))&limit=1")
+    #expect(early.machine.seconds == 5)
+    #expect(early.machine.loadAverage == nil)
+    #expect(early.workloads.first?.load.key == "svc:worker")
+    #expect(abs((early.workloads.first?.load.cores ?? -1) - 4.0 / 5) < 1e-6)
+    let process = try #require(early.workloads.first?.processes.first)
+    #expect(process.pid == Int(fixture.pid))
+
+    // +7 is closer to the sample at +5 than to the one at +10.
+    let between = try report("/v1/culprits?at=\(Int(fixture.start + 7))&limit=1")
+    #expect(between.workloads.first?.load.key == "svc:worker")
+
+    let late = try report("/v1/culprits?at=\(Int(fixture.start + 10))&limit=1")
+    #expect(late.workloads.first?.load.key == "svc:helper")
+    #expect(abs((late.workloads.first?.load.cores ?? -1) - 1) < 1e-6)
+
+    #expect(api.reply(method: "GET", target: "/v1/culprits?at=nope", now: now).status == 400)
+    #expect(api.reply(method: "GET", target: "/v1/culprits?at=\(Int(fixture.start - 4000))", now: now).status == 400)
+}

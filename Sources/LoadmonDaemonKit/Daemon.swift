@@ -89,6 +89,15 @@ struct GraphPoint {
     var elapsed: Double? = nil
 }
 
+/// The system sample nearest a moment: CPU and disk busy are percents, memory is a percent of RAM.
+struct GraphInstant {
+    var ts: Double
+    var elapsed: Double
+    var cpuPercent: Double
+    var diskBusyPercent: Double
+    var memPercent: Double
+}
+
 public enum GraphSeriesName {
     static let legacy = ["cpu", "gpu", "net", "disk_io", "mem", "disk_used"]
     public static let system = legacy + ["external_disk_io", "internal_disk_used", "external_disk_used"]
@@ -452,6 +461,32 @@ public final class Daemon: @unchecked Sendable {
         ledgerLock.lock()
         defer { ledgerLock.unlock() }
         return ledger.resolve(pid: pid, source: probe)
+    }
+
+    /// The history sample nearest `at`, when that sample is inside the last `within` seconds and
+    /// within one tick of `at`. Workload rings keep the same hour, so a culprits scrub can follow it.
+    func graphSample(nearest at: Double, now: Double, within: Double) -> GraphInstant? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        let earliest = now - within
+        guard at >= earliest - tickSeconds, at <= now + tickSeconds, !history.isEmpty else { return nil }
+        var low = 0
+        var high = history.count
+        while low < high {
+            let mid = (low + high) / 2
+            if history[mid].ts < at { low = mid + 1 } else { high = mid }
+        }
+        var best = low < history.count ? history[low] : history[history.count - 1]
+        if low > 0 {
+            let previous = history[low - 1]
+            if abs(previous.ts - at) < abs(best.ts - at) { best = previous }
+        }
+        guard best.ts >= earliest, best.ts <= now + tickSeconds, abs(best.ts - at) <= tickSeconds,
+              best.values.count >= 5 else { return nil }
+        let elapsed = best.elapsed ?? tickSeconds
+        guard elapsed > 0 else { return nil }
+        return GraphInstant(ts: best.ts, elapsed: elapsed, cpuPercent: best.values[0],
+                            diskBusyPercent: best.values[3], memPercent: best.values[4])
     }
 
     /// System CPU (core-seconds) and memory (byte-seconds) over the in-memory history since `since`.

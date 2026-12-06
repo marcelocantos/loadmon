@@ -75,11 +75,13 @@ extension DaemonAPI {
 
     /// Workload totals for a window, and the seconds the rates divide by. An hour or less comes
     /// from the rings, with the part before this daemon started filled from stored minute rows;
-    /// longer windows come from stored rows alone.
-    func totals(window requested: Double, now: Double) -> (rows: [[String: Any]], seconds: Double, storedSeconds: Double) {
+    /// longer windows come from stored rows alone. `ending` closes the window at a past sample
+    /// and skips the stored fill: that path is one ring tick, not a span that crosses a restart.
+    func totals(window requested: Double, now: Double, ending: Double? = nil) -> (rows: [[String: Any]], seconds: Double, storedSeconds: Double) {
         let started = daemon.snapshot().started
+        let end = ending ?? now
         var openByKey: [String: Int] = [:]
-        for incident in daemon.detector.openIncidents() {
+        for incident in daemon.detector.openIncidents() where ending == nil || incident.opened <= end {
             if let key = incident.workload { openByKey[key, default: 0] += 1 }
         }
         var acc: [String: Accumulated] = [:]
@@ -102,8 +104,8 @@ extension DaemonAPI {
             }
         }
         if requested <= DaemonAPI.ringWindow {
-            let ringFrom = max(now - requested, started)
-            for totals in daemon.workloadTotals(since: ringFrom, until: now) {
+            let ringFrom = max(end - requested, started)
+            for totals in daemon.workloadTotals(since: ringFrom, until: end) {
                 let view = totals.view
                 var a = acc[view.ref.key] ?? Accumulated(key: view.ref.key, kind: view.ref.kind, rule: view.ref.rule, title: view.title)
                 a.view = view
@@ -120,7 +122,7 @@ extension DaemonAPI {
             // Unsampled time in the requested wall span contributes zero usage.
             // Keep this denominator independent of restart time or stored-row presence.
             seconds = requested
-            if let span = storedSpan(requested: requested, now: now) {
+            if ending == nil, let span = storedSpan(requested: requested, now: now) {
                 addStored(from: span.from, to: span.to, cached: true)
                 storedSeconds = span.to - span.from
             }
@@ -170,7 +172,8 @@ extension DaemonAPI {
                 row["driver"] = driver
             }
             if let view = a.view {
-                row["live_processes"] = view.live
+                // A past sample's process count is the tick's, not how many are alive now.
+                row["live_processes"] = ending == nil ? view.live : a.procs
                 row["anchor"] = view.anchor.map { $0.key.text as Any } ?? NSNull()
                 row["anchor_gone_at"] = view.anchorGoneAt.map { $0 as Any } ?? NSNull()
             }
@@ -275,14 +278,29 @@ extension DaemonAPI {
 
     /// `/v1/culprits`: what is straining the machine and which workloads do it, ranked
     /// (`Culprits` in LoadmonKit). The windows are the rings': an hour at most.
+    /// `at` is one sample, the nearest tick to that unix time, instead of a window ending now.
     private func culprits(query: [String: String], now: Double) -> APIReply {
-        guard let requested = window(query), requested <= DaemonAPI.ringWindow else { return LoadmonAPI.badRequest("bad window") }
+        let instant: GraphInstant?
+        let requested: Double
+        if query.keys.contains("at") {
+            guard let value = query["at"].flatMap(Double.init), value.isFinite else { return LoadmonAPI.badRequest("bad at") }
+            guard let sample = daemon.graphSample(nearest: value, now: now, within: DaemonAPI.ringWindow) else {
+                return LoadmonAPI.badRequest("no sample")
+            }
+            instant = sample
+            requested = sample.elapsed
+        } else {
+            guard let window = window(query), window <= DaemonAPI.ringWindow else { return LoadmonAPI.badRequest("bad window") }
+            instant = nil
+            requested = window
+        }
         var limit = DaemonAPI.defaultCulpritLimit
         if let raw = query["limit"] {
             guard let value = Int(raw), value >= 1 else { return LoadmonAPI.badRequest("bad limit") }
             limit = min(value, DaemonAPI.maxCulpritLimit)
         }
-        let computed = totals(window: requested, now: now)
+        let end = instant?.ts ?? now
+        let computed = totals(window: requested, now: now, ending: instant == nil ? nil : end)
         let seconds = computed.seconds
         let hostLoads = computed.rows.map { row -> WorkloadLoad in
             let driver = row["driver"] as? [String: Any]
@@ -296,23 +314,35 @@ extension DaemonAPI {
                 liveProcesses: (row["live_processes"] as? Int) ?? 0, incidentsOpen: (row["incidents_open"] as? Int) ?? 0,
                 simulatorOwner: row["simulator_owner"] as? String)
         }
-        let loads = docker.attributeCPU(hostLoads, since: now - seconds, until: now)
-        let system = daemon.systemTotals(since: now - seconds)
-        let usedCores = system.coreSeconds / seconds
-        let state = daemon.detector.pressure
-        var averages = [Double](repeating: 0, count: 3)
-        let machine = MachineLoad(
-            seconds: seconds, ncpu: daemon.ncpu, ramBytes: Double(ProcessInfo.processInfo.physicalMemory),
-            usedCores: usedCores, unobservedCores: max(0, usedCores - loads.reduce(0) { $0 + $1.cores }),
-            loadAverage: getloadavg(&averages, 3) == 3 ? averages[0] : nil,
-            cpuBusy: state.cpu != .ok, memPercent: state.memPercent, memState: state.memory.rawValue,
-            swapBytes: Double(state.swapBytes), diskBusyPercent: daemon.snapshot().tick?.sample.diskIO ?? 0)
+        let loads = docker.attributeCPU(hostLoads, since: end - seconds, until: end)
+        let machine: MachineLoad
+        if let instant {
+            // The sample already recorded the levels. Today's load average and pressure are not that moment.
+            let ncpu = Double(daemon.ncpu)
+            let usedCores = instant.cpuPercent / 100 * ncpu
+            machine = MachineLoad(
+                seconds: seconds, ncpu: daemon.ncpu, ramBytes: Double(ProcessInfo.processInfo.physicalMemory),
+                usedCores: usedCores, unobservedCores: max(0, usedCores - loads.reduce(0) { $0 + $1.cores }),
+                loadAverage: nil, cpuBusy: false, memPercent: instant.memPercent, memState: "ok",
+                swapBytes: 0, diskBusyPercent: instant.diskBusyPercent)
+        } else {
+            let system = daemon.systemTotals(since: now - seconds)
+            let usedCores = system.coreSeconds / seconds
+            let state = daemon.detector.pressure
+            var averages = [Double](repeating: 0, count: 3)
+            machine = MachineLoad(
+                seconds: seconds, ncpu: daemon.ncpu, ramBytes: Double(ProcessInfo.processInfo.physicalMemory),
+                usedCores: usedCores, unobservedCores: max(0, usedCores - loads.reduce(0) { $0 + $1.cores }),
+                loadAverage: getloadavg(&averages, 3) == 3 ? averages[0] : nil,
+                cpuBusy: state.cpu != .ok, memPercent: state.memPercent, memState: state.memory.rawValue,
+                swapBytes: Double(state.swapBytes), diskBusyPercent: daemon.snapshot().tick?.sample.diskIO ?? 0)
+        }
         var report = Culprits.report(machine: machine, loads: loads, limit: limit)
 
         // One pass over the process rings serves every listed workload.
         let shown = Set(report.workloads.map(\.load.key))
         var byWorkload: [String: [ProcessTotals]] = [:]
-        for process in daemon.processTotals(workload: nil, since: now - seconds, until: now) where shown.contains(process.workload) {
+        for process in daemon.processTotals(workload: nil, since: end - seconds, until: end) where shown.contains(process.workload) {
             byWorkload[process.workload, default: []].append(process)
         }
         for index in report.workloads.indices {

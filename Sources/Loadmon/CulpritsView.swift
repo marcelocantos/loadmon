@@ -14,6 +14,17 @@ enum CulpritWindow {
     static let rows = 12
 }
 
+/// Where a graph hover lands in the culprit list. The rings keep an hour of ticks.
+enum CulpritScrub {
+    static let horizon = 3600.0
+
+    /// Unix time of the 5-second sample under a hover, or nil when `age` is outside the rings.
+    static func instant(age: Double, now: Double) -> Double? {
+        guard age.isFinite, age >= 0, age <= horizon else { return nil }
+        return ((now - age) / TimeScale.interval).rounded() * TimeScale.interval
+    }
+}
+
 private extension Resource {
     /// The graph's colour for the same quantity.
     var color: Color {
@@ -30,6 +41,10 @@ struct CulpritsView: View {
     var report: CulpritReport?
     @Binding var window: Double
     var home: String
+    /// The list is the sample under the graph pointer, not the selected window.
+    var instant = false
+    /// The pointer is older than the rings. The list cannot follow it.
+    var unavailable = false
     /// True while the optional root probe (`loadmond`) is connected to the daemon.
     var rootProbe = false
     /// Opens a T3 thread in T3 Code.
@@ -37,12 +52,15 @@ struct CulpritsView: View {
     var inspectIncidents: @MainActor (WorkloadLoad) -> Void = { _ in }
     @State private var expanded: Set<String>
 
-    init(report: CulpritReport?, window: Binding<Double>, home: String, rootProbe: Bool = false,
-         expanded: Set<String> = [], open: @escaping (URL) -> Void = { NSWorkspace.shared.open($0) },
+    init(report: CulpritReport?, window: Binding<Double>, home: String, instant: Bool = false,
+         unavailable: Bool = false, rootProbe: Bool = false, expanded: Set<String> = [],
+         open: @escaping (URL) -> Void = { NSWorkspace.shared.open($0) },
          inspectIncidents: @escaping @MainActor (WorkloadLoad) -> Void = { _ in }) {
         self.report = report
         _window = window
         self.home = home
+        self.instant = instant
+        self.unavailable = unavailable
         self.rootProbe = rootProbe
         self.open = open
         self.inspectIncidents = inspectIncidents
@@ -54,8 +72,20 @@ struct CulpritsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             WrapLayout(horizontalSpacing: 6, verticalSpacing: 6) {
-                windowPicker
-                if let report {
+                if unavailable {
+                    Text("Culprits are kept for the last hour.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.leading, 4)
+                } else if instant {
+                    Text("This sample")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.leading, 4)
+                } else {
+                    windowPicker
+                }
+                if !unavailable, let report {
                     if report.findings.isEmpty {
                         Text("Nothing is straining the machine.")
                             .font(.caption)
@@ -68,22 +98,24 @@ struct CulpritsView: View {
                     }
                 }
             }
-            if let report {
-                let scale = ColumnScale(workloads: report.workloads)
-                columnHeads
-                ForEach(report.workloads) { culprit in
-                    row(culprit, machine: report.machine, scale: scale)
+            if !unavailable {
+                if let report {
+                    let scale = ColumnScale(workloads: report.workloads)
+                    columnHeads
+                    ForEach(report.workloads) { culprit in
+                        row(culprit, machine: report.machine, scale: scale)
+                    }
+                    if report.machine.unobservedCores >= Culprits.minCores {
+                        let tail = rootProbe
+                            ? "cores went to the kernel."
+                            : "cores went to the kernel and to processes loadmon cannot read."
+                        Text("\(CulpritFormat.cores(report.machine.unobservedCores)) \(tail)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    Text("Measuring workloads…").font(.caption).foregroundStyle(.secondary)
                 }
-                if report.machine.unobservedCores >= Culprits.minCores {
-                    let tail = rootProbe
-                        ? "cores went to the kernel."
-                        : "cores went to the kernel and to processes loadmon cannot read."
-                    Text("\(CulpritFormat.cores(report.machine.unobservedCores)) \(tail)")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-            } else {
-                Text("Measuring workloads…").font(.caption).foregroundStyle(.secondary)
             }
         }
     }
