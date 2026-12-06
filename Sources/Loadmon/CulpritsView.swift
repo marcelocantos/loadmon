@@ -34,16 +34,18 @@ struct CulpritsView: View {
     var rootProbe = false
     /// Opens a T3 thread in T3 Code.
     var open: (URL) -> Void = { NSWorkspace.shared.open($0) }
+    var inspectIncidents: @MainActor (WorkloadLoad) -> Void = { _ in }
     @State private var expanded: Set<String>
-    @State private var openIncidentWorkload: String?
 
     init(report: CulpritReport?, window: Binding<Double>, home: String, rootProbe: Bool = false,
-         expanded: Set<String> = [], open: @escaping (URL) -> Void = { NSWorkspace.shared.open($0) }) {
+         expanded: Set<String> = [], open: @escaping (URL) -> Void = { NSWorkspace.shared.open($0) },
+         inspectIncidents: @escaping @MainActor (WorkloadLoad) -> Void = { _ in }) {
         self.report = report
         _window = window
         self.home = home
         self.rootProbe = rootProbe
         self.open = open
+        self.inspectIncidents = inspectIncidents
         _expanded = State(initialValue: expanded)
     }
 
@@ -144,7 +146,6 @@ struct CulpritsView: View {
     private func row(_ culprit: Culprit, machine: MachineLoad, scale: ColumnScale) -> some View {
         let load = culprit.load
         let isOpen = expanded.contains(load.key)
-        let showsIncidents = openIncidentWorkload == load.key
         return VStack(alignment: .leading, spacing: 3) {
             HStack(alignment: .top, spacing: 6) {
                 VStack(alignment: .leading, spacing: 1) {
@@ -169,23 +170,18 @@ struct CulpritsView: View {
                                 .background(Capsule().fill(resource.color))
                                 .fixedSize()
                         }
-                        if load.incidentsOpen > 0 || showsIncidents {
+                        if load.incidentsOpen > 0 {
                             Button {
-                                openIncidentWorkload = showsIncidents ? nil : load.key
+                                inspectIncidents(load)
                             } label: {
                                 Image(systemName: "exclamationmark.triangle.fill")
                                     .font(.caption2)
                                     .foregroundStyle(.orange)
                                     .frame(width: 18, height: 18)
-                                    .background {
-                                        if showsIncidents {
-                                            RoundedRectangle(cornerRadius: 4).fill(Color.orange.opacity(0.16))
-                                        }
-                                    }
                             }
                             .buttonStyle(.borderless)
-                            .accessibilityLabel(showsIncidents ? "Hide incidents for \(load.name)" : "Inspect incidents for \(load.name)")
-                            .help(showsIncidents ? "Hide incident details" : "Inspect incident details")
+                            .accessibilityLabel("Inspect incidents for \(load.name)")
+                            .help("Open incident window")
                         }
                     }
                     Text(subtitle(culprit))
@@ -227,7 +223,6 @@ struct CulpritsView: View {
             .onTapGesture {
                 if isOpen { expanded.remove(load.key) } else { expanded.insert(load.key) }
             }
-            if showsIncidents { CulpritIncidentsView(workload: load.key) }
             if isOpen { processes(culprit) }
         }
         .padding(.vertical, 3)

@@ -1,8 +1,42 @@
 // Copyright 2026 Marcelo Cantos
 // SPDX-License-Identifier: Apache-2.0
 
+import AppKit
 import LoadmonKit
 import SwiftUI
+
+/// Owned by the app delegate, independently of the transient dashboard.
+final class CulpritIncidentWindow {
+    private(set) var window: NSWindow?
+
+    @MainActor
+    func show(_ load: WorkloadLoad) {
+        let window: NSWindow
+        if let existing = self.window {
+            window = existing
+        } else {
+            window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 540, height: 420),
+                styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                backing: .buffered, defer: false
+            )
+            window.isReleasedWhenClosed = false
+            window.hidesOnDeactivate = false
+            window.contentMinSize = NSSize(width: 345, height: 220)
+            window.center()
+            self.window = window
+        }
+        window.title = "Loadmon incidents — \(load.name)"
+        window.contentViewController = NSHostingController(rootView:
+            ScrollView {
+                CulpritIncidentsView(workload: load.key)
+                    .padding(16)
+            }
+        )
+        NSApp.activate()
+        window.makeKeyAndOrderFront(nil)
+    }
+}
 
 struct CulpritIncidentPage: Decodable {
     var incidents: [CulpritIncident]

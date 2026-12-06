@@ -65,6 +65,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private var statusItem: NSStatusItem?
     private var popover: NSPopover?
+    private let incidentWindow = CulpritIncidentWindow()
     private let model = DashboardModel()
     private let systemProbe = SystemProbeController()
     private var timer: Timer?
@@ -194,6 +195,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             popover.contentViewController = NSHostingController(
                 rootView: Dashboard(model: model, onConfigureSystemProbe: { [weak self] in
                     self?.configureSystemProbe()
+                }, onInspectIncidents: { [weak self] load in
+                    self?.popover?.performClose(nil)
+                    self?.incidentWindow.show(load)
                 })
             )
         }
@@ -956,6 +960,7 @@ private enum BoardTab: Hashable {
 struct Dashboard: View {
     @ObservedObject var model: DashboardModel
     var onConfigureSystemProbe: () -> Void = {}
+    var onInspectIncidents: @MainActor (WorkloadLoad) -> Void = { _ in }
     @State private var tab = BoardTab.culprits
     private static let historySmoothingPixels = 2.5
     /// Series switched off in the legend, by index into `Palette.channels`.
@@ -981,7 +986,7 @@ struct Dashboard: View {
                     switch tab {
                     case .culprits:
                         CulpritsView(report: model.culprits, window: $model.culpritWindow, home: model.home,
-                                     rootProbe: model.reading?.rootProbe ?? false)
+                                     rootProbe: model.reading?.rootProbe ?? false, inspectIncidents: onInspectIncidents)
                     case .processes:
                         processSection
                     case .disk:
