@@ -169,7 +169,7 @@ public final class RootProbeServer: @unchecked Sendable {
     private var acceptThread: Thread?
 
     public init(socketPath: String = RootProbe.defaultSocketPath, source: ProcessSource = KernelProbe(),
-                version: String = "0.10.0", allowedUID: uid_t? = nil) {
+                version: String = "0.11.0", allowedUID: uid_t? = nil) {
         self.socketPath = socketPath
         self.source = source
         self.version = version
