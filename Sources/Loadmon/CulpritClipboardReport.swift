@@ -11,6 +11,12 @@ struct CulpritClipboardReport {
     let facts: [String]
     let processes: [String]
 
+    init(title: String, facts: [String], processes: [String]) {
+        self.title = Self.oneLine(title)
+        self.facts = facts.map(Self.oneLine)
+        self.processes = processes.map(Self.oneLine)
+    }
+
     init(_ culprit: Culprit, machine: MachineLoad) {
         let load = culprit.load
         title = "Loadmon culprit — " + Self.oneLine(load.name)

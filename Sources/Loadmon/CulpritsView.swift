@@ -35,7 +35,7 @@ struct CulpritsView: View {
     /// Opens a T3 thread in T3 Code.
     var open: (URL) -> Void = { NSWorkspace.shared.open($0) }
     @State private var expanded: Set<String>
-    @State private var hoveredIncident: String?
+    @State private var openIncidentWorkload: String?
 
     init(report: CulpritReport?, window: Binding<Double>, home: String, rootProbe: Bool = false,
          expanded: Set<String> = [], open: @escaping (URL) -> Void = { NSWorkspace.shared.open($0) }) {
@@ -144,8 +144,7 @@ struct CulpritsView: View {
     private func row(_ culprit: Culprit, machine: MachineLoad, scale: ColumnScale) -> some View {
         let load = culprit.load
         let isOpen = expanded.contains(load.key)
-        let incidentHint = "\(load.incidentsOpen) open incident\(load.incidentsOpen == 1 ? "" : "s")"
-        let showsIncidentHint = hoveredIncident == load.key && load.incidentsOpen > 0
+        let showsIncidents = openIncidentWorkload == load.key
         return VStack(alignment: .leading, spacing: 3) {
             HStack(alignment: .top, spacing: 6) {
                 VStack(alignment: .leading, spacing: 1) {
@@ -170,21 +169,28 @@ struct CulpritsView: View {
                                 .background(Capsule().fill(resource.color))
                                 .fixedSize()
                         }
-                        if load.incidentsOpen > 0 {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .font(.caption2)
-                                .foregroundStyle(.orange)
-                                .contentShape(Rectangle())
-                                .accessibilityLabel(incidentHint)
-                                .onHover { hovering in
-                                    if hovering { hoveredIncident = load.key }
-                                    else if hoveredIncident == load.key { hoveredIncident = nil }
-                                }
+                        if load.incidentsOpen > 0 || showsIncidents {
+                            Button {
+                                openIncidentWorkload = showsIncidents ? nil : load.key
+                            } label: {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(.orange)
+                                    .frame(width: 18, height: 18)
+                                    .background {
+                                        if showsIncidents {
+                                            RoundedRectangle(cornerRadius: 4).fill(Color.orange.opacity(0.16))
+                                        }
+                                    }
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel(showsIncidents ? "Hide incidents for \(load.name)" : "Inspect incidents for \(load.name)")
+                            .help(showsIncidents ? "Hide incident details" : "Inspect incident details")
                         }
                     }
-                    Text(showsIncidentHint ? incidentHint : subtitle(culprit))
+                    Text(subtitle(culprit))
                         .font(.caption2)
-                        .foregroundStyle(showsIncidentHint ? Color.primary : Color.secondary)
+                        .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
                         .padding(.leading, 13)
@@ -217,13 +223,14 @@ struct CulpritsView: View {
                 meter(CulpritFormat.bytes(load.memBytes), scale.memFraction(load.memBytes), .memory)
                 meter(CulpritFormat.bytes(load.writtenBytes), scale.writtenFraction(load.writtenBytes), .disk)
             }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                if isOpen { expanded.remove(load.key) } else { expanded.insert(load.key) }
+            }
+            if showsIncidents { CulpritIncidentsView(workload: load.key) }
             if isOpen { processes(culprit) }
         }
         .padding(.vertical, 3)
-        .contentShape(Rectangle())
-        .onTapGesture {
-            if isOpen { expanded.remove(load.key) } else { expanded.insert(load.key) }
-        }
     }
 
     /// State, where it runs, and its heaviest process.

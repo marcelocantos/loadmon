@@ -169,3 +169,33 @@ private func render(_ report: CulpritReport?, expanded: Set<String> = [], width:
     #expect(decoded.string.contains("Go <decimal> & types"))
     #expect(decoded.string.contains("PID 28017, ended"))
 }
+
+@MainActor
+@Test func culpritIncidentEvidenceCanBeCopiedForInvestigation() throws {
+    let data = Data("""
+        {"truncated":false,"incidents":[{
+          "id":222,"rule":"orphan","severity":"warn","opened":1796471160,
+          "evidence":{"finding":"An idle workload still used CPU.","window":600,"processes":[
+            {"id":"process-key","pid":9926,"name":"Unity","cwd":"/work/example","cpu_cores":0.25,
+             "mem_bytes":1048576,"written_bytes":4096}
+          ]}
+        }]}
+        """.utf8)
+    let decoder = JSONDecoder()
+    decoder.keyDecodingStrategy = .convertFromSnakeCase
+    let incident = try #require(try decoder.decode(CulpritIncidentPage.self, from: data).incidents.first)
+    #expect(incident.title.contains("#222"))
+    let url = try #require(CulpritIncidentPage.requestURL(base: "http://127.0.0.1:18746",
+                                                       workload: "t3:import:example&state=all"))
+    let items = try #require(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems)
+    #expect(items == [.init(name: "state", value: "open"), .init(name: "workload", value: "t3:import:example&state=all")])
+
+    let pasteboard = NSPasteboard.withUniqueName()
+    defer { pasteboard.releaseGlobally() }
+    try #require(incident.clipboardReport(workload: "t3:example").copy(to: pasteboard))
+    let text = try #require(pasteboard.string(forType: .string))
+    #expect(text.contains("An idle workload still used CPU."))
+    #expect(text.contains("loadmonctl incident 222"))
+    #expect(text.contains("Unity (PID 9926)"))
+    #expect(text.contains("/work/example"))
+}
