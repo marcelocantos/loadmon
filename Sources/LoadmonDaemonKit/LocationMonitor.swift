@@ -357,7 +357,10 @@ public final class LocationMonitor: @unchecked Sendable {
         resolvedAt = -Double.infinity
     }
 
+    // Each job clears its flag in a `defer` that opens its body, so no return path can leave it
+    // set; a stuck flag stops the fold from scheduling that job again until restart (🎯T60).
     private func resolve(_ entries: [LocationEntry]) {
+        defer { lock.lock(); resolving = false; lock.unlock() }
         var out: [String: Resolved] = [:]
         for entry in entries {
             if let command = entry.command {
@@ -371,10 +374,18 @@ public final class LocationMonitor: @unchecked Sendable {
                 out[entry.name] = Resolved(entry: entry, paths: paths, error: paths.isEmpty ? "nothing at \(path)" : nil)
             }
         }
+        // A failed command or path returns before the success write. The flag
+        // clear stays in the opening defer, or this return would stick `resolving`.
+        if out.values.contains(where: { $0.error != nil }) {
+            lock.lock()
+            resolved = out.filter { name, have in spec.entries.contains { $0 == have.entry && $0.name == name } }
+            resolvedAt = Date().timeIntervalSince1970
+            lock.unlock()
+            return
+        }
         lock.lock()
         resolved = out.filter { name, have in spec.entries.contains { $0 == have.entry && $0.name == name } }
         resolvedAt = Date().timeIntervalSince1970
-        resolving = false
         lock.unlock()
     }
 
@@ -396,43 +407,48 @@ public final class LocationMonitor: @unchecked Sendable {
     // MARK: Walks and fetches (on `queue`)
 
     private func measureLocation(_ entry: LocationEntry, paths: [String]) {
+        defer { lock.lock(); inFlight.remove(entry.key); lock.unlock() }
         let started = Date().timeIntervalSince1970
         var total: UInt64 = 0
-        var failed = false
         for path in paths {
             guard let bytes = walk(path) else {
-                failed = true
-                break
+                fputs("loadmon: measured location \(entry.name): failed in "
+                      + "\(String(format: "%.1f", Date().timeIntervalSince1970 - started)) s\n", stderr)
+                return
             }
             total &+= bytes
         }
         let config = configFile.config.locations
-        fputs("loadmon: measured location \(entry.name): \(failed ? "failed" : Format.bytes(total)) in "
+        fputs("loadmon: measured location \(entry.name): \(Format.bytes(total)) in "
               + "\(String(format: "%.1f", Date().timeIntervalSince1970 - started)) s\n", stderr)
         lock.lock()
-        inFlight.remove(entry.key)
-        if !failed { book.measured(entry, paths: paths, bytes: total, at: started, runs: lastRuns, config: config, home: home) }
+        book.measured(entry, paths: paths, bytes: total, at: started, runs: lastRuns, config: config, home: home)
         lock.unlock()
     }
 
     private func measureCandidate(_ root: String) {
+        defer { lock.lock(); inFlight.remove("candidate:" + root); lock.unlock() }
         let started = Date().timeIntervalSince1970
-        let bytes = walk(root)
+        guard let bytes = walk(root) else { return }
         lock.lock()
-        inFlight.remove("candidate:" + root)
-        if let bytes { candidates.measured(root, bytes: bytes, at: started) }
+        candidates.measured(root, bytes: bytes, at: started)
         lock.unlock()
     }
 
     private func pollSpyder(_ url: String, config: SpyderConfig) {
+        defer { lock.lock(); inFlight.remove("spyder"); lock.unlock() }
         let now = Date().timeIntervalSince1970
-        let result = fetch(url)
-        lock.lock()
-        defer { lock.unlock() }
-        inFlight.remove("spyder")
-        spyder.fetchedAt = now
-        switch result {
+        switch fetch(url) {
+        case let .failure(failure):
+            lock.lock()
+            spyder.fetchedAt = now
+            spyder.error = failure.text
+            lock.unlock()
+            return
         case let .success(data):
+            lock.lock()
+            defer { lock.unlock() }
+            spyder.fetchedAt = now
             do {
                 let inventory = try SpyderInventory.parse(data)
                 spyder.inventory = inventory
@@ -441,18 +457,25 @@ public final class LocationMonitor: @unchecked Sendable {
             } catch {
                 // Unknown is not zero: the alerts that stand keep standing.
                 spyder.error = "\(error)"
+                return
             }
-        case let .failure(failure):
-            spyder.error = failure.text
         }
     }
 
     private func pollSimulatorLeases(_ url: String) {
-        let leases = (try? fetch(url).get()).map(SimulatorLease.parse) ?? [:]
+        defer { lock.lock(); inFlight.remove("simulator-leases"); lock.unlock() }
+        let now = Date().timeIntervalSince1970
+        guard case let .success(data) = fetch(url) else {
+            lock.lock()
+            simulatorLeases = [:]
+            simulatorLeasesAt = now
+            lock.unlock()
+            return
+        }
+        let leases = SimulatorLease.parse(data)
         lock.lock()
         simulatorLeases = leases
-        simulatorLeasesAt = Date().timeIntervalSince1970
-        inFlight.remove("simulator-leases")
+        simulatorLeasesAt = now
         lock.unlock()
     }
 

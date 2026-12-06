@@ -722,6 +722,13 @@ private func locationFlag<T>(_ monitor: LocationMonitor, _ name: String, as type
     #expect(probe.walks.count == beforeWalks + 2, "location-measure-failed")
     #expect(inFlight()?.contains("location:cache") == false, "location-measure-failed")
     #expect(monitor.snapshot().entries.first?.state?.bytes == 4 * gib, "location-measure-failed")
+    // 🎯T60. The failed walk returns before the result lock. The next fold
+    // walks again only when that return cleared the in-flight key.
+    let walksAfterFail = probe.walks.count
+    fold(at: again + 10_002.5)
+    #expect(probe.walks.count == walksAfterFail + 1, "location-early-return")
+    #expect(inFlight()?.contains("location:cache") == false, "location-early-return")
+    #expect(monitor.snapshot().entries.first?.state?.bytes == 4 * gib, "location-early-return")
 
     // pollSpyder, success then failure. poll_seconds is 0.
     let inventory = #"{"schema_version":1,"devices":[],"runtimes":[]}"#
@@ -734,6 +741,14 @@ private func locationFlag<T>(_ monitor: LocationMonitor, _ name: String, as type
     fold(at: again + 10_004)
     #expect(inFlight()?.contains("spyder") == false, "location-spyder-failed")
     #expect(monitor.snapshot().spyder.error == "connection refused", "location-spyder-failed")
+    // 🎯T60. A failed fetch returns before the success lock. poll_seconds is 0,
+    // so the next fold fetches again only when that return cleared the key.
+    let spyderFetches = { probe.fetches.filter { !$0.hasSuffix("sim_leases") }.count }
+    let fetchesAfterFail = spyderFetches()
+    fold(at: again + 10_004.5)
+    #expect(spyderFetches() == fetchesAfterFail + 1, "location-fetch-failed-reschedule")
+    #expect(inFlight()?.contains("spyder") == false, "location-fetch-failed-reschedule")
+    #expect(monitor.snapshot().spyder.error == "connection refused", "location-fetch-failed-reschedule")
 
     // pollSimulatorLeases. The lease poll interval is 60 seconds.
     let leaseJSON = #"{"content":[{"type":"text","text":"{\"leases\":[{\"udid\":\"AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE\",\"owner\":\"me\",\"project\":\"racing\",\"expires_at\":\"2099-01-01T00:00:00Z\"}]}"}]}"#
@@ -755,6 +770,12 @@ private func locationFlag<T>(_ monitor: LocationMonitor, _ name: String, as type
     fold(at: leasedAt + 120, simulators: true)
     #expect(inFlight()?.contains("simulator-leases") == false, "location-simulator-failed")
     #expect(monitor.currentSimulatorLeases(now: Date().timeIntervalSince1970).isEmpty, "location-simulator-failed")
+    // 🎯T60. The lease fetch failed and returned. The poll interval is 60s.
+    let leasesAfterFail = leaseFetches()
+    fold(at: leasedAt + 180, simulators: true)
+    #expect(leaseFetches() == leasesAfterFail + 1, "location-fetch-failed-leases")
+    #expect(inFlight()?.contains("simulator-leases") == false, "location-fetch-failed-leases")
+    #expect(monitor.currentSimulatorLeases(now: Date().timeIntervalSince1970).isEmpty, "location-fetch-failed-leases")
 
     // A command that names no path still clears the flag. Rewriting the spec
     // drops resolvedAt back, so the next fold resolves again.
@@ -764,6 +785,13 @@ private func locationFlag<T>(_ monitor: LocationMonitor, _ name: String, as type
     fold(at: Date().timeIntervalSince1970 + 10_000)
     #expect(resolving() == false, "location-resolve-failed")
     #expect(monitor.snapshot().entries.first?.resolved?.error == "`tool missing` gave no path", "location-resolve-failed")
+    // 🎯T60. The failed command returns before the success write. resolveSeconds
+    // is 3600, so the next hour resolves again only when that return cleared the flag.
+    let commandsAfterFail = probe.commands.count
+    fold(at: Date().timeIntervalSince1970 + 3_600)
+    #expect(probe.commands.count == commandsAfterFail + 1, "location-early-return-resolve")
+    #expect(resolving() == false, "location-early-return-resolve")
+    #expect(monitor.snapshot().entries.first?.resolved?.error == "`tool missing` gave no path", "location-early-return-resolve")
 
     // measureCandidate. Two distinct runs write under a tool folder; the
     // second fold walks it. A nil walk still drops the in-flight key.
@@ -825,4 +853,13 @@ private func locationFlag<T>(_ monitor: LocationMonitor, _ name: String, as type
     #expect(locationFlag(candidateMonitor, "inFlight", as: Set<String>.self)?.contains("candidate:" + candidate) == false,
             "location-candidate-failed")
     #expect(candidateMonitor.candidateViews(all: true).first?.candidate.lastBytes == 8 * gib, "location-candidate-failed")
+    // 🎯T60. The nil walk returns before the result lock. The next scan is 600s
+    // later and the size is still due, so it walks again only when that return
+    // cleared the key.
+    let candidateWalks = candidates.walks.count
+    candidateFold(40, at: measuredAt + 22_800)
+    #expect(candidates.walks.count == candidateWalks + 1, "location-walk-failed-reschedule")
+    #expect(locationFlag(candidateMonitor, "inFlight", as: Set<String>.self)?.contains("candidate:" + candidate) == false,
+            "location-walk-failed-reschedule")
+    #expect(candidateMonitor.candidateViews(all: true).first?.candidate.lastBytes == 8 * gib, "location-walk-failed-reschedule")
 }
