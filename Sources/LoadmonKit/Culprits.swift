@@ -87,11 +87,12 @@ public struct WorkloadLoad: Codable, Equatable, Sendable {
     public var readBytes: Double
     public var liveProcesses: Int
     public var incidentsOpen: Int
+    public var simulatorOwner: String?
 
     public init(key: String, kind: String, title: String, threadTitle: String? = nil, driverState: String? = nil,
                 link: String? = nil, project: String? = nil, cores: Double = 0, peakCores: Double = 0,
                 memBytes: Double = 0, writtenBytes: Double = 0, readBytes: Double = 0, liveProcesses: Int = 0,
-                incidentsOpen: Int = 0) {
+                incidentsOpen: Int = 0, simulatorOwner: String? = nil) {
         self.key = key
         self.kind = kind
         self.title = title
@@ -106,6 +107,7 @@ public struct WorkloadLoad: Codable, Equatable, Sendable {
         self.readBytes = readBytes
         self.liveProcesses = liveProcesses
         self.incidentsOpen = incidentsOpen
+        self.simulatorOwner = simulatorOwner
     }
 
     /// What a person calls it: the thread's title where there is one.
@@ -120,6 +122,7 @@ public struct WorkloadLoad: Codable, Equatable, Sendable {
         case "owner": return "Owner"
         case "app": return "App"
         case "container": return "Container"
+        case "simulator": return "Simulator"
         default: return "Service"
         }
     }

@@ -889,7 +889,8 @@ public final class Daemon: @unchecked Sendable {
             }
         )
         let context = detector.locationContext(now: now, batch: batch)
-        locationQueue.async { [locations] in locations.fold(now: now, context: context) }
+        let hasSimulators = batch.liveKinds.values.contains("simulator")
+        locationQueue.async { [locations] in locations.fold(now: now, context: context, hasSimulators: hasSimulators) }
         let config = configFile.config
         ledgerLock.lock()
         if ledger.config != config.attribution { ledger.config = config.attribution }

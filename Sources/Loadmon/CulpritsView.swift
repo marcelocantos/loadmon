@@ -232,6 +232,7 @@ struct CulpritsView: View {
     private func subtitle(_ culprit: Culprit) -> String {
         let load = culprit.load
         var parts: [String] = []
+        if let owner = load.simulatorOwner, !owner.isEmpty { parts.append("leased to \(owner)") }
         if let state = load.driverState, state != "unknown" { parts.append(state) }
         let top = culprit.processes.first
         if let project = load.project, !project.isEmpty {

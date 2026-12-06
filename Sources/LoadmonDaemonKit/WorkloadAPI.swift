@@ -130,6 +130,8 @@ extension DaemonAPI {
             storedSeconds = seconds
         }
         seconds = max(daemon.tickSeconds, seconds)
+        let simulatorLeases = acc.keys.contains { $0.hasPrefix("sim:") }
+            ? daemon.locations.currentSimulatorLeases(now: now) : [:]
         let rows = acc.values.map { a -> [String: Any] in
             var row: [String: Any] = [
                 "incidents_open": openByKey[a.key] ?? 0,
@@ -147,6 +149,10 @@ extension DaemonAPI {
                 "procs": a.procs,
                 "project": daemon.detector.project(of: a.key).map { $0 as Any } ?? NSNull(),
             ]
+            if let lease = simulatorLeases[a.key] {
+                row["simulator_owner"] = lease.owner
+                if let project = lease.project { row["project"] = project }
+            }
             // A workload read only from stored rows has no view, but T3 may still know its thread.
             if a.view != nil || a.kind == "t3" {
                 var driver: [String: Any] = ["state": NSNull()]
@@ -287,7 +293,8 @@ extension DaemonAPI {
                 cores: DaemonAPI.number(row, "cpu_cores"), peakCores: DaemonAPI.number(row, "cpu_peak_cores"),
                 memBytes: DaemonAPI.number(row, "mem_bytes"), writtenBytes: DaemonAPI.number(row, "written_bytes"),
                 readBytes: DaemonAPI.number(row, "read_bytes"),
-                liveProcesses: (row["live_processes"] as? Int) ?? 0, incidentsOpen: (row["incidents_open"] as? Int) ?? 0)
+                liveProcesses: (row["live_processes"] as? Int) ?? 0, incidentsOpen: (row["incidents_open"] as? Int) ?? 0,
+                simulatorOwner: row["simulator_owner"] as? String)
         }
         let loads = docker.attributeCPU(hostLoads, since: now - seconds, until: now)
         let system = daemon.systemTotals(since: now - seconds)

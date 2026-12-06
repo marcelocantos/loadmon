@@ -81,7 +81,9 @@ public enum StampKeys {
     public static let owner = "LOADMON_OWNER"
     public static let t3Thread = "T3CODE_THREAD_ID"
     public static let claudeSession = "CLAUDE_CODE_SESSION_ID"
-    public static let all = [owner, t3Thread, claudeSession]
+    public static let simulatorID = "SIMULATOR_UDID"
+    public static let simulatorName = "SIMULATOR_DEVICE_NAME"
+    public static let all = [owner, t3Thread, claudeSession, simulatorID, simulatorName]
     static let maxValueBytes = 200
 }
 

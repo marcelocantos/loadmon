@@ -94,7 +94,7 @@ public enum Attributor {
     /// `import:claudeAgent:<uuid>` and `mcp:launch:<hex>`.
     static let t3Prefixed = try! NSRegularExpression(pattern: "^[A-Za-z][A-Za-z0-9._-]{0,31}(:[A-Za-z0-9._-]{1,80}){1,3}$")
     static let owner = try! NSRegularExpression(pattern: "^[a-z][a-z0-9_]{0,15}:[A-Za-z0-9._@][A-Za-z0-9._@-]{0,119}$")
-    static let key = try! NSRegularExpression(pattern: "^(t3|claude|owner|agent|app|svc|job):[A-Za-z0-9._@:-]{1,160}$")
+    static let key = try! NSRegularExpression(pattern: "^(t3|claude|owner|agent|app|svc|job|sim):[A-Za-z0-9._@:-]{1,160}$")
 
     static func matches(_ regex: NSRegularExpression, _ text: String) -> Bool {
         regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
@@ -132,6 +132,7 @@ public enum Attributor {
     /// A supervisor starts a visible job boundary. Submission stamps determine
     /// its accounting owner when present; all of the job's descendants inherit it.
     public static func attribute(_ input: AttributionInput, config: AttributionConfig) -> Attribution {
+        if let simulator = simulator(input) { return simulator }
         if let parent = input.parent {
             if let tag = config.orchestratorTag(in: parent.names) {
                 let key = JobWorkload.key(tag: tag, pid: input.pid, startUs: input.startUs)
@@ -157,7 +158,8 @@ public enum Attributor {
             return Attribution(workload: parent.workload, creates: false, title: "")
         }
         if let responsible = input.responsible, responsible.pid != 1, responsible.pid != input.pid,
-           responsible.jobTag == nil, config.orchestratorTag(in: responsible.names) == nil,
+           responsible.workload.kind != "simulator", responsible.jobTag == nil,
+           config.orchestratorTag(in: responsible.names) == nil,
            transparent.isDisjoint(with: responsible.names) {
             return Attribution(workload: responsible.workload, creates: false, title: "")
         }
@@ -169,6 +171,42 @@ public enum Attributor {
             creates: true,
             title: input.displayName
         )
+    }
+
+    private static func simulator(_ input: AttributionInput) -> Attribution? {
+        let isBootstrap = input.names.contains("launchd_sim")
+        let isDeviceExecutable = input.exe.contains("/CoreSimulator/Devices/") || input.exe.contains("/XCTestDevices/")
+        // Only the simulator bootstrap or a process executing from a device directory
+        // can anchor a device. A host tool's cwd or an arbitrary environment stamp cannot.
+        var deviceID: String?
+        if isBootstrap || isDeviceExecutable {
+            let components = input.exe.split(separator: "/")
+            let deviceRoot = components.indices.first {
+                components[$0] == "XCTestDevices" ||
+                    (components[$0] == "Devices" && $0 > 0 && components[$0 - 1] == "CoreSimulator")
+            }
+            if let deviceRoot, deviceRoot + 2 < components.count, components[deviceRoot + 2] == "data" {
+                let value = String(components[deviceRoot + 1])
+                if matches(uuid, value) { deviceID = value }
+            }
+            if deviceID == nil, isBootstrap, let value = input.stamps[StampKeys.simulatorID], matches(uuid, value) {
+                deviceID = value
+            }
+        }
+        let parent = input.parent?.workload
+        if let deviceID {
+            let key = "sim:" + deviceID.lowercased()
+            if parent?.key == key, let parent {
+                return Attribution(workload: parent, creates: false, title: "")
+            }
+            let name = TextSafety.clean(input.stamps[StampKeys.simulatorName] ?? "")
+            return Attribution(workload: WorkloadRef(key: key, kind: "simulator", rule: 8), creates: true,
+                               title: name.isEmpty ? "iOS Simulator " + deviceID.prefix(8) : name)
+        }
+        if let parent, parent.kind == "simulator" {
+            return Attribution(workload: parent, creates: false, title: "")
+        }
+        return nil
     }
 
     /// The outermost `.app` bundle in a path, unless a `.framework` comes before it

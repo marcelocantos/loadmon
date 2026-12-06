@@ -44,6 +44,30 @@ public final class LocationMonitor: @unchecked Sendable {
         public var error: String?
     }
 
+    struct SimulatorLease: Sendable {
+        let owner: String
+        let project: String?
+        let expires: Double
+
+        static func parse(_ data: Data) -> [String: SimulatorLease] {
+            guard data.count <= 256 * 1024,
+                  let envelope = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  envelope["isError"] as? Bool != true,
+                  let content = envelope["content"] as? [[String: Any]],
+                  let text = content.first(where: { $0["type"] as? String == "text" })?["text"] as? String,
+                  let body = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any],
+                  let leases = body["leases"] as? [[String: Any]] else { return [:] }
+            return Dictionary(leases.compactMap { row in
+                guard row["pending"] as? Bool != true, let raw = row["udid"] as? String,
+                      let id = UUID(uuidString: raw), let owner = row["owner"] as? String, !owner.isEmpty,
+                      let expires = SpyderInventory.time(row["expires_at"]) else { return nil }
+                return ("sim:" + id.uuidString.lowercased(),
+                        SimulatorLease(owner: TextSafety.clean(owner), project: (row["project"] as? String).map { TextSafety.clean($0) },
+                                       expires: expires))
+            }, uniquingKeysWith: { first, _ in first })
+        }
+    }
+
     public struct FetchFailure: Error, Sendable {
         public var text: String
         public init(_ text: String) { self.text = text }
@@ -81,6 +105,9 @@ public final class LocationMonitor: @unchecked Sendable {
     private var book = LocationBook()
     private var candidates = CandidateBook()
     private var spyder = SpyderStatus()
+    private var simulatorLeases: [String: SimulatorLease] = [:]
+    private var simulatorLeasesAt = -Double.infinity
+    private static let simulatorLeasePollSeconds = 60.0
     private var spyderAlerts: [String: RetainedAlert] = [:]
     private var inFlight = Set<String>()
     private var watch: DirectoryWatch?
@@ -136,7 +163,7 @@ public final class LocationMonitor: @unchecked Sendable {
 
     // MARK: Fold
 
-    public func fold(now: Double, context: LocationContext) {
+    public func fold(now: Double, context: LocationContext, hasSimulators: Bool = false) {
         let started = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
         defer {
             let spent = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) &- started
@@ -243,6 +270,14 @@ public final class LocationMonitor: @unchecked Sendable {
             let url = lc.spyder.url
             let spyderConfig = lc.spyder
             jobs.append { [weak self] in self?.pollSpyder(url, config: spyderConfig) }
+        }
+        if hasSimulators, lc.spyder.enabled, spyderKeys.contains(where: scope.includes),
+           now - simulatorLeasesAt >= Self.simulatorLeasePollSeconds,
+           var endpoint = URLComponents(string: lc.spyder.url), endpoint.path.hasSuffix("/sim_inventory"),
+           inFlight.insert("simulator-leases").inserted {
+            endpoint.path = String(endpoint.path.dropLast("sim_inventory".count)) + "sim_leases"
+            let url = endpoint.string ?? ""
+            jobs.append { [weak self] in self?.pollSimulatorLeases(url) }
         }
         let persist = now - savedAt >= LocationMonitor.saveSeconds
         let persistCandidates = now - candidatesSavedAt >= LocationMonitor.candidateSaveSeconds
@@ -412,6 +447,15 @@ public final class LocationMonitor: @unchecked Sendable {
         }
     }
 
+    private func pollSimulatorLeases(_ url: String) {
+        let leases = (try? fetch(url).get()).map(SimulatorLease.parse) ?? [:]
+        lock.lock()
+        simulatorLeases = leases
+        simulatorLeasesAt = Date().timeIntervalSince1970
+        inFlight.remove("simulator-leases")
+        lock.unlock()
+    }
+
     static func command(_ argv: [String], home: String) -> String? {
         var argv = argv
         // A bare name is looked up on the runner's PATH.
@@ -520,6 +564,13 @@ public final class LocationMonitor: @unchecked Sendable {
                         ignores: spec.ignores, spyder: spyder, spyderAlerts: spyderAlerts.values.sorted { $0.key < $1.key },
                         droppedEvents: droppedEvents, lastChanged: lastChanged, foldCPUNs: foldCPUNs &+ (watch?.callbackCPUNs ?? 0),
                         foldCount: foldCount, stageNs: stageNs, callbackNs: watch?.callbackCPUNs ?? 0, stageDirs: stageDirs)
+    }
+
+    func currentSimulatorLeases(now: Double) -> [String: SimulatorLease] {
+        lock.lock()
+        defer { lock.unlock() }
+        guard now - simulatorLeasesAt <= 2 * Self.simulatorLeasePollSeconds else { return [:] }
+        return simulatorLeases.filter { now < $0.value.expires }
     }
 
     /// Candidates, with which location or ignore entry covers each. `all` includes those that do not qualify.

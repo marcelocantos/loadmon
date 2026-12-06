@@ -254,3 +254,31 @@ private func stamped(_ h: Harness, _ pid: Int32, parent: Int32, name: String = "
         #expect(Attributor.validStamp(StampKeys.t3Thread, bad) == nil, "\(bad)")
     }
 }
+
+@Test func simulatorBootstrapsPartitionDevicesAndLeaveTheTrampolineShared() {
+    let deviceA = "484e666e-2924-4546-816c-fccddaeB6fc5".lowercased()
+    let deviceB = "d18a9c0d-0e1e-43f2-b20e-caee94096c68"
+    let trampoline = relative(9, "svc:SimulatorTrampoline", rule: 8)
+    let first = Attributor.attribute(input(names: ["launchd_sim"],
+        stamps: [StampKeys.simulatorID: deviceA.uppercased(), StampKeys.simulatorName: "iPad A"],
+        responsible: trampoline), config: config)
+    let second = Attributor.attribute(input(names: ["launchd_sim"],
+        stamps: [StampKeys.simulatorID: deviceB, StampKeys.simulatorName: "iPhone B"],
+        responsible: trampoline), config: config)
+    #expect(first.workload.key == "sim:" + deviceA)
+    #expect(second.workload.key == "sim:" + deviceB)
+    #expect(first.title == "iPad A")
+    #expect(second.title == "iPhone B")
+    let parent = AttributionInput.Relative(pid: 100, names: ["launchd_sim"], workload: first.workload)
+    let service = Attributor.attribute(input(names: ["backboardd"], parent: parent), config: config)
+    #expect(service.workload == first.workload)
+    #expect(!service.creates)
+
+    let cloneApp = Attributor.attribute(input(names: ["MyApp"],
+        exe: "/Users/x/Library/Developer/XCTestDevices/\(deviceB)/data/Containers/Bundle/Application/id/MyApp.app/MyApp",
+        responsible: trampoline), config: config)
+    #expect(cloneApp.workload == second.workload)
+    let helper = Attributor.attribute(input(names: ["SimulatorTrampoline"],
+        stamps: [StampKeys.simulatorID: deviceA], responsible: parent), config: config)
+    #expect(helper.workload.key == "svc:SimulatorTrampoline")
+}

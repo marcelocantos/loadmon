@@ -704,6 +704,36 @@ func journeyRecoversCapturedSystemTickAfterKill() throws {
     }
 }
 
+@Test(.enabled(if: ProcessInfo.processInfo.environment["LOADMON_SIMULATOR_JOURNEY"] == "1"),
+      .timeLimit(.minutes(1)))
+func journeyLoadmonReportsEachBootedCoreSimulator() throws {
+    let simctl = Process()
+    simctl.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+    simctl.arguments = ["simctl", "list", "devices", "booted", "--json"]
+    let output = Pipe()
+    simctl.standardOutput = output
+    try simctl.run()
+    let data = output.fileHandleForReading.readDataToEndOfFile()
+    simctl.waitUntilExit()
+    try #require(simctl.terminationStatus == 0)
+    let inventory = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    let runtimes = try #require(inventory["devices"] as? [String: [[String: Any]]])
+    let keys = runtimes.values.flatMap { $0 }.compactMap { row in
+        (row["udid"] as? String).map { "sim:" + $0.lowercased() }
+    }
+    try #require(!keys.isEmpty, "Keep at least one simulator booted for this journey")
+    let journey = try Journey(config: [:], scope: keys)
+    defer { journey.stop() }
+    try journey.start()
+    #expect(waitUntil(25) {
+        keys.allSatisfy { key in
+            let rows = journey.object("/v1/workloads/\(key)?window=60")?["processes"] as? [[String: Any]] ?? []
+            return rows.contains { $0["name"] as? String == "launchd_sim" }
+                && rows.contains { $0["name"] as? String == "backboardd" }
+        }
+    }, "Expected a bootstrap and a simulator service in each of \(keys)")
+}
+
 @Test(.enabled(if: ProcessInfo.processInfo.environment["LOADMON_DOCKER_JOURNEY"] == "1"),
       .timeLimit(.minutes(1)))
 func journeyLoadmonReportsRealOrbStackContainerCounters() throws {

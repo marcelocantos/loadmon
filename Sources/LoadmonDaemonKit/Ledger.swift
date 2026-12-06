@@ -497,7 +497,8 @@ public final class Ledger {
                         // An exec may give the process a stamp or an agent name. It moves at most once,
                         // and only from an inherited or program-named workload to an agent one.
                         let result = attribute(entry, live: currentByPid)
-                        if entry.jobTag == nil, result.creates, result.workload.rule <= 4, entry.ownRule >= 5,
+                        let gainedSimulator = result.workload.kind == "simulator" && entry.workloadRef.kind != "simulator"
+                        if gainedSimulator || (entry.jobTag == nil && result.creates && result.workload.rule <= 4 && entry.ownRule >= 5),
                            result.workload.key != entry.workload {
                             leave(entry)
                             join(entry, result, now: now)
@@ -976,6 +977,10 @@ public final class Ledger {
         let state: WorkloadState
         if let existing = workloads[result.workload.key] {
             state = existing
+            if result.workload.kind == "simulator", result.creates,
+               entry.names.contains("launchd_sim"), !result.title.isEmpty {
+                state.title = result.title
+            }
         } else {
             state = WorkloadState(ref: result.workload, title: result.title.isEmpty ? entry.displayName : result.title,
                                   anchor: result.creates ? entry.id : nil, now: now)

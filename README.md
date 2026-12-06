@@ -25,6 +25,11 @@ stamp in the job root's readable environment charges that initiator's workload.
 Jobs without a readable stamp get their own workload for the lifetime of the
 job's root process, stored as `job:<tag>:<pid>-<start>` (rule 9).
 
+CoreSimulator workloads appear in Culprits by device, with a stable `sim:<udid>`
+key. Loadmon assigns the simulator bootstrap and its descendants to that device.
+When Spyder integration is enabled, a current Spyder lease adds the owner to the
+Culprits row and the workload API. The lease is context for the device's load.
+
 Processes are sorted by
 
 ```
