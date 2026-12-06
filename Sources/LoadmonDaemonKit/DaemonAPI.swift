@@ -43,6 +43,8 @@ public struct DaemonAPI {
             return LoadmonAPI.jsonOK(healthJSON(snap, now: now))
         case "/v1/overview":
             return overview(query: query, now: now)
+        case "/v1/executables/evidence":
+            return executableEvidence(query: query, snap: snap, now: now)
         case "/v1/paths/in-use":
             return pathsInUse(query: query, now: now)
         case "/v1/latest":
@@ -225,6 +227,7 @@ public struct DaemonAPI {
                 "/v1/health",
                 "/v1/overview?window=",
                 "/v1/paths/in-use?path=",
+                "/v1/executables/evidence?exe.0=|root.0=",
                 "/v1/latest",
                 "/v1/samples",
                 "/v1/graph",

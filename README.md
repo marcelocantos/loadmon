@@ -222,3 +222,20 @@ sudo rm /Library/LaunchDaemons/com.marcelocantos.loadmond.plist "/Library/Applic
 ## Licence
 
 Apache 2.0. See [LICENSE](LICENSE).
+
+### Executable evidence for maintenance tools
+
+`loadmonctl executable-evidence exe:/opt/homebrew/bin/uv root:/opt/homebrew/Cellar/ruff/0.17.6`
+returns sampled live use. The equivalent GET endpoint is
+`/v1/executables/evidence?exe.0=/opt/homebrew/bin/uv&root.1=/opt/homebrew/Cellar/ruff/0.17.6`.
+Indices identify up to eight scopes within the API's 512-character request
+target limit. Use a version directory for version-specific results. A symlink
+scope resolves to its current target. An unresolved scope compares the literal
+path and reports a null canonical path.
+
+The response includes process identity (PID and start time), workload,
+parent, recent counters, sample freshness, and coverage limits. A service
+candidate is a workload attribution heuristic. A missing match provides no
+guarantee about captured processes, replaced executables, interpreter scripts,
+open files or mapped libraries. Consumers must recheck actual use immediately
+before a change. Capability flags identify unsupported evidence.

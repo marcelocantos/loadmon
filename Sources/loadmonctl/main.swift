@@ -41,6 +41,7 @@ let usage = """
     Commands:
       status                              health line, pressure and open incidents
       containers                          live Docker container resource usage
+      executable-evidence <exe:PATH|root:PATH> ...  sampled executable use as JSON
       pressure                            machine pressure; exit 0 ok, 1 busy, 2 critical
       me                                  the workload this command runs in; exit 3 when unresolved
       workloads [--window 15m] [--sort cpu|mem|written|net|gpu] [--limit N]
@@ -298,6 +299,20 @@ case "status":
     }
     exit(health.status == 200 ? Exit.ok : Exit.fail)
 
+case "executable-evidence":
+    let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._/")
+    guard (1...8).contains(arguments.count) else { fail("expected 1 to 8 scopes") }
+    let query = arguments.enumerated().map { index, argument -> String in
+        let parts = argument.split(separator: ":", maxSplits: 1)
+        guard parts.count == 2, parts[0] == "exe" || parts[0] == "root",
+              let path = parts[1].addingPercentEncoding(withAllowedCharacters: allowed) else {
+            fail("expected exe:PATH or root:PATH")
+        }
+        return "\(parts[0]).\(index)=\(path)"
+    }.joined(separator: "&")
+    let target = "/v1/executables/evidence?" + query
+    guard target.count <= 512 else { fail("scope query exceeds 512 characters") }
+    printJSON(getObject(target))
 case "containers":
     let snapshot = getObject("/v1/containers")
     if json {

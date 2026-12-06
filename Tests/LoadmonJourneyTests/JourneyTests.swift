@@ -770,3 +770,28 @@ func journeyLoadmonReportsRealOrbStackContainerCounters() throws {
         (try? rows())?.allSatisfy { $0["id"] as? String != id } == true
     }, "Loadmon did not refresh the inventory after removal")
 }
+
+@Test(.enabled(if: enabled), .timeLimit(.minutes(1)))
+func journeyExecutableEvidenceMatchesLiveAliasAndKegWithoutBasenameCollision() throws {
+    let journey = try Journey(config: [:])
+    defer { journey.stop() }
+    try journey.start()
+    let alias = journey.root.appendingPathComponent("probe")
+    let executable = binary("loadmon-burn")
+    try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: executable)
+    let process = try burn(["--hold", "25"], environment: [:])
+    defer { if process.isRunning { process.terminate(); process.waitUntilExit() } }
+    let args = ["executable-evidence", "exe:\(alias.path)", "root:\(executable.deletingLastPathComponent().path)",
+                "exe:/missing/loadmon-burn"]
+    try #require(waitUntil(15) {
+        guard let reply = try? journey.ctl(args), reply.status == 0,
+              let object = (try? JSONSerialization.jsonObject(with: Data(reply.output.utf8))) as? [String: Any],
+              object["fresh"] as? Bool == true,
+              let scopes = object["scopes"] as? [[String: Any]], scopes.count == 3 else { return false }
+        let pid = Int(process.processIdentifier)
+        return scopes.prefix(2).allSatisfy { scope in
+            (scope["instances"] as? [[String: Any]])?.contains { $0["pid"] as? Int == pid && $0["id"] is String } == true
+        } && scopes[2]["match_count"] as? Int == 0
+    })
+    #expect(journey.get("/v1/executables/evidence?exe.0=%2F%00") == nil)
+}
