@@ -209,3 +209,46 @@ private func render(_ report: CulpritReport?, expanded: Set<String> = [], width:
     #expect(CulpritScrub.instant(age: CulpritScrub.horizon + 1, now: now) == nil)
     #expect(CulpritScrub.instant(age: .infinity, now: now) == nil)
 }
+
+@Test func aClickHoldsTheSampleAndLeavingReturnsToNow() {
+    let now = 1_800_000_000.0
+    var state = CulpritPin.State()
+
+    state = CulpritPin.hover(age: 12, now: now, state: state)
+    #expect(state.pinnedAt == nil)
+    #expect(state.scrubAt == now - 10)
+    #expect(!state.unavailable)
+
+    state = CulpritPin.hover(age: nil, now: now, state: state)
+    #expect(state == CulpritPin.State())
+
+    state = CulpritPin.click(age: 12, now: now, state: state)
+    #expect(state.pinnedAt == now - 10)
+    #expect(state.scrubAt == now - 10)
+
+    let held = state
+    state = CulpritPin.hover(age: 40, now: now, state: state)
+    #expect(state == held)
+    state = CulpritPin.hover(age: nil, now: now, state: state)
+    #expect(state == held)
+
+    state = CulpritPin.click(age: 40, now: now, state: state)
+    #expect(state.pinnedAt == nil)
+    #expect(state.scrubAt == now - 40)
+    #expect(!state.unavailable)
+    state = CulpritPin.hover(age: nil, now: now, state: state)
+    #expect(state == CulpritPin.State())
+
+    state = CulpritPin.click(age: CulpritScrub.horizon + 1, now: now, state: state)
+    #expect(state.pinnedAt == nil)
+    #expect(state.scrubAt == nil)
+    #expect(state.unavailable)
+    state = CulpritPin.hover(age: nil, now: now, state: state)
+    #expect(state == CulpritPin.State())
+
+    let pinned = CulpritPin.click(age: 12, now: now, state: .init())
+    let released = CulpritPin.click(age: CulpritScrub.horizon + 1, now: now, state: pinned)
+    #expect(released.pinnedAt == nil)
+    #expect(released.unavailable)
+    #expect(released.scrubAt == nil)
+}

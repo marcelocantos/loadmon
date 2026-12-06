@@ -10,11 +10,12 @@ import Testing
 private let size = CGSize(width: 520, height: 160)
 
 @MainActor
-private func render(hoverX: CGFloat?, bins: [SeriesBin]? = nil, hidden: Set<Int> = []) throws -> NSBitmapImageRep {
+private func render(hoverX: CGFloat?, bins: [SeriesBin]? = nil, hidden: Set<Int> = [],
+                    pinnedAt: Double? = nil, now: Date = Date()) throws -> NSBitmapImageRep {
     let samples = bins ?? (0..<TimeScale.columns).map { i in
         SeriesBin(cpu: 30 + 20 * sin(Double(i) / 20), mem: 60, count: 1)
     }
-    let view = HistoryGraph(bins: samples, hidden: hidden, hoverX: hoverX)
+    let view = HistoryGraph(bins: samples, hidden: hidden, hoverX: hoverX, pinnedAt: pinnedAt, now: now)
         .frame(width: size.width, height: size.height)
         .environment(\.colorScheme, .light)
     let renderer = ImageRenderer(content: view)
@@ -22,7 +23,7 @@ private func render(hoverX: CGFloat?, bins: [SeriesBin]? = nil, hidden: Set<Int>
     let image = try #require(renderer.cgImage)
     let rep = NSBitmapImageRep(cgImage: image)
     // LOADMON_RENDER_DIR keeps the images for a look.
-    if bins == nil, let dir = ProcessInfo.processInfo.environment["LOADMON_RENDER_DIR"],
+    if bins == nil, pinnedAt == nil, let dir = ProcessInfo.processInfo.environment["LOADMON_RENDER_DIR"],
        let png = rep.representation(using: .png, properties: [:]) {
         let name = hoverX.map { "graph-hover-\(Int($0)).png" } ?? "graph.png"
         try png.write(to: URL(fileURLWithPath: dir).appendingPathComponent(name))
@@ -127,6 +128,34 @@ private func changedColumns(_ a: NSBitmapImageRep, _ b: NSBitmapImageRep, xs: Cl
     let plain = try render(hoverX: nil)
     let hovered = try render(hoverX: 10)
     #expect(changedColumns(plain, hovered, xs: 0...519, rows: 0...159).isEmpty)
+}
+
+@Test func thePinnedLineStaysOnTheSampleWhileThePointerMoves() throws {
+    let plot = HistoryGraph.plotRect(size)
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    #expect(HistoryGraph.markerX(pinnedAt: nil, hoverX: nil, plot: plot, now: now) == nil)
+    #expect(HistoryGraph.markerX(pinnedAt: nil, hoverX: 10, plot: plot, now: now) == nil)
+    #expect(HistoryGraph.markerX(pinnedAt: nil, hoverX: 200, plot: plot, now: now) == 200)
+    let age = TimeScale.age(fraction: Double((200 - plot.minX) / plot.width))
+    let at = now.timeIntervalSince1970 - age
+    let pinned = HistoryGraph.markerX(pinnedAt: at, hoverX: 400, plot: plot, now: now)
+    let x = try #require(pinned)
+    #expect(abs(x - 200) < 0.05)
+    let later = try #require(HistoryGraph.markerX(pinnedAt: at, hoverX: nil, plot: plot, now: now.addingTimeInterval(120)))
+    #expect(later < x)
+}
+
+@MainActor
+@Test func aPinnedSampleDrawsItsLineAfterThePointerLeaves() throws {
+    let plain = try render(hoverX: nil)
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    let plot = HistoryGraph.plotRect(size)
+    let fraction = Double((200 - plot.minX) / plot.width)
+    let age = TimeScale.age(fraction: fraction)
+    let pinned = try render(hoverX: nil, pinnedAt: now.timeIntervalSince1970 - age, now: now)
+    #expect(changedColumns(plain, pinned, xs: 198...202, rows: 100...140).isEmpty == false)
+    #expect(changedColumns(plain, pinned, xs: 300...320, rows: 100...140).isEmpty)
+    #expect(changedColumns(plain, pinned, xs: 210...280, rows: 14...36).isEmpty == false)
 }
 
 @Test func gaussianPreviewConservesElapsedTimeAreaWithoutJoiningGaps() {

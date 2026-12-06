@@ -25,6 +25,51 @@ enum CulpritScrub {
     }
 }
 
+/// A click holds one sample. Without it, leaving the graph returns to the moving present.
+enum CulpritPin {
+    struct State: Equatable {
+        var pinnedAt: Double?
+        var scrubAt: Double?
+        var unavailable = false
+    }
+
+    /// `age` nil means the pointer left the plot.
+    static func hover(age: Double?, now: Double, state: State) -> State {
+        if state.pinnedAt != nil { return state }
+        var next = state
+        guard let age else {
+            next.scrubAt = nil
+            next.unavailable = false
+            return next
+        }
+        if let at = CulpritScrub.instant(age: age, now: now) {
+            next.unavailable = false
+            next.scrubAt = at
+        } else {
+            next.unavailable = true
+            next.scrubAt = nil
+        }
+        return next
+    }
+
+    /// A click on a pinned graph releases it and follows the pointer. Otherwise it holds that sample.
+    static func click(age: Double, now: Double, state: State) -> State {
+        if state.pinnedAt != nil {
+            var released = state
+            released.pinnedAt = nil
+            return hover(age: age, now: now, state: released)
+        }
+        guard let at = CulpritScrub.instant(age: age, now: now) else {
+            return hover(age: age, now: now, state: state)
+        }
+        var next = state
+        next.pinnedAt = at
+        next.scrubAt = at
+        next.unavailable = false
+        return next
+    }
+}
+
 private extension Resource {
     /// The graph's colour for the same quantity.
     var color: Color {
@@ -43,6 +88,8 @@ struct CulpritsView: View {
     var home: String
     /// The list is the sample under the graph pointer, not the selected window.
     var instant = false
+    /// Unix time of a click-held sample. Nil while the list follows the pointer or the present.
+    var pinnedAt: Double?
     /// The pointer is older than the rings. The list cannot follow it.
     var unavailable = false
     /// True while the optional root probe (`loadmond`) is connected to the daemon.
@@ -53,13 +100,14 @@ struct CulpritsView: View {
     @State private var expanded: Set<String>
 
     init(report: CulpritReport?, window: Binding<Double>, home: String, instant: Bool = false,
-         unavailable: Bool = false, rootProbe: Bool = false, expanded: Set<String> = [],
-         open: @escaping (URL) -> Void = { NSWorkspace.shared.open($0) },
+         pinnedAt: Double? = nil, unavailable: Bool = false, rootProbe: Bool = false,
+         expanded: Set<String> = [], open: @escaping (URL) -> Void = { NSWorkspace.shared.open($0) },
          inspectIncidents: @escaping @MainActor (WorkloadLoad) -> Void = { _ in }) {
         self.report = report
         _window = window
         self.home = home
         self.instant = instant
+        self.pinnedAt = pinnedAt
         self.unavailable = unavailable
         self.rootProbe = rootProbe
         self.open = open
@@ -74,6 +122,11 @@ struct CulpritsView: View {
             WrapLayout(horizontalSpacing: 6, verticalSpacing: 6) {
                 if unavailable {
                     Text("Culprits are kept for the last hour.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.leading, 4)
+                } else if let pinnedAt {
+                    Text("Pinned · \(HoverCaption.age(Date().timeIntervalSince1970 - pinnedAt))")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .padding(.leading, 4)

@@ -321,6 +321,8 @@ final class DashboardModel: ObservableObject {
     @Published var culprits: CulpritReport?
     /// The list is one sample under the graph pointer, not the selected window.
     @Published var culpritInstant = false
+    /// Unix time held by a click. While set, leaving the graph does not return to the present.
+    @Published var pinnedAt: Double?
     /// The pointer is older than the rings. The list says it cannot follow.
     @Published var culpritUnavailable = false
     /// Combined state of the persistent root probe (`SMAppService`) and daemon connection.
@@ -504,25 +506,35 @@ final class DashboardModel: ObservableObject {
     }
 
     /// The graph pointer moved. One culprits fetch stays in flight; a newer sample waits for it.
+    /// Leaving the plot returns to the present, unless a click is holding a sample.
     func scrubCulprits(age: Double?) {
         guard detail else { return }
-        if let age {
-            if let at = CulpritScrub.instant(age: age, now: Date().timeIntervalSince1970) {
-                culpritUnavailable = false
-                guard scrubAt != at else { return }
-                scrubAt = at
-            } else {
-                guard !culpritUnavailable else { return }
-                culpritUnavailable = true
-                scrubAt = nil
-                return
-            }
-        } else {
-            let resume = scrubAt != nil || culpritUnavailable
-            scrubAt = nil
-            culpritUnavailable = false
-            guard resume else { return }
+        follow(CulpritPin.hover(age: age, now: Date().timeIntervalSince1970, state: pointer))
+    }
+
+    /// A click in the plot holds the sample under it, or releases a hold.
+    func togglePin(age: Double) {
+        guard detail else { return }
+        follow(CulpritPin.click(age: age, now: Date().timeIntervalSince1970, state: pointer))
+    }
+
+    private var pointer: CulpritPin.State {
+        CulpritPin.State(pinnedAt: pinnedAt, scrubAt: scrubAt, unavailable: culpritUnavailable)
+    }
+
+    private func follow(_ next: CulpritPin.State) {
+        // A pinned sample ignores the pointer. Skip the publish so moving across the graph does not redraw.
+        guard next != pointer else { return }
+        let sampleChanged = next.scrubAt != scrubAt || next.unavailable != culpritUnavailable
+        pinnedAt = next.pinnedAt
+        scrubAt = next.scrubAt
+        culpritUnavailable = next.unavailable
+        if next.scrubAt == nil || next.unavailable {
+            culpritInstant = false
+        } else if next.pinnedAt != nil {
+            culpritInstant = true
         }
+        guard sampleChanged else { return }
         refreshCulprits()
     }
 
@@ -958,6 +970,7 @@ final class DashboardModel: ObservableObject {
         detail = enabled
         if !enabled {
             scrubAt = nil
+            pinnedAt = nil
             culpritUnavailable = false
             culpritInstant = false
             return
@@ -1023,7 +1036,8 @@ struct Dashboard: View {
                     switch tab {
                     case .culprits:
                         CulpritsView(report: model.culprits, window: $model.culpritWindow, home: model.home,
-                                     instant: model.culpritInstant, unavailable: model.culpritUnavailable,
+                                     instant: model.culpritInstant, pinnedAt: model.pinnedAt,
+                                     unavailable: model.culpritUnavailable,
                                      rootProbe: model.reading?.rootProbe ?? false, inspectIncidents: onInspectIncidents)
                     case .processes:
                         processSection
@@ -1077,7 +1091,9 @@ struct Dashboard: View {
         VStack(alignment: .leading, spacing: 4) {
             graphLegend
             HistoryGraph(bins: model.bins, hidden: hidden, smoothingPixels: Self.historySmoothingPixels,
-                         onHoverAge: { model.scrubCulprits(age: $0) })
+                         pinnedAt: model.pinnedAt,
+                         onHoverAge: { model.scrubCulprits(age: $0) },
+                         onTogglePin: { model.togglePin(age: $0) })
                 .frame(height: 200)
             timeAxis
             if let reading = model.reading, !model.daemonDown {
@@ -1646,20 +1662,31 @@ struct HistoryGraph: View {
     var hidden: Set<Int> = []
     var focused = false
     var smoothingPixels: Double
+    /// Unix time of a click-held sample. The line stays there after the pointer leaves.
+    var pinnedAt: Double?
+    /// Clock for the pinned line. Tests pass a fixed instant.
+    var now: Date
     /// Age of the pointer, in seconds, or nil when it has left the plot.
     var onHoverAge: ((Double?) -> Void)?
+    /// A click in the plot, with the age of that point.
+    var onTogglePin: ((Double) -> Void)?
     @Environment(\.displayScale) private var displayScale
     /// Pointer x while it is over the graph.
     @State private var hoverX: CGFloat?
 
     /// `hoverX` places the hover line at once, for rendering the graph without a pointer.
     init(bins: [SeriesBin], hidden: Set<Int> = [], focused: Bool = false,
-         smoothingPixels: Double = 0, hoverX: CGFloat? = nil, onHoverAge: ((Double?) -> Void)? = nil) {
+         smoothingPixels: Double = 0, hoverX: CGFloat? = nil, pinnedAt: Double? = nil,
+         now: Date = Date(), onHoverAge: ((Double?) -> Void)? = nil,
+         onTogglePin: ((Double) -> Void)? = nil) {
         self.bins = bins
         self.hidden = hidden
         self.focused = focused
         self.smoothingPixels = smoothingPixels
+        self.pinnedAt = pinnedAt
+        self.now = now
         self.onHoverAge = onHoverAge
+        self.onTogglePin = onTogglePin
         _hoverX = State(initialValue: hoverX)
     }
 
@@ -1703,8 +1730,20 @@ struct HistoryGraph: View {
     }
 
     /// Vertical inset keeps the 0 and 100 captions inside the rounded clip.
-    private static func plotRect(_ size: CGSize) -> CGRect {
+    static func plotRect(_ size: CGSize) -> CGRect {
         CGRect(x: 28, y: 12, width: size.width - 32, height: size.height - 24)
+    }
+
+    /// X of the marker. A pin wins over the pointer and stays on that sample as time moves.
+    /// Nil when nothing is pinned and the pointer is outside the plot.
+    static func markerX(pinnedAt: Double?, hoverX: CGFloat?, plot: CGRect, now: Date) -> CGFloat? {
+        guard plot.width > 0 else { return nil }
+        if let pinnedAt {
+            let age = now.timeIntervalSince1970 - pinnedAt
+            return plot.minX + plot.width * CGFloat(TimeScale.fraction(age: age))
+        }
+        guard let hoverX, hoverX >= plot.minX, hoverX <= plot.maxX else { return nil }
+        return hoverX
     }
 
     var body: some View {
@@ -1764,23 +1803,26 @@ struct HistoryGraph: View {
                     .foregroundStyle(.secondary)
                 context.draw(note, at: CGPoint(x: plot.midX, y: plot.midY), anchor: .center)
             }
-            if let hoverX, plot.width > 0, hoverX >= plot.minX, hoverX <= plot.maxX {
+            let markerX = Self.markerX(pinnedAt: pinnedAt, hoverX: hoverX, plot: plot, now: now)
+            if let markerX {
                 var line = Path()
-                line.move(to: CGPoint(x: hoverX, y: plot.minY))
-                line.addLine(to: CGPoint(x: hoverX, y: plot.maxY))
-                context.stroke(line, with: .color(.primary.opacity(0.6)), lineWidth: 1)
-                let age = TimeScale.age(fraction: Double((hoverX - plot.minX) / plot.width))
+                line.move(to: CGPoint(x: markerX, y: plot.minY))
+                line.addLine(to: CGPoint(x: markerX, y: plot.maxY))
+                context.stroke(line, with: .color(.primary.opacity(pinnedAt == nil ? 0.6 : 1)),
+                               lineWidth: pinnedAt == nil ? 1 : 2)
+                let age = pinnedAt.map { now.timeIntervalSince1970 - $0 }
+                    ?? TimeScale.age(fraction: Double((markerX - plot.minX) / plot.width))
                 let caption = context.resolve(
-                    Text(HoverCaption.text(age: age, now: Date()))
+                    Text(HoverCaption.text(age: age, now: now))
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.primary)
                 )
                 let textSize = caption.measure(in: CGSize(width: plot.width, height: plot.height))
                 let pad: CGFloat = 3
                 // The caption sits beside the line on whichever side has room.
-                let onRight = hoverX + 4 + textSize.width + 2 * pad <= plot.maxX
+                let onRight = markerX + 4 + textSize.width + 2 * pad <= plot.maxX
                 let box = CGRect(
-                    x: onRight ? hoverX + 4 : hoverX - 4 - textSize.width - 2 * pad,
+                    x: onRight ? markerX + 4 : markerX - 4 - textSize.width - 2 * pad,
                     y: plot.minY + 2,
                     width: textSize.width + 2 * pad,
                     height: textSize.height + 2 * pad
@@ -1789,24 +1831,42 @@ struct HistoryGraph: View {
                 context.draw(caption, at: CGPoint(x: box.minX + pad, y: box.minY + pad), anchor: .topLeading)
             }
         }
+        .contentShape(Rectangle())
         .onContinuousHover { phase in
+            // Always reported. The model drops these while a click is holding a sample, including a
+            // leave that arrives before this view has redrawn an unpin.
             let plot = Self.plotRect(geo.size)
             switch phase {
             case .active(let location):
-                hoverX = location.x
-                guard plot.width > 0, location.x >= plot.minX, location.x <= plot.maxX else {
-                    onHoverAge?(nil)
-                    return
-                }
-                let fraction = Double((location.x - plot.minX) / plot.width)
-                onHoverAge?(TimeScale.age(fraction: fraction))
+                let inside = plot.width > 0 && location.x >= plot.minX && location.x <= plot.maxX
+                if pinnedAt == nil { hoverX = location.x }
+                onHoverAge?(inside ? TimeScale.age(fraction: Double((location.x - plot.minX) / plot.width)) : nil)
             case .ended:
                 hoverX = nil
                 onHoverAge?(nil)
             }
         }
+        .pinControl(enabled: onTogglePin != nil, pinned: pinnedAt != nil) { location in
+            let plot = Self.plotRect(geo.size)
+            let x = location.x
+            guard plot.width > 0, x >= plot.minX, x <= plot.maxX else { return }
+            hoverX = x
+            onTogglePin?(TimeScale.age(fraction: Double((x - plot.minX) / plot.width)))
+        }
         .background(focused ? Color.accentColor.opacity(0.08) : Color.primary.opacity(0.03))
         .clipShape(RoundedRectangle(cornerRadius: 8))
+        }
+    }
+}
+
+private extension View {
+    /// A click inside a graph that asked for one toggles the held sample.
+    @ViewBuilder func pinControl(enabled: Bool, pinned: Bool, onTap: @escaping (CGPoint) -> Void) -> some View {
+        if enabled {
+            simultaneousGesture(SpatialTapGesture().onEnded { onTap($0.location) })
+                .help(pinned ? "Click again to follow the present" : "Click to pin this moment")
+        } else {
+            self
         }
     }
 }
