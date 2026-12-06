@@ -142,3 +142,30 @@ private func render(_ report: CulpritReport?, expanded: Set<String> = [], width:
     // If the daemon already sees a live probe socket, report active regardless of SMAppService cache lag.
     #expect(SystemProbeState.resolve(serviceStatus: .notRegistered, daemonConnected: true) == .active)
 }
+
+@MainActor
+@Test func culpritReportCopiesMarkdownHTMLAndRTFOnOneItem() throws {
+    let report = badNight()
+    var culprit = try #require(report.workloads.first { $0.load.key == goKey })
+    culprit.load.threadTitle = "Go <decimal> & types"
+    let pasteboard = NSPasteboard.withUniqueName()
+    defer { pasteboard.releaseGlobally() }
+
+    try #require(CulpritClipboardReport(culprit, machine: report.machine).copy(to: pasteboard))
+    let items = try #require(pasteboard.pasteboardItems)
+    try #require(items.count == 1)
+    let item = try #require(items.first)
+    let markdown = try #require(item.string(forType: CulpritClipboardReport.markdownType))
+    #expect(item.string(forType: .string) == markdown)
+    #expect(markdown.contains("## Top processes"))
+    #expect(markdown.contains("PID 28017, ended"))
+    #expect(markdown.contains("Thread: https://app.t3.codes/"))
+    let html = try #require(item.string(forType: .html))
+    #expect(html.contains("Go &lt;decimal&gt; &amp; types"))
+    #expect(html.contains("<h2>Top processes</h2>"))
+    let rtf = try #require(item.data(forType: .rtf))
+    let decoded = try NSAttributedString(data: rtf, options: [.documentType: NSAttributedString.DocumentType.rtf],
+                                         documentAttributes: nil)
+    #expect(decoded.string.contains("Go <decimal> & types"))
+    #expect(decoded.string.contains("PID 28017, ended"))
+}

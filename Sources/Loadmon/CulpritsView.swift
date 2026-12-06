@@ -69,7 +69,7 @@ struct CulpritsView: View {
                 let scale = ColumnScale(workloads: report.workloads)
                 columnHeads
                 ForEach(report.workloads) { culprit in
-                    row(culprit, scale: scale)
+                    row(culprit, machine: report.machine, scale: scale)
                 }
                 if report.machine.unobservedCores >= Culprits.minCores {
                     let tail = rootProbe
@@ -140,7 +140,7 @@ struct CulpritsView: View {
         .padding(.top, 2)
     }
 
-    private func row(_ culprit: Culprit, scale: ColumnScale) -> some View {
+    private func row(_ culprit: Culprit, machine: MachineLoad, scale: ColumnScale) -> some View {
         let load = culprit.load
         let isOpen = expanded.contains(load.key)
         return VStack(alignment: .leading, spacing: 3) {
@@ -182,15 +182,29 @@ struct CulpritsView: View {
                         .padding(.leading, 13)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                if let url = T3Link.app(fromWeb: load.link) {
-                    Button {
-                        open(url)
-                    } label: {
-                        Image(systemName: "arrow.up.forward.app")
+                HStack(spacing: 3) {
+                    if let url = T3Link.app(fromWeb: load.link) {
+                        Button {
+                            open(url)
+                        } label: {
+                            Image(systemName: "arrow.up.forward.app")
+                                .frame(width: 18, height: 18)
+                        }
+                        .accessibilityLabel("Open this thread in T3 Code")
+                        .help("Open this thread in T3 Code")
                     }
-                    .buttonStyle(.borderless)
-                    .help("Open this thread in T3 Code")
+                    Button {
+                        CulpritClipboardReport(culprit, machine: machine).copy()
+                    } label: {
+                        Image(systemName: "doc.on.clipboard")
+                            .frame(width: 18, height: 18)
+                    }
+                    .accessibilityLabel("Copy report for \(load.name)")
+                    .help("Copy culprit report")
                 }
+                .font(.caption2)
+                .buttonStyle(.borderless)
+                .fixedSize()
                 meter(CulpritFormat.cores(load.cores), scale.coresFraction(load.cores), .cpu)
                 meter(CulpritFormat.bytes(load.memBytes), scale.memFraction(load.memBytes), .memory)
                 meter(CulpritFormat.bytes(load.writtenBytes), scale.writtenFraction(load.writtenBytes), .disk)
