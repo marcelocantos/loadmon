@@ -8,11 +8,18 @@ extension DaemonAPI {
     func executableEvidence(query: [String: String], snap: DaemonSnapshot, now: Double) -> APIReply {
         let maxScopes = 8
         let maxMatches = 100
-        let options = Set(["history_seconds", "services"])
+        let options = Set(["history_seconds", "services", "schedule_minutes"])
         let scopeCount = query.keys.filter { !options.contains($0) }.count
         guard (1...maxScopes).contains(scopeCount) else { return LoadmonAPI.badRequest("expected 1 to 8 scopes") }
         if let services = query["services"], services != "1" {
             return LoadmonAPI.badRequest("services must be 1")
+        }
+        var scheduleMinutes: Int?
+        if let raw = query["schedule_minutes"] {
+            guard let minutes = Int(raw), (1...ExecutableSchedules.maxMinutes).contains(minutes) else {
+                return LoadmonAPI.badRequest("schedule_minutes must be between 1 and 1440")
+            }
+            scheduleMinutes = minutes
         }
         var historySeconds: Int64?
         if let raw = query["history_seconds"] {
@@ -40,7 +47,11 @@ extension DaemonAPI {
             scopes.append((index, parts[0] == "root", path, canonical))
         }
         let stale = Self.staleReason(snap, now: now)
-        let launchd = query["services"] == "1" && stale == nil ? launchdJobs() : nil
+        let wantsServices = query["services"] == "1"
+        let launchd = (wantsServices && stale == nil) || scheduleMinutes != nil ? launchdJobs() : nil
+        let schedules = scheduleMinutes.map {
+            ExecutableSchedules(home: daemon.options.home, loadedLabels: launchd?.labels, now: now, horizon: $0)
+        }
         let historyRoots = daemon.configFile.config.executableHistoryRoots
         var matches: [Int: [[String: Any]]] = [:]
         var counts: [Int: Int] = [:]
@@ -54,7 +65,7 @@ extension DaemonAPI {
                 counts[scope.index, default: 0] += 1
                 guard matches[scope.index, default: []].count < maxMatches else { continue }
                 let since = Double(process.id.startUs) / 1e6
-                let candidateLabels = launchd?[process.id.pid] ?? []
+                let candidateLabels = wantsServices && stale == nil ? launchd?.pids[process.id.pid] ?? [] : []
                 let labels = !candidateLabels.isEmpty && sameLiveProcess(process.id) ? candidateLabels : []
                 matches[scope.index, default: []].append([
                     "id": process.id.key.text, "pid": process.id.pid, "parent_pid": process.parentPid,
@@ -76,9 +87,11 @@ extension DaemonAPI {
             "collector_started_at": snap.started, "sample_interval_seconds": snap.tickSeconds,
             "fresh": stale == nil, "stale_reason": stale.map { $0 as Any } ?? NSNull(),
             "launchd_state": launchd != nil ? "caller_bootstrap_domain" : (query["services"] == nil ? "not_requested" : "unavailable"),
+            "schedule_coverage": schedules.map { $0.coverage as Any } ?? NSNull(),
+            "machine_pressure": pressureJSON(),
             "checked_processes": snap.processes.count, "unresolved_executable_paths": withoutPath,
             "capabilities": ["file_generation": false, "invocation_history": false, "sampled_path_history": true,
-                             "schedule_discovery": false, "forecast": false, "open_files": false,
+                             "schedule_discovery": true, "forecast": false, "open_files": false,
                              "mapped_libraries": false, "service_manager_metadata": false,
                              "launchd_pid_labels": true],
             "scopes": scopes.sorted(by: { $0.index < $1.index }).map { scope -> [String: Any] in
@@ -107,13 +120,14 @@ extension DaemonAPI {
                     "match_count": count, "truncated": count > maxMatches,
                     "instances": matches[scope.index, default: []],
                     "history": history,
+                    "schedules": schedules.map { $0.observations(path: path, root: scope.root) as Any } ?? NSNull(),
                 ]
             },
         ])
     }
 
     /// One job listing on demand for the whole batch. Never read job arguments or environments.
-    private func launchdJobs() -> [Int32: [String]]? {
+    private func launchdJobs() -> (pids: [Int32: [String]], labels: Set<String>)? {
         let limit = 256 * 1024
         let result = CommandRunner.run(["/bin/launchctl", "list"], stdin: nil, timeout: 1,
                                        home: daemon.options.home, stdoutLimit: limit)
@@ -121,12 +135,15 @@ extension DaemonAPI {
         guard result.status == 0, !result.timedOut, result.stdout.utf8.count < limit,
               lines.first == "PID\tStatus\tLabel" else { return nil }
         var labels: [Int32: [String]] = [:]
+        var loaded: Set<String> = []
         for line in lines.dropFirst() {
             let fields = line.split(separator: "\t", maxSplits: 2)
-            guard fields.count == 3, let pid = Int32(fields[0]), pid > 0 else { continue }
-            labels[pid, default: []].append(TextSafety.clean(String(fields[2])))
+            guard fields.count == 3 else { continue }
+            let label = String(fields[2])
+            loaded.insert(label)
+            if let pid = Int32(fields[0]), pid > 0 { labels[pid, default: []].append(TextSafety.clean(label)) }
         }
-        return labels
+        return (labels, loaded)
     }
 
     private func sameLiveProcess(_ process: ProcID) -> Bool {

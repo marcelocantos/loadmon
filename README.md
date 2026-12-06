@@ -277,3 +277,16 @@ Use `--services` or `services=1` for a single on-demand launchd job listing.
 A PID match is rechecked against the sampled kernel start time. This finds
 job labels visible to Loadmon's bootstrap domain. A job label alone gives
 no assurance of KeepAlive, restart safety, or future demand.
+
+Use `--schedule-minutes N` or `schedule_minutes=N` (1–1440) to look for
+direct executable matches in user LaunchAgents and the current user's crontab.
+Each match includes its source, launchd label or crontab line number, and
+trigger. Calendar matches can report `next_nominal_at` within the horizon.
+Interval phase, shell or interpreter targets, unreadable sources, and
+unsupported cron syntax or timezone overrides can leave timing or ownership
+unknown. No command arguments or environment values are returned. Launchd
+loaded status is based on label visibility in the caller's bootstrap domain.
+Schedule coverage is partial, and daylight-saving transitions suppress
+nominal times in the requested horizon. `machine_pressure` is the current
+Loadmon pressure observation. These fields are evidence, not a quiet-window
+forecast.

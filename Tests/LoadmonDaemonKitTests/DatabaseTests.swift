@@ -645,3 +645,14 @@ func aLongShutdownPreservesUnfoldedProcessHoursWithinRetention(checkpointExists:
         #expect(abs(area - 400) < 1e-7, "Spike area at age \(age) seconds")
     }
 }
+
+@Test func executableScheduleParsesCronRestrictedDaysAndSteps() throws {
+    let pattern = try #require(ExecutableSchedules.cronCalendar(["*/15", "3-5", "1", "*", "7"]))
+    #expect(pattern.matches([30, 4, 1, 12, 3]))
+    #expect(pattern.matches([0, 5, 8, 12, 0]))
+    #expect(!pattern.matches([1, 5, 8, 12, 0]))
+    #expect(!pattern.matches([0, 5, 8, 12, 2]))
+    #expect(ExecutableSchedules.cronCalendar(["*/0", "*", "*", "*", "*"]) == nil)
+    #expect(ExecutableSchedules.cronCalendar(["0", "3", "*", "*", "MON"]) == nil)
+    #expect(ExecutableSchedules.launchdCalendar(["Hour": true]) == nil)
+}

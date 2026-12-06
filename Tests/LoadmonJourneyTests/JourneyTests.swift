@@ -856,3 +856,46 @@ func journeyExecutableEvidenceIdentifiesLaunchdManagedJob() throws {
         } == true
     })
 }
+
+@Test(.enabled(if: enabled), .timeLimit(.minutes(1)))
+func journeyExecutableEvidenceFindsLiveLaunchAgentCalendar() throws {
+    let journey = try Journey(config: [:])
+    defer { journey.stop() }
+    try journey.start()
+    let label = "com.marcelocantos.loadmon-schedule-test." + UUID().uuidString.lowercased()
+    let directory = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/LaunchAgents")
+    let plist = directory.appendingPathComponent(label + ".plist")
+    let executable = "/usr/bin/true"
+    let marker = "loadmon-fixture-argument-not-for-api"
+    let next = Date(timeIntervalSince1970: (floor(Date().timeIntervalSince1970 / 60) + 30) * 60)
+    let parts = Calendar.current.dateComponents([.minute, .hour], from: next)
+    let job: [String: Any] = [
+        "Label": label, "ProgramArguments": [executable, marker],
+        "StartCalendarInterval": ["Minute": try #require(parts.minute), "Hour": try #require(parts.hour)],
+    ]
+    try PropertyListSerialization.data(fromPropertyList: job, format: .xml, options: 0).write(to: plist)
+    defer { try? FileManager.default.removeItem(at: plist) }
+    let domain = "gui/\(getuid())"
+    func launchctl(_ arguments: [String]) throws -> Int32 {
+        let command = Process()
+        command.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        command.arguments = arguments
+        try command.run()
+        command.waitUntilExit()
+        return command.terminationStatus
+    }
+    let status = try launchctl(["bootstrap", domain, plist.path])
+    try #require(status == 0)
+    defer { _ = try? launchctl(["bootout", "\(domain)/\(label)"]) }
+
+    let reply = try journey.ctl(["executable-evidence", "--schedule-minutes", "45", "exe:\(executable)"])
+    try #require(reply.status == 0)
+    #expect(!reply.output.contains(marker))
+    let object = try #require(JSONSerialization.jsonObject(with: Data(reply.output.utf8)) as? [String: Any])
+    let scopes = try #require(object["scopes"] as? [[String: Any]])
+    let schedules = try #require(scopes.first?["schedules"] as? [String: Any])
+    let entries = try #require(schedules["entries"] as? [[String: Any]])
+    let entry = try #require(entries.first { $0["id"] as? String == label })
+    #expect(entry["loaded"] as? Bool == true)
+    #expect(entry["next_nominal_at"] as? Double == next.timeIntervalSince1970)
+}
