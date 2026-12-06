@@ -193,7 +193,29 @@ macOS attribution are tracked under 🎯T48.
 The C++ collector emits the same versioned frames and takes the same
 arguments, using the canonical hyphenated guest UUID. Cross-build the
 Windows ARM64 executable with
-`zig c++ -target aarch64-windows-gnu -std=c++20 -O2 Sources/LoadmonWindowsNative/main.cpp -lole32 -o LoadmonWindowsNative.exe`.
+`zig c++ -target aarch64-windows-gnu -std=c++20 -O2 Sources/LoadmonWindowsNative/main.cpp -lole32 -ladvapi32 -o LoadmonWindowsNative.exe`.
+
+For automatic startup, place the native executable in an
+administrator-controlled directory and run in elevated PowerShell:
+
+```powershell
+$exe = 'C:\Program Files\Loadmon\LoadmonWindowsNative.exe'
+$guest = '<guest UUID>'
+New-Service -Name LoadmonWindowsNative -StartupType Automatic `
+  -BinaryPathName ('"{0}" --service {1}' -f $exe, $guest)
+Start-Service LoadmonWindowsNative
+& $exe --latest $guest
+```
+
+The service samples every five seconds and keeps the latest frame in
+shared memory. The reader returns exit 3 while a complete frame is
+unavailable. Check the frame timestamp for freshness and the run UUID
+before calculating deltas across samples. The shared objects are local
+to Windows and accessible to SYSTEM and elevated administrators.
+
+Run `Tests/LoadmonWindowsNative/ServiceSmoke.ps1 -Executable PATH` in
+elevated PowerShell to exercise collection, shutdown, and restart with a
+disposable service.
 
 ## Build
 
