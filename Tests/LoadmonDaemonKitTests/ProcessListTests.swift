@@ -202,3 +202,18 @@ final class LockedLines: @unchecked Sendable {
         return lines
     }
 }
+
+/// A list that hangs before the first tick ever succeeds is reported too.
+@Test func aProcessListHungFromTheStartIsReported() throws {
+    let fixture = try SamplerFixture()
+    defer { fixture.close() }
+    let kernel = HangingKernel(fixture.kernel)
+    fixture.daemon.processWatch.waitSeconds = 0.1
+    kernel.hang()
+    defer { kernel.release() }
+    let reading = SystemReading(mono: 0, cpuBusy: 0, cpuTotal: 0, gpuDevice: 0, gpuTimeByPid: [:], diskReadTime: 0,
+                                diskWriteTime: 0, diskReadBytes: 0, diskWriteBytes: 0, diskDevice: "", netRx: 0, netTx: 0,
+                                netIface: "", linkMbps: 0, wifi: false)
+    fixture.daemon.tick(reading: reading, now: fixture.start, source: kernel)
+    #expect(fixture.daemon.snapshot().processList.blockedSince == fixture.start)
+}

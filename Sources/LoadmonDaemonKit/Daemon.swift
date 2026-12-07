@@ -661,7 +661,11 @@ public final class Daemon: @unchecked Sendable {
     func tick(reading: SystemReading, now: Double, gauges: [Double] = [], source: ProcessSource,
               readVolume: (String) -> VolumeSpace? = HostProbe.volume) {
         guard let prior = previous else {
-            guard case .listed(let gathered) = listProcesses(now: now, source: source) else { return }
+            let listing = listProcesses(now: now, source: source)
+            stateLock.lock()
+            published.processList = processWatch.health
+            stateLock.unlock()
+            guard case .listed(let gathered) = listing else { return }
             ledgerLock.lock()
             let baseline = ledger.tick(now: now, elapsed: tickSeconds, source: gathered, gpu: reading.gpuTimeByPid, net: nil)
             ledgerLock.unlock()
