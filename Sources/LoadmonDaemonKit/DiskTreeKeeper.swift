@@ -31,6 +31,13 @@ public final class DiskTreeKeeper: @unchecked Sendable {
     public static let idleSeconds = 0.5
     /// A re-walk that takes longer than this is logged with its path.
     public static let slowWalkSeconds = 5.0
+    /// A re-list that cost `c` seconds of CPU waits at least `c` times this before the next.
+    public static let costGapFactor = 100.0
+    /// Each worker thread sleeps enough that its CPU stays under this share of one core.
+    public static let workerCoreShare = 0.05
+    /// A re-list pass stops once it has used this much CPU, so the sleep that keeps the share
+    /// is seconds, not minutes, and a fresh event waits behind little.
+    public static let passCPUSeconds = 0.25
     /// A single re-list or leaf re-walk slower than this is logged with its path.
     public static let slowListSeconds = 1.0
     /// The daily trend's change ranking keeps at most this many directories between snapshots.
@@ -77,7 +84,8 @@ public final class DiskTreeKeeper: @unchecked Sendable {
     private var rewalk: [String: UInt64] = [:]
     /// Re-walks in progress, so a save resumes from before them.
     private var walking: [String: UInt64] = [:]
-    private var lastListed: [String: Double] = [:]
+    /// When each recently re-listed directory may be re-listed again.
+    private var nextList: [String: Double] = [:]
     private var empty = Set<String>()
     private var dayDelta: [String: Int64] = [:]
     private var lastEventID: UInt64 = 0
@@ -274,7 +282,7 @@ public final class DiskTreeKeeper: @unchecked Sendable {
         deferred = [:]
         rewalk = [:]
         walking = [:]
-        lastListed = [:]
+        nextList = [:]
         empty = []
         dirty = true
         growth.start(at: at)
@@ -446,9 +454,17 @@ public final class DiskTreeKeeper: @unchecked Sendable {
             lock.unlock()
             if stopping { return }
             let now = Date().timeIntervalSince1970
+            let cpuBefore = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+            let wallBefore = ProcessInfo.processInfo.systemUptime
             if !(walks ? drainWalk(now: now) : drainLists(now: now)) {
                 Thread.sleep(forTimeInterval: DiskTreeKeeper.idleSeconds)
+                continue
             }
+            // The CPU bound: a pass that used c seconds is followed by enough sleep that the
+            // pass and the sleep together take c / workerCoreShare seconds.
+            let cpu = Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) &- cpuBefore) / 1e9
+            let rest = cpu / DiskTreeKeeper.workerCoreShare - (ProcessInfo.processInfo.systemUptime - wallBefore)
+            if rest > 0 { Thread.sleep(forTimeInterval: rest) }
         }
     }
 
@@ -500,8 +516,7 @@ public final class DiskTreeKeeper: @unchecked Sendable {
             for (path, id) in pending.sorted(by: { $0.value < $1.value }) {
                 guard batch.count < DiskTreeKeeper.relistsPerSecond else { break }
                 pending.removeValue(forKey: path)
-                if let last = lastListed[path], now - last < DiskTreeKeeper.relistGapSeconds {
-                    let due = last + DiskTreeKeeper.relistGapSeconds
+                if let due = nextList[path], now < due {
                     deferred[path] = (due, min(deferred[path]?.id ?? id, id))
                 } else {
                     batch.append((path, id))
@@ -509,7 +524,16 @@ public final class DiskTreeKeeper: @unchecked Sendable {
             }
         }
         lock.unlock()
-        for item in batch { apply(item.path, id: item.id, now: now, wholeSubtree: false) }
+        for (index, item) in batch.enumerated() {
+            if Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) &- startedNs) / 1e9 >= DiskTreeKeeper.passCPUSeconds {
+                // Over this pass's CPU: the rest go back to the queue, in order.
+                lock.lock()
+                for rest in batch[index...] { pending[rest.path] = min(pending[rest.path] ?? rest.id, rest.id) }
+                lock.unlock()
+                break
+            }
+            apply(item.path, id: item.id, now: now, wholeSubtree: false)
+        }
         housekeeping(now: now)
         lock.lock()
         stats.workerNs &+= clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) &- startedNs
@@ -537,8 +561,15 @@ public final class DiskTreeKeeper: @unchecked Sendable {
             if !wholeSubtree, wall >= DiskTreeKeeper.slowListSeconds {
                 fputs(String(format: "loadmon: disk tree %@ of %@ took %.2f s\n", kind, nodePath, wall), stderr)
             }
+            let cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) &- started
             lock.lock()
-            stats.costNs[kind, default: 0] &+= clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) &- started
+            if !wholeSubtree {
+                // A directory that is costly to re-list waits in proportion: none costs more
+                // than 1/costGapFactor of a core however often it changes.
+                let wait = max(DiskTreeKeeper.relistGapSeconds, Double(cpu) / 1e9 * DiskTreeKeeper.costGapFactor)
+                for key in Set([path, nodePath]) { nextList[key] = max(nextList[key] ?? 0, now + wait) }
+            }
+            stats.costNs[kind, default: 0] &+= cpu
             stats.counts[kind, default: 0] += 1
             lock.unlock()
         }
@@ -566,13 +597,13 @@ public final class DiskTreeKeeper: @unchecked Sendable {
         if listing {
             if folded, nodePath != path {
                 // Events inside one folded leaf share its re-walk and its one-a-minute limit.
-                if let last = lastListed[nodePath], now - last < DiskTreeKeeper.relistGapSeconds {
-                    deferred[nodePath] = (last + DiskTreeKeeper.relistGapSeconds, min(deferred[nodePath]?.id ?? id, id))
+                if let due = nextList[nodePath], now < due {
+                    deferred[nodePath] = (due, min(deferred[nodePath]?.id ?? id, id))
                     return nil
                 }
-                lastListed[nodePath] = now
+                nextList[nodePath] = now + DiskTreeKeeper.relistGapSeconds
             }
-            lastListed[path] = now
+            nextList[path] = now + DiskTreeKeeper.relistGapSeconds
         }
         return (found.node, found.missing, nodePath, folded, generation)
     }
@@ -731,7 +762,7 @@ public final class DiskTreeKeeper: @unchecked Sendable {
         lock.lock()
         let due = tree != nil && now - lastPublish >= DiskTreeKeeper.publishSeconds
         let saveDue = tree != nil && now - lastSave >= DiskTreeKeeper.saveSeconds
-        lastListed = lastListed.filter { now - $0.value < DiskTreeKeeper.relistGapSeconds }
+        nextList = nextList.filter { $0.value > now }
         lock.unlock()
         let publishStarted = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
         if due, let view = publishable(now: now) {
