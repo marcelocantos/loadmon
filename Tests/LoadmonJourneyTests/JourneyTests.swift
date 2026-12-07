@@ -408,9 +408,55 @@ func journeyRestartKeepsTheLastDiskCensus() throws {
     try #require(waitUntil(10) { journey.daemonLog.contains("restored volume census") })
     let after = try #require(journey.object("/v1/directories/problems"))
     #expect(after["measured_at"] as? Double == measuredAt)
-    #expect(after["bytes"] as? UInt64 == before["bytes"] as? UInt64)
+    // The disk tree replays what changed while the daemon was down (section 16.3), so the
+    // bytes may already include "second"; they never go back.
+    #expect(((after["bytes"] as? NSNumber)?.uint64Value ?? 0) >= ((before["bytes"] as? NSNumber)?.uint64Value ?? 0))
     #expect(after["scanning"] as? Bool == false)
     #expect(!journey.daemonLog.contains("volume census started"))
+}
+
+/// Journey 5 (section 19.3): a write under the walked tree shows in the growth window from
+/// FSEvents alone, with no popover and no root helper; a restart resumes the saved tree from
+/// its event id without walking, and replays a write made while it was down.
+@Test(.enabled(if: enabled), .timeLimit(.minutes(4)))
+func journeyTheDiskTreeKeepsGrowthCurrentAndSurvivesARestart() throws {
+    let journey = try Journey(config: [:])
+    defer { journey.stop() }
+    let walked = journey.root.appendingPathComponent("walked")
+    try FileManager.default.createDirectory(at: walked, withIntermediateDirectories: true)
+    try Data(repeating: 0x5a, count: 1 << 20).write(to: walked.appendingPathComponent("first"))
+    try journey.start(walk: walked)
+    try #require(waitUntil(20) { journey.daemonLog.contains("disk tree built") })
+
+    // The disk is nearly full on this host, so the journey writes 256 MiB, not 2 GiB.
+    let job = walked.appendingPathComponent("job/out")
+    try FileManager.default.createDirectory(at: job, withIntermediateDirectories: true)
+    let blob = Data(repeating: 0x5a, count: 256 << 20)
+    try blob.write(to: job.appendingPathComponent("blob"))
+    func grown() -> (window: Double, paths: [String])? {
+        guard let growth = journey.object("/v1/directories/growth"),
+              let tree = growth["tree"] as? [String: Any] else { return nil }
+        var paths: [String] = []
+        var stack = [tree]
+        while let node = stack.popLast() {
+            if let path = node["path"] as? String { paths.append(path) }
+            stack.append(contentsOf: node["children"] as? [[String: Any]] ?? [])
+        }
+        return ((growth["window_seconds"] as? NSNumber)?.doubleValue ?? 0, paths)
+    }
+    #expect(waitUntil(120) { grown()?.paths.contains { $0.hasSuffix("/walked/job/out") } == true },
+            "growth never named the directory: \(journey.object("/v1/directories/growth") ?? [:]) \(journey.daemonLog)")
+    #expect((grown()?.window ?? 0) > 0)
+    journey.halt()
+
+    try Data(repeating: 0x5a, count: 4 << 20).write(to: walked.appendingPathComponent("while-down"))
+    try journey.start(walk: walked)
+    try #require(waitUntil(20) { journey.daemonLog.contains("disk tree restored") })
+    #expect(!journey.daemonLog.contains("volume census started"), "a restart must not walk: \(journey.daemonLog)")
+    let expected = UInt64(1 << 20) + UInt64(256 << 20) + UInt64(4 << 20)
+    func treeBytes() -> UInt64 { (journey.object("/v1/directories/tree")?["bytes"] as? NSNumber)?.uint64Value ?? 0 }
+    #expect(waitUntil(60) { treeBytes() >= expected }, "the write made while it was down was not replayed: \(treeBytes())")
+    #expect(journey.object("/v1/directories/tree")?["restored"] as? Bool == true)
 }
 
 // MARK: Profiles (section 22)

@@ -48,6 +48,7 @@ public final class DiskTreeKeeper: @unchecked Sendable {
     }
 
     public let root: String
+    let realRoot: String
     let mount: String
     let volumeID: VolumeID
     let fs: VolumeFS
@@ -82,6 +83,7 @@ public final class DiskTreeKeeper: @unchecked Sendable {
     public init(root: String, mount: String, volumeID: VolumeID, occupancy: OccupancyTree, storeDirectory: URL?,
                 watchesEvents: Bool = true) {
         self.root = root
+        self.realRoot = Self.resolved(root)
         self.mount = mount
         self.volumeID = volumeID
         self.fs = OSVolumeFS()
@@ -92,6 +94,7 @@ public final class DiskTreeKeeper: @unchecked Sendable {
 
     init(root: String, mount: String, volumeID: VolumeID, fs: VolumeFS, occupancy: OccupancyTree, storeDirectory: URL?) {
         self.root = root
+        self.realRoot = Self.resolved(root)
         self.mount = mount
         self.volumeID = volumeID
         self.fs = fs
@@ -313,15 +316,27 @@ public final class DiskTreeKeeper: @unchecked Sendable {
 
     /// FSEvents reports `/System/Volumes/Data` paths in their firmlinked form (`/Users/…`,
     /// fact R4, checked 2026-12-07). A path outside the root is tried again with the mount prefixed.
+    /// A root given through a symlink (`/var/folders/…`) is reported by its real path
+    /// (`/private/var/folders/…`); such a path is put back in the root's form.
     func treePath(_ eventPath: String) -> String? {
         var path = eventPath
         while path.count > 1, path.hasSuffix("/") { path.removeLast() }
-        let prefix = root == "/" ? "/" : root + "/"
-        if path == root || path.hasPrefix(prefix) { return path }
+        func under(_ base: String, _ candidate: String) -> String? {
+            let prefix = base == "/" ? "/" : base + "/"
+            guard candidate == base || candidate.hasPrefix(prefix) else { return nil }
+            return root + candidate.dropFirst(base.count)
+        }
+        if let found = under(root, path) ?? under(realRoot, path) { return found }
         guard mount != "/", !path.hasPrefix(mount + "/") else { return nil }
         var mapped = path == "/" ? mount : mount + path
         while mapped.count > 1, mapped.hasSuffix("/") { mapped.removeLast() }
-        return mapped == root || mapped.hasPrefix(prefix) ? mapped : nil
+        return under(root, mapped) ?? under(realRoot, mapped)
+    }
+
+    static func resolved(_ path: String) -> String {
+        guard let real = realpath(path, nil) else { return path }
+        defer { free(real) }
+        return String(cString: real)
     }
 
     private func received(_ batch: [(path: String, flags: UInt32, id: UInt64)]) {
