@@ -69,7 +69,7 @@ public struct MachineLoad: Codable, Equatable, Sendable {
 /// One workload's use over the window.
 public struct WorkloadLoad: Codable, Equatable, Sendable {
     public var key: String
-    /// `t3`, `claude`, `agent`, `owner`, `app`, `svc` or `container`.
+    /// `t3`, `claude`, `agent`, `owner`, `app`, `svc`, `container` or `guest`.
     public var kind: String
     public var title: String
     /// The T3 thread's own title, once T3 has been asked.
@@ -88,11 +88,15 @@ public struct WorkloadLoad: Codable, Equatable, Sendable {
     public var liveProcesses: Int
     public var incidentsOpen: Int
     public var simulatorOwner: String?
+    /// Icon file the culprit row draws before a guest process's name.
+    public var iconFile: String?
+    /// The VM a guest process runs in.
+    public var vmName: String?
 
     public init(key: String, kind: String, title: String, threadTitle: String? = nil, driverState: String? = nil,
                 link: String? = nil, project: String? = nil, cores: Double = 0, peakCores: Double = 0,
                 memBytes: Double = 0, writtenBytes: Double = 0, readBytes: Double = 0, liveProcesses: Int = 0,
-                incidentsOpen: Int = 0, simulatorOwner: String? = nil) {
+                incidentsOpen: Int = 0, simulatorOwner: String? = nil, iconFile: String? = nil, vmName: String? = nil) {
         self.key = key
         self.kind = kind
         self.title = title
@@ -108,6 +112,8 @@ public struct WorkloadLoad: Codable, Equatable, Sendable {
         self.liveProcesses = liveProcesses
         self.incidentsOpen = incidentsOpen
         self.simulatorOwner = simulatorOwner
+        self.iconFile = iconFile
+        self.vmName = vmName
     }
 
     /// What a person calls it: the thread's title where there is one.
@@ -123,8 +129,15 @@ public struct WorkloadLoad: Codable, Equatable, Sendable {
         case "app": return "App"
         case "container": return "Container"
         case "simulator": return "Simulator"
+        case "guest": return vmName ?? "VM"
         default: return "Service"
         }
+    }
+
+    /// What the culprit row draws before the workload name: an icon file, if any, and the capsule label.
+    public var rowMark: (iconFile: String?, label: String) {
+        if kind == "guest" { return (iconFile, vmName ?? kindLabel) }
+        return (nil, kindLabel)
     }
 }
 

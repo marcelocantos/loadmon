@@ -314,7 +314,10 @@ extension DaemonAPI {
                 liveProcesses: (row["live_processes"] as? Int) ?? 0, incidentsOpen: (row["incidents_open"] as? Int) ?? 0,
                 simulatorOwner: row["simulator_owner"] as? String)
         }
-        let loads = docker.attributeCPU(hostLoads, since: end - seconds, until: end)
+        let split = docker.attributeCPU(hostLoads, since: end - seconds, until: end)
+        // `end` is the sample's time. A frame from the present is not a report about an older sample.
+        let loads = guests.attribute(split, config: daemon.configFile.config,
+                                     dataDirectory: daemon.options.dataDirectory, now: end)
         let machine: MachineLoad
         if let instant {
             // The sample already recorded the levels. Today's load average and pressure are not that moment.

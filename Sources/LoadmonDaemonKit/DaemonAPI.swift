@@ -17,11 +17,13 @@ public struct DaemonAPI {
     public let daemon: Daemon
     public let disk: () -> OccupancyView?
     let docker: DockerContainers
+    let guests: GuestReports
 
     public init(daemon: Daemon, disk: @escaping () -> OccupancyView?) {
         self.daemon = daemon
         self.disk = disk
         self.docker = DockerContainers(home: daemon.options.home)
+        self.guests = GuestReports()
     }
 
     public func reply(_ request: HTTPRequest, now: Double = Date().timeIntervalSince1970) -> APIReply {

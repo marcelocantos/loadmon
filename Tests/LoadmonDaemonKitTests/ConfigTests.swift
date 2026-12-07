@@ -64,6 +64,23 @@ private func parse(_ json: String, development: Bool = false) throws -> DaemonCo
     #expect(TextSafety.clean(String(repeating: "x", count: 300)).count == 120)
 }
 
+@Test func aGuestMappingNamesItsRuntime() throws {
+    let json = """
+    {"guests":[{"id":"8E693657-4E75-46F3-AAD1-245D7F6B797B","runtime":"app:Windows_11","name":"Windows 11","bundle":"~/VMs/Windows 11.app"}]}
+    """
+    let config = try parse(json)
+    #expect(config.guests.count == 1)
+    #expect(config.guests[0].id == "8E693657-4E75-46F3-AAD1-245D7F6B797B")
+    #expect(config.guests[0].runtime == "app:Windows_11")
+    #expect(config.guests[0].name == "Windows 11")
+    #expect(config.guests[0].bundle == "/Users/x/VMs/Windows 11.app")
+    #expect(try parse("{}").guests.isEmpty)
+    #expect(throws: DaemonConfig.ConfigError.self) {
+        try parse(#"{"guests":[{"id":"../x","runtime":"app:A","name":"N","bundle":"/A.app"}]}"#)
+    }
+    #expect(throws: DaemonConfig.ConfigError.self) { try parse(#"{"guests":{"id":"abc"}}"#) }
+}
+
 @Test func diskBurstConfigPreservesTheConfiguredThreshold() throws {
     let data = Data(#"{"rules":{"disk_burst":{"seconds":120,"min_gib":7}}}"#.utf8)
     let config = try DaemonConfig.parse(data, development: true, home: "/unused")

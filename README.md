@@ -192,8 +192,28 @@ ticks and cumulative CPU is in 100 ns ticks. Working set is resident bytes
 as seen by Windows and can include shared pages. Processes that exit
 during sampling or whose counters are inaccessible may be absent.
 
-The stream is ready for a consumer. Automatic startup, transport, and
-macOS attribution are tracked under 🎯T48.
+On the Mac, loadmon reads one frame from
+`<data directory>/guests/<guest UUID>.json` for each `guests` entry in
+`config.json`. The file name is the UUID in lower case. The id inside the
+frame must be that guest.
+
+```json
+"guests": [
+  {
+    "id": "<guest UUID>",
+    "runtime": "<host workload key>",
+    "name": "Windows 11",
+    "bundle": "~/path/Windows 11.app"
+  }
+]
+```
+
+`runtime` is the workload key of that VM's own process. Only those
+mappings move the guest's CPU and memory out of the host charge, and never
+more than that charge. A federated peer is not a guest and debits nothing.
+The VM row keeps the residual. A heavy guest process is its own row,
+prefixed with the icon named by the stub app's `CFBundleIconFile`. Remote
+display of another machine is 🎯T49.
 
 The C++ collector emits the same versioned frames and takes the same
 arguments, using the canonical hyphenated guest UUID. Cross-build the

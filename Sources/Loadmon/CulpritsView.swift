@@ -230,6 +230,7 @@ struct CulpritsView: View {
 
     private func row(_ culprit: Culprit, machine: MachineLoad, scale: ColumnScale) -> some View {
         let load = culprit.load
+        let mark = load.rowMark
         let isOpen = expanded.contains(load.key)
         return VStack(alignment: .leading, spacing: 3) {
             HStack(alignment: .top, spacing: 6) {
@@ -239,7 +240,13 @@ struct CulpritsView: View {
                             .font(.system(size: 8, weight: .semibold))
                             .foregroundStyle(.secondary)
                             .frame(width: 8)
-                        Text(load.kindLabel)
+                        if let path = mark.iconFile, let image = NSImage(contentsOfFile: path) {
+                            Image(nsImage: image)
+                                .resizable()
+                                .frame(width: 12, height: 12)
+                                .accessibilityHidden(true)
+                        }
+                        Text(mark.label)
                             .font(.caption2.weight(.semibold))
                             .padding(.horizontal, 4)
                             .padding(.vertical, 1)
@@ -326,7 +333,7 @@ struct CulpritsView: View {
             parts.append(CulpritFormat.place(cwd, home: home))
         }
         if let top { parts.append("mostly \(top.name)") }
-        if load.kind != "container" {
+        if load.kind != "container" && load.kind != "guest" {
             parts.append("\(load.liveProcesses) process\(load.liveProcesses == 1 ? "" : "es")")
         }
         return parts.joined(separator: " · ")

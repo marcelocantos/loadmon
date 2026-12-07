@@ -70,10 +70,28 @@ public struct DevConfig: Equatable, Sendable {
     public init() {}
 }
 
+/// One Windows guest whose collector frames debit a single host workload.
+public struct GuestVMConfig: Equatable, Sendable {
+    public var id: String
+    public var runtime: String
+    public var name: String
+    /// The VM's stub `.app`. Its `CFBundleIconFile` is the row icon.
+    public var bundle: String
+
+    public init(id: String, runtime: String, name: String, bundle: String) {
+        self.id = id
+        self.runtime = runtime
+        self.name = name
+        self.bundle = bundle
+    }
+}
+
 /// `config.json` in the data directory. Section 18 of docs/design.md.
 public struct DaemonConfig: Equatable, Sendable {
     public var scope = ScopeConfig()
     public var attribution = AttributionConfig()
+    /// Explicit guest-to-host mappings. Empty: every frame is a peer and debits nothing.
+    public var guests: [GuestVMConfig] = []
     public var rules = RuleConfig()
     /// Read for the `orphan` rule's driver state (section 7.5).
     public var t3Path = "~/.t3/bin/t3"
@@ -142,6 +160,9 @@ public struct DaemonConfig: Equatable, Sendable {
                     config.attribution.orchestrators[executable] = tag
                 }
             }
+        }
+        if let guests = try reader.array("guests") {
+            config.guests = try guestMappings(guests, home: home)
         }
         if let rules = try reader.object("rules") {
             var r = config.rules
@@ -266,6 +287,37 @@ public struct DaemonConfig: Equatable, Sendable {
         return config
     }
 
+    /// A guest id is the frame filename, so it stays a short hex token.
+    static func guestMappings(_ list: [Any], home: String) throws -> [GuestVMConfig] {
+        guard list.count <= 16 else { throw ConfigError.bad("guests") }
+        var seenID = Set<String>()
+        var seenRuntime = Set<String>()
+        var guests: [GuestVMConfig] = []
+        let hex = CharacterSet(charactersIn: "0123456789abcdefABCDEF-")
+        for item in list {
+            guard let object = item as? [String: Any] else { throw ConfigError.bad("guests") }
+            let reader = Reader(object, path: "guests")
+            guard let id = try reader.string("id"), !id.isEmpty, id.count <= 64,
+                  id.unicodeScalars.allSatisfy({ hex.contains($0) }), seenID.insert(id.lowercased()).inserted
+            else { throw ConfigError.bad("guests.id") }
+            guard let runtime = try reader.string("runtime"), !runtime.isEmpty, runtime.count <= 256,
+                  !runtime.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }),
+                  seenRuntime.insert(runtime).inserted
+            else { throw ConfigError.bad("guests.runtime") }
+            guard let name = try reader.string("name"), !name.isEmpty, name.count <= 128,
+                  !name.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
+            else { throw ConfigError.bad("guests.name") }
+            guard let bundle = try reader.string("bundle") else { throw ConfigError.bad("guests.bundle") }
+            let expanded = expandTilde(bundle, home: home)
+            guard !expanded.isEmpty, expanded.count <= 1024,
+                  !expanded.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }),
+                  (expanded as NSString).pathExtension.lowercased() == "app"
+            else { throw ConfigError.bad("guests.bundle") }
+            guests.append(GuestVMConfig(id: id, runtime: runtime, name: name, bundle: expanded))
+        }
+        return guests
+    }
+
     static func expandTilde(_ path: String, home: String) -> String {
         if path == "~" { return home }
         if path.hasPrefix("~/") { return (home as NSString).appendingPathComponent(String(path.dropFirst(2))) }
@@ -316,6 +368,12 @@ public struct DaemonConfig: Equatable, Sendable {
             guard let value = value(key) else { return nil }
             guard let child = value as? [String: Any] else { throw ConfigError.bad(name(key)) }
             return Reader(child, path: name(key))
+        }
+
+        func array(_ key: String) throws -> [Any]? {
+            guard let value = value(key) else { return nil }
+            guard let list = value as? [Any] else { throw ConfigError.bad(name(key)) }
+            return list
         }
 
         func number(_ key: String, _ into: inout Double) throws {
