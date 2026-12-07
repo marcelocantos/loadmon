@@ -29,6 +29,8 @@ public final class DiskTreeKeeper: @unchecked Sendable {
     public static let publishSeconds = 60.0
     public static let saveSeconds = 24 * 3600.0
     public static let idleSeconds = 0.5
+    /// A re-walk that takes longer than this is logged with its path.
+    public static let slowWalkSeconds = 5.0
     /// The daily trend's change ranking keeps at most this many directories between snapshots.
     public static let dayPaths = 50_000
     public static let secondsPerDay = 86_400.0
@@ -64,6 +66,8 @@ public final class DiskTreeKeeper: @unchecked Sendable {
     private var pending: [String: UInt64] = [:]
     private var deferred: [String: (due: Double, id: UInt64)] = [:]
     private var rewalk: [String: UInt64] = [:]
+    /// Re-walks in progress, so a save resumes from before them.
+    private var walking: [String: UInt64] = [:]
     private var lastListed: [String: Double] = [:]
     private var empty = Set<String>()
     private var dayDelta: [String: Int64] = [:]
@@ -170,14 +174,18 @@ public final class DiskTreeKeeper: @unchecked Sendable {
             lock.unlock()
             request?("no disk tree")
         }
-        finished.enter()
-        let thread = Thread { [weak self, finished] in
-            defer { finished.leave() }
-            self?.work()
+        // Re-lists and whole-subtree re-walks run on separate threads: a re-walk can take
+        // minutes, and the directories behind it must not wait that long to show growth.
+        for (name, walks) in [("loadmon-disktree", false), ("loadmon-disktree-walk", true)] {
+            finished.enter()
+            let thread = Thread { [weak self, finished] in
+                defer { finished.leave() }
+                self?.work(walks: walks)
+            }
+            thread.name = name
+            thread.qualityOfService = .utility
+            thread.start()
         }
-        thread.name = "loadmon-disktree"
-        thread.qualityOfService = .utility
-        thread.start()
     }
 
     /// Stops the stream and the worker and saves the tree with the last event applied.
@@ -256,6 +264,7 @@ public final class DiskTreeKeeper: @unchecked Sendable {
         pending = [:]
         deferred = [:]
         rewalk = [:]
+        walking = [:]
         lastListed = [:]
         empty = []
         dirty = true
@@ -413,72 +422,90 @@ public final class DiskTreeKeeper: @unchecked Sendable {
         for id in pending.values { oldest = min(oldest, id) }
         for entry in deferred.values { oldest = min(oldest, entry.id) }
         for id in rewalk.values { oldest = min(oldest, id) }
+        for id in walking.values { oldest = min(oldest, id) }
         guard oldest != UInt64.max else { return lastEventID }
         return oldest > 0 ? oldest - 1 : 0
     }
 
     // MARK: Worker
 
-    private enum Work {
-        case list(String)
-        case walk(String)
-    }
-
-    private func work() {
+    private func work(walks: Bool) {
         _ = setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, IOPOL_THROTTLE)
         while true {
             lock.lock()
             let stopping = stopped
             lock.unlock()
             if stopping { return }
-            if !drainOnce(now: Date().timeIntervalSince1970) {
+            let now = Date().timeIntervalSince1970
+            if !(walks ? drainWalk(now: now) : drainLists(now: now)) {
                 Thread.sleep(forTimeInterval: DiskTreeKeeper.idleSeconds)
             }
         }
     }
 
-    /// One worker pass: at most one second's worth of re-lists, or one re-walk, then the
-    /// periodic publish, save and trend. Returns whether there was work.
+    /// One pass of both workers, in order. For tests.
     @discardableResult
     func drainOnce(now: Double) -> Bool {
+        let walked = drainWalk(now: now)
+        return drainLists(now: now) || walked
+    }
+
+    /// One whole-subtree re-walk, if one is queued. Returns whether there was one.
+    @discardableResult
+    func drainWalk(now: Double) -> Bool {
+        let startedNs = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+        lock.lock()
+        guard tree != nil, let next = rewalk.min(by: { $0.value < $1.value }) else {
+            lock.unlock()
+            return false
+        }
+        rewalk.removeValue(forKey: next.key)
+        walking[next.key] = next.value
+        lock.unlock()
+        let started = ProcessInfo.processInfo.systemUptime
+        apply(next.key, id: next.value, now: now, wholeSubtree: true)
+        let took = ProcessInfo.processInfo.systemUptime - started
+        if took >= DiskTreeKeeper.slowWalkSeconds {
+            fputs(String(format: "loadmon: disk tree re-walked %@ in %.1f s\n", next.key, took), stderr)
+        }
+        lock.lock()
+        walking.removeValue(forKey: next.key)
+        stats.workerNs &+= clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) &- startedNs
+        lock.unlock()
+        return true
+    }
+
+    /// At most one second's worth of re-lists, then the periodic publish, save and trend.
+    /// Returns whether there was work.
+    @discardableResult
+    func drainLists(now: Double) -> Bool {
         let startedNs = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
         let startedAt = ProcessInfo.processInfo.systemUptime
-        var batch: [Work] = []
+        var batch: [(path: String, id: UInt64)] = []
         lock.lock()
         if tree != nil {
-            if let next = rewalk.min(by: { $0.value < $1.value }) {
-                rewalk.removeValue(forKey: next.key)
-                batch.append(.walk(next.key))
-            } else {
-                for (path, entry) in deferred where entry.due <= now {
-                    deferred.removeValue(forKey: path)
-                    pending[path] = min(pending[path] ?? entry.id, entry.id)
-                }
-                for (path, id) in pending.sorted(by: { $0.value < $1.value }) {
-                    guard batch.count < DiskTreeKeeper.relistsPerSecond else { break }
-                    pending.removeValue(forKey: path)
-                    if let last = lastListed[path], now - last < DiskTreeKeeper.relistGapSeconds {
-                        let due = last + DiskTreeKeeper.relistGapSeconds
-                        deferred[path] = (due, min(deferred[path]?.id ?? id, id))
-                    } else {
-                        batch.append(.list(path))
-                    }
+            for (path, entry) in deferred where entry.due <= now {
+                deferred.removeValue(forKey: path)
+                pending[path] = min(pending[path] ?? entry.id, entry.id)
+            }
+            for (path, id) in pending.sorted(by: { $0.value < $1.value }) {
+                guard batch.count < DiskTreeKeeper.relistsPerSecond else { break }
+                pending.removeValue(forKey: path)
+                if let last = lastListed[path], now - last < DiskTreeKeeper.relistGapSeconds {
+                    let due = last + DiskTreeKeeper.relistGapSeconds
+                    deferred[path] = (due, min(deferred[path]?.id ?? id, id))
+                } else {
+                    batch.append((path, id))
                 }
             }
         }
         lock.unlock()
-        for item in batch {
-            switch item {
-            case let .list(path): apply(path, now: now, wholeSubtree: false)
-            case let .walk(path): apply(path, now: now, wholeSubtree: true)
-            }
-        }
+        for item in batch { apply(item.path, id: item.id, now: now, wholeSubtree: false) }
         housekeeping(now: now)
         lock.lock()
         stats.workerNs &+= clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) &- startedNs
         lock.unlock()
-        let listed = batch.contains { if case .list = $0 { return true } else { return false } }
-        if listed {
+        if !batch.isEmpty {
             // At most `relistsPerSecond` re-lists in any second.
             let left = 1 - (ProcessInfo.processInfo.systemUptime - startedAt)
             if left > 0, watchesEvents { Thread.sleep(forTimeInterval: left) }
@@ -487,8 +514,8 @@ public final class DiskTreeKeeper: @unchecked Sendable {
     }
 
     /// Brings one directory up to date. `wholeSubtree` re-walks everything below it.
-    private func apply(_ path: String, now: Double, wholeSubtree: Bool) {
-        guard let found = lookup(path, now: now, listing: !wholeSubtree) else { return }
+    private func apply(_ path: String, id: UInt64, now: Double, wholeSubtree: Bool) {
+        guard let found = lookup(path, id: id, now: now, listing: !wholeSubtree) else { return }
         let gen = found.gen
         let nodePath = found.nodePath
         let folded = found.folded
@@ -508,13 +535,23 @@ public final class DiskTreeKeeper: @unchecked Sendable {
 
     /// Where `path` sits in the tree. No reference to the tree outlives the lock, so the
     /// mutations that follow do not copy it.
-    private func lookup(_ path: String, now: Double, listing: Bool)
+    private func lookup(_ path: String, id: UInt64, now: Double, listing: Bool)
         -> (node: DiskTree.Node, missing: [Substring], nodePath: String, folded: Bool, gen: Int)? {
         lock.lock()
         defer { lock.unlock() }
         guard let found = tree?.locate(path), let nodePath = tree?.path(of: found.node),
               let folded = tree?.isFolded(found.node) else { return nil }
-        if listing { lastListed[path] = now }
+        if listing {
+            if folded, nodePath != path {
+                // Events inside one folded leaf share its re-walk and its one-a-minute limit.
+                if let last = lastListed[nodePath], now - last < DiskTreeKeeper.relistGapSeconds {
+                    deferred[nodePath] = (last + DiskTreeKeeper.relistGapSeconds, min(deferred[nodePath]?.id ?? id, id))
+                    return nil
+                }
+                lastListed[nodePath] = now
+            }
+            lastListed[path] = now
+        }
         return (found.node, found.missing, nodePath, folded, generation)
     }
 

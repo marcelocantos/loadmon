@@ -284,6 +284,22 @@ private func keeperFixture(store: URL? = nil) -> (FakeVolume, DiskTreeKeeper, Oc
     #expect(keeper.size?.bytes == 111 * mib)
 }
 
+@Test func eventsInsideOneFoldedLeafShareOneReWalkAMinute() {
+    let (fs, keeper, _) = keeperFixture()
+    keeper.censusFinished(VolumeWalk.list(root: "/vol", volumeID: fs.id, fs: fs), startedAt: Date(), at: 1_000)
+    fs.mkdir("/vol/work/small/a")
+    fs.mkdir("/vol/work/small/b")
+    fs.write("/vol/work/small/a/x", mib)
+    keeper.enqueue("/vol/work/small/a")
+    keeper.enqueue("/vol/work/small/b")
+    let before = keeper.currentStats.walks
+    keeper.drainOnce(now: 1_000)
+    #expect(keeper.currentStats.walks == before + 1, "the second path waits for the leaf's next turn")
+    #expect(keeper.size?.bytes == 102 * mib)
+    keeper.drainOnce(now: 1_000 + DiskTreeKeeper.relistGapSeconds)
+    #expect(keeper.currentStats.walks == before + 2)
+}
+
 @Test func anOverflowingQueueBecomesABoundedSetOfAncestors() {
     var paths = Set<String>()
     for a in 0..<100 { for b in 0..<10 { paths.insert("/vol/a\(a)/b\(b)/c") } }
