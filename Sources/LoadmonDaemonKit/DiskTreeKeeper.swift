@@ -660,13 +660,8 @@ public final class DiskTreeKeeper: @unchecked Sendable {
     private func record(_ path: String, _ delta: Int64, now: Double) {
         guard delta != 0 else { return }
         growth.record(path, delta: delta, at: now, root: root)
-        if dayDelta[path] == nil, dayDelta.count >= DiskTreeKeeper.dayPaths {
-            var key = path
-            while dayDelta[key] == nil, key != root, key.count > 1 { key = (key as NSString).deletingLastPathComponent }
-            dayDelta[key, default: 0] += delta
-        } else {
-            dayDelta[path, default: 0] += delta
-        }
+        dayDelta[path, default: 0] += delta
+        if dayDelta.count > DiskTreeKeeper.dayPaths { DiskGrowth.compact(&dayDelta, root: root, cap: DiskTreeKeeper.dayPaths) }
         dirty = true
     }
 

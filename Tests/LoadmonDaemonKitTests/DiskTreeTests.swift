@@ -211,9 +211,14 @@ private func observations(_ rows: [(String, UInt64, UInt32)]) -> [DirectoryObser
     for index in 0..<(DiskGrowth.pathsPerBucket + 500) {
         growth.record("/vol/storm/d\(index)", delta: 1, at: 1, root: "/vol")
     }
+    growth.record("/vol/build/out", delta: Int64(gib), at: 1, root: "/vol")
+    for index in 0..<(DiskGrowth.pathsPerBucket + 500) {
+        growth.record("/vol/storm2/d\(index)", delta: 1, at: 1, root: "/vol")
+    }
     let net = growth.window(now: 2).net
-    #expect(net.count <= DiskGrowth.pathsPerBucket + 1)
-    #expect(net.values.reduce(0, +) == Int64(DiskGrowth.pathsPerBucket + 500), "nothing is lost, only coarsened")
+    #expect(net.count <= DiskGrowth.pathsPerBucket)
+    #expect(net.values.reduce(0, +) == Int64(2 * (DiskGrowth.pathsPerBucket + 500)) + Int64(gib), "nothing is lost, only coarsened")
+    #expect(net["/vol/build/out"] == Int64(gib), "a large change keeps its own path through the storm")
 }
 
 // MARK: Keeping it current (section 16.3)

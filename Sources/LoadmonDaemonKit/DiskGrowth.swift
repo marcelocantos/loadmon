@@ -10,9 +10,9 @@ import LoadmonKit
 public struct DiskGrowth: Sendable {
     public static let windowSeconds = 3600.0
     public static let bucketSeconds = 60.0
-    /// Distinct directories one minute keeps. Past it, a change is charged to the nearest
-    /// ancestor the minute already holds, or to the root, so a storm of small directories
-    /// stays bounded (at this many plus the root).
+    /// Distinct directories one minute keeps. Past it, the smallest changes are folded into
+    /// their parents until half remain, so a storm of small directories stays bounded and a
+    /// large change keeps its own path.
     public static let pathsPerBucket = 4_096
 
     private var buckets: [Int64: [String: Int64]] = [:]
@@ -30,17 +30,29 @@ public struct DiskGrowth: Sendable {
         guard delta != 0 else { return }
         let minute = Int64((at / DiskGrowth.bucketSeconds).rounded(.down))
         var bucket = buckets.removeValue(forKey: minute) ?? [:]
-        var key = path
-        if bucket[key] == nil, bucket.count >= DiskGrowth.pathsPerBucket {
-            while bucket[key] == nil, key != root, key.count > 1 {
-                key = (key as NSString).deletingLastPathComponent
-            }
-        }
-        bucket[key, default: 0] += delta
+        bucket[path, default: 0] += delta
+        if bucket.count > DiskGrowth.pathsPerBucket { DiskGrowth.compact(&bucket, root: root, cap: DiskGrowth.pathsPerBucket) }
         buckets[minute] = bucket
         let oldest = minute - Int64(DiskGrowth.windowSeconds / DiskGrowth.bucketSeconds)
         if buckets.count > Int(DiskGrowth.windowSeconds / DiskGrowth.bucketSeconds) + 1 {
             buckets = buckets.filter { $0.key > oldest }
+        }
+    }
+
+    /// Folds the smallest changes into their parents until at most half the cap remain. The
+    /// total is kept; only where the small changes are charged gets coarser.
+    static func compact(_ bucket: inout [String: Int64], root: String, cap: Int) {
+        let target = cap / 2
+        while bucket.count > target {
+            let moving = bucket.sorted { abs($0.value) == abs($1.value) ? $0.key > $1.key : abs($0.value) < abs($1.value) }
+                .prefix(bucket.count - target)
+            var moved = false
+            for (key, delta) in moving where key != root && key.count > 1 {
+                bucket.removeValue(forKey: key)
+                bucket[(key as NSString).deletingLastPathComponent, default: 0] += delta
+                moved = true
+            }
+            if !moved { break }
         }
     }
 
