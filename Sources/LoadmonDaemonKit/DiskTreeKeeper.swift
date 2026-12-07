@@ -584,9 +584,12 @@ public final class DiskTreeKeeper: @unchecked Sendable {
         tree = nil
         let wasFolded = current.isFolded(node)
         let before = current.bytes(node)
+        let removed = census == nil ? current.ownBytes(below: node) : []
         let delta = census.map { current.replace(node, with: $0.observations) } ?? current.remove(node)
         tree = current
-        if let census, wasFolded {
+        if census == nil {
+            for entry in removed { record(entry.path, -Int64(bitPattern: entry.bytes), now: now) }
+        } else if let census, wasFolded {
             // A folded leaf's old bytes have no breakdown, but its new ones do: charge each
             // directory what it holds now and the leaf what it held, so growth names the place.
             record(path, -Int64(bitPattern: before), now: now)
@@ -626,9 +629,10 @@ public final class DiskTreeKeeper: @unchecked Sendable {
                 defer { lock.unlock() }
                 guard gen == generation, var current = tree, current.node(at: path) == node else { return }
                 tree = nil
-                let delta = current.remove(node)
+                let removed = current.ownBytes(below: node)
+                current.remove(node)
                 tree = current
-                record(path, delta, now: now)
+                for entry in removed { record(entry.path, -Int64(bitPattern: entry.bytes), now: now) }
             }
             return
         }
@@ -656,8 +660,10 @@ public final class DiskTreeKeeper: @unchecked Sendable {
         for child in current.children(node) {
             let label = current.name[Int(child)]
             guard !directories.contains(label) else { continue }
-            let delta = current.remove(child)
-            record(prefix + label, delta, now: now)
+            // Charged where the bytes were, so each directory's own net change is right.
+            let removed = current.ownBytes(below: child)
+            current.remove(child)
+            for entry in removed { record(entry.path, -Int64(bitPattern: entry.bytes), now: now) }
         }
         for label in directories.sorted() where current.child(node, named: label) == nil && !empty.contains(prefix + label) {
             unseen.append(label)

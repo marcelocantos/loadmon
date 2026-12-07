@@ -56,8 +56,10 @@ public struct DiskGrowth: Sendable {
         return (seconds, net.filter { $0.value != 0 })
     }
 
-    /// Net growth as a tree from "/": a node's bytes are the net change of everything under it
-    /// when that is positive; nodes that shrank or did not change are left out. At each level
+    /// Growth as a tree from "/". Each directory's net change over the window is its own; a
+    /// node's bytes are the sum over the directories under it that grew. A directory that shrank
+    /// or did not change counts nothing, so a parent that lost space elsewhere (a deleted tree
+    /// beside a growing one) cannot hide the directory that is filling the disk. At each level
     /// children are kept, largest first, until they cover `cutoff` of the level's growth.
     public static func tree(_ net: [String: Int64], windowSeconds: Double, cutoff: Double) -> OccupancyNode {
         final class Trie {
@@ -66,7 +68,7 @@ public struct DiskGrowth: Sendable {
             var children: [String: Trie] = [:]
         }
         let root = Trie()
-        for (path, delta) in net {
+        for (path, delta) in net where delta > 0 {
             var node = root
             for part in path.split(separator: "/") {
                 let key = String(part)
@@ -105,17 +107,19 @@ public struct DiskGrowth: Sendable {
         return prune(root, path: "/", share: 1)
     }
 
-    /// The directories at the tips of the cut tree after chain collapse, largest first: the
-    /// specific places that grew.
+    /// The specific places that grew, largest first: the tips of the cut tree after chain
+    /// collapse, and any directory whose growth is mostly outside the children shown (its own
+    /// files, or many small children), charged that remainder.
     public static func growing(_ tree: OccupancyNode, limit: Int) -> [(path: String, bytes: UInt64)] {
         var out: [(path: String, bytes: UInt64)] = []
         var stack = [LoadmonAPI.collapseChain(tree)]
         while let node = stack.popLast() {
-            if node.children.isEmpty {
-                if node.bytes > 0, node.path != "/" { out.append((node.path, node.bytes)) }
-            } else {
-                stack.append(contentsOf: node.children)
+            let shown = node.children.reduce(UInt64(0)) { $0 &+ $1.bytes }
+            let rest = node.bytes > shown ? node.bytes - shown : 0
+            if node.path != "/", rest > 0, node.children.isEmpty || rest * 2 >= node.bytes {
+                out.append((node.path, node.children.isEmpty ? node.bytes : rest))
             }
+            stack.append(contentsOf: node.children)
         }
         return Array(out.sorted { $0.bytes == $1.bytes ? $0.path < $1.path : $0.bytes > $1.bytes }.prefix(limit))
     }

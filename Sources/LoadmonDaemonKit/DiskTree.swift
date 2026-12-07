@@ -179,6 +179,18 @@ public struct DiskTree: Sendable {
         return current
     }
 
+    /// Each directory at and below `node` with the bytes it holds itself (a folded leaf: all of
+    /// its bytes), so a removal can be charged where the bytes were.
+    public func ownBytes(below node: Node) -> [(path: String, bytes: UInt64)] {
+        var out: [(path: String, bytes: UInt64)] = []
+        var stack: [(Node, String)] = [(node, path(of: node))]
+        while let (current, at) = stack.popLast() {
+            if own[Int(current)] > 0 { out.append((at, own[Int(current)])) }
+            for child in children(current) { stack.append((child, at + "/" + name[Int(child)])) }
+        }
+        return out
+    }
+
     /// Removes a node and everything below it, and returns the change (zero or negative).
     @discardableResult
     public mutating func remove(_ node: Node) -> Int64 {

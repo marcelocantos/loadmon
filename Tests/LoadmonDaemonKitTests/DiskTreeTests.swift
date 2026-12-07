@@ -194,10 +194,10 @@ private func observations(_ rows: [(String, UInt64, UInt32)]) -> [DirectoryObser
     let window = growth.window(now: 1_100)
     #expect(window.seconds == 100)
     let tree = DiskGrowth.tree(window.net, windowSeconds: window.seconds, cutoff: 0.6)
-    #expect(tree.bytes == gib, "net growth of everything")
+    #expect(tree.bytes == 3 * gib, "the directories that grew")
     let a = tree.children.first?.children.first
     #expect(a?.path == "/vol/a")
-    #expect(a?.bytes == 2 * gib)
+    #expect(a?.bytes == 3 * gib, "a sibling that shrank does not hide the one that grew")
     #expect(a?.children.map(\.path) == ["/vol/a/x"], "a directory that shrank is left out")
     #expect(tree.children.first?.children.map(\.path) == ["/vol/a"])
     #expect(DiskGrowth.growing(tree, limit: 3).map(\.path) == ["/vol/a/x"])
@@ -266,7 +266,20 @@ private func keeperFixture(store: URL? = nil) -> (FakeVolume, DiskTreeKeeper, Oc
     keeper.enqueue("/vol/work/fresh")
     keeper.drainOnce(now: 1_200)
     #expect(keeper.size?.bytes == 101 * mib + 50 * mib + 3 * mib)
-    #expect(keeper.growthTree(now: 1_210, cutoff: 0.6).tree.bytes == 53 * mib)
+    // Written and deleted inside the window, the 2 GiB nets to nothing; what grew still shows.
+    let after = keeper.growthTree(now: 1_210, cutoff: 1)
+    #expect(after.tree.bytes == 50 * mib + 3 * mib)
+    #expect(DiskGrowth.growing(after.tree, limit: 3).map(\.path).sorted() == ["/vol/work", "/vol/work/small"])
+
+    // A tree deleted beside a growing one does not hide it.
+    fs.mkdir("/vol/work/next")
+    fs.write("/vol/work/next/blob", gib)
+    keeper.enqueue("/vol/work/next")
+    fs.rmdir("/vol/work/small")
+    keeper.enqueue("/vol/work/small")
+    keeper.drainOnce(now: 1_300)
+    let mixed = keeper.growthTree(now: 1_310, cutoff: 0.6)
+    #expect(DiskGrowth.growing(mixed.tree, limit: 3).first?.path == "/vol/work/next")
 }
 
 @Test func aDirectoryIsReListedAtMostOncePerGap() {
