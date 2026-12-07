@@ -1383,8 +1383,11 @@ already reports (`/System/Volumes/Data/…`).
   pass stops after 0.25 s of CPU; each of the two worker threads (re-lists,
   and whole-subtree re-walks) sleeps so it stays under 5% of a core; 150
   of each pass's 200 are taken by latest event, the rest by first; and a
-  `MustScanSubDirs` for the volume root asks for a census walk instead of
-  re-walking on the worker. Directories are read with `getattrlistbulk`.
+  `MustScanSubDirs` for the volume root is counted and logged hourly, not
+  re-walked: on this host fseventsd flagged it repeatedly, a re-walk is a
+  census (371 s), and the daily census corrects what was missed. The
+  FSEvents callback only appends to an inbox under its own lock.
+  Directories are read with `getattrlistbulk`.
 - Persist on shutdown and once a day: the tree as one compressed blob, the
   last processed FSEvents id, and the volume's FSEvents UUID
   (`FSEventsCopyUUIDForDevice`). On start, load them and resume the stream
@@ -1813,6 +1816,58 @@ Add a dated line here whenever the build departs from this document or a
     the 2-second wait bounds the tick, not that thread. The coverage
     rule-0 system row skips ticks taken while the list was blocked.
 
+- 2026-12-07, phase 8 (🎯T2.8): the disk tree of section 16, measured on a
+  development daemon over the whole Data volume beside the deployed one.
+  Census: 2,422,911 directories and 14.66 million files fold (16 MiB, 2,000
+  entries, unchanged) to 700,674 nodes; 757,000 a day later. The tree's
+  footprint is 110 MiB for 703,593 nodes, measured by loading the saved
+  tree alone (138 MiB before each column was sized exactly). The blob is
+  5.6 MB; encoding takes 0.7 s and loading 1.1 s in a debug build. A
+  restart resumed from the saved event id without walking and replayed a
+  write made while the daemon was down. Fact R4 holds: events on
+  `/System/Volumes/Data` arrive as `/private/tmp/...` with a trailing
+  slash. `FSEventsGetLastEventIdForDeviceBeforeTime` returned 0 for every
+  time asked, on both volumes, so the walk's start id is recorded instead.
+- 2026-12-07, phase 8, cost of keeping the tree current (🎯T1.4.2): this
+  host produced 10,000 to 100,000 directory events a minute. The first
+  version spent about 10 s of CPU a minute: a few large, always-changing
+  directories (`/private/tmp`, the user temporary directory, Chrome's
+  cache, `~/.claude`) cost 1 to 8 s per re-list, and the URL resource API
+  with an `lstat` per file made the average re-list about 50 ms. With
+  `getattrlistbulk` a re-list averages about 9 ms; with the bounds of
+  section 16.3 (cost-proportional waits, 5% of a core per worker thread,
+  0.25 s passes) the steady cost was 2.4 s of CPU a minute, 4% of one
+  core, of which about 0.55 s is re-ranking the published cut; the
+  FSEvents callback took 0.01 s a minute. The bound is 5% of a core per
+  thread, 10% at most. Process footprint stayed 138 to 176 MB with the
+  757,000-node tree. Two faults were found and fixed on the way: the
+  worker threads never drained an autorelease pool (157 to 897 MB in ten
+  minutes), and a must-scan event for the volume root re-walked the whole
+  volume on the worker (371 s, 175 s of CPU). Asking the walker for a
+  census instead showed the drops repeating many times a minute: the
+  callback waited on the tree's lock. The callback now only fills an inbox,
+  and root drops are counted (`root_drops`) rather than walked.
+- 2026-12-07, phase 8, growth with the popover closed: a 2 GiB write under
+  the scratch volume's tree was named by `/v1/directories/growth` 1 to 11
+  s after it started, beside a 2 GiB deletion. On the whole Data volume,
+  five 256 MiB writes were named in 2 to 42 s with up to 7,567 directories
+  queued, once passes took directories not re-listed in ten minutes first
+  and most of the rest by latest event. Two display faults were found
+  there: net growth of a subtree let a deleted tree beside a growing one
+  hide it, and the 95% collapse dropped siblings a cutoff of 1 asked for
+  (section 16.4 and 16.6 now say what is shown).
+- 2026-12-07, phase 8, deviations: the blob is two files in the census
+  directory, not a table; `dir_path` stores a parent id and a name, and
+  `dir_day`'s key is `(path_id, day)`; the daily census walk stays and
+  rebuilds the tree, so there is no weekly walk; the disk-level census
+  request of 🎯T11 also stays, though the tree is current (a candidate to
+  drop); `direct` link confidence comes from files held open for writing
+  until the probe reports writes; journey 5 writes 256 MiB, not 2 GiB, as
+  the Data volume is 94% full; `/v1/directories`, `/v1/latest`'s
+  `directories` and `/v1/workloads/{key}`'s `dirs` are still empty. The
+  trend stores at most 1,500 rows a day: on a synthetic tree at that cap
+  the tables grew 84 KiB the first day and 28 KiB the next.
+
 - 2026-12-04: the pre-FSEvents census caches the finished ranked tree and
   checkpoints the live traversal in atomic chunks about every 30 seconds.
   Checkpoints are scoped to the same mount and root. This preserves the daily
@@ -2128,8 +2183,10 @@ Not verified; verify when the phase arrives and log the result.
    another same-user process is unmeasured.
 3. Facts R1 to R4 come from the review and were not re-measured.
 4. Directory count of the volume, and so the tree's memory and blob size.
+   Measured 2026-12-07 (section 21).
 5. Whether FSEvents can resume from a stored event id after a long stop on
-   this volume; the fallback is a walk.
+   this volume; the fallback is a walk. A stop of minutes resumes and
+   replays (2026-12-07); a stop of days is untested.
 6. Cost of running `nettop` continuously: measured 2026-11-15 at about 1.46
    cores, the same at a 1, 3 or 5 s interval. Per-process network detail
    now runs one `nettop -L 1` per tick while it is wanted (18 ms of CPU
