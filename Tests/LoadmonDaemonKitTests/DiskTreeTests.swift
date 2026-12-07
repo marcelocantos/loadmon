@@ -338,6 +338,19 @@ private func keeperFixture(store: URL? = nil) -> (FakeVolume, DiskTreeKeeper, Oc
     #expect(otherAsked.value)
 }
 
+@Test func aRestoredCensusSnapshotDoesNotHideTheTreesNewerCut() {
+    let occupancy = OccupancyTree()
+    let fresh = OccupancyNode(path: "/", bytes: 9, share: 1, bytesPerSec: 0, children: [])
+    occupancy.update(problems: fresh, largest: [:], at: 200, builtAt: 100)
+    #expect(occupancy.view().measuredAt == 100, "the tree's build time stands in until the snapshot arrives")
+    let stale = OccupancyView(scanning: false, measuredAt: 150, partial: true, blockedCount: 2, blocked: ["/x"], windowSeconds: 0,
+                              tree: OccupancyNode(path: "/", bytes: 1, share: 1, bytesPerSec: 0, children: []))
+    occupancy.restore(stale)
+    #expect(occupancy.view().tree?.bytes == 9)
+    #expect(occupancy.view().measuredAt == 150)
+    #expect(occupancy.view().blockedCount == 2)
+}
+
 private final class Flag: @unchecked Sendable {
     private let lock = NSLock()
     private var on = false

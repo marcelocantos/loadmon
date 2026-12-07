@@ -151,6 +151,7 @@ public final class DiskTreeKeeper: @unchecked Sendable {
                     lock.lock()
                     stats.restored = true
                     stats.savedAt = meta.savedAt
+                    stats.builtAt = meta.builtAt
                     lastSave = meta.savedAt
                     lock.unlock()
                     restored = true
@@ -210,7 +211,7 @@ public final class DiskTreeKeeper: @unchecked Sendable {
     /// a stream started from 0 replays the volume's whole history.
     public func walkStarted(_ startedAt: Date) {
         guard watchesEvents, let store else { return }
-        if let known = store.walkStart(), known.startedAt == startedAt.timeIntervalSince1970 { return }
+        if let known = store.walkStart(), known.matches(startedAt) { return }
         do {
             try store.saveWalkStart(.init(startedAt: startedAt.timeIntervalSince1970, eventID: FSEventsGetCurrentEventId()))
         } catch {
@@ -222,20 +223,20 @@ public final class DiskTreeKeeper: @unchecked Sendable {
     public func censusFinished(_ census: VolumeCensus, startedAt: Date, at: Double) {
         let built = DiskTree.build(root: root, observations: census.observations)
         var since: UInt64?
-        if watchesEvents, let known = store?.walkStart(), known.startedAt == startedAt.timeIntervalSince1970, known.eventID > 0 {
+        if watchesEvents, let known = store?.walkStart(), known.matches(startedAt), known.eventID > 0 {
             since = known.eventID
         } else if watchesEvents {
             fputs("loadmon: disk tree: no event id for this walk's start; changes made during it wait for the next walk\n", stderr)
         }
         install(built, since: since, at: at)
+        lock.lock()
+        stats.builtAt = at
+        lock.unlock()
         let view = publishable(now: at)
         if let view {
             occupancy.publish(problems: view.problems, largest: view.largest, census: census, at: at)
             occupancy.attach(growth: view.growth, windowSeconds: view.window)
         }
-        lock.lock()
-        stats.builtAt = at
-        lock.unlock()
         fputs("loadmon: disk tree built: \(built.nodeCount) nodes, \(built.totalBytes) bytes, events from \(since.map(String.init) ?? "now")\n", stderr)
         save(now: at)
     }
@@ -626,6 +627,7 @@ public final class DiskTreeKeeper: @unchecked Sendable {
         var largest: [String: [DirectoryLargest]]
         var growth: [DirectoryObservation]
         var window: Double
+        var builtAt: Double?
     }
 
     private func publishable(now: Double) -> Publishable? {
@@ -640,7 +642,8 @@ public final class DiskTreeKeeper: @unchecked Sendable {
             problems: current.problems(cutoff: DirectoryRanker.problemCutoff),
             largest: current.largest(bases: bases, depth: OccupancyTree.excerptDepth, limit: OccupancyTree.excerptRows),
             growth: window.net.filter { $0.value > 0 }.map { DirectoryObservation(directory: $0.key, bytes: UInt64($0.value)) },
-            window: window.seconds
+            window: window.seconds,
+            builtAt: stats.builtAt
         )
     }
 
@@ -651,8 +654,14 @@ public final class DiskTreeKeeper: @unchecked Sendable {
         lastListed = lastListed.filter { now - $0.value < DiskTreeKeeper.relistGapSeconds }
         lock.unlock()
         if due, let view = publishable(now: now) {
-            occupancy.update(problems: view.problems, largest: view.largest, at: now)
-            occupancy.attach(growth: view.growth, windowSeconds: view.window)
+            if occupancy.update(problems: view.problems, largest: view.largest, at: now, builtAt: view.builtAt) {
+                occupancy.attach(growth: view.growth, windowSeconds: view.window)
+            } else {
+                // The census header is not restored yet: try again on the next pass.
+                lock.lock()
+                lastPublish = 0
+                lock.unlock()
+            }
         }
         if saveDue { save(now: now) }
         trend(now: now)
@@ -668,13 +677,14 @@ public final class DiskTreeKeeper: @unchecked Sendable {
             return
         }
         let resume = resumeID
+        let builtAt = stats.builtAt
         lastSave = now
         lock.unlock()
         do {
             let size = try store.save(current, meta: DiskTreeStore.Meta(
                 root: root, volume: volumeID, savedAt: now, eventID: resume,
                 volumeUUID: watchesEvents ? (Self.volumeUUID(root) ?? "") : "", nodes: current.nodeCount,
-                bytes: current.totalBytes))
+                bytes: current.totalBytes, builtAt: builtAt))
             lock.lock()
             stats.savedAt = now
             stats.savedBytes = size
@@ -745,11 +755,18 @@ struct DiskTreeStore {
         var volumeUUID: String
         var nodes: Int
         var bytes: UInt64
+        /// When the census the tree was built from finished. Optional for files saved before it.
+        var builtAt: Double?
     }
 
     struct WalkStart: Codable, Equatable {
+        /// A start time read back from a checkpoint can differ in its last bits.
+        static let sameStartSeconds = 0.001
+
         var startedAt: Double
         var eventID: UInt64
+
+        func matches(_ date: Date) -> Bool { abs(startedAt - date.timeIntervalSince1970) < WalkStart.sameStartSeconds }
     }
 
     let directory: URL

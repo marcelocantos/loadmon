@@ -291,6 +291,19 @@ public final class OccupancyTree: @unchecked Sendable {
     func restore(_ view: OccupancyView) {
         lock.lock()
         defer { lock.unlock() }
+        if published.updatedAt != nil, published.tree != nil {
+            // The disk tree published first (section 16.3): keep its cut, take the census header.
+            published.measuredAt = view.measuredAt
+            published.settledAt = view.settledAt
+            published.partial = view.partial
+            published.blocked = view.blocked
+            published.blockedCount = view.blockedCount
+            measuredAt = view.measuredAt
+            partial = view.partial
+            blocked = view.blocked
+            blockedCount = view.blockedCount
+            return
+        }
         published = view
         published.scanning = false
         published.windowSeconds = 0
@@ -358,16 +371,24 @@ public final class OccupancyTree: @unchecked Sendable {
 
     /// The disk tree changed since the census (section 16.3). The census header stays; the
     /// cut and the excerpts are the tree's now. Growth rates are stamped by `attach`.
-    public func update(problems: OccupancyNode, largest: [String: [DirectoryLargest]], at: Double) {
+    /// Returns false when nothing could be published yet: no census header and no build time.
+    @discardableResult
+    public func update(problems: OccupancyNode, largest: [String: [DirectoryLargest]], at: Double, builtAt: Double?) -> Bool {
         lock.lock()
-        guard published.measuredAt != nil else {
-            lock.unlock()
-            return
+        if published.measuredAt == nil {
+            // Restored before the census snapshot: the tree's own build time stands in.
+            guard let builtAt else {
+                lock.unlock()
+                return false
+            }
+            published.measuredAt = builtAt
+            measuredAt = builtAt
         }
         published.tree = problems
         published.largest = largest
         published.updatedAt = at
         lock.unlock()
+        return true
     }
 
     /// Recent file I/O under the directories already published. Does not rebuild the census.
