@@ -261,25 +261,51 @@ final class SubtreeSource: ProcessSource {
     #expect((row?.usage.cpuNs ?? 0) > 0)
 }
 
-@Test func processListingErrorsAreDistinctFromAnEmptySnapshot() {
-    let probe = KernelProbe()
-    #expect(probe.list { _, _, _ in -1 } == nil)
+@Test func processListingErrorsAreDistinctFromAShortTable() {
+    // The count fails: no listing.
+    #expect(KernelProbe.allPids { _, _ in -1 } == nil)
+    // The copy fails: no listing.
+    #expect(KernelProbe.allPids { buffer, _ in buffer == nil ? 3 : -1 } == nil)
 
-    #expect(probe.list { _, output, _ in
-        guard output != nil else { return 0 }
-        errno = EIO
-        return -1
-    } == nil)
-
+    // A table that keeps filling the buffer grows it, then gives up.
     var copies = 0
-    #expect(probe.list { _, output, _ in
-        guard output != nil else { return 0 }
+    #expect(KernelProbe.allPids { buffer, bytes in
+        guard buffer != nil else { return 3 }
         copies += 1
-        errno = ENOMEM
-        return -1
+        return bytes / Int32(MemoryLayout<Int32>.stride)
     } == nil)
-    #expect(copies == 4)
+    #expect(copies == KernelProbe.pidListAttempts)
 
-    let empty = probe.list { _, _, size in size = 0; return 0 }
-    #expect(empty?.isEmpty == true)
+    // A table that fits is returned as copied.
+    let listed = KernelProbe.allPids { buffer, _ in
+        guard let buffer else { return 3 }
+        let pids = buffer.assumingMemoryBound(to: Int32.self)
+        for (index, pid) in [Int32(1), 7, 9].enumerated() { pids[index] = pid }
+        return 3
+    }
+    #expect(listed == [1, 7, 9])
+}
+
+/// 🎯T31: the libproc listing gives the same rows `KERN_PROC_PID` does, for this user's
+/// processes and for another user's (launchd, pid 1).
+@Test func libprocListingMatchesTheKernelsProcessRows() throws {
+    let listed = try #require(KernelProbe().list())
+    let mine = try #require(listed.first { $0.pid == getpid() })
+    #expect(mine == KernelProbe.kinfo(getpid()), "\(mine) vs \(String(describing: KernelProbe.kinfo(getpid())))")
+    #expect(mine.uid == geteuid())
+    let launchd = try #require(listed.first { $0.pid == 1 })
+    #expect(launchd == KernelProbe.kinfo(1))
+    #expect(launchd.uid == 0)
+    #expect(listed.count > 10)
+    // Every row, whoever owns it. A process can exec or exit between the two reads, so allow
+    // a few rows to differ.
+    var compared = 0
+    var differing: [String] = []
+    for row in listed {
+        guard let kernel = KernelProbe.kinfo(row.pid), kernel.startUs == row.startUs else { continue }
+        compared += 1
+        if kernel != row { differing.append("\(row) vs \(kernel)") }
+    }
+    #expect(compared > listed.count / 2)
+    #expect(differing.count * 100 <= compared, "\(differing.prefix(5))")
 }

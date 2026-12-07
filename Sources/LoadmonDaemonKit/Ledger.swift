@@ -467,6 +467,30 @@ public final class Ledger {
         ruleMinute[0, default: MinuteAcc()].add(TickUsage(cpuNs: cpuNs, memBytes: memBytes), elapsed: elapsed, at: now)
     }
 
+    /// A known process is read again for its first few ticks and after an exec renames it.
+    private static func wantsFacts(_ entry: Entry, _ proc: KernelProc) -> Bool {
+        entry.ticksSeen < LedgerLimits.factTicks || entry.kname != proc.kname
+    }
+
+    /// The pids whose facts, and whose working directory alone, `tick` will ask the source for
+    /// at `now`. The sampler reads them from the kernel before it takes the ledger lock (🎯T31).
+    public func plannedReads(_ procs: [KernelProc], now: Double) -> (facts: Set<Int32>, cwd: Set<Int32>) {
+        var facts = Set<Int32>()
+        var cwd = Set<Int32>()
+        for proc in procs {
+            guard let entry = entries[ProcID(pid: proc.pid, startUs: proc.startUs)] else {
+                facts.insert(proc.pid)
+                continue
+            }
+            if Ledger.wantsFacts(entry, proc) {
+                facts.insert(proc.pid)
+            } else if now - entry.cwdReadAt >= LedgerLimits.cwdRefreshSeconds {
+                cwd.insert(proc.pid)
+            }
+        }
+        return (facts, cwd)
+    }
+
     public func tick(
         now: Double,
         elapsed: Double,
@@ -489,7 +513,7 @@ public final class Ledger {
                 entry.tpgid = proc.tpgid
                 entry.pgid = proc.pgid
                 entry.uid = proc.uid
-                if entry.ticksSeen < LedgerLimits.factTicks || entry.kname != proc.kname {
+                if Ledger.wantsFacts(entry, proc) {
                     entry.kname = proc.kname
                     let facts = source.facts(proc)
                     if facts != entry.facts {
