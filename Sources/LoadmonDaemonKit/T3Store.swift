@@ -4,18 +4,29 @@
 import Foundation
 import SQLite3
 
-/// Thread titles and links from T3 Code's own files, read without starting a process.
+/// Thread titles, links and run state from T3 Code's own files, read without starting a process.
 ///
 /// `t3 thread show` answers the same questions, but it starts the whole T3 server bundle: half
 /// a second from a terminal, and more than its 20-second timeout from this daemon on a
-/// saturated machine (2026-12-02), which is exactly when a person needs the names. So the title
-/// comes from T3's state database, opened read-only for one keyed lookup and closed again.
-/// This reads another program's private store: a missing file, table or column only means no
-/// title, and the workload keeps the name loadmon gave it.
+/// saturated machine (2026-12-02), burning about a core each time, which is exactly when a
+/// person needs the answers. So they come from T3's state database, opened read-only for keyed
+/// lookups and closed again (🎯T31). This reads another program's private store: a missing
+/// file, table or column only means no answer, and the driver state stays `unknown`.
 public final class T3Store: @unchecked Sendable {
     /// Titles change rarely, and a miss may be a thread T3 has not written yet.
     public static let cacheSeconds = 60.0
     static let titleSQL = "SELECT title FROM orchestration_v2_projection_threads WHERE thread_id = ?1"
+    static let threadSQL = "SELECT title, archived_at IS NOT NULL FROM orchestration_v2_projection_threads WHERE thread_id = ?1"
+    /// Run states in which `t3 thread show` reports the run as the thread's `activeRunId`.
+    /// `queued` is not one: a thread whose runs are only queued shows `status: queued` and no
+    /// active run. Checked against the command for 25 threads on 2026-12-07.
+    public static let activeRunStates = ["preparing", "starting", "running", "waiting"]
+    static let activeRunSQL = "SELECT run_id, status FROM orchestration_v2_projection_runs WHERE thread_id = ?1 AND status IN ("
+        + activeRunStates.map { "'\($0)'" }.joined(separator: ", ") + ") ORDER BY ordinal DESC LIMIT 1"
+    /// T3 is writing the file. Give up at once rather than wait on it.
+    static let busyTimeoutMs: Int32 = 50
+    /// The state directory under the home directory.
+    public static let defaultDirectory = "~/.t3/userdata"
     static let webBase = "https://app.t3.codes/threads/"
     /// Unreserved URL characters. T3 escapes everything else in a thread id, colons included.
     static let unreserved = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~")
@@ -26,8 +37,49 @@ public final class T3Store: @unchecked Sendable {
     private var environment: (id: String?, at: Double)?
 
     /// `home` is the user's home directory; T3 keeps its state in `.t3/userdata` under it.
-    public init(home: String) {
-        directory = home + "/.t3/userdata"
+    public convenience init(home: String) {
+        self.init(directory: home + "/.t3/userdata")
+    }
+
+    /// `directory` holds T3's `statev2.sqlite` and `environment-id`.
+    public init(directory: String) {
+        self.directory = directory
+    }
+
+    /// The thread as the driver poll needs it (section 7.5): its title, whether it is archived,
+    /// and its active run if it has one. Nil when the store does not have the thread or cannot
+    /// be read. Two keyed lookups; nothing is cached.
+    public func thread(_ id: String, now: Double = Date().timeIntervalSince1970) -> T3Thread? {
+        guard let db = open() else { return nil }
+        defer { sqlite3_close(db) }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, T3Store.threadSQL, -1, &statement, nil) == SQLITE_OK else { return nil }
+        sqlite3_bind_text(statement, 1, id, -1, transient)
+        guard sqlite3_step(statement) == SQLITE_ROW else {
+            sqlite3_finalize(statement)
+            return nil
+        }
+        let title = sqlite3_column_text(statement, 0).map { TextSafety.clean(String(cString: $0), limit: T3Store.titleLimit) } ?? ""
+        let archived = sqlite3_column_int(statement, 1) != 0
+        sqlite3_finalize(statement)
+
+        guard sqlite3_prepare_v2(db, T3Store.activeRunSQL, -1, &statement, nil) == SQLITE_OK else { return nil }
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_text(statement, 1, id, -1, transient)
+        var status = "idle"
+        var runID: String?
+        switch sqlite3_step(statement) {
+        case SQLITE_ROW:
+            runID = sqlite3_column_text(statement, 0).map { String(cString: $0) }
+            status = sqlite3_column_text(statement, 1).map { String(cString: $0) } ?? "running"
+        case SQLITE_DONE:
+            break
+        default:
+            return nil
+        }
+        return T3Thread(status: status, activeRunID: runID, archived: archived, settled: false, title: title,
+                        link: link(id, now: now) ?? "")
     }
 
     /// The thread's title, or nil when T3's store does not have one.
@@ -55,7 +107,9 @@ public final class T3Store: @unchecked Sendable {
         return T3Store.webBase + id + "/" + escaped
     }
 
-    private func readTitle(_ thread: String) -> String? {
+    static let titleLimit = 120
+
+    private func open() -> OpaquePointer? {
         let path = directory + "/statev2.sqlite"
         guard FileManager.default.fileExists(atPath: path) else { return nil }
         var db: OpaquePointer?
@@ -63,16 +117,20 @@ public final class T3Store: @unchecked Sendable {
             if let db { sqlite3_close(db) }
             return nil
         }
+        sqlite3_busy_timeout(db, T3Store.busyTimeoutMs)
+        return db
+    }
+
+    private func readTitle(_ thread: String) -> String? {
+        guard let db = open() else { return nil }
         defer { sqlite3_close(db) }
-        // T3 is writing this file. Give up at once rather than wait on it.
-        sqlite3_busy_timeout(db, 50)
         var statement: OpaquePointer?
         guard sqlite3_prepare_v2(db, T3Store.titleSQL, -1, &statement, nil) == SQLITE_OK else { return nil }
         defer { sqlite3_finalize(statement) }
         let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
         sqlite3_bind_text(statement, 1, thread, -1, transient)
         guard sqlite3_step(statement) == SQLITE_ROW, let text = sqlite3_column_text(statement, 0) else { return nil }
-        let title = TextSafety.clean(String(cString: text), limit: 120)
+        let title = TextSafety.clean(String(cString: text), limit: T3Store.titleLimit)
         return title.isEmpty ? nil : title
     }
 }

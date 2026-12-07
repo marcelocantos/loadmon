@@ -30,6 +30,9 @@ extension DaemonAPI {
                      "projection": state.projection.rawValue,
                      "projection_seconds": state.projectionSeconds] as [String: Any],
             "advice": state.advice,
+            // 🎯T31: a blocked process list leaves the system figures current and the process
+            // figures as last read.
+            "process_list": daemon.snapshot().processList.json(now: Date().timeIntervalSince1970),
         ]
     }
 

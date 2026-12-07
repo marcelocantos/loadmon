@@ -152,6 +152,7 @@ public struct DaemonAPI {
             "last_write_at": snap.lastFoldAt.map { $0 as Any } ?? NSNull(),
             "writer": "user",
             "root_probe": snap.rootProbe,
+            "process_list": snap.processList.json(now: now),
             "pid": Int(getpid()),
             "started": snap.started,
             "installed": snap.installed.map { DaemonAPI.iso($0) as Any } ?? NSNull(),

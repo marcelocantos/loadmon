@@ -260,59 +260,27 @@ private func waitLabel(_ detector: Detector, _ key: String, _ want: String?, sec
     return label
 }
 
-private func waitFile(_ path: String, seconds: Double = 8) -> Bool {
-    let deadline = Date().addingTimeInterval(seconds)
-    while !FileManager.default.fileExists(atPath: path), Date() < deadline {
-        Thread.sleep(forTimeInterval: 0.01)
-    }
-    return FileManager.default.fileExists(atPath: path)
-}
-
-/// `t3` polls, and one `claude` key driven by `agentLive`. Orphan text is how
+/// `t3` reads of T3's state, and one `claude` key driven by `agentLive`. Orphan text is how
 /// `fold`'s idle and gone values show up: the enum itself is not returned.
 @Test func characterisationDriverTransitions() throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent("loadmon-t56-driver-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: root) }
-    let stub = root.appendingPathComponent("t3").path
-    let mode = root.appendingPathComponent("mode").path
-    let started = root.appendingPathComponent("started").path
-    // `hang` is re-read, so the test can release the poll by writing a new mode
-    // before pollTimeout (20s). The answer is whatever mode is current then.
-    let script = """
-    #!/bin/sh
-    dir=$(dirname "$0")
-    touch "$dir/started"
-    mode=hang
-    while [ "$mode" = hang ]; do
-      mode=$(cat "$dir/mode" 2>/dev/null || echo hang)
-      [ "$mode" = hang ] && sleep 0.02
-    done
-    case "$mode" in
-      fail)
-        echo failed >&2
-        exit 7
-        ;;
-      running)
-        printf '%s\\n' '{"thread":{"status":"running","title":"Build","link":"https://example.test/t"}}'
-        ;;
-      idle)
-        printf '%s\\n' '{"thread":{"status":"idle","title":"Build","link":"https://example.test/t"}}'
-        ;;
-      runid)
-        printf '%s\\n' '{"thread":{"status":"idle","activeRunId":"run-1","title":"","link":""}}'
-        ;;
-    esac
-    """
-    try script.write(toFile: stub, atomically: true, encoding: .utf8)
-    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stub)
-    func setMode(_ value: String) throws {
-        try? FileManager.default.removeItem(atPath: started)
-        try value.write(toFile: mode, atomically: true, encoding: .utf8)
+    // T3's state, as the driver read sees it (🎯T31: no `t3 thread show`).
+    let state = try T3StateFixture(root: root.path)
+    let thread = String(threadKey.dropFirst("t3:".count))
+    let link = "https://app.t3.codes/threads/\(T3StateFixture.environment)/\(thread)"
+    func setMode(_ value: String) {
+        switch value {
+        case "running": state.set(thread, title: "Build", runs: ["completed", "running"])
+        case "idle": state.set(thread, title: "Build", runs: ["completed"])
+        case "waiting": state.set(thread, title: "", runs: ["waiting"])
+        default: state.set(thread, title: nil)
+        }
     }
     let configPath = root.appendingPathComponent("config.json").path
     let configJSON = """
-    {"t3_path":"\(stub)","sen_path":"","profiles":{"enabled":false},"locations":{"enabled":false},"scope":{"only":["t3:*","claude:*"]}}
+    {"t3_state":"\(state.directory)","sen_path":"","profiles":{"enabled":false},"locations":{"enabled":false},"scope":{"only":["t3:*","claude:*"]}}
     """
     try configJSON.write(toFile: configPath, atomically: true, encoding: .utf8)
     let config = ConfigFile(path: configPath, development: true, home: root.path)
@@ -338,18 +306,15 @@ private func waitFile(_ path: String, seconds: Double = 8) -> Bool {
         return sink.incidents.last { $0.workload == key && $0.rule == .orphan }?.evidence.finding
     }
 
-    // Poll has not answered. fold would build `.unknown`; driver() has no row yet.
-    try setMode("hang")
-    fold(threadKey, "t3", at: origin)
-    #expect(waitFile(started), "driver-t3-poll-missing")
+    // Before any fold has read the thread, driver() has no row.
     #expect(driverLabel(detector, threadKey) == nil, "driver-t3-poll-missing")
+    setMode("running")
+    fold(threadKey, "t3", at: origin)
     #expect(sink.events.isEmpty, "driver-t3-poll-missing")
-    // Release the hung poll before pollTimeout. It re-reads the mode file.
-    try setMode("running")
     #expect(waitLabel(detector, threadKey, "active") == "active", "driver-t3-running")
     let running = detector.driver(threadKey)
     #expect(running?.state == "active", "driver-t3-running")
-    #expect(running?.link == "https://example.test/t", "driver-t3-running")
+    #expect(running?.link == link, "driver-t3-running")
     #expect(running?.title == "Build", "driver-t3-running")
     let polled = Date().timeIntervalSince1970
 
@@ -366,11 +331,10 @@ private func waitFile(_ path: String, seconds: Double = 8) -> Bool {
     // One second short of pollSeconds the failed answer is ignored. At 60 it
     // lands: driver() is unknown, and there is still no `since`, so a later
     // fold does not open an orphan.
-    try setMode("fail")
+    setMode("fail")
     fold(threadKey, "t3", at: polled + 59)
     Thread.sleep(forTimeInterval: 0.3)
     #expect(driverLabel(detector, threadKey) == "active", "driver-t3-poll-suppressed-at-59")
-    #expect(!FileManager.default.fileExists(atPath: started), "driver-t3-poll-suppressed-at-59")
     fold(threadKey, "t3", at: polled + 60)
     #expect(waitLabel(detector, threadKey, "unknown") == "unknown", "driver-t3-poll-failed")
     sink.reset()
@@ -380,24 +344,24 @@ private func waitFile(_ path: String, seconds: Double = 8) -> Bool {
     #expect(sink.events.isEmpty, "driver-t3-poll-failed")
 
     // Not running: status idle, no active run.
-    try setMode("idle")
+    setMode("idle")
     let afterFail = Date().timeIntervalSince1970
     fold(threadKey, "t3", at: afterFail + 60)
     #expect(waitLabel(detector, threadKey, "idle") == "idle", "driver-t3-not-running")
     #expect(detector.driver(threadKey)?.title == "Build", "driver-t3-not-running")
     let idled = Date().timeIntervalSince1970
 
-    // status idle with an active run id still counts as running.
-    try setMode("runid")
+    // A run waiting on the person is still the thread's active run: running.
+    setMode("waiting")
     fold(threadKey, "t3", at: idled + 60)
     #expect(waitLabel(detector, threadKey, "active") == "active", "driver-t3-running-via-active-run")
-    #expect(detector.driver(threadKey)?.link == "", "driver-t3-running-via-active-run")
+    #expect(detector.driver(threadKey)?.link == link, "driver-t3-running-via-active-run")
     #expect(detector.driver(threadKey)?.title == nil, "driver-t3-running-via-active-run")
 
     // Back to idle, then one cell each side of orphanIdleSeconds (600).
     // idleSince is the wall clock at the poll, so the fold clock is that clock
     // plus the offset. `polledIdle` is slightly after idleSince.
-    try setMode("idle")
+    setMode("idle")
     let afterRun = Date().timeIntervalSince1970
     fold(threadKey, "t3", at: afterRun + 60)
     #expect(waitLabel(detector, threadKey, "idle") == "idle", "driver-t3-idle-before-600")

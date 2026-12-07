@@ -4,7 +4,7 @@
 import Darwin
 import Foundation
 
-/// One row of `KERN_PROC_ALL`. Readable for every process, whoever owns it.
+/// One process as the kernel lists it: its BSD info, readable for every process, whoever owns it.
 public struct KernelProc: Equatable, Sendable {
     public var pid: Int32
     public var ppid: Int32
@@ -113,54 +113,103 @@ public final class KernelProbe: ProcessSource {
             .map { unsafeBitCast($0, to: ResponsibleFn.self) }
     }
 
+    /// Every process, from `proc_listallpids` and one lookup per pid (🎯T31).
+    ///
+    /// Not `sysctl kern.proc.all`: XNU answers that by visiting every process in turn and
+    /// waiting, uninterruptibly, for any process in the middle of an exec to finish it
+    /// (`proc_iterate` takes `proc_find`, which waits on `P_REF_IN_EXEC`, then `proc_transwait`,
+    /// which sleeps while `P_LINTRANSIT` is set from the start of an exec until its image is
+    /// loaded). One stalled exec stops every such caller. `proc_listallpids` copies the pid
+    /// table under the list lock without waiting on any process, and a per-pid lookup can wait
+    /// only on that one pid. The sampler bounds even that wait (`ProcessListWatch`).
     public func list() -> [KernelProc]? {
-        list { mib, output, size in sysctl(&mib, 3, output, &size, nil, 0) }
+        guard let pids = KernelProbe.allPids() else { return nil }
+        var out: [KernelProc] = []
+        out.reserveCapacity(pids.count)
+        for pid in pids where pid > 0 {
+            if let proc = KernelProbe.bsdInfo(pid) ?? KernelProbe.kinfo(pid) { out.append(proc) }
+        }
+        return out
     }
 
-    func list(read: (inout [Int32], UnsafeMutableRawPointer?, inout Int) -> Int32) -> [KernelProc]? {
-        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL]
-        var size = 0
-        for _ in 0..<4 {
-            guard read(&mib, nil, &size) == 0 else { return nil }
-            let stride = MemoryLayout<kinfo_proc>.stride
-            size += 64 * stride
-            var rows = [kinfo_proc](repeating: kinfo_proc(), count: size / stride)
-            let result = rows.withUnsafeMutableBytes { raw in
-                read(&mib, raw.baseAddress, &size)
-            }
-            if result != 0 {
-                if errno == ENOMEM { continue }
-                return nil
-            }
-            let count = size / stride
-            var out: [KernelProc] = []
-            out.reserveCapacity(count)
-            for index in 0..<count {
-                let row = rows[index]
-                let pid = row.kp_proc.p_pid
-                guard pid > 0 else { continue }
-                let start = row.kp_proc.p_un.__p_starttime
-                let startUs = UInt64(max(0, start.tv_sec)) * 1_000_000 + UInt64(max(0, Int64(start.tv_usec)))
-                let kname = withUnsafePointer(to: row.kp_proc.p_comm) { ptr in
-                    ptr.withMemoryRebound(to: CChar.self, capacity: MemoryLayout.size(ofValue: row.kp_proc.p_comm)) {
-                        String(cString: $0)
-                    }
-                }
-                out.append(KernelProc(
-                    pid: pid,
-                    ppid: row.kp_eproc.e_ppid,
-                    uid: row.kp_eproc.e_ucred.cr_uid,
-                    startUs: startUs,
-                    kname: kname,
-                    pgid: row.kp_eproc.e_pgid,
-                    tdev: row.kp_eproc.e_tdev,
-                    tpgid: row.kp_eproc.e_tpgid,
-                    zombie: row.kp_proc.p_stat == CChar(SZOMB)
-                ))
-            }
-            return out
+    /// Room for processes that start between counting and copying.
+    static let pidHeadroom = 256
+    static let pidListAttempts = 4
+    /// The kernel's `p_comm` holds MAXCOMLEN characters.
+    static let commBytes = Int(MAXCOMLEN)
+
+    /// The pid table. `proc_listallpids(nil, 0)` gives a count; the filled call returns how many
+    /// pids it copied, which equals the capacity when the buffer was too small.
+    static func allPids(list: (UnsafeMutableRawPointer?, Int32) -> Int32 = { proc_listallpids($0, $1) }) -> [Int32]? {
+        let counted = list(nil, 0)
+        guard counted > 0 else { return nil }
+        var capacity = Int(counted) + pidHeadroom
+        for _ in 0..<pidListAttempts {
+            var pids = [Int32](repeating: 0, count: capacity)
+            let bytes = Int32(capacity * MemoryLayout<Int32>.stride)
+            let copied = pids.withUnsafeMutableBytes { list($0.baseAddress, bytes) }
+            guard copied > 0 else { return nil }
+            if Int(copied) < capacity { return Array(pids.prefix(Int(copied))) }
+            capacity *= 2
         }
         return nil
+    }
+
+    /// `PROC_PIDTBSDINFO`: this user's processes. The kernel refuses it for another user's.
+    static func bsdInfo(_ pid: Int32) -> KernelProc? {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
+        // `pbi_comm` keeps one byte fewer than the kernel's `p_comm` (15, not 16). `pbi_name` is
+        // the same exec'd name kept longer, so its first 16 bytes are `p_comm` whenever it
+        // extends `pbi_comm`. Matched `KERN_PROC_PID` for all 936 readable processes.
+        let comm = withUnsafeBytes(of: info.pbi_comm) { Array($0.prefix { $0 != 0 }) }
+        let name = withUnsafeBytes(of: info.pbi_name) { Array($0.prefix { $0 != 0 }) }
+        let kname = String(decoding: name.starts(with: comm) && !name.isEmpty ? Array(name.prefix(KernelProbe.commBytes)) : comm,
+                           as: UTF8.self)
+        return KernelProc(
+            pid: Int32(info.pbi_pid),
+            ppid: Int32(info.pbi_ppid),
+            uid: info.pbi_uid,
+            startUs: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
+            kname: kname,
+            pgid: Int32(info.pbi_pgid),
+            tdev: Int32(bitPattern: info.e_tdev),
+            tpgid: Int32(bitPattern: info.e_tpgid),
+            zombie: info.pbi_status == UInt32(SZOMB)
+        )
+    }
+
+    /// `KERN_PROC_PID`: readable for every process and every state, zombies included. It waits
+    /// only on this pid's own exec, never on another process.
+    static func kinfo(_ pid: Int32) -> KernelProc? {
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        var row = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.stride
+        guard sysctl(&mib, UInt32(mib.count), &row, &size, nil, 0) == 0, size == MemoryLayout<kinfo_proc>.stride,
+              row.kp_proc.p_pid == pid else { return nil }
+        return KernelProbe.row(row)
+    }
+
+    static func row(_ row: kinfo_proc) -> KernelProc {
+        let start = row.kp_proc.p_un.__p_starttime
+        let startUs = UInt64(max(0, start.tv_sec)) * 1_000_000 + UInt64(max(0, Int64(start.tv_usec)))
+        let kname = withUnsafePointer(to: row.kp_proc.p_comm) { ptr in
+            ptr.withMemoryRebound(to: CChar.self, capacity: MemoryLayout.size(ofValue: row.kp_proc.p_comm)) {
+                String(cString: $0)
+            }
+        }
+        return KernelProc(
+            pid: row.kp_proc.p_pid,
+            ppid: row.kp_eproc.e_ppid,
+            uid: row.kp_eproc.e_ucred.cr_uid,
+            startUs: startUs,
+            kname: kname,
+            pgid: row.kp_eproc.e_pgid,
+            tdev: row.kp_eproc.e_tdev,
+            tpgid: row.kp_eproc.e_tpgid,
+            zombie: row.kp_proc.p_stat == CChar(SZOMB)
+        )
     }
 
     public func usage(_ pid: Int32) -> ProcUsage? {

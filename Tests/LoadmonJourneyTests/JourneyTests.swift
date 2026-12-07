@@ -3,10 +3,11 @@
 
 import Darwin
 import Foundation
+import SQLite3
 import Testing
 
 /// Journeys of docs/design.md section 19.3: the real daemon binary, the real kernel and the
-/// real API, with only the outbound commands (T3's poll and `sen event`) stubbed. Run with `make journey`.
+/// real API, with only Sentinel's `sen event` stubbed and T3's state a fixture database. Run with `make journey`.
 
 private let enabled = ProcessInfo.processInfo.environment["LOADMON_JOURNEY"] == "1"
 /// Each journey's own thread: every test daemon sees every process on the machine, so two
@@ -54,7 +55,29 @@ private final class Journey {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         port = freePort()
         stubLog = root.appendingPathComponent("stub.log")
-        // The stub records its argv and stdin; for `thread show` it prints an idle thread.
+        // T3's state directory: this journey's thread, idle, as T3 Code's tables hold it (🎯T31).
+        let state = root.appendingPathComponent("t3-state")
+        try FileManager.default.createDirectory(at: state, withIntermediateDirectories: true)
+        try "5181b969-5fe9-4f81-9157-c18f97ebedb1\n".write(to: state.appendingPathComponent("environment-id"),
+                                                          atomically: true, encoding: .utf8)
+        var db: OpaquePointer?
+        guard sqlite3_open(state.appendingPathComponent("statev2.sqlite").path, &db) == SQLITE_OK else {
+            sqlite3_close(db)
+            throw POSIXError(.EIO)
+        }
+        let schema = """
+            PRAGMA journal_mode = WAL;
+            CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, title TEXT NOT NULL,
+              archived_at TEXT, deleted_at TEXT, payload_json TEXT NOT NULL DEFAULT '{}');
+            CREATE TABLE orchestration_v2_projection_runs (run_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL,
+              ordinal INTEGER NOT NULL, status TEXT NOT NULL);
+            INSERT INTO orchestration_v2_projection_threads (thread_id, title) VALUES ('\(thread)', 'journey');
+            INSERT INTO orchestration_v2_projection_runs VALUES ('run-1', '\(thread)', 1, 'completed');
+            """
+        let created = sqlite3_exec(db, schema, nil, nil, nil)
+        sqlite3_close(db)
+        guard created == SQLITE_OK else { throw POSIXError(.EIO) }
+        // The stub records its argv and stdin.
         let stub = root.appendingPathComponent("stub")
         // Each call writes its record in one append, so concurrent calls do not interleave.
         let script = """
@@ -64,11 +87,6 @@ private final class Journey {
             printf 'argv:' >> "$record"
             for a in "$@"; do printf ' %s' "$a" >> "$record"; done
             printf '\\n' >> "$record"
-            if [ "$1 $2" = "thread show" ]; then
-              cat "$record" >> "$log"; rm -f "$record"
-              printf '%s\\n' '{"thread":{"status":"idle","activeRunId":null,"archived":false,"settled":false,"title":"journey","link":""}}'
-              exit 0
-            fi
             cat >> "$record"
             printf '\\n--\\n' >> "$record"
             cat "$record" >> "$log"; rm -f "$record"
@@ -92,8 +110,8 @@ private final class Journey {
             locations["spec"] = spec.replacingOccurrences(of: "{root}", with: real)
         }
         full["locations"] = locations
-        // The stub stands in for both T3 and Sentinel's `sen`.
-        full["t3_path"] = stub.path
+        // The stub stands in for Sentinel's `sen`.
+        full["t3_state"] = state.path
         full["sen_path"] = stub.path
         let data = try JSONSerialization.data(withJSONObject: full, options: [.sortedKeys])
         try data.write(to: root.appendingPathComponent("config.json"))
@@ -300,13 +318,15 @@ func journeyDetectHintAndResolve() throws {
     #expect(try journey.ctl(["workload", key]).status == 0)
     #expect(try journey.ctl(["incident", "99999"]).status == 3)
 
-    // Journey 2: Loadmon tells no one but Sentinel. The stub saw only read-only `thread show`
-    // polls (the driver poll is live: the stub must have been asked about the thread) and hints.
-    #expect(waitUntil(20) { journey.stubText.contains("argv: thread show --json \(thread) --messages 0") },
-            "T3 was never polled")
+    // Journey 2: Loadmon tells no one but Sentinel, and starts no `t3`. The driver poll is
+    // live: the thread's state is read from T3's database, which says idle (🎯T31).
+    #expect(waitUntil(20) {
+        let rows = journey.object("/v1/workloads?window=60")?["workloads"] as? [[String: Any]] ?? []
+        let driver = rows.first { $0["key"] as? String == key }?["driver"] as? [String: Any]
+        return driver?["state"] as? String == "idle" && driver?["title"] as? String == "journey"
+    }, "T3's state was never read: \(journey.get("/v1/workloads?window=60") ?? "")")
     for line in journey.stubText.split(separator: "\n") where line.hasPrefix("argv:") {
-        #expect(line.hasPrefix("argv: thread show") || line.hasPrefix("argv: event --source loadmon --kind "),
-                "a stub ran with \(line)")
+        #expect(line.hasPrefix("argv: event --source loadmon --kind "), "a stub ran with \(line)")
     }
 
     // Stop the burner: the workload ends and the incident resolves.
@@ -482,7 +502,7 @@ func journeyAProjectsUsualBurstStaysQuietUnlessTheDiskIsLow() throws {
             as? [String: Any])?["scope"]
         let current = (try? JSONSerialization.jsonObject(with: Data(contentsOf: journey.root.appendingPathComponent("config.json")))
             as? [String: Any]) ?? [:]
-        c["t3_path"] = current["t3_path"]
+        c["t3_state"] = current["t3_state"]
         c["sen_path"] = current["sen_path"]
         c["locations"] = current["locations"]
         return c

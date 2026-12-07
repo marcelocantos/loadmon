@@ -4,11 +4,10 @@
 import Foundation
 
 /// Runs the rules and the incident state machine at each fold, keeps the history they need,
-/// polls T3 for driver state, and hints Sentinel when an incident or the disk level changes.
+/// reads T3's driver state, and hints Sentinel when an incident or the disk level changes.
 /// Loadmon tells no one else: Sentinel decides who is told and what is done (section 11).
 public final class Detector: @unchecked Sendable {
     public static let pollSeconds = 60.0
-    public static let pollTimeout = 20.0
     public static let evidenceProcesses = 5
 
     public let configFile: ConfigFile
@@ -19,6 +18,8 @@ public final class Detector: @unchecked Sendable {
     private let hints: SentinelEvents
     private let persist: ([Incident], [IncidentEvent]) -> Void
     private let lock = NSLock()
+    /// Driver state for `t3` workloads, from T3's own state database (🎯T31).
+    private let t3: T3Store
     private let pollQueue = DispatchQueue(label: "com.marcelocantos.loadmon.t3poll", qos: .utility)
 
     private var book: IncidentBook
@@ -69,7 +70,9 @@ public final class Detector: @unchecked Sendable {
                 measure: @escaping @Sendable (String) -> UInt64? = { _ in nil },
                 persistRuns: @escaping ([ProjectRun]) -> Void = { _ in },
                 locationAlerts: @escaping @Sendable () -> [RetainedAlert] = { [] },
+                t3: T3Store? = nil,
                 persist: @escaping ([Incident], [IncidentEvent]) -> Void) {
+        self.t3 = t3 ?? T3Store(directory: configFile.config.t3State)
         self.configFile = configFile
         self.development = development
         self.home = home
@@ -244,7 +247,7 @@ public final class Detector: @unchecked Sendable {
         if let worse { worseCall?(worse) }
         if !profileStep.completed.isEmpty { persistRuns(profileStep.completed) }
         for project in profileStep.measure { startMeasure(project) }
-        for key in toPoll { poll(key, config: config) }
+        for key in toPoll { poll(key) }
     }
 
     // MARK: Profiles (section 24)
@@ -353,19 +356,17 @@ public final class Detector: @unchecked Sendable {
         return out
     }
 
-    private func poll(_ key: String, config: DaemonConfig) {
+    /// Reads the thread from T3's state database: two keyed lookups, milliseconds, no process.
+    /// `t3 thread show` did the same by starting T3's server bundle, which ran to its 20-second
+    /// timeout and burned about a core each time on a saturated machine (🎯T31).
+    private func poll(_ key: String) {
         let id = String(key.dropFirst("t3:".count))
-        let argv = [config.t3Path, "thread", "show", "--json", id, "--messages", "0"]
-        let home = self.home
+        let store = t3
         pollQueue.async { [weak self] in
-            let result = CommandRunner.run(argv, stdin: nil, timeout: Detector.pollTimeout, home: home)
-            let thread = result.status == 0 ? T3Thread.parse(result.stdout) : nil
+            let thread = store.thread(id)
             if thread == nil {
                 // Without this the workload only ever shows as "unknown" and nobody learns why.
-                let reason = result.timedOut ? "timed out after \(Int(Detector.pollTimeout)) s"
-                    : result.status != 0 ? "exit \(result.status): \(TextSafety.clean(result.stderr, limit: 200))"
-                    : "unreadable answer of \(result.stdout.utf8.count) bytes"
-                FileHandle.standardError.write(Data("loadmon: t3 thread show \(id) failed: \(reason)\n".utf8))
+                FileHandle.standardError.write(Data("loadmon: T3's state has no readable thread \(id)\n".utf8))
             }
             let now = Date().timeIntervalSince1970
             guard let self else { return }

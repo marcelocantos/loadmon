@@ -60,6 +60,8 @@ public struct DaemonSnapshot: Sendable {
     public var hintsDropped = 0
     /// True while the optional root probe (`loadmond`) answered the latest tick.
     public var rootProbe = false
+    /// Whether the process list is blocked now, and the blocks that ended (🎯T31).
+    public var processList = ProcessListHealth()
 }
 
 public struct DaemonOptions: Sendable {
@@ -144,6 +146,11 @@ public final class Daemon: @unchecked Sendable {
     private var currentHour: Int64?
     private var detailRequestedAt = 0.0
     private var previous: SystemReading?
+    /// The reading's clock at the last tick the ledger took; it differs from `previous` after
+    /// ticks the process list was blocked for.
+    private var ledgerMono: UInt64?
+    /// Bounds the process reads (🎯T31). The sampler thread alone uses it.
+    let processWatch = ProcessListWatch()
     private var previousCPU: (busy: UInt32, total: UInt32)?
     private var thread: Thread?
     private var driveOccupancyTimer: DispatchSourceTimer?
@@ -241,7 +248,8 @@ public final class Daemon: @unchecked Sendable {
             }
         )
         self.locations = locations
-        t3 = T3Store(home: options.home)
+        let t3 = T3Store(directory: config.t3State)
+        self.t3 = t3
         detector = Detector(
             configFile: configFile, development: options.development, home: options.home,
             ncpu: system.ncpu, ramBytes: ProcessInfo.processInfo.physicalMemory,
@@ -258,6 +266,7 @@ public final class Daemon: @unchecked Sendable {
                 }
             },
             locationAlerts: { locations.alerts() },
+            t3: t3,
             persist: { incidents, events in
                 guard !incidents.isEmpty || !events.isEmpty else { return }
                 dbQueue.async {
@@ -457,10 +466,29 @@ public final class Daemon: @unchecked Sendable {
         return (users.sorted { $0.pid < $1.pid }, live.count, unreadable)
     }
 
+    /// The workload of `pid`. A pid the ledger has not seen yet is read from the kernel before
+    /// the ledger lock is taken (🎯T31), and not at all while the process list is blocked. It
+    /// reads through the plain kernel probe: the root probe's caches belong to the sampler.
     public func resolve(pid: Int32) -> String? {
         ledgerLock.lock()
+        let known = ledger.workloadKey(pid: pid)
+        ledgerLock.unlock()
+        if let known { return known }
+        stateLock.lock()
+        let blocked = published.processList.blockedSince != nil
+        stateLock.unlock()
+        guard !blocked, let listed = kernelProbe.list() else { return nil }
+        let byPid = Dictionary(listed.map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first })
+        var facts: [Int32: ProcFacts] = [:]
+        var cursor = byPid[pid]
+        while let proc = cursor, facts.count < LedgerLimits.maxChain, facts[proc.pid] == nil {
+            facts[proc.pid] = kernelProbe.facts(proc)
+            guard proc.ppid > 0, proc.ppid != proc.pid else { break }
+            cursor = byPid[proc.ppid]
+        }
+        ledgerLock.lock()
         defer { ledgerLock.unlock() }
-        return ledger.resolve(pid: pid, source: probe)
+        return ledger.resolve(pid: pid, source: GatheredSource(procs: listed, facts: facts))
     }
 
     /// The history sample nearest `at`, when that sample is inside the last `within` seconds and
@@ -633,11 +661,17 @@ public final class Daemon: @unchecked Sendable {
     func tick(reading: SystemReading, now: Double, gauges: [Double] = [], source: ProcessSource,
               readVolume: (String) -> VolumeSpace? = HostProbe.volume) {
         guard let prior = previous else {
+            let listing = listProcesses(now: now, source: source)
+            stateLock.lock()
+            published.processList = processWatch.health
+            stateLock.unlock()
+            guard case .listed(let gathered) = listing else { return }
             ledgerLock.lock()
-            let baseline = ledger.tick(now: now, elapsed: tickSeconds, source: source, gpu: reading.gpuTimeByPid, net: nil)
+            let baseline = ledger.tick(now: now, elapsed: tickSeconds, source: gathered, gpu: reading.gpuTimeByPid, net: nil)
             ledgerLock.unlock()
             if baseline != nil {
                 previous = reading
+                ledgerMono = reading.mono
                 if reading.cpuMeasured { previousCPU = (reading.cpuBusy, reading.cpuTotal) }
             }
             return
@@ -645,6 +679,12 @@ public final class Daemon: @unchecked Sendable {
         let wall = reading.mono > prior.mono ? reading.mono &- prior.mono : 0
         guard wall >= 200_000_000 else { return }
         let seconds = Double(wall) / 1e9
+        // The process reads run on their own thread, outside the ledger lock, and a tick waits
+        // for them only so long (🎯T31). While they are blocked the system is still sampled.
+        let listing = listProcesses(now: now, source: source)
+        if case .failed = listing { return }
+        let ledgerStart = ledgerMono ?? prior.mono
+        let ledgerSeconds = Double(reading.mono > ledgerStart ? reading.mono &- ledgerStart : wall) / 1e9
 
         var cpu = 0.0
         if reading.cpuMeasured, let previousCPU {
@@ -682,18 +722,27 @@ public final class Daemon: @unchecked Sendable {
             if snap.at > 0 { netByPid = snap.rows.mapValues { $0.rx &+ $0.tx } }
         }
 
-        ledgerLock.lock()
-        guard let result = ledger.tick(now: now, elapsed: seconds, source: source, gpu: reading.gpuTimeByPid, net: netByPid) else {
+        var result: LedgerTick?
+        if case .listed(let gathered) = listing {
+            ledgerLock.lock()
+            guard let ticked = ledger.tick(now: now, elapsed: ledgerSeconds, source: gathered, gpu: reading.gpuTimeByPid,
+                                           net: netByPid) else {
+                ledgerLock.unlock()
+                return
+            }
+            result = ticked
+            let ram = Double(ProcessInfo.processInfo.physicalMemory)
+            ledger.recordSystem(cpuNs: UInt64(cpu / 100 * Double(system.ncpu) * seconds * 1e9),
+                                memBytes: UInt64(memory.usedPercent / 100 * ram), elapsed: seconds)
             ledgerLock.unlock()
-            return
+            ledgerMono = reading.mono
+            if gathered.misses > 0 {
+                fputs("loadmon: \(gathered.misses) process facts were read under the ledger lock\n", stderr)
+            }
         }
         if currentMinute == nil { currentMinute = Int64(now - seconds) / foldSeconds * foldSeconds }
         previous = reading
         if reading.cpuMeasured { previousCPU = (reading.cpuBusy, reading.cpuTotal) }
-        let ram = Double(ProcessInfo.processInfo.physicalMemory)
-        ledger.recordSystem(cpuNs: UInt64(cpu / 100 * Double(system.ncpu) * seconds * 1e9),
-                            memBytes: UInt64(memory.usedPercent / 100 * ram), elapsed: seconds)
-        ledgerLock.unlock()
 
         let lastVolume = volume == nil ? snapshot().tick?.sample : nil
         stateLock.lock()
@@ -729,22 +778,30 @@ public final class Daemon: @unchecked Sendable {
             volumeMeasured: volume != nil
         )
 
-        let loads = processLoads(result, seconds: seconds, capacity: capacity, gpuDevice: gpu)
-        tree.update(loads)
-        let ranked = ProcessRanker.rows(loads.filter { $0.score > 0 || $0.cpu > 0 })
-        var byID: [ProcID: LiveProcess] = [:]
-        for process in result.processes { byID[process.id] = process }
+        var processes: (byID: [ProcID: LiveProcess], loads: [ProcessDemand], ranked: [ProcessDemand], tree: [ProcessNode])?
+        if let result {
+            let loads = processLoads(result, seconds: ledgerSeconds, capacity: capacity, gpuDevice: gpu)
+            tree.update(loads)
+            let ranked = ProcessRanker.rows(loads.filter { $0.score > 0 || $0.cpu > 0 })
+            var byID: [ProcID: LiveProcess] = [:]
+            for process in result.processes { byID[process.id] = process }
+            processes = (byID, loads, ranked, tree.snapshot())
+        }
 
         stateLock.lock()
         published.tick = systemTick
         published.tickAt = now
-        published.elapsed = seconds
-        published.processes = byID
-        published.loads = loads
-        published.ranked = ranked
-        published.tree = tree.snapshot()
+        // While the process list is blocked, the process figures are the last ones read.
+        if let processes {
+            published.elapsed = ledgerSeconds
+            published.processes = processes.byID
+            published.loads = processes.loads
+            published.ranked = processes.ranked
+            published.tree = processes.tree
+            published.rootProbe = (source as? ProbedProcessSource)?.isConnected ?? false
+        }
+        published.processList = processWatch.health
         published.detail = detail
-        published.rootProbe = (source as? ProbedProcessSource)?.isConnected ?? false
         history.append(GraphPoint(ts: now, values: Daemon.graphValues(sample, total: volumeTotal), elapsed: seconds))
         let horizon = now - Defaults.graphSeconds
         if let first = history.first, first.ts < horizon {
@@ -757,6 +814,17 @@ public final class Daemon: @unchecked Sendable {
         if volume != nil { appendCapture(sample.capturePayload(), to: systemCapture) }
         detector.record(sample, diskMeasured: volume != nil)
         foldIfDue(now: now)
+    }
+
+    /// This tick's process reads, gathered outside the ledger lock and waited for a bounded time.
+    private func listProcesses(now: Double, source: ProcessSource) -> ProcessListWatch.Outcome {
+        processWatch.take(now: now) { [ledger, ledgerLock] in
+            GatheredSource.gather(source) { procs in
+                ledgerLock.lock()
+                defer { ledgerLock.unlock() }
+                return ledger.plannedReads(procs, now: now)
+            }
+        }
     }
 
     private func processLoads(_ result: LedgerTick, seconds: Double, capacity: Double, gpuDevice: Double) -> [ProcessDemand] {
