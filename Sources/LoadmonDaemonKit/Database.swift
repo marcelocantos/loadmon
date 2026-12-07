@@ -78,10 +78,10 @@ public enum Retention {
 /// each behind its own lock, so a slow API read never holds up a fold.
 public final class Database: @unchecked Sendable {
     public let path: String
-    private let writer: SQLiteDB
-    private let reader: SQLiteDB
-    private let writeLock = NSLock()
-    private let readLock = NSLock()
+    let writer: SQLiteDB
+    let reader: SQLiteDB
+    let writeLock = NSLock()
+    let readLock = NSLock()
     /// Names and paths repeat across thousands of process rows, so each distinct one is stored once.
     private var textIDs: [String: Int64] = [:]
 
@@ -935,7 +935,7 @@ public final class Database: @unchecked Sendable {
         return out
     }
 
-    private func read(_ body: (SQLiteDB) throws -> Void) {
+    func read(_ body: (SQLiteDB) throws -> Void) {
         readLock.lock()
         defer { readLock.unlock() }
         do {

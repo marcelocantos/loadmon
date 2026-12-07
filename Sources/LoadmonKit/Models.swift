@@ -114,12 +114,16 @@ public struct DirectoryObservation: Codable, Equatable, Sendable {
     public var bytes: UInt64
     public var hottestFile: String?
     public var hottestFileBytes: UInt64
+    /// Files directly in the directory, when a census counted them. Folding the disk tree uses it.
+    public var files: UInt32?
 
-    public init(directory: String, bytes: UInt64, hottestFile: String? = nil, hottestFileBytes: UInt64 = 0) {
+    public init(directory: String, bytes: UInt64, hottestFile: String? = nil, hottestFileBytes: UInt64 = 0,
+                files: UInt32? = nil) {
         self.directory = directory
         self.bytes = bytes
         self.hottestFile = hottestFile
         self.hottestFileBytes = hottestFileBytes
+        self.files = files
     }
 }
 
@@ -186,13 +190,17 @@ public struct OccupancyNode: Codable, Equatable, Sendable {
     public var share: Double
     public var bytesPerSec: Double
     public var children: [OccupancyNode]
+    /// Direct children before the cut, when the server knows it. Nil reads as `children.count`.
+    public var childCount: Int?
 
-    public init(path: String, bytes: UInt64, share: Double, bytesPerSec: Double, children: [OccupancyNode]) {
+    public init(path: String, bytes: UInt64, share: Double, bytesPerSec: Double, children: [OccupancyNode],
+                childCount: Int? = nil) {
         self.path = path
         self.bytes = bytes
         self.share = share
         self.bytesPerSec = bytesPerSec
         self.children = children
+        self.childCount = childCount
     }
 }
 
@@ -215,6 +223,8 @@ public struct OccupancyView: Codable, Equatable, Sendable {
     public var largest: [String: [DirectoryLargest]] = [:]
     /// When the last walk's memory was freed, after it was published.
     public var settledAt: Double?
+    /// When the incrementally maintained tree was last published (section 16.3).
+    public var updatedAt: Double?
     public var scanning: Bool
     public var measuredAt: Double?
     public var partial: Bool
