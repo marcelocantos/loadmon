@@ -1836,11 +1836,14 @@ Add a dated line here whenever the build departs from this document or a
   with an `lstat` per file made the average re-list about 50 ms. With
   `getattrlistbulk` a re-list averages about 9 ms; with the bounds of
   section 16.3 (cost-proportional waits, 5% of a core per worker thread,
-  0.25 s passes) the steady cost was 2.4 s of CPU a minute, 4% of one
-  core, of which about 0.55 s is re-ranking the published cut; the
-  FSEvents callback took 0.01 s a minute. The bound is 5% of a core per
-  thread, 10% at most. Process footprint stayed 138 to 176 MB with the
-  757,000-node tree. Two faults were found and fixed on the way: the
+  0.25 s passes) the steady cost was 2.4 s of CPU a minute. On the final
+  build (callback inbox, excerpts every ten minutes) it was 1.0 s of CPU a
+  minute over ten minutes, 1.6% of one core, of which 0.15 s is
+  re-ranking the published cut; the callback used 6 ms in all; the queue
+  held 37 to 400 directories; FSEvents dropped events for the whole volume
+  3 times in 11 minutes. The bound is 5% of a core per thread, 10% at
+  most. Process footprint stayed 118 to 193 MB with the 757,000-node tree
+  (the development daemon's own project and location walks included). Two faults were found and fixed on the way: the
   worker threads never drained an autorelease pool (157 to 897 MB in ten
   minutes), and a must-scan event for the volume root re-walked the whole
   volume on the worker (371 s, 175 s of CPU). Asking the walker for a
