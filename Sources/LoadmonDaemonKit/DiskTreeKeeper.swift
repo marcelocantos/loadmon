@@ -15,6 +15,9 @@ import LoadmonKit
 public final class DiskTreeKeeper: @unchecked Sendable {
     public static let latencySeconds = 10.0
     public static let relistsPerSecond = 200
+    /// Of each pass, this many directories are taken newest event first, so a write now is not
+    /// queued behind a backlog; the rest are taken oldest first, so nothing waits for ever.
+    public static let newestPerPass = 150
     /// One directory is re-listed at most once in this many seconds; later events wait.
     public static let relistGapSeconds = 60.0
     /// More pending directories than this and the queue is dropped for a re-walk of their ancestors.
@@ -79,7 +82,10 @@ public final class DiskTreeKeeper: @unchecked Sendable {
     private var tree: DiskTree?
     private var generation = 0
     private var growth = DiskGrowth()
+    /// Directories to re-list, with the first event id not yet applied (what a save resumes from).
     private var pending: [String: UInt64] = [:]
+    /// The latest event id seen for each pending directory, which orders the work.
+    private var latest: [String: UInt64] = [:]
     private var deferred: [String: (due: Double, id: UInt64)] = [:]
     private var rewalk: [String: UInt64] = [:]
     /// Re-walks in progress, so a save resumes from before them.
@@ -279,6 +285,7 @@ public final class DiskTreeKeeper: @unchecked Sendable {
         tree = next
         generation += 1
         pending = [:]
+        latest = [:]
         deferred = [:]
         rewalk = [:]
         walking = [:]
@@ -379,6 +386,7 @@ public final class DiskTreeKeeper: @unchecked Sendable {
                 rewalk[path] = min(rewalk[path] ?? event.id, event.id)
             } else {
                 pending[path] = min(pending[path] ?? event.id, event.id)
+                latest[path] = max(latest[path] ?? event.id, event.id)
             }
         }
         if walkAll { rewalk[root] = min(rewalk[root] ?? lastEventID, lastEventID) }
@@ -408,6 +416,7 @@ public final class DiskTreeKeeper: @unchecked Sendable {
         }
         paths = Self.ancestors(of: paths, root: root, limit: DiskTreeKeeper.overflowAncestors)
         pending = [:]
+        latest = [:]
         deferred = [:]
         for path in paths { rewalk[path] = min(rewalk[path] ?? firstID, firstID) }
         fputs("loadmon: disk tree queue overflowed; re-walking \(paths.count) directories\n", stderr)
@@ -513,9 +522,14 @@ public final class DiskTreeKeeper: @unchecked Sendable {
                 deferred.removeValue(forKey: path)
                 pending[path] = min(pending[path] ?? entry.id, entry.id)
             }
-            for (path, id) in pending.sorted(by: { $0.value < $1.value }) {
-                guard batch.count < DiskTreeKeeper.relistsPerSecond else { break }
-                pending.removeValue(forKey: path)
+            let newest = pending.keys.sorted { (latest[$0] ?? 0) > (latest[$1] ?? 0) }
+            let oldest = pending.sorted { $0.value < $1.value }.map(\.key)
+            var taken = 0
+            for path in newest.prefix(DiskTreeKeeper.newestPerPass) + oldest {
+                guard taken < DiskTreeKeeper.relistsPerSecond else { break }
+                guard let id = pending.removeValue(forKey: path) else { continue }
+                latest.removeValue(forKey: path)
+                taken += 1
                 if let due = nextList[path], now < due {
                     deferred[path] = (due, min(deferred[path]?.id ?? id, id))
                 } else {
@@ -528,7 +542,10 @@ public final class DiskTreeKeeper: @unchecked Sendable {
             if Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) &- startedNs) / 1e9 >= DiskTreeKeeper.passCPUSeconds {
                 // Over this pass's CPU: the rest go back to the queue, in order.
                 lock.lock()
-                for rest in batch[index...] { pending[rest.path] = min(pending[rest.path] ?? rest.id, rest.id) }
+                for rest in batch[index...] {
+                    pending[rest.path] = min(pending[rest.path] ?? rest.id, rest.id)
+                    latest[rest.path] = max(latest[rest.path] ?? lastEventID, lastEventID)
+                }
                 lock.unlock()
                 break
             }
