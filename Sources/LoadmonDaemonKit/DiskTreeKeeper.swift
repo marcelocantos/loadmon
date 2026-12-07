@@ -31,6 +31,8 @@ public final class DiskTreeKeeper: @unchecked Sendable {
     public static let idleSeconds = 0.5
     /// A re-walk that takes longer than this is logged with its path.
     public static let slowWalkSeconds = 5.0
+    /// A single re-list or leaf re-walk slower than this is logged with its path.
+    public static let slowListSeconds = 1.0
     /// The daily trend's change ranking keeps at most this many directories between snapshots.
     public static let dayPaths = 50_000
     public static let secondsPerDay = 86_400.0
@@ -529,7 +531,12 @@ public final class DiskTreeKeeper: @unchecked Sendable {
 
         let started = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
         let kind = wholeSubtree ? "subtree" : folded ? "leaf" : found.missing.isEmpty ? "relist" : "new"
+        let startedWall = ProcessInfo.processInfo.systemUptime
         defer {
+            let wall = ProcessInfo.processInfo.systemUptime - startedWall
+            if !wholeSubtree, wall >= DiskTreeKeeper.slowListSeconds {
+                fputs(String(format: "loadmon: disk tree %@ of %@ took %.2f s\n", kind, nodePath, wall), stderr)
+            }
             lock.lock()
             stats.costNs[kind, default: 0] &+= clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) &- started
             stats.counts[kind, default: 0] += 1
