@@ -321,7 +321,7 @@ private func keeperFixture(store: URL? = nil) -> (FakeVolume, DiskTreeKeeper, Oc
     #expect(keeper.currentStats.walks == before + 2)
 }
 
-@Test func droppedEventsForTheWholeVolumeAskForACensusNotAReWalk() {
+@Test func droppedEventsForTheWholeVolumeAreCountedNotReWalked() {
     let (fs, keeper, _) = keeperFixture()
     keeper.censusFinished(VolumeWalk.list(root: "/vol", volumeID: fs.id, fs: fs), startedAt: Date(), at: 1_000)
     let asked = Flag()
@@ -329,7 +329,8 @@ private func keeperFixture(store: URL? = nil) -> (FakeVolume, DiskTreeKeeper, Oc
     let walks = keeper.currentStats.walks
     keeper.enqueue("/vol", scanSubdirectories: true)
     keeper.drainOnce(now: 1_010)
-    #expect(asked.value)
+    #expect(!asked.value, "the daily census corrects the tree; a census per drop would walk all day")
+    #expect(keeper.currentStats.rootDrops == 1)
     #expect(keeper.currentStats.walks == walks)
     // Below the root, a must-scan event re-walks that subtree.
     fs.write("/vol/work/small/new", 20 * mib)

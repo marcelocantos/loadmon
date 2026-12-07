@@ -39,6 +39,8 @@ public final class DiskTreeKeeper: @unchecked Sendable {
     public static let idleSeconds = 0.5
     /// A re-walk that takes longer than this is logged with its path.
     public static let slowWalkSeconds = 5.0
+    /// Dropped events for the whole volume are logged at most this often.
+    public static let dropLogSeconds = 3600.0
     /// A re-list that cost `c` seconds of CPU waits at least `c` times this before the next.
     public static let costGapFactor = 100.0
     /// Each worker thread sleeps enough that its CPU stays under this share of one core.
@@ -57,6 +59,8 @@ public final class DiskTreeKeeper: @unchecked Sendable {
         public var relists = 0
         public var walks = 0
         public var overflows = 0
+        /// Must-scan events for the whole volume: FSEvents dropped events.
+        public var rootDrops = 0
         public var callbackNs: UInt64 = 0
         public var workerNs: UInt64 = 0
         /// The part of `workerNs` spent re-ranking the published cut and excerpts.
@@ -102,8 +106,10 @@ public final class DiskTreeKeeper: @unchecked Sendable {
     private var empty = Set<String>()
     private var dayDelta: [String: Int64] = [:]
     private var lastEventID: UInt64 = 0
-    /// The flags of a must-scan event for the root, until the walker is asked for a census.
-    private var rootDropped: UInt32?
+    private let inboxLock = NSLock()
+    private var inbox: [(path: String, flags: UInt32, id: UInt64)] = []
+    private var inboxNs: UInt64 = 0
+    private var lastDropLog = 0.0
     private var lastLargest = 0.0
     private var largest: [String: [DirectoryLargest]] = [:]
     private var dirty = false
@@ -296,6 +302,10 @@ public final class DiskTreeKeeper: @unchecked Sendable {
         stream = nil
         lock.unlock()
         if let old { Self.close(old) }
+        // The new stream replays from `since`; what the old one left in the inbox is stale.
+        inboxLock.lock()
+        inbox = []
+        inboxLock.unlock()
         lock.lock()
         tree = next
         generation += 1
@@ -389,21 +399,45 @@ public final class DiskTreeKeeper: @unchecked Sendable {
         return String(cString: real)
     }
 
+    /// The FSEvents callback only appends to an inbox under its own lock. Taking the tree's
+    /// lock here made the callback wait behind the worker, the client's queue backed up, and
+    /// fseventsd dropped events for the whole volume many times a minute.
     private func received(_ batch: [(path: String, flags: UInt32, id: UInt64)]) {
         let started = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
-        var walkAll = false
+        inboxLock.lock()
+        inbox.append(contentsOf: batch)
+        inboxNs &+= clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) &- started
+        inboxLock.unlock()
+    }
+
+    /// Moves the inbox into the queue. Called by each worker pass.
+    private func absorb(now: Double) {
+        inboxLock.lock()
+        let batch = inbox
+        inbox = []
+        let callback = inboxNs
+        inboxLock.unlock()
+        guard !batch.isEmpty else { return }
+        var census: String?
         lock.lock()
+        stats.callbackNs = callback
         for event in batch {
             stats.events += 1
             lastEventID = max(lastEventID, event.id)
             if event.flags & UInt32(kFSEventStreamEventFlagHistoryDone) != 0 { continue }
-            if event.flags & UInt32(kFSEventStreamEventFlagEventIdsWrapped) != 0 { walkAll = true }
+            if event.flags & UInt32(kFSEventStreamEventFlagEventIdsWrapped) != 0 { census = "event ids wrapped" }
             guard let path = treePath(event.path) else { continue }
             if event.flags & UInt32(kFSEventStreamEventFlagMustScanSubDirs) != 0 {
                 if path == root {
-                    // Events were dropped for the whole volume: that re-walk is the census walk,
-                    // which checkpoints and keeps its 30-minute gap. It rebuilds the tree.
-                    rootDropped = event.flags
+                    // Events were dropped for the whole volume. Re-walking it would be a census
+                    // each time (371 s here); the daily census corrects what was missed.
+                    stats.rootDrops += 1
+                    if now - lastDropLog >= DiskTreeKeeper.dropLogSeconds {
+                        lastDropLog = now
+                        let cause = event.flags & UInt32(kFSEventStreamEventFlagKernelDropped) != 0 ? "the kernel"
+                            : event.flags & UInt32(kFSEventStreamEventFlagUserDropped) != 0 ? "fseventsd" : "FSEvents"
+                        fputs("loadmon: disk tree: \(cause) dropped events for the whole volume (\(stats.rootDrops) times so far); the daily census corrects the tree\n", stderr)
+                    }
                 } else {
                     rewalk[path] = min(rewalk[path] ?? event.id, event.id)
                 }
@@ -412,10 +446,10 @@ public final class DiskTreeKeeper: @unchecked Sendable {
                 latest[path] = max(latest[path] ?? event.id, event.id)
             }
         }
-        if walkAll { rewalk[root] = min(rewalk[root] ?? lastEventID, lastEventID) }
         if pending.count > DiskTreeKeeper.pendingLimit { overflow() }
-        stats.callbackNs &+= clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) &- started
+        let request = walkRequest
         lock.unlock()
+        if let census { request?(census) }
     }
 
     /// Queues a directory as if FSEvents had named it. For tests and development.
@@ -515,17 +549,8 @@ public final class DiskTreeKeeper: @unchecked Sendable {
     @discardableResult
     func drainWalk(now: Double) -> Bool {
         let startedNs = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+        absorb(now: now)
         lock.lock()
-        if let flags = rootDropped {
-            rootDropped = nil
-            let request = walkRequest
-            lock.unlock()
-            let cause = flags & UInt32(kFSEventStreamEventFlagKernelDropped) != 0 ? "the kernel"
-                : flags & UInt32(kFSEventStreamEventFlagUserDropped) != 0 ? "fseventsd" : "FSEvents"
-            fputs("loadmon: disk tree: \(cause) dropped events for the whole volume; asking for a census\n", stderr)
-            request?("events dropped")
-            lock.lock()
-        }
         guard tree != nil, let next = rewalk.min(by: { $0.value < $1.value }) else {
             lock.unlock()
             return false
@@ -550,6 +575,7 @@ public final class DiskTreeKeeper: @unchecked Sendable {
     /// Returns whether there was work.
     @discardableResult
     func drainLists(now: Double) -> Bool {
+        absorb(now: now)
         let startedNs = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
         let startedAt = ProcessInfo.processInfo.systemUptime
         var batch: [(path: String, id: UInt64)] = []
