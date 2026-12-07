@@ -241,6 +241,7 @@ public struct DaemonAPI {
                 "/v1/lives",
                 "/v1/containers",
                 "/v1/culprits?window=&limit=&at=",
+                "/v1/subtrees?window=&metric=&workload=&threshold=&limit=",
                 "/v1/workloads?window=&sort=&limit=",
                 "/v1/workloads/{key}?window=",
                 "/v1/workloads/{key}/series?from=&to=",

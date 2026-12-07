@@ -1122,8 +1122,27 @@ instructions about incidents.
 
 ### 13.7 Subtrees and disk
 
-`GET /v1/subtrees?window=900&metric=cpu|mem|written&workload=<key>&threshold=0.02`
-(section 15, phase 7).
+`GET /v1/subtrees?window=900&metric=cpu|mem|written&workload=<key>&threshold=0.02&limit=50`
+(section 15). The window is at most 3600 s, because process totals live in
+the rings. `metric` defaults to `cpu`. `threshold` defaults to 0.02 and is
+greater than 0 and at most 1. `limit` defaults to 50 and stops at 200; named
+rows past it fold into `other`, and `truncated` says so. The same window
+totals come back in the same order.
+
+```json
+{"window": 900, "metric": "cpu", "unit": "cpu_seconds", "threshold": 0.02,
+ "total": 120.0, "total_is": "exact", "limit": 50, "truncated": false, "workload": null,
+ "rows": [
+  {"id": "<ProcessKey>", "pid": 100, "name": "make", "value": 14.4, "own": 0.2,
+   "subtree": 14.4, "folded": 41, "workload": "t3:…", "path": ["zsh", "make"]}
+ ]}
+```
+
+`value` is the residual above, `subtree` is the process plus every
+descendant, and `folded` counts the processes inside `value`. For `mem`,
+`unit` is `bytes` and `total_is` is `upper_bound`. `written` is `bytes` and
+exact. The `other` row has a null id and pid.
+
 `GET /v1/directories/trend?path=<abs path>&days=90` (section 16.4, phase 8).
 
 ### 13.9 Overview (🎯T7.4)
@@ -1231,7 +1250,9 @@ A process whose recorded parent is absent from the input is a child of the
 virtual root. Each reported row carries: process id, pid, name, `value`,
 `own`, the full subtree total, the number of processes folded into it, its
 workload key, and `path`: the names from the root down to it. Rows are
-sorted by `value`, descending, ties by process id.
+sorted by `value`, descending, ties by process id, so a row's place changes
+only when that ranking changes. The route keeps at most `limit` named rows
+and folds the rest into `other` (section 13.7); the values still sum to `total`.
 
 Properties to test: a parent with 40 children each at 0.3% of total is
 reported once at about 12%; a heavy leaf under a light chain is reported as
@@ -1377,7 +1398,8 @@ Phase 2 (same features, new plumbing):
   login-item registration of the app itself.
 - State is keyed by process identity, not bare pid.
 
-Phase 7 (new views):
+Phase 7 (new views). Set aside on 2026-11-15, except `GET /v1/subtrees`:
+Sentinel reads the API, and the popover below is not built.
 
 - Tabs: Workloads, Processes, Disk, Incidents.
 - Dragging across the graph selects a time range; the lists show that
@@ -1629,8 +1651,9 @@ Set aside on 2026-11-15: acting on processes is Sentinel's (section 12).
 
 ### 20.7 Phase 7: views (🎯T2.7)
 
-Section 15, `/v1/subtrees`, section 17 phase 7 list. Reconcile 🎯T1.1,
-🎯T1.1.1 and 🎯T1.1.2.
+Section 15 and `GET /v1/subtrees`. The popover half of section 17 stays set
+aside (owner, 2026-11-15): Sentinel reads the API. Reconcile 🎯T1.1,
+🎯T1.1.1 and 🎯T1.1.2: their tree ordering is this route, not a new popover.
 
 ### 20.8 Phase 8: disk (🎯T2.8)
 
@@ -1892,6 +1915,23 @@ Add a dated line here whenever the build departs from this document or a
   processes. Seen the same night: `sysctl kern.proc.all` blocked system-wide
   for about five minutes, and the sampler with it (314 s without a sample);
   cause not established (🎯T31).
+
+- 2026-12-07, heavy subtrees (🎯T2.7): `GET /v1/subtrees` answers section 15.
+  The popover list in section 17 stays set aside (owner, 2026-11-15). Order
+  is the rank of the window totals, ties by process id; the server does not
+  hold a row in place for five seconds. The window stops at the ring
+  (3600 s), because process totals are not stored in minute rows. A row
+  limit (50, at most 200) folds the tail into `other`. For `mem` the total
+  is labelled `upper_bound`. Rings keep a process only once it does
+  something, so a live idle parent is included at a zero total; without
+  that, a swarm of light children would be roots. A process that exited
+  without ever being active is absent. Measured on a second daemon
+  (`127.0.0.1:18914`, a copy of the database, a few minutes of samples,
+  1476 processes): one `window=900` reply cost 59–61 ms of handler CPU
+  (`X-Loadmon-CPU-Ms`) for cpu, memory and writes. `window=3600` was 59 ms
+  on that short ring. `window=3601` was refused. The cpu reply had 19 rows
+  and was not truncated; `launchd` held 1001 processes whose own totals
+  were under the threshold.
 
 ## 22. Owner gates
 

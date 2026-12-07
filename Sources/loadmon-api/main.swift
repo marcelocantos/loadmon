@@ -40,6 +40,11 @@ if CommandLine.arguments.contains("--help") || CommandLine.arguments.contains("-
         Before heavy work, check GET /v1/pressure (level ok, busy or critical).
         /v1/culprits names what is straining the machine and ranks the workloads
         behind it. `at=<unix>` is the nearest sample in the last hour instead of the window.
+        /v1/subtrees lists the heavy process subtrees over a window of at most an
+        hour (default 900 s). metric is cpu, mem or written (default cpu). A swarm
+        of light children is one row. Rows stay in rank order of that window total,
+        ties broken by process id. threshold defaults to 0.02; limit defaults to 50
+        and stops at 200, and the rest folds into a row named other.
         /v1/overview is the one-call summary; /v1/workloads and
         /v1/incidents say who drives the load and what has been flagged.
         GET /v1 lists the rest.
