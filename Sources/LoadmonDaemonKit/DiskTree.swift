@@ -41,6 +41,20 @@ public struct DiskTree: Sendable {
 
     public var totalBytes: UInt64 { subtree[Int(DiskTree.rootNode)] }
 
+    /// Room for `count` nodes in every column, so loading a saved tree does not leave each
+    /// column up to twice the size it needs (the tree's memory budget is 150 MiB).
+    private mutating func reserve(_ count: Int) {
+        name.reserveCapacity(count)
+        parent.reserveCapacity(count)
+        firstChild.reserveCapacity(count)
+        nextSibling.reserveCapacity(count)
+        own.reserveCapacity(count)
+        subtree.reserveCapacity(count)
+        files.reserveCapacity(count)
+        folded.reserveCapacity(count)
+        childCount.reserveCapacity(count)
+    }
+
     public func bytes(_ node: Node) -> UInt64 { subtree[Int(node)] }
     public func ownBytes(_ node: Node) -> UInt64 { own[Int(node)] }
     public func isFolded(_ node: Node) -> Bool { folded[Int(node)] }
@@ -328,7 +342,16 @@ public struct DiskTree: Sendable {
             entries[up] &+= entries[i]
         }
         // Then copied top-down, stopping at each subtree small enough to fold.
+        // Count what survives folding first, so the columns are allocated once at their size.
+        var expands = [Bool](repeating: false, count: raw.name.count)
+        expands[0] = true
+        var kept = 1
+        for i in 1..<max(1, raw.name.count) where expands[Int(raw.parent[i])] {
+            kept += 1
+            expands[i] = !(raw.subtree[i] < foldBytes && entries[i] <= foldEntries)
+        }
         var out = DiskTree(root: root)
+        out.reserve(kept)
         out.own[0] = raw.own[0]
         out.files[0] = raw.files[0]
         out.subtree[0] = raw.subtree[0]
@@ -501,6 +524,7 @@ public struct DiskTree: Sendable {
         let root = try getString()
         let count = Int(try get(UInt32.self))
         var tree = DiskTree(root: root)
+        tree.reserve(count)
         for position in 0..<count {
             let up = try get(UInt32.self)
             let bytes = try get(UInt64.self)

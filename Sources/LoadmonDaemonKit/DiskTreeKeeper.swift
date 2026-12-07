@@ -42,6 +42,9 @@ public final class DiskTreeKeeper: @unchecked Sendable {
         public var overflows = 0
         public var callbackNs: UInt64 = 0
         public var workerNs: UInt64 = 0
+        /// The part of `workerNs` spent re-ranking the published cut and excerpts.
+        public var publishNs: UInt64 = 0
+        public var publishes = 0
         public var restored = false
         public var builtAt: Double?
         public var savedAt: Double?
@@ -711,6 +714,7 @@ public final class DiskTreeKeeper: @unchecked Sendable {
         let saveDue = tree != nil && now - lastSave >= DiskTreeKeeper.saveSeconds
         lastListed = lastListed.filter { now - $0.value < DiskTreeKeeper.relistGapSeconds }
         lock.unlock()
+        let publishStarted = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
         if due, let view = publishable(now: now) {
             if occupancy.update(problems: view.problems, largest: view.largest, at: now, builtAt: view.builtAt) {
                 occupancy.attach(growth: view.growth, windowSeconds: view.window)
@@ -720,6 +724,10 @@ public final class DiskTreeKeeper: @unchecked Sendable {
                 lastPublish = 0
                 lock.unlock()
             }
+            lock.lock()
+            stats.publishNs &+= clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) &- publishStarted
+            stats.publishes += 1
+            lock.unlock()
         }
         if saveDue { save(now: now) }
         trend(now: now)

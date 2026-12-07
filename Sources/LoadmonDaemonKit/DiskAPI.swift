@@ -93,6 +93,8 @@ extension DaemonAPI {
             "pending": size?.pending ?? 0,
             "callback_cpu_ms": Double(stats.callbackNs) / 1e6,
             "worker_cpu_ms": Double(stats.workerNs) / 1e6,
+            "publish_cpu_ms": Double(stats.publishNs) / 1e6,
+            "publishes": stats.publishes,
         ])
     }
 }
