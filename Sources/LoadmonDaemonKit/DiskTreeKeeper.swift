@@ -18,6 +18,8 @@ public final class DiskTreeKeeper: @unchecked Sendable {
     /// Of each pass, this many directories are taken newest event first, so a write now is not
     /// queued behind a backlog; the rest are taken oldest first, so nothing waits for ever.
     public static let newestPerPass = 150
+    /// A directory re-listed within this many seconds counts as busy and waits behind quiet ones.
+    public static let recentSeconds = 600.0
     /// One directory is re-listed at most once in this many seconds; later events wait.
     public static let relistGapSeconds = 60.0
     /// More pending directories than this and the queue is dropped for a re-walk of their ancestors.
@@ -95,6 +97,8 @@ public final class DiskTreeKeeper: @unchecked Sendable {
     private var walking: [String: UInt64] = [:]
     /// When each recently re-listed directory may be re-listed again.
     private var nextList: [String: Double] = [:]
+    /// When each directory was last re-listed, kept `recentSeconds`, to put quiet ones first.
+    private var recentlyListed: [String: Double] = [:]
     private var empty = Set<String>()
     private var dayDelta: [String: Int64] = [:]
     private var lastEventID: UInt64 = 0
@@ -302,6 +306,7 @@ public final class DiskTreeKeeper: @unchecked Sendable {
         walking = [:]
         lastLargest = 0
         nextList = [:]
+        recentlyListed = [:]
         empty = []
         dirty = true
         growth.start(at: at)
@@ -554,10 +559,14 @@ public final class DiskTreeKeeper: @unchecked Sendable {
                 deferred.removeValue(forKey: path)
                 pending[path] = min(pending[path] ?? entry.id, entry.id)
             }
-            let newest = pending.keys.sorted { (latest[$0] ?? 0) > (latest[$1] ?? 0) }
+            // Directories not re-listed lately come first: new or quiet directories are where a
+            // large write shows, while temporary and cache directories change all the time.
+            let byLatest = pending.keys.sorted { (latest[$0] ?? 0) > (latest[$1] ?? 0) }
+            let quiet = byLatest.filter { recentlyListed[$0] == nil }
+            let busy = byLatest.filter { recentlyListed[$0] != nil }
             let oldest = pending.sorted { $0.value < $1.value }.map(\.key)
             var taken = 0
-            for path in newest.prefix(DiskTreeKeeper.newestPerPass) + oldest {
+            for path in quiet + busy.prefix(DiskTreeKeeper.newestPerPass) + oldest {
                 guard taken < DiskTreeKeeper.relistsPerSecond else { break }
                 guard let id = pending.removeValue(forKey: path) else { continue }
                 latest.removeValue(forKey: path)
@@ -653,6 +662,7 @@ public final class DiskTreeKeeper: @unchecked Sendable {
                 nextList[nodePath] = now + DiskTreeKeeper.relistGapSeconds
             }
             nextList[path] = now + DiskTreeKeeper.relistGapSeconds
+            recentlyListed[path] = now
         }
         return (found.node, found.missing, nodePath, folded, generation)
     }
@@ -811,6 +821,7 @@ public final class DiskTreeKeeper: @unchecked Sendable {
         let due = tree != nil && now - lastPublish >= DiskTreeKeeper.publishSeconds
         let saveDue = tree != nil && now - lastSave >= DiskTreeKeeper.saveSeconds
         nextList = nextList.filter { $0.value > now }
+        recentlyListed = recentlyListed.filter { now - $0.value < DiskTreeKeeper.recentSeconds }
         lock.unlock()
         let publishStarted = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
         if due, let view = publishable(now: now) {

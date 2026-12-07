@@ -311,10 +311,12 @@ public enum LoadmonAPI {
 
     /// Section 16.6: while a row has a child holding at least `chainShare` of its bytes, the row
     /// shown is that child, with its real path and its own bytes. The share scales with it, so it
-    /// stays the row's fraction of its parent's level. Applied to every row below the root.
+    /// stays the row's fraction of its parent's level. Applied to every row below the root. Only
+    /// a lone kept child replaces its parent: with the default cutoff a child that large is
+    /// always the only one kept, and a larger cutoff that keeps its siblings must show them.
     public static func collapseChain(_ node: OccupancyNode) -> OccupancyNode {
         var current = node
-        while current.bytes > 0, let top = current.children.max(by: { $0.bytes < $1.bytes }),
+        while current.bytes > 0, current.children.count == 1, let top = current.children.first,
               Double(top.bytes) >= DirectoryRanker.chainShare * Double(current.bytes) {
             let share = current.share * Double(top.bytes) / Double(current.bytes)
             current = top

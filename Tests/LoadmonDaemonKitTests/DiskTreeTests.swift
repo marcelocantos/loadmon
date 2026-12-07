@@ -180,6 +180,9 @@ private func observations(_ rows: [(String, UInt64, UInt32)]) -> [DirectoryObser
     #expect(collapsed.path == "/a/b")
     #expect(collapsed.bytes == 95)
     #expect(abs(collapsed.share - 0.95) < 1e-9)
+    // A cutoff that keeps the small sibling shows it: the parent row stays.
+    heavy.children.append(OccupancyNode(path: "/a/c", bytes: 5, share: 0.05, bytesPerSec: 0, children: []))
+    #expect(LoadmonAPI.collapseChain(heavy).path == "/a")
 }
 
 // MARK: Growth (section 16.4)
