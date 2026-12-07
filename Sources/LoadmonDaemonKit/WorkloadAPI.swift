@@ -4,6 +4,21 @@
 import Foundation
 import LoadmonKit
 
+/// `cpu` is own plus reaped CPU-seconds. `mem` is the highest footprint, and the
+/// sum of those is an upper bound. `written` is bytes.
+private enum SubtreeMetric: String {
+    case cpu, mem, written
+
+    var unit: String {
+        switch self {
+        case .cpu: return "cpu_seconds"
+        case .mem, .written: return "bytes"
+        }
+    }
+
+    var totalIs: String { self == .mem ? "upper_bound" : "exact" }
+}
+
 /// Workload routes. Section 13.5 of docs/design.md.
 extension DaemonAPI {
     static let defaultWorkloadWindow = 900.0
@@ -20,6 +35,8 @@ extension DaemonAPI {
             return workloads(query: query, now: now)
         case "/v1/culprits":
             return culprits(query: query, now: now)
+        case "/v1/subtrees":
+            return subtrees(query: query, now: now)
         case "/v1/resolve":
             return resolve(query: query)
         case "/v1/coverage":
@@ -42,6 +59,13 @@ extension DaemonAPI {
     private func window(_ query: [String: String]) -> Double? {
         guard let raw = query["window"] else { return DaemonAPI.defaultWorkloadWindow }
         guard let value = Double(raw), value >= daemon.tickSeconds, value <= DaemonAPI.maxWorkloadWindow else { return nil }
+        return value
+    }
+
+    /// Process totals live in the rings, so a subtree window stops at an hour.
+    private func subtreeWindow(_ query: [String: String]) -> Double? {
+        guard let raw = query["window"] else { return DaemonAPI.defaultWorkloadWindow }
+        guard let value = Double(raw), value >= daemon.tickSeconds, value <= DaemonAPI.ringWindow else { return nil }
         return value
     }
 
@@ -222,6 +246,92 @@ extension DaemonAPI {
 
     static func number(_ row: [String: Any], _ key: String) -> Double {
         (row[key] as? NSNumber)?.doubleValue ?? (row[key] as? Double) ?? 0
+    }
+
+    /// `/v1/subtrees`: which subtree is responsible over the window (section 15).
+    /// A swarm of light children is one row. Order is the rank of those window totals.
+    private func subtrees(query: [String: String], now: Double) -> APIReply {
+        guard let window = subtreeWindow(query) else { return LoadmonAPI.badRequest("bad window") }
+        let metric: SubtreeMetric
+        if let raw = query["metric"] {
+            guard let parsed = SubtreeMetric(rawValue: raw) else { return LoadmonAPI.badRequest("bad metric") }
+            metric = parsed
+        } else {
+            metric = .cpu
+        }
+        let threshold: Double
+        if let raw = query["threshold"] {
+            guard let value = Double(raw), value.isFinite, value > 0, value <= 1 else {
+                return LoadmonAPI.badRequest("bad threshold")
+            }
+            threshold = value
+        } else {
+            threshold = HeavySubtrees.defaultThreshold
+        }
+        var limit = HeavySubtrees.defaultRowLimit
+        if let raw = query["limit"] {
+            guard let value = Int(raw), value >= 1 else { return LoadmonAPI.badRequest("bad limit") }
+            limit = min(value, HeavySubtrees.maxRowLimit)
+        }
+        let workload = query["workload"]
+        if let workload, !Attributor.isValidKey(workload) {
+            return LoadmonAPI.badRequest("bad workload key")
+        }
+        // Rings keep a process only once it does something. An idle parent of a busy
+        // swarm was still alive, and the fold needs it or the children become roots.
+        var input: [SubtreeInput] = []
+        var seen = Set<String>()
+        for process in daemon.processTotals(workload: workload, since: now - window, until: now) {
+            let own: UInt64
+            switch metric {
+            case .cpu: own = process.cpuNs &+ process.reapedNs
+            case .mem: own = process.memMax
+            case .written: own = process.writtenBytes
+            }
+            let id = process.id.key.text
+            seen.insert(id)
+            input.append(SubtreeInput(id: id, pid: Int(process.id.pid), name: process.name,
+                                      parent: process.parent?.key.text, workload: process.workload, own: own))
+        }
+        for process in daemon.snapshot().processes.values {
+            let id = process.id.key.text
+            guard seen.insert(id).inserted else { continue }
+            guard workload == nil || process.workload == workload else { continue }
+            input.append(SubtreeInput(id: id, pid: Int(process.id.pid), name: process.name,
+                                      parent: process.parent?.key.text, workload: process.workload, own: 0))
+        }
+        let report = HeavySubtrees.report(input, threshold: threshold, limit: limit)
+        func quantity(_ value: UInt64) -> Any {
+            switch metric {
+            case .cpu: return Double(value) / 1e9
+            case .mem, .written: return NSNumber(value: value)
+            }
+        }
+        let rows = report.rows.map { row -> [String: Any] in
+            [
+                "id": row.id.map { $0 as Any } ?? NSNull(),
+                "pid": row.pid.map { $0 as Any } ?? NSNull(),
+                "name": row.name,
+                "value": quantity(row.value),
+                "own": quantity(row.own),
+                "subtree": quantity(row.subtree),
+                "folded": row.folded,
+                "workload": row.workload.map { $0 as Any } ?? NSNull(),
+                "path": row.path,
+            ]
+        }
+        return LoadmonAPI.jsonOK([
+            "window": window,
+            "metric": metric.rawValue,
+            "unit": metric.unit,
+            "threshold": threshold,
+            "total": quantity(report.total),
+            "total_is": metric.totalIs,
+            "limit": limit,
+            "truncated": report.truncated,
+            "workload": workload.map { $0 as Any } ?? NSNull(),
+            "rows": rows,
+        ])
     }
 
     private func workloads(query: [String: String], now: Double) -> APIReply {
