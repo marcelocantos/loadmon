@@ -45,6 +45,10 @@ public final class DiskTreeKeeper: @unchecked Sendable {
         /// The part of `workerNs` spent re-ranking the published cut and excerpts.
         public var publishNs: UInt64 = 0
         public var publishes = 0
+        /// Worker CPU by kind of work: a directory re-listed, a directory the tree did not
+        /// hold walked, a folded leaf re-walked, a whole subtree re-walked.
+        public var costNs: [String: UInt64] = [:]
+        public var counts: [String: Int] = [:]
         public var restored = false
         public var builtAt: Double?
         public var savedAt: Double?
@@ -523,6 +527,14 @@ public final class DiskTreeKeeper: @unchecked Sendable {
         let nodePath = found.nodePath
         let folded = found.folded
 
+        let started = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+        let kind = wholeSubtree ? "subtree" : folded ? "leaf" : found.missing.isEmpty ? "relist" : "new"
+        defer {
+            lock.lock()
+            stats.costNs[kind, default: 0] &+= clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) &- started
+            stats.counts[kind, default: 0] += 1
+            lock.unlock()
+        }
         if folded || (wholeSubtree && found.missing.isEmpty) {
             walkReplace(found.node, path: nodePath, gen: gen, now: now)
         } else if let first = found.missing.first {

@@ -95,6 +95,8 @@ extension DaemonAPI {
             "worker_cpu_ms": Double(stats.workerNs) / 1e6,
             "publish_cpu_ms": Double(stats.publishNs) / 1e6,
             "publishes": stats.publishes,
+            "work_cpu_ms": stats.costNs.mapValues { Double($0) / 1e6 },
+            "work_count": stats.counts,
         ])
     }
 }
