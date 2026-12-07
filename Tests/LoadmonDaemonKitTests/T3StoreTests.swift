@@ -63,3 +63,101 @@ private func t3Home(threads: [(id: String, title: String)], environment: String?
     #expect(T3Store(home: changed).title("a") == nil)
     #expect(T3Store(home: changed).link("a") == nil)
 }
+
+/// T3's state directory with the two projection tables the driver read uses, shaped as T3
+/// Code writes them (the columns loadmon reads, and the ones its queries name).
+final class T3StateFixture {
+    static let environment = "5181b969-5fe9-4f81-9157-c18f97ebedb1"
+    let directory: String
+    private var db: OpaquePointer?
+
+    init(root: String) throws {
+        directory = root + "/t3-state"
+        try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+        try (T3StateFixture.environment + "\n").write(toFile: directory + "/environment-id", atomically: true, encoding: .utf8)
+        #expect(sqlite3_open(directory + "/statev2.sqlite", &db) == SQLITE_OK)
+        exec("""
+            PRAGMA journal_mode = WAL;
+            CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, title TEXT NOT NULL,
+              archived_at TEXT, deleted_at TEXT, payload_json TEXT NOT NULL DEFAULT '{}');
+            CREATE TABLE orchestration_v2_projection_runs (run_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL,
+              ordinal INTEGER NOT NULL, status TEXT NOT NULL);
+            """)
+    }
+
+    deinit { sqlite3_close(db) }
+
+    func exec(_ sql: String) {
+        #expect(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK, "\(sql)")
+    }
+
+    /// The thread with `title` and one run per status, oldest first. No title: no thread row.
+    func set(_ thread: String, title: String?, runs: [String] = [], archived: Bool = false) {
+        exec("DELETE FROM orchestration_v2_projection_threads WHERE thread_id = '\(thread)'")
+        exec("DELETE FROM orchestration_v2_projection_runs WHERE thread_id = '\(thread)'")
+        if let title {
+            exec("INSERT INTO orchestration_v2_projection_threads (thread_id, title, archived_at) VALUES ('\(thread)', '\(title)', "
+                 + (archived ? "'2026-12-07T00:00:00Z'" : "NULL") + ")")
+        }
+        for (ordinal, status) in runs.enumerated() {
+            exec("INSERT INTO orchestration_v2_projection_runs VALUES ('run:\(thread):\(ordinal + 1)', '\(thread)', \(ordinal + 1), '\(status)')")
+        }
+    }
+}
+
+/// 🎯T31: the driver state `t3 thread show` gave, read from T3's own tables. A run that is
+/// preparing, starting, running or waiting is the active run; queued, completed, failed,
+/// cancelled and interrupted runs are not.
+@Test func t3DriverStateComesFromItsRunsTable() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("loadmon-t3-runs-\(UUID().uuidString)").path
+    defer { try? FileManager.default.removeItem(atPath: root) }
+    let state = try T3StateFixture(root: root)
+    let store = T3Store(directory: state.directory)
+    let id = "thread:delegated-task:command%3Amcp%3Aabc"
+
+    #expect(store.thread(id) == nil)
+
+    for status in T3Store.activeRunStates {
+        state.set(id, title: "Build", runs: ["completed", status])
+        let thread = try #require(store.thread(id))
+        #expect(thread.running, "\(status)")
+        #expect(thread.status == status)
+        #expect(thread.activeRunID == "run:\(id):2")
+        #expect(thread.title == "Build")
+        #expect(thread.link == "https://app.t3.codes/threads/\(T3StateFixture.environment)/"
+            + "thread%3Adelegated-task%3Acommand%253Amcp%253Aabc")
+    }
+    for status in ["queued", "completed", "failed", "cancelled", "interrupted", "rolled_back"] {
+        state.set(id, title: "Build", runs: ["running", status].filter { $0 != "running" })
+        let thread = try #require(store.thread(id))
+        #expect(!thread.running, "\(status)")
+        #expect(thread.status == "idle")
+        #expect(thread.activeRunID == nil)
+    }
+    state.set(id, title: "Build")
+    #expect(store.thread(id)?.running == false)
+    state.set(id, title: "Old", archived: true)
+    #expect(store.thread(id)?.archived == true)
+
+    // A store T3 has changed underneath: no answer, so the driver stays unknown.
+    state.exec("ALTER TABLE orchestration_v2_projection_runs RENAME TO runs_v3")
+    #expect(store.thread(id) == nil)
+}
+
+/// The read is a pair of keyed lookups: well under the busy timeout even with many runs.
+@Test func t3DriverReadIsCheap() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("loadmon-t3-cheap-\(UUID().uuidString)").path
+    defer { try? FileManager.default.removeItem(atPath: root) }
+    let state = try T3StateFixture(root: root)
+    state.exec("CREATE INDEX runs_thread_status ON orchestration_v2_projection_runs (thread_id, status)")
+    state.exec("BEGIN")
+    for thread in 0..<200 {
+        state.set("t\(thread)", title: "T \(thread)", runs: Array(repeating: "completed", count: 40) + ["running"])
+    }
+    state.exec("COMMIT")
+    let store = T3Store(directory: state.directory)
+    let started = Date()
+    for thread in 0..<200 { #expect(store.thread("t\(thread)")?.running == true) }
+    // 200 reads, opening and closing the database each time.
+    #expect(Date().timeIntervalSince(started) < 2)
+}

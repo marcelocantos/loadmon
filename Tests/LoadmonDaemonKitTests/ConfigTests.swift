@@ -12,7 +12,7 @@ private func parse(_ json: String, development: Bool = false) throws -> DaemonCo
 @Test func missingKeysKeepTheDefaults() throws {
     let config = try parse("{}")
     #expect(config.rules.clearAfterSeconds == 300)
-    #expect(config.t3Path == "/Users/x/.t3/bin/t3")
+    #expect(config.t3State == "/Users/x/.t3/userdata")
     #expect(config.senPath == "/Users/x/.local/bin/sen")
     #expect(config.tickSeconds == Defaults.tickSeconds)
 }

@@ -93,8 +93,9 @@ public struct DaemonConfig: Equatable, Sendable {
     /// Explicit guest-to-host mappings. Empty: every frame is a peer and debits nothing.
     public var guests: [GuestVMConfig] = []
     public var rules = RuleConfig()
-    /// Read for the `orphan` rule's driver state (section 7.5).
-    public var t3Path = "~/.t3/bin/t3"
+    /// T3 Code's state directory, read for the `orphan` rule's driver state and for thread
+    /// titles and links (section 7.5). Replaces `t3_path`: the daemon no longer runs `t3`.
+    public var t3State = T3Store.defaultDirectory
     /// Where hints to Sentinel go (section 11). Empty: none are sent. A development run
     /// sends none unless its config names one.
     public var senPath = "~/.local/bin/sen"
@@ -111,7 +112,7 @@ public struct DaemonConfig: Equatable, Sendable {
     public static func defaults(development: Bool, home: String) -> DaemonConfig {
         var config = DaemonConfig()
         if development { config.senPath = "" }
-        config.t3Path = expandTilde(config.t3Path, home: home)
+        config.t3State = expandTilde(config.t3State, home: home)
         config.senPath = expandTilde(config.senPath, home: home)
         return config
     }
@@ -143,7 +144,7 @@ public struct DaemonConfig: Equatable, Sendable {
             }
             config.executableHistoryRoots = roots
         }
-        if let path = try reader.string("t3_path") { config.t3Path = expandTilde(path, home: home) }
+        if let path = try reader.string("t3_state") { config.t3State = expandTilde(path, home: home) }
         if let path = try reader.string("sen_path") { config.senPath = expandTilde(path, home: home) }
         if let scope = try reader.object("scope") {
             config.scope.only = try scope.strings("only") ?? []

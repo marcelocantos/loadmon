@@ -248,7 +248,8 @@ public final class Daemon: @unchecked Sendable {
             }
         )
         self.locations = locations
-        t3 = T3Store(home: options.home)
+        let t3 = T3Store(directory: config.t3State)
+        self.t3 = t3
         detector = Detector(
             configFile: configFile, development: options.development, home: options.home,
             ncpu: system.ncpu, ramBytes: ProcessInfo.processInfo.physicalMemory,
@@ -265,6 +266,7 @@ public final class Daemon: @unchecked Sendable {
                 }
             },
             locationAlerts: { locations.alerts() },
+            t3: t3,
             persist: { incidents, events in
                 guard !incidents.isEmpty || !events.isEmpty else { return }
                 dbQueue.async {
