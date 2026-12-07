@@ -30,6 +30,9 @@ public final class DiskTreeKeeper: @unchecked Sendable {
     /// does not walk them again.
     public static let emptyMemo = 100_000
     public static let publishSeconds = 60.0
+    /// The census excerpts (the largest directories by size alone) are re-ranked this often:
+    /// ranking them visits most of the tree.
+    public static let largestSeconds = 600.0
     public static let saveSeconds = 24 * 3600.0
     public static let idleSeconds = 0.5
     /// A re-walk that takes longer than this is logged with its path.
@@ -95,6 +98,10 @@ public final class DiskTreeKeeper: @unchecked Sendable {
     private var empty = Set<String>()
     private var dayDelta: [String: Int64] = [:]
     private var lastEventID: UInt64 = 0
+    /// The flags of a must-scan event for the root, until the walker is asked for a census.
+    private var rootDropped: UInt32?
+    private var lastLargest = 0.0
+    private var largest: [String: [DirectoryLargest]] = [:]
     private var dirty = false
     private var lastPublish = 0.0
     private var lastSave = 0.0
@@ -289,6 +296,7 @@ public final class DiskTreeKeeper: @unchecked Sendable {
         deferred = [:]
         rewalk = [:]
         walking = [:]
+        lastLargest = 0
         nextList = [:]
         empty = []
         dirty = true
@@ -383,7 +391,13 @@ public final class DiskTreeKeeper: @unchecked Sendable {
             if event.flags & UInt32(kFSEventStreamEventFlagEventIdsWrapped) != 0 { walkAll = true }
             guard let path = treePath(event.path) else { continue }
             if event.flags & UInt32(kFSEventStreamEventFlagMustScanSubDirs) != 0 {
-                rewalk[path] = min(rewalk[path] ?? event.id, event.id)
+                if path == root {
+                    // Events were dropped for the whole volume: that re-walk is the census walk,
+                    // which checkpoints and keeps its 30-minute gap. It rebuilds the tree.
+                    rootDropped = event.flags
+                } else {
+                    rewalk[path] = min(rewalk[path] ?? event.id, event.id)
+                }
             } else {
                 pending[path] = min(pending[path] ?? event.id, event.id)
                 latest[path] = max(latest[path] ?? event.id, event.id)
@@ -489,6 +503,16 @@ public final class DiskTreeKeeper: @unchecked Sendable {
     func drainWalk(now: Double) -> Bool {
         let startedNs = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
         lock.lock()
+        if let flags = rootDropped {
+            rootDropped = nil
+            let request = walkRequest
+            lock.unlock()
+            let cause = flags & UInt32(kFSEventStreamEventFlagKernelDropped) != 0 ? "the kernel"
+                : flags & UInt32(kFSEventStreamEventFlagUserDropped) != 0 ? "fseventsd" : "FSEvents"
+            fputs("loadmon: disk tree: \(cause) dropped events for the whole volume; asking for a census\n", stderr)
+            request?("events dropped")
+            lock.lock()
+        }
         guard tree != nil, let next = rewalk.min(by: { $0.value < $1.value }) else {
             lock.unlock()
             return false
@@ -766,9 +790,13 @@ public final class DiskTreeKeeper: @unchecked Sendable {
         dirty = false
         lastPublish = now
         let window = growth.window(now: now)
+        if now - lastLargest >= DiskTreeKeeper.largestSeconds || largest.isEmpty {
+            largest = current.largest(bases: bases, depth: OccupancyTree.excerptDepth, limit: OccupancyTree.excerptRows)
+            lastLargest = now
+        }
         return Publishable(
             problems: current.problems(cutoff: DirectoryRanker.problemCutoff),
-            largest: current.largest(bases: bases, depth: OccupancyTree.excerptDepth, limit: OccupancyTree.excerptRows),
+            largest: largest,
             growth: window.net.filter { $0.value > 0 }.map { DirectoryObservation(directory: $0.key, bytes: UInt64($0.value)) },
             window: window.seconds,
             builtAt: stats.builtAt

@@ -313,6 +313,24 @@ private func keeperFixture(store: URL? = nil) -> (FakeVolume, DiskTreeKeeper, Oc
     #expect(keeper.currentStats.walks == before + 2)
 }
 
+@Test func droppedEventsForTheWholeVolumeAskForACensusNotAReWalk() {
+    let (fs, keeper, _) = keeperFixture()
+    keeper.censusFinished(VolumeWalk.list(root: "/vol", volumeID: fs.id, fs: fs), startedAt: Date(), at: 1_000)
+    let asked = Flag()
+    keeper.onWalkNeeded { _ in asked.set() }
+    let walks = keeper.currentStats.walks
+    keeper.enqueue("/vol", scanSubdirectories: true)
+    keeper.drainOnce(now: 1_010)
+    #expect(asked.value)
+    #expect(keeper.currentStats.walks == walks)
+    // Below the root, a must-scan event re-walks that subtree.
+    fs.write("/vol/work/small/new", 20 * mib)
+    keeper.enqueue("/vol/work", scanSubdirectories: true)
+    keeper.drainOnce(now: 1_020)
+    #expect(keeper.currentStats.counts["subtree"] == 1)
+    #expect(keeper.size?.bytes == 121 * mib)
+}
+
 @Test func anOverflowingQueueBecomesABoundedSetOfAncestors() {
     var paths = Set<String>()
     for a in 0..<100 { for b in 0..<10 { paths.insert("/vol/a\(a)/b\(b)/c") } }
