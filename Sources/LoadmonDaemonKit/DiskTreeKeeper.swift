@@ -262,6 +262,10 @@ public final class DiskTreeKeeper: @unchecked Sendable {
 
     /// A finished census replaces the tree. Called on the walker's thread.
     public func censusFinished(_ census: VolumeCensus, startedAt: Date, at: Double) {
+        autoreleasepool { finishCensus(census, startedAt: startedAt, at: at) }
+    }
+
+    private func finishCensus(_ census: VolumeCensus, startedAt: Date, at: Double) {
         let built = DiskTree.build(root: root, observations: census.observations)
         var since: UInt64?
         if watchesEvents, let known = store?.walkStart(), known.matches(startedAt), known.eventID > 0 {
@@ -479,7 +483,11 @@ public final class DiskTreeKeeper: @unchecked Sendable {
             let now = Date().timeIntervalSince1970
             let cpuBefore = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
             let wallBefore = ProcessInfo.processInfo.systemUptime
-            if !(walks ? drainWalk(now: now) : drainLists(now: now)) {
+            // These threads never return, so their autorelease pools never drain on their own;
+            // path handling through NSString autoreleases, and without a pool per pass the
+            // full-volume daemon grew from 157 to 897 MB in ten minutes.
+            let worked = autoreleasepool { walks ? drainWalk(now: now) : drainLists(now: now) }
+            if !worked {
                 Thread.sleep(forTimeInterval: DiskTreeKeeper.idleSeconds)
                 continue
             }

@@ -1195,6 +1195,7 @@ descendant, and `folded` counts the processes inside `value`. For `mem`,
 exact. The `other` row has a null id and pid.
 
 `GET /v1/directories/trend?path=<abs path>&days=90` (section 16.4, phase 8).
+`GET /v1/directories/tree` reports the disk tree's size and upkeep cost.
 
 ### 13.9 Overview (🎯T7.4)
 
@@ -1352,7 +1353,14 @@ already reports (`/System/Volumes/Data/…`).
 ### 16.3 Keeping it current
 
 - An FSEvents stream on the volume root, directory-level events (not file
-  events), latency 10 seconds, started from the stored event id.
+  events), latency 10 seconds, started from the stored event id. The
+  daemon's own writes are not ignored: they change the disk too. After a
+  walk the stream starts from the event id recorded when that walk started
+  (kept in `census/walk-start.plist`, so a resumed walk keeps its first
+  id), so changes made while it walked are replayed.
+  `FSEventsGetLastEventIdForDeviceBeforeTime` would answer that from the
+  start time, but it returns 0 on this host, and a stream from 0 replays
+  the volume's whole history.
 - Event paths arrive in the firmlinked form (`/Users/…`, fact R4). Map each
   to the tree's form before lookup: a path that does not start with the
   volume mount point gets it prefixed. Verify the mapping against a
@@ -1360,52 +1368,80 @@ already reports (`/System/Volumes/Data/…`).
 - Each mapped path joins a deduplicated queue. A worker re-lists that one
   directory (or re-walks its folded leaf), computes the new `own_bytes`,
   adds or removes child nodes, and propagates the delta to every ancestor.
+  A child directory the tree does not hold is walked (a directory moved in
+  brings no events from inside it), at most 64 per re-list; one found
+  empty is remembered so the next re-list does not walk it again. A path
+  below a directory the tree does not hold walks the first missing
+  directory. A hard-linked file counts `1/nlink` of its bytes in a re-list,
+  because a re-list cannot know which name the census charged.
 - Limits: at most 200 directory re-lists per second; one directory at most
   once per 60 seconds; when more than 50,000 are pending, drop the queue
   and mark the smallest common ancestors dirty for a throttled subtree
   walk. An event flagged `MustScanSubDirs` does the same for its path.
+  Added after measuring on this host (section 21, 2026-12-07): a directory
+  whose re-list cost `c` seconds of CPU waits at least `100c` seconds; a
+  pass stops after 0.25 s of CPU; each of the two worker threads (re-lists,
+  and whole-subtree re-walks) sleeps so it stays under 5% of a core; 150
+  of each pass's 200 are taken by latest event, the rest by first; and a
+  `MustScanSubDirs` for the volume root asks for a census walk instead of
+  re-walking on the worker. Directories are read with `getattrlistbulk`.
 - Persist on shutdown and once a day: the tree as one compressed blob, the
   last processed FSEvents id, and the volume's FSEvents UUID
   (`FSEventsCopyUUIDForDevice`). On start, load them and resume the stream
   from that id; no full walk. If the blob is missing or unreadable, the
   UUID changed, or the event id is no longer available, walk. Measure the
   blob size in phase 8 and record it; the budget is one save per day.
-- A full reconciliation walk runs weekly, throttled, to correct drift.
+  The saved id is just before the oldest event still queued, so nothing
+  queued at shutdown is lost. The blob and its metadata are two files in
+  the census directory (`census/tree.bin`, zlib; `census/tree.plist`), not
+  a table: a daily blob in the database would pass through the WAL.
+- The census walk keeps running daily (section 16.2) and rebuilds the tree
+  each time, which corrects drift; there is no separate weekly walk.
 
 ```sql
-CREATE TABLE disk_tree (
-  volume      TEXT PRIMARY KEY,
-  saved       INTEGER NOT NULL,
-  event_id    INTEGER NOT NULL,
-  volume_uuid TEXT    NOT NULL,
-  payload     BLOB    NOT NULL      -- zlib-compressed tree
-) WITHOUT ROWID;
-
+-- schema step 14
 CREATE TABLE dir_path (
-  id   INTEGER PRIMARY KEY,
-  path TEXT NOT NULL UNIQUE
+  id     INTEGER PRIMARY KEY,
+  parent INTEGER NOT NULL CHECK (parent >= 0),   -- 0 is the top level
+  name   TEXT NOT NULL,
+  UNIQUE (parent, name)
 );
 
 CREATE TABLE dir_day (
   day     INTEGER NOT NULL,      -- days since the Unix epoch, UTC
   path_id INTEGER NOT NULL REFERENCES dir_path(id),
   bytes   INTEGER NOT NULL,
-  PRIMARY KEY (day, path_id)
+  PRIMARY KEY (path_id, day)
 ) WITHOUT ROWID;
 ```
+
+A path is its parent's id and its name, so a new path costs one name, not
+the whole path twice (the column and its unique index).
 
 ### 16.4 Growth and trend
 
 - **Growth.** Each propagated delta is also added to a per-node, per-minute
   map kept for 60 minutes. `/v1/directories/growth` is answered from it in
   its existing shape: `window_seconds` is the span actually covered, up to
-  3,600; a node's `bytes` is its **net growth** over that span when
-  positive, and nodes that shrank or did not change are omitted;
-  `bytes_per_sec` is that divided by the span. It no longer depends on
-  `fs_usage` or an open popover (🎯T1.4.2).
+  3,600; a directory's own net change over the span is counted, a node's
+  `bytes` is the sum over the directories under it that grew, and nodes
+  with nothing that grew are omitted; `bytes_per_sec` is that divided by
+  the span. (Net growth of the whole subtree, as first written, let a tree
+  deleted beside a growing one hide it: a live 2 GiB write was not shown.
+  Removals are charged to each directory that held the bytes, so a tree
+  written and deleted within the hour still nets to nothing.) It no longer depends on
+  `fs_usage` or an open popover (🎯T1.4.2). A directory walked for the
+  first time charges each directory below it what it holds, and a folded
+  leaf re-walked charges its old bytes to the leaf and its new bytes to
+  each directory, so the row names the directory that holds the bytes.
+  One minute keeps at most 4,096 directories; past that a change goes to
+  the nearest ancestor the minute holds. The window starts when the tree
+  is installed, so it restarts with the daemon.
 - **Trend.** Once a day store `dir_day` rows for: every node of at least
   1 GiB, the 500 largest nodes, and the 100 nodes with the largest absolute
-  change since the previous day. Budget: at most 100 KiB per day.
+  change since the previous day. Budget: at most 100 KiB per day. The
+  change is the net of the changes the tree applied that day, summed up
+  the tree; a day stores at most 1,500 rows, changed nodes first.
   `GET /v1/directories/trend?path=&days=` returns
   `{"path": "<stored path>", "days": [[day, bytes], ...]}` for the nearest
   stored ancestor-or-self of the path.
@@ -1418,7 +1454,11 @@ D. The **cwd anchor** is the nearest ancestor of `cwd` that contains `.git`,
 else `cwd` itself. Among candidates choose the one with the most
 `written_bytes` in the window. Report `confidence`: `direct` when the phase
 9 probe saw that workload's process write under D; `cwd` when chosen as
-above; `none` when there is no candidate.
+above; `none` when there is no candidate. Until the probe reports writes,
+`direct` means one of the workload's processes holds a file open for
+writing under D (`proc_pidinfo`, the user's own processes, read only for
+the workloads a `disk_writer` finding names); such a workload is also a
+candidate, and direct evidence wins over a working directory.
 
 `disk_writer` findings list the top three growing directories linked to the
 workload, each with its confidence.
