@@ -81,8 +81,12 @@ public struct EvidenceProcess: Equatable, Sendable {
     public var memBytes: UInt64
     public var writtenBytes: UInt64
     public var cwd: String
+    /// The argument vector, stored for a `memory` incident's offender. Empty for every other process.
+    public var argv: [String]
+    public var argvTruncated: Bool
 
-    public init(id: String, pid: Int32, name: String, cpuCores: Double, memBytes: UInt64, writtenBytes: UInt64, cwd: String) {
+    public init(id: String, pid: Int32, name: String, cpuCores: Double, memBytes: UInt64, writtenBytes: UInt64,
+                cwd: String, argv: [String] = [], argvTruncated: Bool = false) {
         self.id = id
         self.pid = pid
         self.name = name
@@ -90,6 +94,8 @@ public struct EvidenceProcess: Equatable, Sendable {
         self.memBytes = memBytes
         self.writtenBytes = writtenBytes
         self.cwd = cwd
+        self.argv = argv
+        self.argvTruncated = argvTruncated
     }
 }
 
@@ -120,11 +126,14 @@ public struct IncidentBook: Sendable {
     }
 
     /// One evaluation. `live` is the set of live workloads; an incident whose workload is not
-    /// in it has ended.
-    public mutating func step(now: Double, evaluation: Evaluation, live: Set<String>, rules: RuleConfig) -> IncidentStep {
+    /// in it has ended. `only` limits the step to those rules, so a sample that knows about
+    /// one rule does not reset the clear timers of the others.
+    public mutating func step(now: Double, evaluation: Evaluation, live: Set<String>, rules: RuleConfig,
+                             only: Set<RuleName>? = nil) -> IncidentStep {
         var out = IncidentStep()
         var touched = Set<PairKey>()
         for finding in evaluation.findings {
+            if let only, !only.contains(finding.rule) { continue }
             let pair = finding.pair
             touched.insert(pair)
             var incident: Incident
@@ -158,6 +167,7 @@ public struct IncidentBook: Sendable {
         }
 
         for (pair, var incident) in open where !touched.contains(pair) {
+            if let only, !only.contains(pair.rule) { continue }
             let ended = incident.workload.map { !live.contains($0) } ?? false
             if !ended {
                 if evaluation.clears.contains(pair) {

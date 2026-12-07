@@ -56,7 +56,7 @@ Every process belongs to one workload: whatever drives it. The daemon reads thre
 
 ## Incidents
 
-Each minute the daemon checks every workload against six rules: an orphan (its agent is idle or gone but its processes still use CPU or memory), CPU contention, a CPU runaway, memory pressure, memory growth, and a disk writer while the disk is low. A seventh, `unattributed`, fires when the machine stays busy and no workload explains it. A rule that fires opens an incident, which resolves once its rule has been clear for five minutes or the workload ends.
+Each minute the daemon checks every workload against six rules: an orphan (its agent is idle or gone but its processes still use CPU or memory), CPU contention, a CPU runaway, memory pressure, memory growth, and a disk writer while the disk is low. `memory` is checked on every sample, not at the minute: one process (or one workload's processes together) past half of physical memory, memory pressure of level 2, or swap growing by 4 GiB opens an incident naming the heaviest process and storing that process's arguments. `unattributed` fires when the machine stays busy and no workload explains it. A rule that fires opens an incident, which resolves once its rule has been clear for five minutes or the workload ends.
 
 Loadmon only publishes incidents. It messages no one, and never kills a process or deletes a file. Sentinel is the first-line responder: it decides who is told and what is done. When an incident opens, changes severity or closes, or the disk level changes, Loadmon runs `sen event --source loadmon --kind <kind> --id <id>` as a hint, with a 2-second timeout and no retry; Sentinel then reads the facts from `/v1/overview`. `sen_path` in `config.json` in the data directory names the binary (default `~/.local/bin/sen`); the file also holds the thresholds (docs/design.md section 18 lists them).
 
@@ -119,7 +119,7 @@ Every request must carry `Host: 127.0.0.1:<port>` or `localhost:<port>`. A POST 
 | GET | `/v1/paths/in-use?path=DIR` | Live processes whose working directory (read now) or executable lies under DIR, to check before deleting a tree. Not open files or mapped libraries. |
 | GET | `/v1/health` | The `/health` line as JSON: state and stale reason, `root_probe` connection state, config status, hints sent to and dropped for Sentinel, schema, install time and the census state. |
 | GET | `/v1/incidents?state=open\|all&workload=&limit=` | Incidents, newest first: rule, severity, state (`open` or `resolved`), timestamps and evidence. |
-| GET | `/v1/incidents/{id}` | One incident with its evidence (the finding, its numbers and the five heaviest processes) and its events. |
+| GET | `/v1/incidents/{id}` | One incident with its evidence (the finding, its numbers and the five heaviest processes) and its events. A `memory` incident also includes the offending process's arguments (`argv`). |
 | GET | `/v1/profiles?project=` | Each project's envelope and limits, latest runs, run in progress, last measured size and any retained-space alert, plus the findings a profile keeps quiet now and the latest to go quiet. |
 | GET | `/v1/profiles/seed` | Recomputes the seed runs from the stored rows and says whether they match the stored ones. |
 | GET | `/v1/locations` | The location spec and its error, each location's resolved paths, size, low point and alert, the ignores, and spyder's inventory summary and alerts. |

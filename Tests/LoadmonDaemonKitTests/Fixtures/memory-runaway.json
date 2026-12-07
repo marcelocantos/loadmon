@@ -1,0 +1,48 @@
+{
+  "note": "Copied 2026-12-07 from a backup of ~/Library/Application Support/Loadmon/loadmon.sqlite. proc_1m and sys_5s for these windows had already been pruned (8-day retention). sys_1m, wl_1m, proc and proc_1h remained. process_mem_mib is null when that pid was not alive in the minute; otherwise it is the workload's wl_1m mem_mb (proc_1h peaks were git 552929 of workload 553664, spyder 81081 of workload 81134). The argument vector was never stored.",
+  "ram_bytes": 137438953472,
+  "episodes": [
+    {
+      "name": "git",
+      "workload": "t3:9c2b9c8d-3023-49a9-8e95-b1752404e9b4",
+      "kind": "t3",
+      "process": {
+        "proc_id": 76490,
+        "pid": 59639,
+        "name": "git",
+        "exe": "/opt/homebrew/Cellar/git/2.56.0_1/bin/git",
+        "cwd": "/Users/marcelo/work/github.com/minicadesmobile/stock-car-racing",
+        "id": "proc-76490",
+        "first_seen": 1794887564,
+        "ended": 1794887625
+      },
+      "samples": [
+        {"ts": 1794887460, "mem_pressure": 1, "swap_bytes": 188350464, "workload_mem_mib": 679, "process_mem_mib": null},
+        {"ts": 1794887520, "mem_pressure": 1, "swap_bytes": 188350464, "workload_mem_mib": 217765, "process_mem_mib": 217765},
+        {"ts": 1794887580, "mem_pressure": 2, "swap_bytes": 35476078592, "workload_mem_mib": 553664, "process_mem_mib": 553664},
+        {"ts": 1794887640, "mem_pressure": 1, "swap_bytes": 35450912768, "workload_mem_mib": 3611, "process_mem_mib": null}
+      ]
+    },
+    {
+      "name": "spyder",
+      "workload": "svc:spyder",
+      "kind": "svc",
+      "process": {
+        "proc_id": 30073,
+        "pid": 77940,
+        "name": "spyder",
+        "exe": "/opt/homebrew/Cellar/spyder/0.109.0/bin/spyder",
+        "cwd": "/Users/marcelo/work/github.com/marcelocantos/spyder",
+        "id": "proc-30073",
+        "first_seen": 1794695753,
+        "ended": 1794696593
+      },
+      "samples": [
+        {"ts": 1794696420, "mem_pressure": 1, "swap_bytes": 405929984, "workload_mem_mib": 48621, "process_mem_mib": 48621},
+        {"ts": 1794696480, "mem_pressure": 1, "swap_bytes": 405929984, "workload_mem_mib": 75314, "process_mem_mib": 75314},
+        {"ts": 1794696540, "mem_pressure": 1, "swap_bytes": 405929984, "workload_mem_mib": 81134, "process_mem_mib": 81134},
+        {"ts": 1794696600, "mem_pressure": 1, "swap_bytes": 405929984, "workload_mem_mib": 105, "process_mem_mib": null}
+      ]
+    }
+  ]
+}
