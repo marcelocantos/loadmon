@@ -50,6 +50,27 @@ public final class Detector: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// The disk tree's growth, read when a `disk_writer` finding needs its directories (16.5).
+    private var growth: (@Sendable (Double) -> GrowthSnapshot?)?
+
+    public func onGrowth(_ call: @escaping @Sendable (Double) -> GrowthSnapshot?) {
+        lock.lock()
+        growth = call
+        lock.unlock()
+    }
+
+    /// Called under `lock`.
+    func growthSnapshot(_ now: Double) -> GrowthSnapshot? { growth?(now) }
+
+    /// Each workload's writes over the folds of the last `window` seconds. Called under `lock`.
+    func writtenOver(_ window: Double, now: Double) -> [String: UInt64] {
+        var out: [String: UInt64] = [:]
+        for fold in folds where fold.ts - fold.seconds >= now - window - 0.5 {
+            for (key, load) in fold.workloads { out[key, default: 0] &+= load.writtenBytes }
+        }
+        return out
+    }
+
     // Profiles (section 24).
     public static let quietLogLimit = 100
     /// The longest a fold waits to resolve one working directory's project.
@@ -247,6 +268,7 @@ public final class Detector: @unchecked Sendable {
         var evaluation = Rules.evaluate(input)
         let memory = memoryRule(rules: config.rules, scope: config.scope)
         mergeMemory(memory, into: &evaluation)
+        linkDirectories(&evaluation, batch: batch, now: now, window: config.rules.diskWriterSeconds)
         // A project incident stands while its alert does, and clears when the alert is gone.
         let alertKeys = Set(alerts.map(\.key))
         var projectKeys = alertKeys

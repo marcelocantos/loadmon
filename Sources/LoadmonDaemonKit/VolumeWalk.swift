@@ -22,6 +22,8 @@ public struct VolumeEntry: Codable, Equatable, Sendable {
     public var isDirectory: Bool
     public var blocked: Bool
     var hardLinkInode: ino_t?
+    /// Names of a hard-linked file, when it has more than one. Optional so older checkpoints decode.
+    var linkCount: UInt32?
 
     public init(name: String, bytes: UInt64, isDirectory: Bool, blocked: Bool = false) {
         self.name = name
@@ -35,6 +37,12 @@ public protocol VolumeFS {
     func volumeID(_ path: String) -> VolumeID?
     /// Nil means the directory could not be read.
     func readDir(_ path: String) -> [VolumeEntry]?
+    /// False only when nothing is at the path. An unreadable directory exists.
+    func exists(_ path: String) -> Bool
+}
+
+extension VolumeFS {
+    public func exists(_ path: String) -> Bool { volumeID(path) != nil }
 }
 
 /// One finished pass over a volume. `observations` are bytes of files that sit
@@ -82,6 +90,8 @@ public enum VolumeWalk {
         var entries: [VolumeEntry]? = nil
         var next = 0
         var own: UInt64 = 0
+        /// Optional so checkpoints written before it existed still resume.
+        var files: UInt32? = nil
     }
 
     struct Cursor: Codable {
@@ -154,9 +164,10 @@ public enum VolumeWalk {
                     newLinks.append(inode)
                 }
                 frame.own += entry.bytes
+                frame.files = (frame.files ?? 0) &+ 1
             }
             if frame.own > 0 {
-                observations.append(DirectoryObservation(directory: frame.path, bytes: frame.own))
+                observations.append(DirectoryObservation(directory: frame.path, bytes: frame.own, files: frame.files ?? 0))
             }
             return true
         }
@@ -181,6 +192,11 @@ public enum VolumeMount {
 struct OSVolumeFS: VolumeFS {
     func volumeID(_ path: String) -> VolumeID? {
         VolumeMount.containing(path)?.id
+    }
+
+    func exists(_ path: String) -> Bool {
+        var info = stat()
+        return lstat(path, &info) == 0 || errno != ENOENT
     }
 
     /// The walk runs on a thread that never returns, so its autorelease pool never drains on
@@ -216,6 +232,7 @@ struct OSVolumeFS: VolumeFS {
             var info = stat()
             if lstat(item.path, &info) == 0, info.st_nlink > 1 {
                 entry.hardLinkInode = info.st_ino
+                entry.linkCount = UInt32(info.st_nlink)
             }
             entries.append(entry)
         }
@@ -278,7 +295,7 @@ public final class OccupancyTree: @unchecked Sendable {
         published.scanning = false
         published.windowSeconds = 0
         if let tree = view.tree {
-            published.tree = rate(tree, growth: [], window: 0)
+            published.tree = rate(tree, under: [:], window: 0)
         }
         measuredAt = view.measuredAt
         partial = view.partial
@@ -318,6 +335,41 @@ public final class OccupancyTree: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// A finished census, ranked from the disk tree rather than from the observations.
+    public func publish(problems: OccupancyNode, largest: [String: [DirectoryLargest]], census: VolumeCensus, at: Double) {
+        lock.lock()
+        measuredAt = at
+        partial = census.blockedCount > 0
+        blocked = census.blocked
+        blockedCount = census.blockedCount
+        published = OccupancyView(
+            scanning: false,
+            measuredAt: at,
+            partial: partial,
+            blockedCount: blockedCount,
+            blocked: blocked,
+            windowSeconds: window,
+            tree: problems
+        )
+        published.largest = largest
+        published.updatedAt = at
+        lock.unlock()
+    }
+
+    /// The disk tree changed since the census (section 16.3). The census header stays; the
+    /// cut and the excerpts are the tree's now. Growth rates are stamped by `attach`.
+    public func update(problems: OccupancyNode, largest: [String: [DirectoryLargest]], at: Double) {
+        lock.lock()
+        guard published.measuredAt != nil else {
+            lock.unlock()
+            return
+        }
+        published.tree = problems
+        published.largest = largest
+        published.updatedAt = at
+        lock.unlock()
+    }
+
     /// Recent file I/O under the directories already published. Does not rebuild the census.
     public func attach(growth rows: [DirectoryObservation], windowSeconds: Double) {
         lock.lock()
@@ -326,21 +378,14 @@ public final class OccupancyTree: @unchecked Sendable {
         let base = published
         lock.unlock()
         guard base.measuredAt != nil, let existing = base.tree else { return }
-        let stamped = rate(existing, growth: rows, window: windowSeconds)
+        let stamped = rate(existing, under: OccupancyTree.sums(rows), window: windowSeconds)
         lock.lock()
-        guard published.measuredAt == base.measuredAt else {
+        guard published.measuredAt == base.measuredAt, published.updatedAt == base.updatedAt else {
             lock.unlock()
             return
         }
-        published = OccupancyView(
-            scanning: published.scanning,
-            measuredAt: published.measuredAt,
-            partial: published.partial,
-            blockedCount: published.blockedCount,
-            blocked: published.blocked,
-            windowSeconds: windowSeconds,
-            tree: stamped
-        )
+        published.windowSeconds = windowSeconds
+        published.tree = stamped
         lock.unlock()
     }
 
@@ -355,23 +400,37 @@ public final class OccupancyTree: @unchecked Sendable {
             bytes: node.bytes,
             share: node.share,
             bytesPerSec: rate,
-            children: node.children.map { stamp($0, growth: growth, window: window) }
+            children: node.children.map { stamp($0, growth: growth, window: window) },
+            childCount: node.childCount
         )
     }
 
-    /// Same prefix sum as `stamp`, on the tree that is already published.
-    private func rate(_ node: OccupancyNode, growth: [DirectoryObservation], window: Double) -> OccupancyNode {
-        let io = growth.reduce(UInt64(0)) { sum, row in
-            let inside = node.path == "/" || row.directory == node.path || row.directory.hasPrefix(node.path + "/")
-            return inside ? sum + row.bytes : sum
+    /// Each row's bytes added to the row's directory and every ancestor: one pass, so stamping
+    /// a tree is a lookup per node rather than a scan of every row.
+    static func sums(_ rows: [DirectoryObservation]) -> [String: UInt64] {
+        var out: [String: UInt64] = [:]
+        for row in rows {
+            var path = row.directory
+            while true {
+                out[path, default: 0] &+= row.bytes
+                if path == "/" || path.isEmpty { break }
+                path = (path as NSString).deletingLastPathComponent
+            }
         }
+        return out
+    }
+
+    /// Same prefix sum as `stamp`, on the tree that is already published.
+    private func rate(_ node: OccupancyNode, under sums: [String: UInt64], window: Double) -> OccupancyNode {
+        let io = sums[node.path] ?? 0
         let perSec = window > 0 ? Double(io) / window : 0
         return OccupancyNode(
             path: node.path,
             bytes: node.bytes,
             share: node.share,
             bytesPerSec: perSec,
-            children: node.children.map { rate($0, growth: growth, window: window) }
+            children: node.children.map { rate($0, under: sums, window: window) },
+            childCount: node.childCount
         )
     }
 }
@@ -395,6 +454,11 @@ public final class OccupancyWalker: @unchecked Sendable {
     private let completion = DispatchGroup()
     private var requested: String?
     private var lastStarted: Date?
+    /// Receives each finished census instead of the observation ranking: the disk tree
+    /// (section 16) builds from it and publishes. Set before `start`.
+    public var onCensus: (@Sendable (VolumeCensus, Date, Double) -> Void)?
+    /// Told when a walk starts or resumes, with the walk's original start.
+    public var onWalkStart: (@Sendable (Date) -> Void)?
 
     public init(tree: OccupancyTree, root: String, volumeID: VolumeID, cacheDirectory: URL? = nil) {
         self.tree = tree
@@ -518,6 +582,7 @@ public final class OccupancyWalker: @unchecked Sendable {
         }
         var walk = resume ?? CensusStore.Walk(startedAt: Date(), progress: VolumeWalk.Progress(root: root))
         resume = nil
+        onWalkStart?(walk.startedAt)
         lock.lock()
         lastStarted = walk.startedAt
         requested = nil
@@ -536,7 +601,11 @@ public final class OccupancyWalker: @unchecked Sendable {
             return nil
         }
         let census = walk.progress.census
-        tree.replace(census: census, at: Date().timeIntervalSince1970)
+        if let onCensus {
+            onCensus(census, walk.startedAt, Date().timeIntervalSince1970)
+        } else {
+            tree.replace(census: census, at: Date().timeIntervalSince1970)
+        }
         let bytes = census.observations.reduce(UInt64(0)) { $0 + $1.bytes }
         let duration = Date().timeIntervalSince(walk.startedAt)
         fputs(

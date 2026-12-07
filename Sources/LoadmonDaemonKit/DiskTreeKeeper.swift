@@ -1,0 +1,795 @@
+// Copyright 2026 Marcelo Cantos
+// SPDX-License-Identifier: Apache-2.0
+
+import CoreServices
+import Darwin
+import Foundation
+import LoadmonKit
+
+/// Keeps the disk tree current (section 16.3). A census walk builds it; an FSEvents stream on
+/// the census root, directory events only, names each directory that changed; a worker re-lists
+/// that one directory (or re-walks a folded leaf) and carries the change to every ancestor.
+/// Every change is also charged to `DiskGrowth`, which answers `/v1/directories/growth`.
+/// The tree is saved on shutdown and once a day with the last event id applied, so a restart
+/// resumes the stream instead of walking the volume again. No root privilege is needed.
+public final class DiskTreeKeeper: @unchecked Sendable {
+    public static let latencySeconds = 10.0
+    public static let relistsPerSecond = 200
+    /// One directory is re-listed at most once in this many seconds; later events wait.
+    public static let relistGapSeconds = 60.0
+    /// More pending directories than this and the queue is dropped for a re-walk of their ancestors.
+    public static let pendingLimit = 50_000
+    /// An overflowing queue is reduced to at most this many ancestors to re-walk.
+    public static let overflowAncestors = 64
+    /// A re-list walks at most this many child directories the tree has not seen.
+    public static let newChildWalks = 64
+    /// Directories walked and found empty are remembered, up to this many, so a parent's re-list
+    /// does not walk them again.
+    public static let emptyMemo = 100_000
+    public static let publishSeconds = 60.0
+    public static let saveSeconds = 24 * 3600.0
+    public static let idleSeconds = 0.5
+    /// The daily trend's change ranking keeps at most this many directories between snapshots.
+    public static let dayPaths = 50_000
+    public static let secondsPerDay = 86_400.0
+
+    public struct Stats: Sendable {
+        public var events = 0
+        public var relists = 0
+        public var walks = 0
+        public var overflows = 0
+        public var callbackNs: UInt64 = 0
+        public var workerNs: UInt64 = 0
+        public var restored = false
+        public var builtAt: Double?
+        public var savedAt: Double?
+        public var savedBytes = 0
+        public var eventID: UInt64 = 0
+    }
+
+    public let root: String
+    let mount: String
+    let volumeID: VolumeID
+    let fs: VolumeFS
+    let occupancy: OccupancyTree
+    let store: DiskTreeStore?
+    /// Tests drive `enqueue` themselves and run without a stream.
+    let watchesEvents: Bool
+
+    private let lock = NSLock()
+    private var tree: DiskTree?
+    private var generation = 0
+    private var growth = DiskGrowth()
+    private var pending: [String: UInt64] = [:]
+    private var deferred: [String: (due: Double, id: UInt64)] = [:]
+    private var rewalk: [String: UInt64] = [:]
+    private var lastListed: [String: Double] = [:]
+    private var empty = Set<String>()
+    private var dayDelta: [String: Int64] = [:]
+    private var lastEventID: UInt64 = 0
+    private var dirty = false
+    private var lastPublish = 0.0
+    private var lastSave = 0.0
+    private var trendDay: Int64?
+    private var stats = Stats()
+    private var stopped = false
+    private var stream: FSEventStreamRef?
+    private let streamQueue = DispatchQueue(label: "com.marcelocantos.loadmon.disktree", qos: .utility)
+    private let finished = DispatchGroup()
+    private var walkRequest: (@Sendable (String) -> Void)?
+    private var trendSink: (@Sendable (Int64, [(path: String, bytes: UInt64)]) -> Void)?
+
+    public init(root: String, mount: String, volumeID: VolumeID, occupancy: OccupancyTree, storeDirectory: URL?,
+                watchesEvents: Bool = true) {
+        self.root = root
+        self.mount = mount
+        self.volumeID = volumeID
+        self.fs = OSVolumeFS()
+        self.occupancy = occupancy
+        self.store = storeDirectory.map { DiskTreeStore(directory: $0, root: root, volume: volumeID) }
+        self.watchesEvents = watchesEvents
+    }
+
+    init(root: String, mount: String, volumeID: VolumeID, fs: VolumeFS, occupancy: OccupancyTree, storeDirectory: URL?) {
+        self.root = root
+        self.mount = mount
+        self.volumeID = volumeID
+        self.fs = fs
+        self.occupancy = occupancy
+        self.store = storeDirectory.map { DiskTreeStore(directory: $0, root: root, volume: volumeID) }
+        self.watchesEvents = false
+    }
+
+    /// Called when no stored tree can be resumed, so the walker starts a census now.
+    public func onWalkNeeded(_ call: @escaping @Sendable (String) -> Void) {
+        lock.lock()
+        walkRequest = call
+        lock.unlock()
+    }
+
+    /// Called once a day with that day's trend rows (section 16.4).
+    public func onTrend(lastStoredDay: Int64?, _ call: @escaping @Sendable (Int64, [(path: String, bytes: UInt64)]) -> Void) {
+        lock.lock()
+        trendDay = lastStoredDay
+        trendSink = call
+        lock.unlock()
+    }
+
+    public var currentStats: Stats {
+        lock.lock()
+        defer { lock.unlock() }
+        var out = stats
+        out.eventID = lastEventID
+        return out
+    }
+
+    /// The tree's node count and bytes, and how many directories wait to be re-listed.
+    public var size: (nodes: Int, bytes: UInt64, pending: Int)? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let tree else { return nil }
+        return (tree.nodeCount, tree.totalBytes, pending.count + deferred.count + rewalk.count)
+    }
+
+    public var hasTree: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return tree != nil
+    }
+
+    // MARK: Lifecycle
+
+    /// Restores the saved tree and resumes its stream, or asks for a walk.
+    public func start() {
+        var restored = false
+        do {
+            if let (saved, meta) = try store?.load() {
+                if let reason = resumeRefusal(meta) {
+                    fputs("loadmon: disk tree not resumed: \(reason)\n", stderr)
+                } else {
+                    install(saved, since: meta.eventID, at: Date().timeIntervalSince1970)
+                    lock.lock()
+                    stats.restored = true
+                    stats.savedAt = meta.savedAt
+                    lastSave = meta.savedAt
+                    lock.unlock()
+                    restored = true
+                    fputs("loadmon: disk tree restored: \(saved.nodeCount) nodes, \(saved.totalBytes) bytes, resuming events after \(meta.eventID)\n", stderr)
+                }
+            }
+        } catch {
+            fputs("loadmon: cannot restore disk tree: \(error)\n", stderr)
+        }
+        if !restored {
+            lock.lock()
+            let request = walkRequest
+            lock.unlock()
+            request?("no disk tree")
+        }
+        finished.enter()
+        let thread = Thread { [weak self, finished] in
+            defer { finished.leave() }
+            self?.work()
+        }
+        thread.name = "loadmon-disktree"
+        thread.qualityOfService = .utility
+        thread.start()
+    }
+
+    /// Stops the stream and the worker and saves the tree with the last event applied.
+    public func stop() {
+        lock.lock()
+        stopped = true
+        let current = stream
+        stream = nil
+        lock.unlock()
+        if let current { Self.close(current) }
+        _ = finished.wait(timeout: .now() + 2)
+        save(now: Date().timeIntervalSince1970)
+    }
+
+    private func resumeRefusal(_ meta: DiskTreeStore.Meta) -> String? {
+        guard watchesEvents else { return nil }
+        guard let uuid = Self.volumeUUID(root) else { return "the volume has no FSEvents identity" }
+        if uuid != meta.volumeUUID { return "the volume's event store changed" }
+        if meta.eventID == 0 { return "no event id was saved" }
+        if meta.eventID > FSEventsGetCurrentEventId() { return "the saved event id is ahead of the volume's" }
+        return nil
+    }
+
+    static func volumeUUID(_ path: String) -> String? {
+        var info = stat()
+        guard stat(path, &info) == 0, let uuid = FSEventsCopyUUIDForDevice(info.st_dev) else { return nil }
+        return CFUUIDCreateString(nil, uuid) as String?
+    }
+
+    /// A walk began (or resumed). The volume's event id then is kept with the walk's start, so
+    /// the tree it builds replays everything that changed while it walked. A resumed walk keeps
+    /// the id its first start recorded. `FSEventsGetLastEventIdForDeviceBeforeTime` would answer
+    /// this from the start time alone, but it returns 0 on this host (checked 2026-12-07), and
+    /// a stream started from 0 replays the volume's whole history.
+    public func walkStarted(_ startedAt: Date) {
+        guard watchesEvents, let store else { return }
+        if let known = store.walkStart(), known.startedAt == startedAt.timeIntervalSince1970 { return }
+        do {
+            try store.saveWalkStart(.init(startedAt: startedAt.timeIntervalSince1970, eventID: FSEventsGetCurrentEventId()))
+        } catch {
+            fputs("loadmon: cannot record the disk walk's event id: \(error)\n", stderr)
+        }
+    }
+
+    /// A finished census replaces the tree. Called on the walker's thread.
+    public func censusFinished(_ census: VolumeCensus, startedAt: Date, at: Double) {
+        let built = DiskTree.build(root: root, observations: census.observations)
+        var since: UInt64?
+        if watchesEvents, let known = store?.walkStart(), known.startedAt == startedAt.timeIntervalSince1970, known.eventID > 0 {
+            since = known.eventID
+        } else if watchesEvents {
+            fputs("loadmon: disk tree: no event id for this walk's start; changes made during it wait for the next walk\n", stderr)
+        }
+        install(built, since: since, at: at)
+        let view = publishable(now: at)
+        if let view {
+            occupancy.publish(problems: view.problems, largest: view.largest, census: census, at: at)
+            occupancy.attach(growth: view.growth, windowSeconds: view.window)
+        }
+        lock.lock()
+        stats.builtAt = at
+        lock.unlock()
+        fputs("loadmon: disk tree built: \(built.nodeCount) nodes, \(built.totalBytes) bytes, events from \(since.map(String.init) ?? "now")\n", stderr)
+        save(now: at)
+    }
+
+    func install(_ next: DiskTree, since: UInt64?, at: Double) {
+        lock.lock()
+        let old = stream
+        stream = nil
+        lock.unlock()
+        if let old { Self.close(old) }
+        lock.lock()
+        tree = next
+        generation += 1
+        pending = [:]
+        deferred = [:]
+        rewalk = [:]
+        lastListed = [:]
+        empty = []
+        dirty = true
+        growth.start(at: at)
+        if let since { lastEventID = max(lastEventID, since) }
+        // Never save 0: a stream started from 0 replays the volume's whole history.
+        if watchesEvents { lastEventID = max(lastEventID, since ?? FSEventsGetCurrentEventId()) }
+        let stopping = stopped
+        lock.unlock()
+        guard watchesEvents, !stopping else { return }
+        let started = openStream(since: since)
+        lock.lock()
+        stream = started
+        lock.unlock()
+    }
+
+    // MARK: Events
+
+    private func openStream(since: UInt64?) -> FSEventStreamRef? {
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        var streamContext = FSEventStreamContext(version: 0, info: context, retain: nil, release: nil, copyDescription: nil)
+        let callback: FSEventStreamCallback = { _, info, count, paths, flags, ids in
+            guard let info else { return }
+            let keeper = Unmanaged<DiskTreeKeeper>.fromOpaque(info).takeUnretainedValue()
+            let list = unsafeBitCast(paths, to: NSArray.self)
+            var batch: [(String, UInt32, UInt64)] = []
+            batch.reserveCapacity(count)
+            for index in 0..<count {
+                guard let path = list[index] as? String else { continue }
+                batch.append((path, flags[index], ids[index]))
+            }
+            keeper.received(batch)
+        }
+        // Directory events, not file events. The daemon's own writes are kept: they change the disk too.
+        let flags = FSEventStreamCreateFlags(kFSEventStreamCreateFlagUseCFTypes)
+        let start = since.map { FSEventStreamEventId($0) } ?? FSEventStreamEventId(kFSEventStreamEventIdSinceNow)
+        guard let created = FSEventStreamCreate(nil, callback, &streamContext, [root] as CFArray, start,
+                                                DiskTreeKeeper.latencySeconds, flags)
+        else {
+            fputs("loadmon: disk tree: cannot create the FSEvents stream\n", stderr)
+            return nil
+        }
+        FSEventStreamSetDispatchQueue(created, streamQueue)
+        guard FSEventStreamStart(created) else {
+            FSEventStreamInvalidate(created)
+            FSEventStreamRelease(created)
+            fputs("loadmon: disk tree: cannot start the FSEvents stream\n", stderr)
+            return nil
+        }
+        return created
+    }
+
+    private static func close(_ stream: FSEventStreamRef) {
+        FSEventStreamStop(stream)
+        FSEventStreamInvalidate(stream)
+        FSEventStreamRelease(stream)
+    }
+
+    /// FSEvents reports `/System/Volumes/Data` paths in their firmlinked form (`/Users/…`,
+    /// fact R4, checked 2026-12-07). A path outside the root is tried again with the mount prefixed.
+    func treePath(_ eventPath: String) -> String? {
+        var path = eventPath
+        while path.count > 1, path.hasSuffix("/") { path.removeLast() }
+        let prefix = root == "/" ? "/" : root + "/"
+        if path == root || path.hasPrefix(prefix) { return path }
+        guard mount != "/", !path.hasPrefix(mount + "/") else { return nil }
+        var mapped = path == "/" ? mount : mount + path
+        while mapped.count > 1, mapped.hasSuffix("/") { mapped.removeLast() }
+        return mapped == root || mapped.hasPrefix(prefix) ? mapped : nil
+    }
+
+    private func received(_ batch: [(path: String, flags: UInt32, id: UInt64)]) {
+        let started = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+        var walkAll = false
+        lock.lock()
+        for event in batch {
+            stats.events += 1
+            lastEventID = max(lastEventID, event.id)
+            if event.flags & UInt32(kFSEventStreamEventFlagHistoryDone) != 0 { continue }
+            if event.flags & UInt32(kFSEventStreamEventFlagEventIdsWrapped) != 0 { walkAll = true }
+            guard let path = treePath(event.path) else { continue }
+            if event.flags & UInt32(kFSEventStreamEventFlagMustScanSubDirs) != 0 {
+                rewalk[path] = min(rewalk[path] ?? event.id, event.id)
+            } else {
+                pending[path] = min(pending[path] ?? event.id, event.id)
+            }
+        }
+        if walkAll { rewalk[root] = min(rewalk[root] ?? lastEventID, lastEventID) }
+        if pending.count > DiskTreeKeeper.pendingLimit { overflow() }
+        stats.callbackNs &+= clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) &- started
+        lock.unlock()
+    }
+
+    /// Queues a directory as if FSEvents had named it. For tests and development.
+    func enqueue(_ path: String, id: UInt64 = 0, scanSubdirectories: Bool = false) {
+        received([(path, scanSubdirectories ? UInt32(kFSEventStreamEventFlagMustScanSubDirs) : 0, id)])
+    }
+
+    /// Too many directories queued: replace them with a bounded set of ancestors to re-walk.
+    /// Called under the lock.
+    private func overflow() {
+        stats.overflows += 1
+        var firstID = UInt64.max
+        var paths = Set<String>()
+        for (path, id) in pending {
+            paths.insert(path)
+            firstID = min(firstID, id)
+        }
+        for (path, entry) in deferred {
+            paths.insert(path)
+            firstID = min(firstID, entry.id)
+        }
+        paths = Self.ancestors(of: paths, root: root, limit: DiskTreeKeeper.overflowAncestors)
+        pending = [:]
+        deferred = [:]
+        for path in paths { rewalk[path] = min(rewalk[path] ?? firstID, firstID) }
+        fputs("loadmon: disk tree queue overflowed; re-walking \(paths.count) directories\n", stderr)
+    }
+
+    /// The paths replaced by ancestors until at most `limit` remain, none inside another.
+    static func ancestors(of paths: Set<String>, root: String, limit: Int) -> Set<String> {
+        var set = paths
+        while set.count > limit {
+            let longest = set.map { $0.count }.max() ?? 0
+            set = Set(set.map { $0.count == longest && $0 != root ? ($0 as NSString).deletingLastPathComponent : $0 })
+            set = set.filter { $0 == root || $0.hasPrefix(root == "/" ? "/" : root + "/") }
+            if set.isEmpty { return [root] }
+        }
+        let sorted = set.sorted()
+        var out = Set<String>()
+        var kept: [String] = []
+        for path in sorted {
+            if kept.contains(where: { path == $0 || path.hasPrefix($0 == "/" ? "/" : $0 + "/") }) { continue }
+            kept.append(path)
+            out.insert(path)
+        }
+        return out
+    }
+
+    /// The id to resume from: just before the oldest event not yet applied.
+    private var resumeID: UInt64 {
+        var oldest = UInt64.max
+        for id in pending.values { oldest = min(oldest, id) }
+        for entry in deferred.values { oldest = min(oldest, entry.id) }
+        for id in rewalk.values { oldest = min(oldest, id) }
+        guard oldest != UInt64.max else { return lastEventID }
+        return oldest > 0 ? oldest - 1 : 0
+    }
+
+    // MARK: Worker
+
+    private enum Work {
+        case list(String)
+        case walk(String)
+    }
+
+    private func work() {
+        _ = setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, IOPOL_THROTTLE)
+        while true {
+            lock.lock()
+            let stopping = stopped
+            lock.unlock()
+            if stopping { return }
+            if !drainOnce(now: Date().timeIntervalSince1970) {
+                Thread.sleep(forTimeInterval: DiskTreeKeeper.idleSeconds)
+            }
+        }
+    }
+
+    /// One worker pass: at most one second's worth of re-lists, or one re-walk, then the
+    /// periodic publish, save and trend. Returns whether there was work.
+    @discardableResult
+    func drainOnce(now: Double) -> Bool {
+        let startedNs = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        var batch: [Work] = []
+        lock.lock()
+        if tree != nil {
+            if let next = rewalk.min(by: { $0.value < $1.value }) {
+                rewalk.removeValue(forKey: next.key)
+                batch.append(.walk(next.key))
+            } else {
+                for (path, entry) in deferred where entry.due <= now {
+                    deferred.removeValue(forKey: path)
+                    pending[path] = min(pending[path] ?? entry.id, entry.id)
+                }
+                for (path, id) in pending.sorted(by: { $0.value < $1.value }) {
+                    guard batch.count < DiskTreeKeeper.relistsPerSecond else { break }
+                    pending.removeValue(forKey: path)
+                    if let last = lastListed[path], now - last < DiskTreeKeeper.relistGapSeconds {
+                        let due = last + DiskTreeKeeper.relistGapSeconds
+                        deferred[path] = (due, min(deferred[path]?.id ?? id, id))
+                    } else {
+                        batch.append(.list(path))
+                    }
+                }
+            }
+        }
+        lock.unlock()
+        for item in batch {
+            switch item {
+            case let .list(path): apply(path, now: now, wholeSubtree: false)
+            case let .walk(path): apply(path, now: now, wholeSubtree: true)
+            }
+        }
+        housekeeping(now: now)
+        lock.lock()
+        stats.workerNs &+= clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) &- startedNs
+        lock.unlock()
+        let listed = batch.contains { if case .list = $0 { return true } else { return false } }
+        if listed {
+            // At most `relistsPerSecond` re-lists in any second.
+            let left = 1 - (ProcessInfo.processInfo.systemUptime - startedAt)
+            if left > 0, watchesEvents { Thread.sleep(forTimeInterval: left) }
+        }
+        return !batch.isEmpty
+    }
+
+    /// Brings one directory up to date. `wholeSubtree` re-walks everything below it.
+    private func apply(_ path: String, now: Double, wholeSubtree: Bool) {
+        guard let found = lookup(path, now: now, listing: !wholeSubtree) else { return }
+        let gen = found.gen
+        let nodePath = found.nodePath
+        let folded = found.folded
+
+        if folded || (wholeSubtree && found.missing.isEmpty) {
+            walkReplace(found.node, path: nodePath, gen: gen, now: now)
+        } else if let first = found.missing.first {
+            let firstPath = (nodePath == "/" ? "" : nodePath) + "/" + first
+            lock.lock()
+            empty.remove(firstPath)
+            lock.unlock()
+            walkNew(parent: found.node, name: String(first), path: firstPath, gen: gen, now: now)
+        } else {
+            relist(found.node, path: nodePath, gen: gen, now: now)
+        }
+    }
+
+    /// Where `path` sits in the tree. No reference to the tree outlives the lock, so the
+    /// mutations that follow do not copy it.
+    private func lookup(_ path: String, now: Double, listing: Bool)
+        -> (node: DiskTree.Node, missing: [Substring], nodePath: String, folded: Bool, gen: Int)? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let found = tree?.locate(path), let nodePath = tree?.path(of: found.node),
+              let folded = tree?.isFolded(found.node) else { return nil }
+        if listing { lastListed[path] = now }
+        return (found.node, found.missing, nodePath, folded, generation)
+    }
+
+    private func record(_ path: String, _ delta: Int64, now: Double) {
+        guard delta != 0 else { return }
+        growth.record(path, delta: delta, at: now, root: root)
+        if dayDelta[path] == nil, dayDelta.count >= DiskTreeKeeper.dayPaths {
+            var key = path
+            while dayDelta[key] == nil, key != root, key.count > 1 { key = (key as NSString).deletingLastPathComponent }
+            dayDelta[key, default: 0] += delta
+        } else {
+            dayDelta[path, default: 0] += delta
+        }
+        dirty = true
+    }
+
+    private func walk(_ path: String) -> VolumeCensus {
+        lock.lock()
+        stats.walks += 1
+        lock.unlock()
+        return VolumeWalk.list(root: path, volumeID: volumeID, fs: fs)
+    }
+
+    private func walkReplace(_ node: DiskTree.Node, path: String, gen: Int, now: Double) {
+        let gone = !fs.exists(path)
+        let census = gone ? nil : walk(path)
+        lock.lock()
+        defer { lock.unlock() }
+        guard gen == generation, var current = tree, current.node(at: path) == node else { return }
+        tree = nil
+        let wasFolded = current.isFolded(node)
+        let before = current.bytes(node)
+        let delta = census.map { current.replace(node, with: $0.observations) } ?? current.remove(node)
+        tree = current
+        if let census, wasFolded {
+            // A folded leaf's old bytes have no breakdown, but its new ones do: charge each
+            // directory what it holds now and the leaf what it held, so growth names the place.
+            record(path, -Int64(bitPattern: before), now: now)
+            for observation in census.observations { record(observation.directory, Int64(bitPattern: observation.bytes), now: now) }
+        } else {
+            record(path, delta, now: now)
+        }
+    }
+
+    private func walkNew(parent: DiskTree.Node, name: String, path: String, gen: Int, now: Double) {
+        guard fs.exists(path) else { return }
+        let census = walk(path)
+        let bytes = census.observations.reduce(UInt64(0)) { $0 &+ $1.bytes }
+        lock.lock()
+        defer { lock.unlock() }
+        guard gen == generation, var current = tree else { return }
+        guard bytes > 0 else {
+            if empty.count >= DiskTreeKeeper.emptyMemo { empty.removeAll(keepingCapacity: true) }
+            empty.insert(path)
+            return
+        }
+        tree = nil
+        let node = current.ensure(parent, [Substring(name)])
+        current.replace(node, with: census.observations)
+        tree = current
+        // Everything below was absent: each directory grew by what it holds.
+        for observation in census.observations { record(observation.directory, Int64(bitPattern: observation.bytes), now: now) }
+    }
+
+    private func relist(_ node: DiskTree.Node, path: String, gen: Int, now: Double) {
+        lock.lock()
+        stats.relists += 1
+        lock.unlock()
+        guard let entries = fs.readDir(path) else {
+            if !fs.exists(path) {
+                lock.lock()
+                defer { lock.unlock() }
+                guard gen == generation, var current = tree, current.node(at: path) == node else { return }
+                tree = nil
+                let delta = current.remove(node)
+                tree = current
+                record(path, delta, now: now)
+            }
+            return
+        }
+        var bytes: UInt64 = 0
+        var count: UInt32 = 0
+        var directories = Set<String>()
+        for entry in entries where !entry.blocked {
+            if entry.isDirectory {
+                directories.insert(entry.name)
+                continue
+            }
+            count &+= 1
+            // A hard link's bytes are split between its names: a re-list cannot know which name
+            // the census charged (it charges the first in walk order), and must not count it twice.
+            bytes &+= entry.bytes / UInt64(max(1, entry.linkCount ?? 1))
+        }
+        let prefix = path == "/" ? "/" : path + "/"
+        var unseen: [String] = []
+        lock.lock()
+        guard gen == generation, var current = tree, current.node(at: path) == node else {
+            lock.unlock()
+            return
+        }
+        tree = nil
+        for child in current.children(node) {
+            let label = current.name[Int(child)]
+            guard !directories.contains(label) else { continue }
+            let delta = current.remove(child)
+            record(prefix + label, delta, now: now)
+        }
+        for label in directories.sorted() where current.child(node, named: label) == nil && !empty.contains(prefix + label) {
+            unseen.append(label)
+        }
+        let delta = current.setOwn(node, bytes: bytes, files: count)
+        tree = current
+        record(path, delta, now: now)
+        lock.unlock()
+        // A directory moved in from elsewhere brings no events from inside it.
+        for label in unseen.prefix(DiskTreeKeeper.newChildWalks) {
+            walkNew(parent: node, name: label, path: prefix + label, gen: gen, now: now)
+        }
+    }
+
+    // MARK: Publishing, saving, trend
+
+    struct Publishable {
+        var problems: OccupancyNode
+        var largest: [String: [DirectoryLargest]]
+        var growth: [DirectoryObservation]
+        var window: Double
+    }
+
+    private func publishable(now: Double) -> Publishable? {
+        let bases = occupancy.excerptBases
+        lock.lock()
+        defer { lock.unlock() }
+        guard let current = tree else { return nil }
+        dirty = false
+        lastPublish = now
+        let window = growth.window(now: now)
+        return Publishable(
+            problems: current.problems(cutoff: DirectoryRanker.problemCutoff),
+            largest: current.largest(bases: bases, depth: OccupancyTree.excerptDepth, limit: OccupancyTree.excerptRows),
+            growth: window.net.filter { $0.value > 0 }.map { DirectoryObservation(directory: $0.key, bytes: UInt64($0.value)) },
+            window: window.seconds
+        )
+    }
+
+    func housekeeping(now: Double) {
+        lock.lock()
+        let due = tree != nil && now - lastPublish >= DiskTreeKeeper.publishSeconds
+        let saveDue = tree != nil && now - lastSave >= DiskTreeKeeper.saveSeconds
+        lastListed = lastListed.filter { now - $0.value < DiskTreeKeeper.relistGapSeconds }
+        lock.unlock()
+        if due, let view = publishable(now: now) {
+            occupancy.update(problems: view.problems, largest: view.largest, at: now)
+            occupancy.attach(growth: view.growth, windowSeconds: view.window)
+        }
+        if saveDue { save(now: now) }
+        trend(now: now)
+    }
+
+    /// Writes the tree and the id to resume from. The id is taken first: an event that arrives
+    /// while the tree is encoded is replayed after a restart rather than lost.
+    func save(now: Double) {
+        guard let store else { return }
+        lock.lock()
+        guard let current = tree else {
+            lock.unlock()
+            return
+        }
+        let resume = resumeID
+        lastSave = now
+        lock.unlock()
+        do {
+            let size = try store.save(current, meta: DiskTreeStore.Meta(
+                root: root, volume: volumeID, savedAt: now, eventID: resume,
+                volumeUUID: watchesEvents ? (Self.volumeUUID(root) ?? "") : "", nodes: current.nodeCount,
+                bytes: current.totalBytes))
+            lock.lock()
+            stats.savedAt = now
+            stats.savedBytes = size
+            lock.unlock()
+            fputs("loadmon: disk tree saved: \(current.nodeCount) nodes in \(size) bytes, resume after event \(resume)\n", stderr)
+        } catch {
+            fputs("loadmon: cannot save disk tree: \(error)\n", stderr)
+        }
+    }
+
+    private func trend(now: Double) {
+        let day = Int64((now / DiskTreeKeeper.secondsPerDay).rounded(.down))
+        lock.lock()
+        guard let current = tree, let sink = trendSink, trendDay.map({ $0 < day }) ?? true else {
+            lock.unlock()
+            return
+        }
+        trendDay = day
+        let rows = DiskTrend.select(current, changes: dayDelta)
+        dayDelta = [:]
+        lock.unlock()
+        sink(day, rows)
+    }
+
+    // MARK: Reads
+
+    /// The growth window: its span and the cut tree of net growth (section 16.4).
+    public func growthTree(now: Double, cutoff: Double) -> (seconds: Double, tree: OccupancyNode) {
+        lock.lock()
+        let window = growth.window(now: now)
+        lock.unlock()
+        return (window.seconds, DiskGrowth.tree(window.net, windowSeconds: window.seconds, cutoff: cutoff))
+    }
+
+    /// The specific directories that grew over the window, for `disk_writer` (section 16.5).
+    public func growing(now: Double) -> GrowthSnapshot? {
+        let window = growthTree(now: now, cutoff: DirectoryRanker.problemCutoff)
+        let dirs = DiskGrowth.growing(window.tree, limit: DiskLinks.growingLimit)
+            .map { GrowingDirectory(path: $0.path, bytes: $0.bytes) }
+        return GrowthSnapshot(seconds: window.seconds, directories: dirs) { [weak self] path in
+            self?.treePath(path) ?? path
+        }
+    }
+
+    /// The problems cut below any directory the tree holds, for `path=` queries on directories
+    /// the published cut left out.
+    public func problems(at path: String) -> OccupancyNode? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let current = tree, let node = current.node(at: path) else { return nil }
+        return current.problems(cutoff: DirectoryRanker.problemCutoff, from: node)
+    }
+
+    /// Converts a kernel path (`/Users/…`) to the tree's data-volume form.
+    public func dataVolumeForm(_ path: String) -> String {
+        treePath(path) ?? path
+    }
+}
+
+/// The saved tree and the stream position it was saved at. Two files in the census directory:
+/// the compressed tree, then its metadata. A tree without matching metadata is not used.
+struct DiskTreeStore {
+    struct Meta: Codable, Equatable {
+        var root: String
+        var volume: VolumeID
+        var savedAt: Double
+        var eventID: UInt64
+        var volumeUUID: String
+        var nodes: Int
+        var bytes: UInt64
+    }
+
+    struct WalkStart: Codable, Equatable {
+        var startedAt: Double
+        var eventID: UInt64
+    }
+
+    let directory: URL
+    let root: String
+    let volume: VolumeID
+
+    var treeURL: URL { directory.appendingPathComponent("tree.bin") }
+    var metaURL: URL { directory.appendingPathComponent("tree.plist") }
+    var walkStartURL: URL { directory.appendingPathComponent("walk-start.plist") }
+
+    func walkStart() -> WalkStart? {
+        guard let data = try? Data(contentsOf: walkStartURL) else { return nil }
+        return try? PropertyListDecoder().decode(WalkStart.self, from: data)
+    }
+
+    func saveWalkStart(_ start: WalkStart) throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let encoder = PropertyListEncoder()
+        encoder.outputFormat = .binary
+        try encoder.encode(start).write(to: walkStartURL, options: .atomic)
+    }
+
+    func load() throws -> (DiskTree, Meta)? {
+        guard FileManager.default.fileExists(atPath: metaURL.path),
+              FileManager.default.fileExists(atPath: treeURL.path) else { return nil }
+        let meta = try PropertyListDecoder().decode(Meta.self, from: Data(contentsOf: metaURL))
+        guard meta.root == root, meta.volume == volume else { return nil }
+        let tree = try DiskTree.decoded(Data(contentsOf: treeURL))
+        guard tree.root == root, tree.nodeCount == meta.nodes else { return nil }
+        return (tree, meta)
+    }
+
+    /// Returns the compressed size.
+    func save(_ tree: DiskTree, meta: Meta) throws -> Int {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let data = try tree.encoded()
+        try data.write(to: treeURL, options: .atomic)
+        let encoder = PropertyListEncoder()
+        encoder.outputFormat = .binary
+        try encoder.encode(meta).write(to: metaURL, options: .atomic)
+        return data.count
+    }
+}

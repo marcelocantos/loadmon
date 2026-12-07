@@ -190,6 +190,35 @@ public enum LoadmonAPI {
         ])
     }
 
+    /// Net growth by directory over the window the disk tree covers (section 16.4), in the
+    /// shape Sentinel reads. Rows below the root collapse as in `/v1/directories/problems`.
+    public static func growthReply(windowSeconds: Double, tree: OccupancyNode, query: [String: String]) -> APIReply {
+        guard let cutoff = cutoff(from: query) else { return bad("bad query") }
+        var rows = tree
+        rows.children = tree.children.map(collapseChain)
+        func node(_ item: OccupancyNode) -> [String: Any] {
+            [
+                "path": item.path,
+                "bytes": NSNumber(value: item.bytes),
+                "bytes_per_sec": item.bytesPerSec,
+                "share": item.share,
+                "child_count": item.childCount ?? item.children.count,
+                "children": item.children.map(node),
+            ]
+        }
+        return jsonReply([
+            "measure": "directory_io_bytes",
+            "window_seconds": windowSeconds,
+            "cutoff": cutoff,
+            "bytes": NSNumber(value: tree.bytes),
+            "bytes_per_sec": tree.bytesPerSec,
+            "tree": node(rows),
+        ])
+    }
+
+    /// The `cutoff` a growth query asks for, or nil when it is malformed.
+    public static func growthCutoff(_ query: [String: String]) -> Double? { cutoff(from: query) }
+
     /// Directories whose stored bytes cover the cutoff at each level.
     /// `bytes_per_sec` on a node is recent I/O under that directory, stamped by the sweep.
     private static func directoryProblems(disk: OccupancyView?, query: [String: String]) -> APIReply {
@@ -237,6 +266,7 @@ public enum LoadmonAPI {
         } else {
             body["measured_at"] = NSNull()
         }
+        if let updatedAt = disk.updatedAt { body["updated_at"] = updatedAt }
         return jsonReply(body)
     }
 
@@ -271,10 +301,27 @@ public enum LoadmonAPI {
             )
             var json = occupancyNodeJSON(node, levels: 2)
             json["omitted"] = kept.omitted
-            json["child_count"] = located.node.children.count
+            json["child_count"] = located.node.childCount ?? located.node.children.count
             return json
         }
-        return occupancyNodeJSON(root, levels: levels)
+        var rows = root
+        rows.children = root.children.map(collapseChain)
+        return occupancyNodeJSON(rows, levels: levels)
+    }
+
+    /// Section 16.6: while a row has a child holding at least `chainShare` of its bytes, the row
+    /// shown is that child, with its real path and its own bytes. The share scales with it, so it
+    /// stays the row's fraction of its parent's level. Applied to every row below the root.
+    public static func collapseChain(_ node: OccupancyNode) -> OccupancyNode {
+        var current = node
+        while current.bytes > 0, let top = current.children.max(by: { $0.bytes < $1.bytes }),
+              Double(top.bytes) >= DirectoryRanker.chainShare * Double(current.bytes) {
+            let share = current.share * Double(top.bytes) / Double(current.bytes)
+            current = top
+            current.share = share
+        }
+        current.children = current.children.map(collapseChain)
+        return current
     }
 
     private static func occupancyNodeJSON(_ node: OccupancyNode, levels: Int?) -> [String: Any] {
@@ -291,7 +338,7 @@ public enum LoadmonAPI {
             "bytes": NSNumber(value: node.bytes),
             "share": node.share,
             "bytes_per_sec": node.bytesPerSec,
-            "child_count": node.children.count,
+            "child_count": node.childCount ?? node.children.count,
             "omitted": 0,
             "children": children,
         ]
@@ -312,7 +359,8 @@ public enum LoadmonAPI {
                 bytes: node.bytes,
                 share: node.share,
                 bytesPerSec: node.bytesPerSec,
-                children: node.children
+                children: node.children,
+                childCount: node.childCount
             )
             if below > node.bytes {
                 hidden.append(shallow)

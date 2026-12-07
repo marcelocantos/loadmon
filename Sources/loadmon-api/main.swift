@@ -105,6 +105,7 @@ do {
 
 let occupancy = OccupancyTree()
 var walker: OccupancyWalker?
+var keeper: DiskTreeKeeper?
 let walkRoot = argumentValue("--disk-walk-root")
 if !CommandLine.arguments.contains("--no-disk-walk") {
     // `--disk-walk-root` and `--census-request-gap` are for the journeys: a small tree, and a
@@ -112,18 +113,29 @@ if !CommandLine.arguments.contains("--no-disk-walk") {
     if let gap = argumentValue("--census-request-gap").flatMap(Double.init), gap >= 0 { OccupancyWalker.requestGap = gap }
     if let volume = VolumeMount.containing(walkRoot ?? home) {
         let cache = URL(fileURLWithPath: dataDirectory, isDirectory: true).appendingPathComponent("census", isDirectory: true)
-        let started = OccupancyWalker(tree: occupancy, root: walkRoot ?? volume.mount, volumeID: volume.id,
-                                      cacheDirectory: cache)
+        let root = walkRoot ?? volume.mount
+        let started = OccupancyWalker(tree: occupancy, root: root, volumeID: volume.id, cacheDirectory: cache)
         walker = started
         daemon.detector.onDiskWorse { level in started.request(reason: "disk level \(level.rawValue)") }
+        // Section 16: the census builds a tree that FSEvents keeps current between walks.
+        let tree = DiskTreeKeeper(root: root, mount: volume.mount, volumeID: volume.id, occupancy: occupancy,
+                                  storeDirectory: cache)
+        started.onCensus = { census, startedAt, at in tree.censusFinished(census, startedAt: startedAt, at: at) }
+        started.onWalkStart = { startedAt in tree.walkStarted(startedAt) }
+        tree.onWalkNeeded { reason in started.request(reason: reason) }
+        tree.onTrend(lastStoredDay: daemon.database.lastTrendDay()) { day, rows in daemon.saveTrend(day: day, rows: rows) }
+        daemon.detector.onGrowth { now in tree.growing(now: now) }
+        keeper = tree
     } else {
         fputs("loadmon-api: no volume for \(home)\n", stderr)
     }
 }
 let walking = walker != nil
 
-let api = DaemonAPI(daemon: daemon, disk: { walking ? occupancy.view() : nil })
-let server = LoadmonServer(request: { request in api.reply(request) })
+var api = DaemonAPI(daemon: daemon, disk: { walking ? occupancy.view() : nil })
+api.diskKeeper = keeper
+let routes = api
+let server = LoadmonServer(request: { request in routes.reply(request) })
 let port: UInt16
 do {
     port = try server.start(host: address.host, port: address.port)
@@ -168,6 +180,7 @@ if walking, !development, walkRoot == nil {
         probe.start()
     }
 }
+keeper?.start()
 walker?.start()
 fputs("loadmon-api \(version) listening on \(address.host):\(port) data \(dataDirectory)\(development ? " (development)" : "")\n", stderr)
 
@@ -178,6 +191,7 @@ for number in [SIGTERM, SIGINT] {
     source.setEventHandler {
         server.stop()
         walker?.stop()
+        keeper?.stop()
         daemon.stop()
         walker?.waitForStop()
         exit(0)

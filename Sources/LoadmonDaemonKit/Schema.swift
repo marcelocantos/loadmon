@@ -7,7 +7,26 @@ import Foundation
 /// Never edit a step that has shipped; add the next one.
 enum Schema {
     static let steps: [String] = [stepOne, stepTwo, stepThree, stepFour, stepFive, stepSix, stepSeven, stepEight, stepNine,
-                                  "ALTER TABLE sys_5s ADD COLUMN external_disk_io REAL;", stepEleven, stepTwelve, stepThirteen]
+                                  "ALTER TABLE sys_5s ADD COLUMN external_disk_io REAL;", stepEleven, stepTwelve, stepThirteen,
+                                  stepFourteen]
+
+    /// The disk tree's daily trend (section 16.4). A path is stored as its parent's id and its
+    /// name, so a day of new paths costs a name each, not a whole path twice (path and index).
+    /// `parent` 0 is the top level.
+    private static let stepFourteen = """
+        CREATE TABLE dir_path (
+          id INTEGER PRIMARY KEY,
+          parent INTEGER NOT NULL CHECK (parent >= 0),
+          name TEXT NOT NULL,
+          UNIQUE (parent, name)
+        );
+        CREATE TABLE dir_day (
+          day INTEGER NOT NULL,
+          path_id INTEGER NOT NULL REFERENCES dir_path(id),
+          bytes INTEGER NOT NULL,
+          PRIMARY KEY (path_id, day)
+        ) WITHOUT ROWID;
+        """
 
     private static let stepEleven = """
         ALTER TABLE sys_5s ADD COLUMN internal_disk_used REAL;

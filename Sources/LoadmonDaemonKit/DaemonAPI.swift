@@ -18,6 +18,8 @@ public struct DaemonAPI {
     public let disk: () -> OccupancyView?
     let docker: DockerContainers
     let guests: GuestReports
+    /// The incrementally maintained disk tree (section 16), when the daemon walks the disk.
+    public var diskKeeper: DiskTreeKeeper?
 
     public init(daemon: Daemon, disk: @escaping () -> OccupancyView?) {
         self.daemon = daemon
@@ -68,9 +70,11 @@ public struct DaemonAPI {
         case "/v1/pressure":
             return pressure()
         case "/v1/directories", "/v1/directories/growth", "/v1/directories/problems":
+            if let reply = diskRoute(path: path, query: query, now: now) { return reply }
             return LoadmonAPI.reply(method: method, target: target,
                                     disk: path == "/v1/directories/problems" ? disk() : nil, now: now)
         default:
+            if let reply = diskRoute(path: path, query: query, now: now) { return reply }
             if let reply = workloadRoute(path: path, query: query, now: now) { return reply }
             if let reply = incidentRoute(path: path, query: query, now: now) { return reply }
             if let reply = profileRoute(path: path, query: query) { return reply }
@@ -258,6 +262,8 @@ public struct DaemonAPI {
                 "/v1/directories",
                 "/v1/directories/growth",
                 "/v1/directories/problems",
+                "/v1/directories/trend?path=&days=",
+                "/v1/directories/tree",
             ],
         ]
     }

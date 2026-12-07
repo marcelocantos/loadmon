@@ -751,6 +751,8 @@ public enum DirectoryRanker {
     public static let maxRows = 12
     /// A file is named on the row only when it is at least half of that row's bytes.
     public static let fileCallout = 0.5
+    /// A row whose largest child holds at least this share of its bytes is shown as that child (16.6).
+    public static let chainShare = 0.95
 
     /// Prefixes that are never a useful answer by themselves.
     public static let alwaysExpand: Set<String> = [
@@ -817,7 +819,7 @@ public enum DirectoryRanker {
             let childShare = level > 0 ? Double(kid.node.subtree) / Double(level) : 0
             return prune(path: childPath, node: kid.node, cutoff: cutoff, share: childShare)
         }
-        return DirectoryProblem(path: path, bytes: node.subtree, share: share, children: children, childCount: children.count)
+        return DirectoryProblem(path: path, bytes: node.subtree, share: share, children: children, childCount: kids.count)
     }
 
     /// The last directory in a run of single-child wrappers. A wrapper has one child,
