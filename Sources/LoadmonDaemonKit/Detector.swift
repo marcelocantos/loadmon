@@ -32,6 +32,12 @@ public final class Detector: @unchecked Sendable {
     private var threads: [String: (thread: T3Thread?, polledAt: Double, idleSince: Double?)] = [:]
     private var polling = Set<String>()
     private var tickSeconds: Double
+    /// Processes from the latest sample, for the memory rule. Empty until the first tick that has one.
+    private var memoryProcesses: [MemoryProcess] = []
+    /// Arguments already read for the open offender. A failed read is tried once more.
+    private var offenderArguments: (pid: Int32, value: ProcessArguments, reads: Int)?
+    /// `KERN_PROCARGS2` for the one pid the memory rule names. Tests replace it.
+    public var readOffenderArguments: @Sendable (Int32) -> ProcessArguments? = { KernelProbe.argumentList(pid: $0) }
     /// The disk level at the last evaluation; a change is a hint to Sentinel.
     private var diskLevel: SystemState.Disk?
     /// Called, outside the lock, when the disk level rises to `low` or `critical`: the daemon
@@ -107,6 +113,42 @@ public final class Detector: @unchecked Sendable {
             samples.removeFirst(samples.prefix { $0.ts < horizon }.count)
         }
         lock.unlock()
+    }
+
+    /// The memory rule, on this sample. Opens or refreshes one incident within the sample that
+    /// crossed, and reads the offender's arguments once while that pid is in the sample.
+    public func observeMemory(_ processes: [MemoryProcess]) {
+        let config = configFile.config
+        lock.lock()
+        memoryProcesses = processes
+        guard let now = samples.last?.ts else {
+            lock.unlock()
+            return
+        }
+        let outcome = memoryRule(rules: config.rules, scope: config.scope)
+        var evaluation = Evaluation(system: system, findings: [], clears: [], loaded: [])
+        mergeMemory(outcome, into: &evaluation)
+        var only: Set<RuleName> = [.memory]
+        if outcome.finding != nil { only.insert(.unattributed) }
+        var step = book.step(now: now, evaluation: evaluation, live: Set(processes.map(\.workload)),
+                             rules: config.rules, only: only)
+        if let offender = outcome.offender {
+            let args = arguments(for: offender)
+            let row = EvidenceProcess(
+                id: offender.id, pid: offender.pid, name: TextSafety.clean(offender.name),
+                cpuCores: 0, memBytes: offender.memBytes, writtenBytes: 0,
+                cwd: TextSafety.clean(offender.cwd), argv: args.arguments, argvTruncated: args.truncated)
+            for index in step.changed.indices where step.changed[index].isOpen && step.changed[index].rule == .memory
+                && step.changed[index].workload == offender.workload {
+                step.changed[index].processes = [row]
+                book.setProcesses(step.changed[index].id, [row])
+            }
+        }
+        let senPath = config.senPath
+        lock.unlock()
+        guard !step.changed.isEmpty else { return }
+        persist(step.changed, step.events)
+        hints.send(SentinelHint.hints(for: step.events), senPath: senPath)
     }
 
     /// One fold: evaluate, step the incidents, hint Sentinel about what changed.
@@ -203,6 +245,8 @@ public final class Detector: @unchecked Sendable {
                               scope: config.scope, dev: config.dev, levelSince: levelSince,
                               profiles: views, profileConfig: pc, alerts: alerts)
         var evaluation = Rules.evaluate(input)
+        let memory = memoryRule(rules: config.rules, scope: config.scope)
+        mergeMemory(memory, into: &evaluation)
         // A project incident stands while its alert does, and clears when the alert is gone.
         let alertKeys = Set(alerts.map(\.key))
         var projectKeys = alertKeys
@@ -234,7 +278,10 @@ public final class Detector: @unchecked Sendable {
         for index in step.changed.indices where step.changed[index].isOpen {
             let incident = step.changed[index]
             guard let key = incident.workload else { continue }
-            let rows = processes(key, incident.rule.dimension, incident.evidence.window)
+            var rows = processes(key, incident.rule.dimension, incident.evidence.window)
+            if incident.rule == .memory {
+                rows = keepingArguments(rows, prior: incident.processes, offender: memory.offender)
+            }
             step.changed[index].processes = rows
             book.setProcesses(incident.id, rows)
         }
@@ -248,6 +295,63 @@ public final class Detector: @unchecked Sendable {
         if !profileStep.completed.isEmpty { persistRuns(profileStep.completed) }
         for project in profileStep.measure { startMeasure(project) }
         for key in toPoll { poll(key) }
+    }
+
+    /// Called under `lock`.
+    private func memoryRule(rules: RuleConfig, scope: ScopeConfig) -> MemoryOutcome {
+        Rules.memoryOutcome(samples: samples, processes: memoryProcesses, ramBytes: ramBytes,
+                            rules: rules, scope: scope, tickSeconds: tickSeconds)
+    }
+
+    /// Puts the memory finding into a full evaluation, and clears `unattributed` while it fires
+    /// so a one-sample runaway is not also reported as unexplained. Called under `lock`.
+    private func mergeMemory(_ outcome: MemoryOutcome, into evaluation: inout Evaluation) {
+        let openMemory = book.open.keys.filter { $0.rule == .memory }
+        if let finding = outcome.finding {
+            evaluation.findings.removeAll { $0.rule == .unattributed }
+            evaluation.findings.append(finding)
+            evaluation.clears.insert(PairKey(workload: nil, rule: .unattributed))
+            for pair in openMemory where pair != finding.pair { evaluation.clears.insert(pair) }
+        } else {
+            for pair in openMemory { evaluation.clears.insert(pair) }
+        }
+    }
+
+    /// The offender's arguments, read at most twice while the pid is alive. Called under `lock`.
+    private func arguments(for offender: MemoryProcess) -> ProcessArguments {
+        if let have = offenderArguments, have.pid == offender.pid, !have.value.arguments.isEmpty || have.reads >= 2 {
+            return have.value
+        }
+        if let saved = book.open.values.lazy.compactMap({ incident -> EvidenceProcess? in
+            guard incident.rule == .memory else { return nil }
+            return incident.processes.first { $0.pid == offender.pid && !$0.argv.isEmpty }
+        }).first {
+            let value = ProcessArguments(arguments: saved.argv, truncated: saved.argvTruncated)
+            offenderArguments = (offender.pid, value, 1)
+            return value
+        }
+        let value = readOffenderArguments(offender.pid) ?? ProcessArguments(arguments: [], truncated: false)
+        let previous = offenderArguments?.pid == offender.pid ? offenderArguments?.reads ?? 0 : 0
+        offenderArguments = (offender.pid, value, previous + 1)
+        return value
+    }
+
+    /// The fold's heaviest-process list has no arguments. Keep the ones captured on the tick,
+    /// including an offender that has already exited and dropped out of the list.
+    private func keepingArguments(_ rows: [EvidenceProcess], prior: [EvidenceProcess], offender: MemoryProcess?) -> [EvidenceProcess] {
+        var merged = rows.map { row -> EvidenceProcess in
+            guard let saved = prior.first(where: { $0.pid == row.pid && !$0.argv.isEmpty }) else { return row }
+            var copy = row
+            copy.argv = saved.argv
+            copy.argvTruncated = saved.argvTruncated
+            return copy
+        }
+        for saved in prior.reversed() where !merged.contains(where: { $0.pid == saved.pid }) {
+            let keep = !saved.argv.isEmpty || saved.pid == offender?.pid
+            if keep { merged.insert(saved, at: 0) }
+        }
+        if merged.count > Detector.evidenceProcesses { merged = Array(merged.prefix(Detector.evidenceProcesses)) }
+        return merged
     }
 
     // MARK: Profiles (section 24)

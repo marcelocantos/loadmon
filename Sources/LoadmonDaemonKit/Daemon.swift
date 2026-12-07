@@ -813,6 +813,15 @@ public final class Daemon: @unchecked Sendable {
         // history, but don't write a system row whose free space was not measured.
         if volume != nil { appendCapture(sample.capturePayload(), to: systemCapture) }
         detector.record(sample, diskMeasured: volume != nil)
+        // Before the fold: a runaway opens on this sample, not at the next minute. While the
+        // process list is blocked there is no process to name, so the rule waits for the next list.
+        if let result {
+            let snapshots = result.processes.filter(\.measured).map { process in
+                MemoryProcess(workload: process.workload, pid: process.id.pid, name: process.name,
+                              memBytes: process.usage.memBytes, cwd: process.cwd, id: process.id.key.text)
+            }
+            detector.observeMemory(snapshots)
+        }
         foldIfDue(now: now)
     }
 

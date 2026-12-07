@@ -25,6 +25,8 @@ public enum RuleName: String, Sendable, CaseIterable {
     case cpuRunaway = "cpu_runaway"
     case memPressure = "mem_pressure"
     case memGrowth = "mem_growth"
+    /// One sample: a footprint past a share of RAM, pressure level 2, or a swap jump.
+    case memory
     case diskWriter = "disk_writer"
     /// A project kept space after its runs (section 24.4). Its workload is `project:<path>`.
     case diskRetained = "disk_retained"
@@ -34,7 +36,7 @@ public enum RuleName: String, Sendable, CaseIterable {
     public var dimension: Dimension {
         switch self {
         case .orphan, .cpuContention, .cpuRunaway, .unattributed: return .cpu
-        case .memPressure, .memGrowth: return .mem
+        case .memPressure, .memGrowth, .memory: return .mem
         case .diskWriter, .diskRetained: return .written
         }
     }
@@ -295,12 +297,57 @@ public struct Evaluation: Sendable {
     public var quiet: [Quiet] = []
 }
 
+/// Thresholds for the one-sample `memory` rule. A profile cannot quiet it.
+public enum MemoryRule {
+    /// A process, or one workload's processes together, at or above this share of physical memory.
+    public static let ramShare = 0.5
+    /// Swap growth, in GiB, since the previous sample. Zero disables that trigger.
+    public static let swapGrowthGiB = 4.0
+    /// Argument vector stored on the incident: how many arguments, and how long each may be.
+    public static let maxArguments = 64
+    public static let maxArgumentBytes = 1024
+    /// The whole stored vector, in bytes of the cleaned strings.
+    public static let maxArgumentListBytes = 8192
+    /// A `KERN_PROCARGS2` block larger than this is not read. The incident still names the pid.
+    public static let maxProbeBytes = 2 * 1024 * 1024
+}
+
+/// One process as the memory rule sees it on a single sample.
+public struct MemoryProcess: Equatable, Sendable {
+    public var workload: String
+    public var pid: Int32
+    public var name: String
+    public var memBytes: UInt64
+    public var cwd: String
+    public var id: String
+
+    public init(workload: String, pid: Int32, name: String, memBytes: UInt64, cwd: String = "", id: String = "") {
+        self.workload = workload
+        self.pid = pid
+        self.name = name
+        self.memBytes = memBytes
+        self.cwd = cwd
+        self.id = id
+    }
+}
+
+/// The memory rule's finding for this sample, and the process it names.
+public struct MemoryOutcome: Equatable, Sendable {
+    public var finding: Finding?
+    public var offender: MemoryProcess?
+
+    public init(finding: Finding? = nil, offender: MemoryProcess? = nil) {
+        self.finding = finding
+        self.offender = offender
+    }
+}
+
 public enum Rules {
     static let gib = 1024.0 * 1024 * 1024
     /// A fold boundary this close to a window's edge still meets the window.
     static let windowEdgeSlop = 0.5
-    /// The rules a profile can quiet: the ones about a burst's size. `orphan` (cleanup) and
-    /// `mem_pressure` (the machine's own state) are never quieted.
+    /// The rules a profile can quiet: the ones about a burst's size. `orphan` (cleanup),
+    /// `mem_pressure` and `memory` (the machine's own state) are never quieted.
     public static let profiled: Set<RuleName> = [.diskWriter, .cpuContention, .cpuRunaway, .memGrowth]
 
     public static func evaluate(_ input: RuleInput) -> Evaluation {
@@ -692,6 +739,85 @@ public enum Rules {
         let points = samples.filter { $0.ts >= since && $0.diskMeasured }
         guard let first = points.first, let last = points.last else { return 0 }
         return max(0, Double(first.diskFreeBytes) - Double(last.diskFreeBytes))
+    }
+
+    /// The one-sample memory rule. It is not part of `evaluate`: that runs at the fold, and a
+    /// runaway has to open an incident on the sample that crosses. Any one trigger is enough.
+    /// With no process to name, it does not fire.
+    public static func memoryOutcome(samples: [SysPoint], processes: [MemoryProcess], ramBytes: UInt64,
+                                     rules: RuleConfig, scope: ScopeConfig, tickSeconds: Double) -> MemoryOutcome {
+        let eligible = processes.filter { scope.includes($0.workload) }
+        guard let latest = samples.last, !eligible.isEmpty else { return MemoryOutcome() }
+        let share = rules.memoryRAMShare * Double(ramBytes)
+        func over(_ bytes: UInt64) -> Bool { share > 0 && Double(bytes) >= share }
+        // Higher footprint wins. The same footprint keeps the lower pid, so the choice is stable.
+        func heaviest(_ list: [MemoryProcess]) -> MemoryProcess? {
+            list.max { a, b in
+                if a.memBytes != b.memBytes { return a.memBytes < b.memBytes }
+                return a.pid > b.pid
+            }
+        }
+        var byWorkload: [String: [MemoryProcess]] = [:]
+        for process in eligible { byWorkload[process.workload, default: []].append(process) }
+
+        let processHit = heaviest(eligible.filter { over($0.memBytes) })
+        var workloadHit: (sum: UInt64, process: MemoryProcess)?
+        for members in byWorkload.values {
+            let sum = members.reduce(UInt64(0)) { $0 &+ $1.memBytes }
+            guard over(sum), let top = heaviest(members) else { continue }
+            let better = workloadHit.map { have in
+                sum > have.sum || (sum == have.sum && (top.memBytes > have.process.memBytes
+                    || (top.memBytes == have.process.memBytes && top.pid < have.process.pid)))
+            } ?? true
+            if better { workloadHit = (sum, top) }
+        }
+
+        let pressureOver = latest.memPressure >= rules.memWarnLevel
+        let previous = samples.count >= 2 ? samples[samples.count - 2].swapBytes : nil
+        let growth: UInt64 = previous.map { latest.swapBytes > $0 ? latest.swapBytes &- $0 : 0 } ?? 0
+        let swapOver = rules.memorySwapGrowthGiB > 0 && Double(growth) >= rules.memorySwapGrowthGiB * gib
+
+        let named: MemoryProcess
+        if let processHit {
+            named = processHit
+        } else if let workloadHit {
+            named = workloadHit.process
+        } else if pressureOver || swapOver {
+            let positive = eligible.filter { $0.memBytes > 0 }
+            guard let top = heaviest(positive.isEmpty ? eligible : positive) else { return MemoryOutcome() }
+            named = top
+        } else {
+            return MemoryOutcome()
+        }
+        let workloadSum = byWorkload[named.workload]?.reduce(UInt64(0)) { $0 &+ $1.memBytes } ?? named.memBytes
+        let footprintOver = over(named.memBytes) || over(workloadSum)
+        let critical = latest.memPressure >= rules.memCriticalLevel || (ramBytes > 0 && named.memBytes >= ramBytes)
+        var parts: [String] = []
+        let ofRAM = ramBytes > 0 ? Double(named.memBytes) / Double(ramBytes) : 0
+        if over(named.memBytes) {
+            parts.append("its footprint is \(Format.bytes(named.memBytes)) (\(Format.percent(ofRAM)) of RAM)")
+        } else if over(workloadSum) {
+            let shareOfRAM = ramBytes > 0 ? Double(workloadSum) / Double(ramBytes) : 0
+            parts.append("its workload holds \(Format.bytes(workloadSum)) (\(Format.percent(shareOfRAM)) of RAM)")
+        }
+        if pressureOver { parts.append("memory pressure is \(latest.memPressure)") }
+        if swapOver { parts.append("swap grew by \(Format.bytes(growth)) since the previous sample") }
+        let who = "\(TextSafety.clean(named.name)) (pid \(named.pid))"
+        let text = parts.isEmpty ? "\(who) is the heaviest process." : "\(who) is the heaviest process: \(parts.joined(separator: "; "))."
+        let finding = Finding(
+            workload: named.workload, rule: .memory, severity: critical ? .critical : .warn,
+            evidence: Evidence(
+                window: tickSeconds, finding: text,
+                numbers: [
+                    "mem_bytes": Double(named.memBytes), "pid": Double(named.pid),
+                    "mem_pressure": Double(latest.memPressure), "swap_bytes": Double(latest.swapBytes),
+                    "swap_growth_bytes": Double(growth), "workload_mem_bytes": Double(workloadSum),
+                    "ram_bytes": Double(ramBytes), "footprint_over": footprintOver ? 1 : 0,
+                    "pressure_over": pressureOver ? 1 : 0, "swap_over": swapOver ? 1 : 0,
+                ]
+            )
+        )
+        return MemoryOutcome(finding: finding, offender: named)
     }
 }
 

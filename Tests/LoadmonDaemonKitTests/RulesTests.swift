@@ -384,3 +384,95 @@ private func rules(_ evaluation: Evaluation, _ key: String?) -> [RuleName] {
     #expect(state.burstFellBytes == 20 * Double(gib))
     #expect(state.projection == .burst)
 }
+
+private func memoryProcess(_ workload: String, _ pid: Int32, _ mem: UInt64, name: String = "git") -> MemoryProcess {
+    MemoryProcess(workload: workload, pid: pid, name: name, memBytes: mem)
+}
+
+private func memoryPoints(_ rows: [(pressure: Int, swap: UInt64)]) -> [SysPoint] {
+    rows.enumerated().map { index, row in
+        SysPoint(ts: now - Double(rows.count - 1 - index) * 5, cpu: 10, mem: 50, memPressure: row.pressure,
+                 swapBytes: row.swap, diskFreeBytes: 500 * gib)
+    }
+}
+
+private func memory(_ processes: [MemoryProcess], _ rows: [(pressure: Int, swap: UInt64)], rules: RuleConfig = RuleConfig(),
+                    scope: ScopeConfig = ScopeConfig()) -> MemoryOutcome {
+    Rules.memoryOutcome(samples: memoryPoints(rows), processes: processes, ramBytes: ram, rules: rules,
+                        scope: scope, tickSeconds: 5)
+}
+
+@Test func memoryFiresOnTheSampleAFootprintCrossesHalfOfRAM() {
+    let quiet = memory([memoryProcess(thread, 59639, 40 * gib)], [(1, 0)])
+    #expect(quiet.finding == nil)
+    let over = memory([memoryProcess(thread, 59639, 80 * gib), memoryProcess(thread, 2, gib, name: "other")], [(1, 0)])
+    #expect(over.finding?.rule == .memory)
+    #expect(over.finding?.workload == thread)
+    #expect(over.finding?.severity == .warn)
+    #expect(over.offender?.pid == 59639)
+    #expect(over.finding?.evidence.window == 5)
+    #expect(over.finding?.evidence.numbers["footprint_over"] == 1)
+    #expect(over.finding?.evidence.numbers["mem_bytes"] == Double(80 * gib))
+    #expect(over.finding?.evidence.finding.contains("pid 59639") == true)
+
+    // Already over on the first sample. No earlier sample below the line is required.
+    let immediate = memory([memoryProcess(thread, 7, 90 * gib)], [(1, 0)])
+    #expect(immediate.offender?.pid == 7)
+
+    // At least physical RAM, or pressure level 4, is critical. Level 2 alone is a warning.
+    let huge = memory([memoryProcess(thread, 1, ram)], [(1, 0)])
+    #expect(huge.finding?.severity == .critical)
+    let level4 = memory([memoryProcess(thread, 1, gib)], [(4, 0)])
+    #expect(level4.finding?.severity == .critical)
+    let level2 = memory([memoryProcess(thread, 1, gib)], [(2, 0)])
+    #expect(level2.finding?.severity == .warn)
+    #expect(level2.finding?.evidence.numbers["pressure_over"] == 1)
+    #expect(level2.finding?.evidence.numbers["footprint_over"] == 0)
+    #expect(level2.offender?.pid == 1)
+}
+
+@Test func memorySwapGrowthIsOneSampleAndNamesTheHeaviestProcess() {
+    let four = 4 * gib
+    let grew = memory([memoryProcess(thread, 9, gib), memoryProcess(session, 3, 2 * gib, name: "big")],
+                      [(1, 0), (1, four)])
+    #expect(grew.offender?.pid == 3)
+    #expect(grew.finding?.evidence.numbers["swap_over"] == 1)
+    #expect(grew.finding?.evidence.numbers["swap_growth_bytes"] == Double(four))
+
+    #expect(memory([memoryProcess(thread, 1, gib)], [(1, 0), (1, 3 * gib)]).finding == nil)
+    #expect(memory([memoryProcess(thread, 1, gib)], [(1, 10 * gib), (1, 5 * gib)]).finding == nil)
+    #expect(memory([memoryProcess(thread, 1, gib)], [(1, 100 * gib)]).finding == nil)
+
+    var disabled = RuleConfig()
+    disabled.memorySwapGrowthGiB = 0
+    #expect(memory([memoryProcess(thread, 1, gib)], [(1, 0), (1, 20 * gib)], rules: disabled).finding == nil)
+
+    var noShare = RuleConfig()
+    noShare.memoryRAMShare = 0
+    #expect(memory([memoryProcess(thread, 1, 200 * gib)], [(1, 0)], rules: noShare).finding == nil)
+    #expect(memory([], [(2, 0)]).finding == nil)
+}
+
+@Test func memoryNamesTheHeaviestProcessWhenAWorkloadSumCrosses() {
+    // 70 GiB is itself past half of 128 GiB, so it is named even though another workload's
+    // processes sum to more without any one of them crossing.
+    let named = memory([
+        memoryProcess(thread, 8, 70 * gib, name: "solo"),
+        memoryProcess(session, 2, 30 * gib, name: "a"),
+        memoryProcess(session, 3, 30 * gib, name: "b"),
+        memoryProcess(session, 4, 30 * gib, name: "c"),
+    ], [(1, 0)])
+    #expect(named.offender?.pid == 8)
+
+    let summed = memory([
+        memoryProcess(thread, 5, 40 * gib, name: "a"),
+        memoryProcess(thread, 3, 40 * gib, name: "b"),
+    ], [(1, 0)])
+    #expect(summed.offender?.pid == 3)
+    #expect(summed.finding?.evidence.numbers["footprint_over"] == 1)
+    #expect(summed.finding?.workload == thread)
+
+    var scope = ScopeConfig()
+    scope.exempt = [thread]
+    #expect(memory([memoryProcess(thread, 1, 200 * gib)], [(2, 0)], scope: scope).finding == nil)
+}

@@ -26,6 +26,8 @@ public enum IncidentJSON {
                     "mem_bytes": NSNumber(value: p.memBytes),
                     "written_bytes": NSNumber(value: p.writtenBytes),
                     "cwd": p.cwd,
+                    "argv": p.argv,
+                    "argv_truncated": p.argvTruncated,
                 ]
             },
         ]
@@ -47,7 +49,9 @@ public enum IncidentJSON {
                 cpuCores: (p["cpu_cores"] as? NSNumber)?.doubleValue ?? 0,
                 memBytes: (p["mem_bytes"] as? NSNumber)?.uint64Value ?? 0,
                 writtenBytes: (p["written_bytes"] as? NSNumber)?.uint64Value ?? 0,
-                cwd: p["cwd"] as? String ?? ""
+                cwd: p["cwd"] as? String ?? "",
+                argv: (p["argv"] as? [Any])?.compactMap { $0 as? String } ?? [],
+                argvTruncated: (p["argv_truncated"] as? NSNumber)?.boolValue ?? false
             )
         }
         return (evidence, processes)

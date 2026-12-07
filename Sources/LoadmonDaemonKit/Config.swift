@@ -32,6 +32,9 @@ public struct RuleConfig: Equatable, Sendable {
     public var memGrowthSeconds: Double = 1800
     public var memGrowthMinGiB: Double = 16
     public var memGrowthMaxDrop: Double = 0.10
+    /// One sample. See `MemoryRule`.
+    public var memoryRAMShare: Double = MemoryRule.ramShare
+    public var memorySwapGrowthGiB: Double = MemoryRule.swapGrowthGiB
     public var diskWriterShare: Double = 0.5
     public var diskWriterWrittenGiB: Double = 20
     public var diskWriterFreeDropGiB: Double = 10
@@ -190,6 +193,11 @@ public struct DaemonConfig: Equatable, Sendable {
                 try o.number("seconds", &r.memGrowthSeconds)
                 try o.number("min_gib", &r.memGrowthMinGiB)
             }
+            if let o = try rules.object("memory") {
+                try o.number("ram_share", &r.memoryRAMShare)
+                try o.number("swap_growth_gib", &r.memorySwapGrowthGiB)
+            }
+            guard r.memoryRAMShare > 0, r.memoryRAMShare <= 1 else { throw ConfigError.bad("rules.memory.ram_share") }
             if let o = try rules.object("disk_burst") {
                 try o.number("seconds", &r.diskBurstSeconds)
                 try o.number("min_gib", &r.diskBurstMinGiB)

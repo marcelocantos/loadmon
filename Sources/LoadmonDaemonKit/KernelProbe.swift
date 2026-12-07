@@ -348,6 +348,73 @@ public final class KernelProbe: ProcessSource {
         }
         return (invoked, script, stamps)
     }
+
+    /// The argument vector of one pid, from `KERN_PROCARGS2`. The environment is not copied.
+    /// A pid that is already gone, or a block larger than `MemoryRule.maxProbeBytes`, returns nil.
+    static func argumentList(pid: Int32) -> ProcessArguments? {
+        guard pid > 0 else { return nil }
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        var size = 0
+        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size,
+              size <= MemoryRule.maxProbeBytes else { return nil }
+        var buffer = [UInt8](repeating: 0, count: size)
+        guard sysctl(&mib, 3, &buffer, &size, nil, 0) == 0, size <= buffer.count else { return nil }
+        return buffer.withUnsafeBytes { raw in
+            parseArgumentList(UnsafeRawBufferPointer(rebasing: raw.prefix(size)))
+        }
+    }
+
+    /// argc, the exec path, padding NULs, then argc argument strings. Stops before the environment.
+    static func parseArgumentList(_ raw: UnsafeRawBufferPointer) -> ProcessArguments? {
+        let count = raw.count
+        guard count > MemoryLayout<Int32>.size else { return nil }
+        let argc = Int(raw.loadUnaligned(fromByteOffset: 0, as: Int32.self))
+        guard argc >= 0, argc < 1 << 20 else { return nil }
+        var index = MemoryLayout<Int32>.size
+        func stringEnd(from start: Int) -> Int {
+            var end = start
+            while end < count, raw[end] != 0 { end += 1 }
+            return end
+        }
+        index = stringEnd(from: index)
+        while index < count, raw[index] == 0 { index += 1 }
+
+        var arguments: [String] = []
+        var truncated = false
+        var used = 0
+        var seen = 0
+        while seen < argc, seen < MemoryRule.maxArguments {
+            if index >= count { truncated = true; break }
+            let end = stringEnd(from: index)
+            let rawCount = end - index
+            if rawCount > MemoryRule.maxArgumentBytes { truncated = true }
+            let sliceEnd = min(end, index + MemoryRule.maxArgumentBytes)
+            let text = TextSafety.clean(
+                String(decoding: UnsafeRawBufferPointer(rebasing: raw[index..<sliceEnd]), as: UTF8.self),
+                limit: MemoryRule.maxArgumentBytes)
+            let bytes = text.utf8.count
+            if used + bytes > MemoryRule.maxArgumentListBytes {
+                truncated = true
+                break
+            }
+            arguments.append(text)
+            used += bytes
+            seen += 1
+            if end >= count {
+                if seen < argc { truncated = true }
+                break
+            }
+            index = end + 1
+        }
+        if seen < argc { truncated = true }
+        return ProcessArguments(arguments: arguments, truncated: truncated)
+    }
+}
+
+/// One process's argument vector, bounded. `truncated` is set when the kernel's vector did not fit.
+public struct ProcessArguments: Equatable, Sendable {
+    public var arguments: [String]
+    public var truncated: Bool
 }
 
 /// Whole-machine memory and disk figures that `SystemProbe` does not read.

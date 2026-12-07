@@ -43,6 +43,18 @@ private func parse(_ json: String, development: Bool = false) throws -> DaemonCo
     #expect(config.rules.runawaySeconds == 20)
 }
 
+@Test func memoryThresholdsParseAndRejectAShareOutsideTheOpenUnitInterval() throws {
+    let defaults = try parse("{}")
+    #expect(defaults.rules.memoryRAMShare == MemoryRule.ramShare)
+    #expect(defaults.rules.memorySwapGrowthGiB == MemoryRule.swapGrowthGiB)
+    let set = try parse(#"{"rules": {"memory": {"ram_share": 0.25, "swap_growth_gib": 0}}}"#)
+    #expect(set.rules.memoryRAMShare == 0.25)
+    #expect(set.rules.memorySwapGrowthGiB == 0)
+    #expect(throws: DaemonConfig.ConfigError.self) { try parse(#"{"rules": {"memory": {"ram_share": 0}}}"#) }
+    #expect(throws: DaemonConfig.ConfigError.self) { try parse(#"{"rules": {"memory": {"ram_share": 1.5}}}"#) }
+    #expect(try parse(#"{"rules": {"memory": {"ram_share": 1}}}"#).rules.memoryRAMShare == 1)
+}
+
 @Test func aBadFileKeepsTheLastGoodConfiguration() throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent("loadmon-config-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

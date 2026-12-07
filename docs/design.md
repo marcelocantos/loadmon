@@ -312,7 +312,10 @@ block (`claude` for fact F15). `script` is set only when `invoked` or
 `kname` is a known interpreter (`python*`, `Python`, `node`, `bun`, `deno`,
 `ruby`, `perl`, `sh`, `bash`, `zsh`) and the first argument after the
 program does not start with `-`: it is that argument's basename without one
-trailing extension (`supervisord`). No other argument is read.
+trailing extension (`supervisord`). No other argument is read for attribution.
+The `memory` rule (section 9.2) is the exception: it reads the argument vector
+of the one pid it names and stores that, bounded, on the incident. It is not
+written to `proc`.
 
 `names` = the distinct values of `kname`, basename of `exe`, `invoked`,
 `script`. `display_name` = `script`, else `invoked`, else basename of `exe`,
@@ -496,9 +499,12 @@ the values of exactly these environment keys:
 `LOADMON_OWNER`, `T3CODE_THREAD_ID`, `CLAUDE_CODE_SESSION_ID`
 
 No other byte of the block is copied into any Swift value, stored, logged
-or returned. A unit test feeds a block containing canary values in another
-variable and in a later argument, and asserts the canaries appear nowhere
-in the record, the database, the API output or the log.
+or returned by this read, which runs for every process. A unit test feeds a
+block containing canary values in another variable and in a later argument,
+and asserts the canaries appear nowhere in the record, the database, the API
+output or the log. The `memory` rule reads `KERN_PROCARGS2` again for its one
+offender and copies that process's arguments, not its environment, onto the
+incident (section 9.2). Those arguments are bounded and are not written to `proc`.
 
 Validation, before use; an invalid value is ignored:
 
@@ -838,11 +844,15 @@ shorter than the window, still does not count (🎯T25).
 | `cpu_runaway` | the workload averaged at least 2 cores in every one of the last 120 minutes | condition false | warn |
 | `mem_pressure` | memory state is `warn` or `critical`, and the workload has the largest footprint and holds at least 10% of `ram` | condition false | warn, or critical when memory is critical |
 | `mem_growth` | footprint rose at least 8 GiB across the last 30 minute rows, no row fell more than 10% below the one before, and it now holds at least 16 GiB | footprint below 16 GiB or fell 10% | warn |
+| `memory` | on one sample, a process's footprint is at least half of `ram`, or one workload's processes together are, or memory pressure is at least 2, or swap has grown by at least 4 GiB since the previous sample. Names the heaviest process that itself crossed, otherwise the heaviest process in the heaviest such workload, otherwise the heaviest process. Runs on every sample, not at the fold | none of those hold | warn, or critical when pressure is at least 4 or the named footprint is at least `ram` |
 | `disk_writer` | disk state is `low` or `critical`, and the workload wrote at least 50% of all attributed bytes and at least 1 GiB in the last 60 minutes, with 60 minutes of history; or it wrote at least 20 GiB in 60 minutes while free space fell at least 10 GiB | condition false | warn, or critical when disk is critical |
 
 Section 24 adds `disk_retained`, whose workload is a project, and lets a
 project's profile keep `disk_writer`, `cpu_contention`, `cpu_runaway` and
-`mem_growth` quiet for a burst that is normal for that project.
+`mem_growth` quiet for a burst that is normal for that project. `memory` is
+never quieted. Its evidence carries the named process's argument vector,
+read with `KERN_PROCARGS2` for that pid only (at most 64 arguments, 1024
+bytes each, 8192 bytes in all).
 
 One rule has no workload:
 
@@ -859,7 +869,9 @@ evaluate(now, system: SystemWindow, workloads: [WorkloadWindow], drivers: [key: 
 Pure. A `Finding` is `(workload key or nil, rule, severity, evidence)`.
 `evidence` carries the numbers that satisfied the condition, the window, and
 the workload's five heaviest processes by the rule's dimension. The
-evaluator runs at each fold.
+evaluator runs at each fold. The `memory` rule also runs on each sample, so
+a runaway opens an incident within one sample of crossing; the fold refreshes
+the same incident and keeps the arguments captured while the process was alive.
 
 ### 9.4 Scope
 
@@ -1153,7 +1165,9 @@ writes is the kernel's accounting, observed but not proved here.
  "events": [{"ts": 1794626000, "kind": "opened", "detail": {"severity": "warn"}}]}
 ```
 
-`state` is `open` or `resolved`. Event kinds: `opened`, `reopened`,
+A `memory` incident's named process also has `argv` (its argument vector,
+each string bounded) and `argv_truncated`. Other rules' processes carry an
+empty `argv`. `state` is `open` or `resolved`. Event kinds: `opened`, `reopened`,
 `severity`, `resolve`. There are no POST routes: Loadmon takes no
 instructions about incidents.
 
@@ -1481,6 +1495,7 @@ good configuration and is reported on `/health` as `config=bad`.
     "cpu_runaway": {"cores": 2, "seconds": 7200},
     "mem_pressure": {"min_ram_share": 0.10},
     "mem_growth": {"rise_gib": 8, "seconds": 1800, "min_gib": 16},
+    "memory": {"ram_share": 0.5, "swap_growth_gib": 4},
     "disk_writer": {"share": 0.5, "min_gib": 1, "written_gib": 20, "free_drop_gib": 10, "seconds": 3600},
     "unattributed_seconds": 900
   },
@@ -1502,7 +1517,10 @@ good configuration and is reported on `/health` as `config=bad`.
 }
 ```
 
-`timing` and `dev` are honoured only in a development run. `dev` forces a
+`rules.memory.ram_share` is the fraction of physical memory (above 0 and at
+most 1; default 0.5). `swap_growth_gib` is the one-sample swap growth that
+fires the rule (default 4; 0 disables that trigger). Both defaults are
+`MemoryRule` constants. `timing` and `dev` are honoured only in a development run. `dev` forces a
 system state (`"warn"`, `"critical"`, `"low"`) that tests cannot produce on
 demand. When `scope.only` is set, a rule that compares workloads (largest
 footprint, share of bytes written, share of CPU) compares only the
@@ -2023,6 +2041,24 @@ Add a dated line here whenever the build departs from this document or a
   and was not truncated; `launchd` held 1001 processes whose own totals
   were under the threshold.
 
+- 2026-12-07, memory runaway (🎯T9): on 2026-11-17 macOS reported that the
+  system had run out of application memory. The rows held a `git` (pid 59639,
+  `git grep` in stock-car-racing) at 217765 MiB and then 553664 MiB, pressure
+  from 1 to 2, swap from 188350464 bytes to 35476078592, and no incident
+  opened. `mem_pressure` waits for two minutes at level 2 and `mem_growth`
+  for a 30-minute rise, so neither catches a one-sample runaway. The `memory`
+  rule now opens on the sample that crosses: half of physical memory (a
+  process, or one workload's processes together), pressure level 2, or swap
+  up 4 GiB since the previous sample. It names the heaviest process. While
+  that pid is alive it reads `KERN_PROCARGS2` for that pid only and stores
+  the argument vector on the incident (at most 64 arguments, 1024 bytes each,
+  8192 bytes in all), not on `proc`, so the schema stays 13. A profile cannot
+  quiet it. By 2026-12-07 `proc_1m` and `sys_5s` for the windows had been
+  pruned; the replay fixture is the surviving `sys_1m`, `wl_1m`, `proc` and
+  `proc_1h` rows. The same shape on 2026-11-15 is `spyder` pid 77940, workload
+  48621 then 75314 then 81134 MiB, pressure 1, swap 405929984: the incident
+  opens on the 75314 MiB sample. The historical argument vector was never stored.
+
 ## 22. Owner gates
 
 | Gate | Step | Why it is the owner's |
@@ -2140,7 +2176,7 @@ envelope's peak (for `cpu_runaway`, the run's length too):
 - within, but under the floor: the finding stands, and says the profile
   does not apply.
 
-`orphan` and `mem_pressure` are never quieted. A quieted burst counts as
+`orphan`, `mem_pressure` and `memory` are never quieted. A quieted burst counts as
 explained for `unattributed`.
 
 ### 24.4 What stays: `disk_retained`

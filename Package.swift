@@ -72,6 +72,7 @@ let package = Package(
         .testTarget(
             name: "LoadmonDaemonKitTests",
             dependencies: ["LoadmonDaemonKit", "LoadmonKit", "loadmon-burn"],
+            exclude: ["Fixtures"],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
         // Whole-daemon journeys (docs/design.md section 19.3). Skipped unless LOADMON_JOURNEY=1;

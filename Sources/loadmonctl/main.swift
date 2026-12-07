@@ -70,7 +70,8 @@ let agentHelp = """
 
     An incident is Loadmon recording that a workload's processes are creating excess load:
     for example a dev server or watcher left running after the work ended, a runaway
-    process, memory growth, or a disk filling up. It names the rule, the evidence and the
+    process, memory growth, or a disk filling up. A memory incident includes the
+    offending process's arguments. It names the rule, the evidence and the
     heaviest processes, and resolves by itself once the load is gone.
 
     Loadmon only records incidents. It messages no one, never kills processes and never
