@@ -297,6 +297,8 @@ public struct Evaluation: Sendable {
 
 public enum Rules {
     static let gib = 1024.0 * 1024 * 1024
+    /// A fold boundary this close to a window's edge still meets the window.
+    static let windowEdgeSlop = 0.5
     /// The rules a profile can quiet: the ones about a burst's size. `orphan` (cleanup) and
     /// `mem_pressure` (the machine's own state) are never quieted.
     public static let profiled: Set<RuleName> = [.diskWriter, .cpuContention, .cpuRunaway, .memGrowth]
@@ -311,20 +313,41 @@ public enum Rules {
         let keys = input.kinds.keys.filter { input.scope.includes($0) }.sorted()
         let scoped = !input.scope.only.isEmpty
 
+        // Seconds of `fold` that lie inside `[from, now]`.
+        func overlap(_ fold: FoldPoint, from: Double) -> Double {
+            let start = fold.ts - fold.seconds
+            return max(0, min(fold.ts, now) - max(start, from))
+        }
+        // `total` scaled by the fraction of `fold` inside the window. A fold wholly inside
+        // contributes all of it, so an aligned window is unchanged.
+        func weighted(_ total: UInt64, _ fold: FoldPoint, from: Double) -> UInt64 {
+            let inside = overlap(fold, from: from)
+            guard inside > 0, fold.seconds > 0 else { return 0 }
+            if inside >= fold.seconds { return total }
+            return UInt64((Double(total) * inside / fold.seconds).rounded())
+        }
+        // Folds that meet the window, including one that starts before it and crosses its left edge.
         func folds(_ seconds: Double) -> ArraySlice<FoldPoint> {
             let from = now - seconds
-            let start = input.folds.firstIndex { $0.ts - $0.seconds >= from - 0.5 } ?? input.folds.count
+            let start = input.folds.firstIndex { overlap($0, from: from) > 0 } ?? input.folds.count
             return input.folds[start...]
         }
         func covered(_ window: ArraySlice<FoldPoint>, _ seconds: Double) -> Bool {
-            let span = window.reduce(0) { $0 + $1.seconds }
-            return span >= seconds - 0.5
+            let from = now - seconds
+            let span = window.reduce(0.0) { $0 + overlap($1, from: from) }
+            return span >= seconds - Rules.windowEdgeSlop
         }
-        func cpuNs(_ key: String, _ window: ArraySlice<FoldPoint>) -> UInt64 {
-            window.reduce(0) { $0 &+ ($1.workloads[key]?.cpuNs ?? 0) }
+        func cpuNs(_ key: String, _ window: ArraySlice<FoldPoint>, _ seconds: Double) -> UInt64 {
+            let from = now - seconds
+            return window.reduce(0) { $0 &+ weighted($1.workloads[key]?.cpuNs ?? 0, $1, from: from) }
         }
-        func written(_ key: String, _ window: ArraySlice<FoldPoint>) -> UInt64 {
-            window.reduce(0) { $0 &+ ($1.workloads[key]?.writtenBytes ?? 0) }
+        func written(_ key: String, _ window: ArraySlice<FoldPoint>, _ seconds: Double) -> UInt64 {
+            let from = now - seconds
+            return window.reduce(0) { $0 &+ weighted($1.workloads[key]?.writtenBytes ?? 0, $1, from: from) }
+        }
+        func systemCPU(_ window: ArraySlice<FoldPoint>, _ seconds: Double) -> UInt64 {
+            let from = now - seconds
+            return window.reduce(0) { $0 &+ weighted($1.systemCPUNs, $1, from: from) }
         }
         let latest = input.folds.last
         func memNow(_ key: String) -> UInt64 { latest?.workloads[key]?.memBytes ?? 0 }
@@ -332,10 +355,10 @@ public enum Rules {
         // Shares compare against the in-scope workloads when scope.only is set (section 18).
         let busyFolds = folds(r.cpuBusySeconds)
         let busyTotal: UInt64 = scoped
-            ? keys.reduce(0) { $0 &+ cpuNs($1, busyFolds) }
-            : busyFolds.reduce(0) { $0 &+ $1.systemCPUNs }
+            ? keys.reduce(0) { $0 &+ cpuNs($1, busyFolds, r.cpuBusySeconds) }
+            : systemCPU(busyFolds, r.cpuBusySeconds)
         let writerFolds = folds(r.diskWriterSeconds)
-        let writtenTotal: UInt64 = keys.reduce(0) { $0 &+ written($1, writerFolds) }
+        let writtenTotal: UInt64 = keys.reduce(0) { $0 &+ written($1, writerFolds, r.diskWriterSeconds) }
         let largest = keys.max { memNow($0) == memNow($1) ? $0 > $1 : memNow($0) < memNow($1) }
         let freeDrop = freeFall(input.samples, since: now - r.diskWriterSeconds)
 
@@ -366,14 +389,14 @@ public enum Rules {
             switch finding.rule {
             case .diskWriter:
                 // The envelope's write peak is over windows as long as this rule's.
-                let wrote = members.reduce(UInt64(0)) { $0 &+ written($1, writerFolds) }
+                let wrote = members.reduce(UInt64(0)) { $0 &+ written($1, writerFolds, r.diskWriterSeconds) }
                 checks.append(("written_bytes", Double(wrote), Double(envelope.peakWrittenHourBytes) * pc.margin))
             case .cpuContention:
-                let ns = members.reduce(UInt64(0)) { $0 &+ cpuNs($1, busyFolds) }
+                let ns = members.reduce(UInt64(0)) { $0 &+ cpuNs($1, busyFolds, r.cpuBusySeconds) }
                 checks.append(("cores", Double(ns) / 1e9 / r.cpuBusySeconds, envelope.peakCores * pc.margin))
             case .cpuRunaway:
                 let runFolds = folds(r.runawaySeconds)
-                let ns = members.reduce(UInt64(0)) { $0 &+ cpuNs($1, runFolds) }
+                let ns = members.reduce(UInt64(0)) { $0 &+ cpuNs($1, runFolds, r.runawaySeconds) }
                 checks.append(("cores", Double(ns) / 1e9 / r.runawaySeconds, envelope.peakCores * pc.margin))
                 checks.append(("run_seconds", view.runSeconds ?? r.runawaySeconds, envelope.longestSeconds * pc.margin))
             case .memGrowth:
@@ -409,7 +432,7 @@ public enum Rules {
         for key in keys {
             // orphan
             let idleFolds = folds(r.orphanIdleSeconds)
-            let idleCores = Double(cpuNs(key, idleFolds)) / 1e9 / r.orphanIdleSeconds
+            let idleCores = Double(cpuNs(key, idleFolds, r.orphanIdleSeconds)) / 1e9 / r.orphanIdleSeconds
             let mem = memNow(key)
             let orphanLoad = idleCores >= r.orphanMinCores || Double(mem) >= r.orphanMinGiB * gib
             let orphanPair = PairKey(workload: key, rule: .orphan)
@@ -427,7 +450,7 @@ public enum Rules {
             }
 
             // cpu_contention
-            let busyNs = cpuNs(key, busyFolds)
+            let busyNs = cpuNs(key, busyFolds, r.cpuBusySeconds)
             let contentionPair = PairKey(workload: key, rule: .cpuContention)
             if system.cpu == .busy, busyTotal > 0, Double(busyNs) >= r.contentionShare * Double(busyTotal) {
                 let share = Double(busyNs) / Double(busyTotal)
@@ -451,7 +474,7 @@ public enum Rules {
                 Double(fold.workloads[key]?.cpuNs ?? 0) / 1e9 / fold.seconds >= r.runawayCores
             }
             if runaway {
-                let cores = Double(cpuNs(key, runFolds)) / 1e9 / r.runawaySeconds
+                let cores = Double(cpuNs(key, runFolds, r.runawaySeconds)) / 1e9 / r.runawaySeconds
                 emit(Finding(
                     workload: key, rule: .cpuRunaway, severity: .warn,
                     evidence: Evidence(
@@ -501,7 +524,7 @@ public enum Rules {
             if Double(mem) < r.memGrowthMinGiB * gib || fell { clears.insert(growthPair) }
 
             // disk_writer
-            let wrote = written(key, writerFolds)
+            let wrote = written(key, writerFolds, r.diskWriterSeconds)
             // The share clause needs a whole window of history and a material amount: half of a few
             // minutes' attributed writes is not what fills a disk.
             let shareFires = system.disk != .ok && writtenTotal > 0 && covered(writerFolds, r.diskWriterSeconds)

@@ -804,6 +804,14 @@ Capacity: `cores` = `hw.ncpu`; `ram` = `hw.memsize`. "Cores over a window" is
 length. Every window is expressed in seconds in the config, so a
 development run can shorten it (section 18).
 
+A fold counts when any of it lies inside the window, including one that
+starts before the window and crosses its left edge. CPU and bytes written
+from that fold count in proportion to the fraction of the fold inside the
+window, so work from before the window does not enter a rate or a total. A
+fold that lies wholly inside counts in full. Coverage is the sum of those
+inside portions and has to reach the window's start: a gap, or a history
+shorter than the window, still does not count (🎯T25).
+
 | Rule | Fires for a workload when | Clears when | Severity |
 |---|---|---|---|
 | `orphan` | driver state has been `idle` or `gone` for 10 minutes, and the workload averaged at least 0.25 cores over those 10 minutes or holds at least 2 GiB | the load half of the condition is false (driver activity alone does not clear it) | warn |
@@ -1892,6 +1900,11 @@ Add a dated line here whenever the build departs from this document or a
   processes. Seen the same night: `sysctl kern.proc.all` blocked system-wide
   for about five minutes, and the sampler with it (314 s without a sample);
   cause not established (🎯T31).
+
+- 2026-12-07, 🎯T25: a rule window includes a fold that overlaps its left
+  edge. That fold's CPU and bytes written count in proportion to the part
+  of the fold inside the window. Consecutive minute folds can cover an
+  80-second rule. A gap still leaves the window uncovered. Section 9.2.
 
 ## 22. Owner gates
 
