@@ -508,3 +508,26 @@ private final class Persisted: @unchecked Sendable {
     #expect(evidence.finding.contains("/data/work/repo/out (+2.0 GiB, confidence cwd)"), "\(evidence.finding)")
     #expect(evidence.numbers["linked_directories"] == 1)
 }
+
+@Test func theBulkDirectoryReadMatchesLstatAndSkipsLinks() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("loadmon-bulk-\(UUID())")
+    try FileManager.default.createDirectory(at: root.appendingPathComponent("sub"), withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    for index in 0..<600 {
+        try Data(repeating: 0x5a, count: (index % 7) * 5_000).write(to: root.appendingPathComponent("file-\(index) with space"))
+    }
+    try FileManager.default.linkItem(at: root.appendingPathComponent("file-1 with space"), to: root.appendingPathComponent("hard"))
+    try FileManager.default.createSymbolicLink(at: root.appendingPathComponent("soft"), withDestinationURL: root.appendingPathComponent("sub"))
+    let entries = try #require(OSVolumeFS().readDir(root.path))
+    #expect(entries.count == 602, "600 files, the hard link and the directory; not the symlink")
+    #expect(entries.filter(\.isDirectory).map(\.name) == ["sub"])
+    for entry in entries where !entry.isDirectory {
+        var info = stat()
+        #expect(lstat(root.appendingPathComponent(entry.name).path, &info) == 0)
+        #expect(entry.bytes == UInt64(info.st_blocks) * 512, "\(entry.name)")
+    }
+    let hard = try #require(entries.first { $0.name == "hard" })
+    #expect(hard.linkCount == 2)
+    #expect(hard.hardLinkInode != nil)
+    #expect(OSVolumeFS().readDir(root.appendingPathComponent("missing").path) == nil)
+}

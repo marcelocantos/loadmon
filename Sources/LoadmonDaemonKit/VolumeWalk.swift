@@ -199,45 +199,83 @@ struct OSVolumeFS: VolumeFS {
         return lstat(path, &info) == 0 || errno != ENOENT
     }
 
-    /// The walk runs on a thread that never returns, so its autorelease pool never drains on
-    /// its own. Without a pool per directory, every URL and resource value of ten million files
-    /// stayed alive after the walk: 11 GB on this host.
+    /// One `getattrlistbulk` pass over the directory (section 16.2): names, types, inode, link
+    /// count and allocated size in one call per buffer, with no per-file `lstat` and no URL
+    /// objects. The disk tree re-lists directories with it continuously, so its cost is the
+    /// tree's cost. Symbolic links are skipped. Nil means the directory could not be read.
     func readDir(_ path: String) -> [VolumeEntry]? {
-        autoreleasepool { readDirInPool(path) }
-    }
-
-    private func readDirInPool(_ path: String) -> [VolumeEntry]? {
-        let url = URL(fileURLWithPath: path, isDirectory: true)
-        let keys: [URLResourceKey] = [.isSymbolicLinkKey, .isDirectoryKey, .totalFileAllocatedSizeKey, .fileSizeKey]
-        let items: [URL]
-        do {
-            items = try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: keys, options: [])
-        } catch {
-            return nil
-        }
+        let fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var request = attrlist()
+        request.bitmapcount = u_short(ATTR_BIT_MAP_COUNT)
+        request.commonattr = attrgroup_t(bitPattern: Int32(bitPattern: UInt32(ATTR_CMN_RETURNED_ATTRS)))
+            | attrgroup_t(ATTR_CMN_NAME | ATTR_CMN_ERROR | ATTR_CMN_OBJTYPE | ATTR_CMN_FILEID)
+        request.fileattr = attrgroup_t(ATTR_FILE_LINKCOUNT | ATTR_FILE_ALLOCSIZE)
+        let buffer = UnsafeMutableRawPointer.allocate(byteCount: OSVolumeFS.bulkBuffer, alignment: 8)
+        defer { buffer.deallocate() }
         var entries: [VolumeEntry] = []
-        for item in items {
-            let values = try? item.resourceValues(forKeys: Set(keys))
-            if values?.isSymbolicLink == true {
-                continue
+        while true {
+            let count = getattrlistbulk(fd, &request, buffer, OSVolumeFS.bulkBuffer, 0)
+            // A failure part way through would understate the directory: report it unread.
+            if count < 0 { return nil }
+            if count == 0 { break }
+            var entry = buffer
+            for _ in 0..<count {
+                let length = Int(entry.loadUnaligned(as: UInt32.self))
+                var field = entry + MemoryLayout<UInt32>.size
+                let returned = field.loadUnaligned(as: attribute_set_t.self)
+                field += MemoryLayout<attribute_set_t>.size
+                var failed = false
+                if returned.commonattr & attrgroup_t(ATTR_CMN_ERROR) != 0 {
+                    failed = field.loadUnaligned(as: UInt32.self) != 0
+                    field += MemoryLayout<UInt32>.size
+                }
+                var name = ""
+                if returned.commonattr & attrgroup_t(ATTR_CMN_NAME) != 0 {
+                    let reference = field.loadUnaligned(as: attrreference_t.self)
+                    name = String(cString: (field + Int(reference.attr_dataoffset)).assumingMemoryBound(to: CChar.self))
+                    field += MemoryLayout<attrreference_t>.size
+                }
+                var type = UInt32(VNON.rawValue)
+                if returned.commonattr & attrgroup_t(ATTR_CMN_OBJTYPE) != 0 {
+                    type = field.loadUnaligned(as: UInt32.self)
+                    field += MemoryLayout<UInt32>.size
+                }
+                var inode: UInt64 = 0
+                if returned.commonattr & attrgroup_t(ATTR_CMN_FILEID) != 0 {
+                    inode = field.loadUnaligned(as: UInt64.self)
+                    field += MemoryLayout<UInt64>.size
+                }
+                var links: UInt32 = 1
+                if returned.fileattr & attrgroup_t(ATTR_FILE_LINKCOUNT) != 0 {
+                    links = field.loadUnaligned(as: UInt32.self)
+                    field += MemoryLayout<UInt32>.size
+                }
+                var allocated: Int64 = 0
+                if returned.fileattr & attrgroup_t(ATTR_FILE_ALLOCSIZE) != 0 {
+                    allocated = field.loadUnaligned(as: Int64.self)
+                }
+                entry += length
+                guard !failed, !name.isEmpty, name != ".", name != ".." else { continue }
+                if type == UInt32(VLNK.rawValue) { continue }
+                if type == UInt32(VDIR.rawValue) {
+                    entries.append(VolumeEntry(name: name, bytes: 0, isDirectory: true))
+                    continue
+                }
+                var file = VolumeEntry(name: name, bytes: UInt64(max(0, allocated)), isDirectory: false)
+                if links > 1 {
+                    file.hardLinkInode = ino_t(inode)
+                    file.linkCount = links
+                }
+                entries.append(file)
             }
-            let name = item.lastPathComponent
-            if values?.isDirectory == true {
-                entries.append(VolumeEntry(name: name, bytes: 0, isDirectory: true))
-                continue
-            }
-            let allocated = values?.totalFileAllocatedSize.map { UInt64(max(0, $0)) }
-            let logical = values?.fileSize.map { UInt64(max(0, $0)) }
-            var entry = VolumeEntry(name: name, bytes: allocated ?? logical ?? 0, isDirectory: false)
-            var info = stat()
-            if lstat(item.path, &info) == 0, info.st_nlink > 1 {
-                entry.hardLinkInode = info.st_ino
-                entry.linkCount = UInt32(info.st_nlink)
-            }
-            entries.append(entry)
         }
         return entries
     }
+
+    /// Room for a few hundred entries per `getattrlistbulk` call.
+    static let bulkBuffer = 128 * 1024
 }
 
 /// One directory in the occupancy tree the server keeps. `bytes` includes
