@@ -99,6 +99,58 @@ private func rules(_ evaluation: Evaluation, _ key: String?) -> [RuleName] {
     #expect(rules(Rules.evaluate(input(folds: short, kinds: [thread: "t3"])), thread).isEmpty)
 }
 
+@Test func consecutiveMinuteFoldsCoverAnEightySecondRunaway() {
+    var config = RuleConfig()
+    config.runawaySeconds = 80
+    config.runawayCores = 2
+    // Two minute folds. The older one starts 40s before the window and overlaps it by 20s.
+    let steady = folds(2) { _ in [thread: WorkloadFold(cpuNs: cores(2.5))] }
+    #expect(rules(Rules.evaluate(input(folds: steady, kinds: [thread: "t3"], rules: config)), thread) == [.cpuRunaway])
+}
+
+@Test func anOverlappingFoldIsProRatedAtTheWindowEdge() {
+    var config = RuleConfig()
+    config.runawaySeconds = 80
+    config.runawayCores = 2
+    // The older minute is 6 cores, but only its last 20s are inside the 80s window.
+    // (6 * 20 + 2 * 60) / 80 = 3 cores. Counting that whole minute would read 6.
+    let points = folds(2) { index in [thread: WorkloadFold(cpuNs: cores(index == 0 ? 6 : 2))] }
+    let fired = Rules.evaluate(input(folds: points, kinds: [thread: "t3"], rules: config))
+    let rate = fired.findings.first { $0.rule == .cpuRunaway }?.evidence.numbers["cpu_cores"] ?? -1
+    #expect(abs(rate - 3) < 1e-9)
+
+    // 30 GiB in that same older minute. A third of it, 10 GiB, is inside the window,
+    // under the 20 GiB line. The whole minute would clear the line.
+    config = RuleConfig()
+    config.diskWriterSeconds = 80
+    config.diskWriterWrittenGiB = 20
+    config.diskWriterFreeDropGiB = 0.1
+    let wrote = folds(2) { index in [thread: WorkloadFold(writtenBytes: index == 0 ? 30 * gib : 0)] }
+    let falling = samples(3600) { ts in UInt64(400 * Double(gib) - (ts - (now - 3600)) / 3600 * 12 * Double(gib)) }
+    let quiet = Rules.evaluate(input(samples: falling, folds: wrote, kinds: [thread: "t3"], rules: config))
+    #expect(quiet.system.disk == .ok)
+    #expect(rules(quiet, thread).isEmpty)
+}
+
+@Test func aGapInTheWindowIsNotCovered() {
+    var config = RuleConfig()
+    config.runawaySeconds = 80
+    config.runawayCores = 2
+    // The minute ending at now - 60 overlaps the window by 20s. The next fold is only the last
+    // 20s, so 40s in the middle is missing. Each fold's full length sums to 80 and would look
+    // covered; the time actually inside the window is 40s.
+    let minute = 60.0
+    let tail = 20.0
+    let load = 2.5
+    let older = FoldPoint(ts: now - minute, seconds: minute, systemCPUNs: UInt64(4 * minute * 1e9),
+                          workloads: [thread: WorkloadFold(cpuNs: UInt64(load * minute * 1e9))])
+    let newer = FoldPoint(ts: now, seconds: tail, systemCPUNs: UInt64(4 * tail * 1e9),
+                          workloads: [thread: WorkloadFold(cpuNs: UInt64(load * tail * 1e9))])
+    let broken = Rules.evaluate(input(folds: [older, newer], kinds: [thread: "t3"], rules: config))
+    #expect(rules(broken, thread).isEmpty)
+    #expect(broken.clears.contains(PairKey(workload: thread, rule: .cpuRunaway)))
+}
+
 @Test func memPressureNamesTheLargestWorkloadAndFollowsTheMemoryState() {
     let held = folds(3) { _ in [thread: WorkloadFold(memBytes: 20 * gib), session: WorkloadFold(memBytes: 14 * gib)] }
     let kinds = [thread: "t3", session: "claude"]
