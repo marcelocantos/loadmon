@@ -256,12 +256,26 @@ A process is identified by `(pid, start_us)`, where `start_us` is the kernel
 start time in microseconds. In the API it is the existing `ProcessKey` text
 form, built from the same two values; that form does not change.
 
-Each tick starts with one `sysctl(KERN_PROC, KERN_PROC_ALL)` (fact F12). It
-gives, for **every** process: pid, kernel parent pid, uid, start time,
-kernel name, process group, controlling terminal, foreground process group
-of that terminal, and whether it is a zombie. A process **vanishes** when it
-is absent from this list, not before. A zombie stays in the table and keeps
-being measured.
+Each tick starts with the process list: `proc_listallpids`, then one
+`proc_pidinfo(PROC_PIDTBSDINFO)` per pid, or `sysctl(KERN_PROC, KERN_PROC_PID)`
+for a process the first refuses (another user's, or a zombie). It gives,
+for **every** process: pid, kernel parent pid, uid, start time, kernel
+name, process group, controlling terminal, foreground process group of
+that terminal, and whether it is a zombie; the rows equal
+`KERN_PROC_ALL`'s (fact F12). It is not `KERN_PROC_ALL` itself: that call
+waits on any process in the middle of an exec, and one stalled exec
+stopped every caller for five minutes on 2026-12-02 (🎯T31, section 21).
+The list and every per-process read of the tick (usage, facts, working
+directory) run on a thread of their own before the ledger lock is taken,
+and the tick waits at most `ProcessListWatch.defaultWaitSeconds` (2 s) for
+them. A read that outlasts the wait is a **block**: the tick records the
+system sample without process data, no second read starts while the first
+is outstanding, the next tick that finds it answered applies it over the
+whole interval since the last ledger tick, and the block is logged and
+reported as `process_list` on `/v1/health` and `/v1/pressure` (section 13).
+The ledger lock covers memory only, so no API reader waits behind a kernel
+call. A process **vanishes** when it is absent from this list, not before.
+A zombie stays in the table and keeps being measured.
 
 Two parents are tracked, for different purposes:
 
@@ -365,7 +379,7 @@ Definitions, per measured process:
 Each tick, in this order:
 
 ```
-1. List processes (KERN_PROC_ALL).
+1. List processes (proc_listallpids and per-pid BSD info; section 6.1).
 
 2. Measure every listed process, in ascending start_us. For each one measured:
        cpu_ns       = own_total_now - own_total      (first-sample rule of 6.3 applies)
@@ -555,13 +569,18 @@ history stays.
 
 `active`, `idle(since)`, `gone(since)` or `unknown`.
 
-- `t3`: decided only by T3. Run `t3 thread show --json <id> --messages 0`.
-  `status == "running"` or a non-null `activeRunId` is `active`; anything
-  else is `idle` from the first poll that saw it. Record the raw `status`,
-  `archived`, `settled`, `title` and `link`. Poll a workload only while it
-  meets a rule's load condition or has an unresolved incident, at most once
-  a minute, with a 20-second timeout. A failed poll is `unknown`, and
-  `unknown` never satisfies a rule.
+- `t3`: decided only by T3, read from T3's own state database
+  (`statev2.sqlite` in `t3_state`, read-only, 50 ms busy timeout; 🎯T31).
+  A thread with a run in `preparing`, `starting`, `running` or `waiting`
+  (`orchestration_v2_projection_runs`) is `active`: that run is the one
+  `t3 thread show` reports as `activeRunId`. Anything else, `queued` runs
+  included, is `idle` from the first poll that saw it. Record that run's
+  status (or `idle`), `archived`, `title` and `link`. Poll a workload only
+  while it meets a rule's load condition or has an unresolved incident, at
+  most once a minute. A thread, table or column the store does not have is
+  `unknown`, and `unknown` never satisfies a rule. The daemon does not run
+  `t3`: that command starts T3's server bundle and ran to its 20-second
+  timeout, about a core each time, on a saturated machine.
 - Every other kind: `active` while the anchor lives or any process in the
   workload matches `agent_executables`; otherwise `gone`, from the moment
   that stopped being true while other processes of the workload remain.
@@ -1025,11 +1044,21 @@ over the burst window, with `fell_bytes`, how far free space fell in it;
 `projection` names the line the level used (`hour` or `burst`, section 9.1).
 A caller projecting for itself should take the sooner of the two.
 
+Both `/v1/pressure` and `/v1/health` carry `process_list` (🎯T31):
+`{"blocked": false, "blocked_since": null, "blocked_seconds": null,
+"last_block_at": null, "last_block_seconds": null,
+"longest_block_seconds": 0, "blocks": 0}`. While `blocked` is true the
+system figures are current and the per-process figures are the last ones
+read; `blocked_since` is when the outstanding read began. `blocks` counts
+blocks that ended since the daemon started; `last_block_at` and
+`last_block_seconds` give the latest of them.
+
 `GET /v1/health` gives the `/health` line's facts as JSON: `state` (`ok`,
 `stale`, `empty`), `stale_reason`, `sample_age_seconds`, `last_write_at`,
 `writer`, `pid`, `started`, `installed`, `schema`, `level`,
 `incidents_open`, `config_ok`, `config_error`, `sentinel_hints` (`sent`,
-`dropped`), and `census` (`scanning`, `measured_at`). `/health` stays as it is.
+`dropped`), `census` (`scanning`, `measured_at`), and `process_list`.
+`/health` stays as it is.
 
 ### 13.5 Workloads
 
@@ -1401,7 +1430,7 @@ good configuration and is reported on `/health` as `config=bad`.
 
 ```json
 {
-  "t3_path": "~/.t3/bin/t3",
+  "t3_state": "~/.t3/userdata",
   "sen_path": "~/.local/bin/sen",
   "scope": {"only": [], "exempt": []},
   "attribution": {
@@ -1510,10 +1539,10 @@ Each spawns `loadmon-burn` and reads it through the real `Probe` and
 
 Start the built `loadmon-api` on a free port with a temporary data
 directory, `--no-disk-walk` (except journey 5), `timing` of 1-second ticks
-and 5-second folds, and `scope.only` as in section 9.4. `t3_path` and
-`sen_path` point at a stub that appends its argv and stdin to a file;
-for `thread show --json` the stub prints
-`{"thread":{"status":"idle","activeRunId":null,"archived":false,"settled":false,"title":"journey","link":""}}`.
+and 5-second folds, and `scope.only` as in section 9.4. `sen_path` points
+at a stub that appends its argv and stdin to a file; `t3_state` points at
+a fixture `statev2.sqlite` holding the journey's thread, idle (one
+`completed` run), titled `journey`.
 Each journey names its rule and thresholds in its config.
 
 1. **Detect and resolve** (phase 4). `cpu_runaway` at 0.5 cores for 20
@@ -1647,6 +1676,53 @@ process against a temporary socket. **Gate G5:** the owner installs it.
 
 Add a dated line here whenever the build departs from this document or a
 "measure and record" item is measured.
+
+- 2026-12-07, 🎯T31: the sampler no longer calls `sysctl kern.proc.all`, and
+  the driver poll no longer runs `t3`.
+  - Process list (section 6.1): `proc_listallpids` plus per-pid
+    `PROC_PIDTBSDINFO`, falling back to `KERN_PROC_PID` for the 286 of
+    1,317 processes another user owns and for zombies. Rows equal
+    `KERN_PROC_PID`'s for every process compared, once `kname` is taken
+    from `pbi_name` (`pbi_comm` keeps 15 bytes of the kernel's 16).
+    Measured: 24 ms for 1,317 processes, both calls, at load average 230.
+    The tick's reads run on their own thread with a 2-second wait; a block
+    is logged (`process list blocked: no answer for 2.0 s, since <time>`,
+    then `process list blocked for N s from <time>`) and reported as
+    `process_list` on `/v1/health` and `/v1/pressure`. The ledger lock no
+    longer spans any kernel call; `resolve` reads the kernel first.
+  - Driver state (section 7.5): T3's `statev2.sqlite`. The run rule agreed
+    with `t3 thread show` for 25 of 25 live threads (8 running, 17 not,
+    and a thread whose runs were only `queued` is idle under both). Config
+    `t3_path` is replaced by `t3_state`.
+  - Cause of the 2026-12-02 block, from XNU source (xnu-12377.121.6) and
+    the stored samples. Mechanism established: `KERN_PROC_ALL` is
+    `sysctl_prochandle` over `proc_iterate`, which for each pid takes
+    `proc_find` (it sleeps `THREAD_UNINT` while the target has
+    `P_REF_WILL_EXEC`/`P_REF_IN_EXEC`) and then `proc_transwait` (it
+    sleeps, uninterruptibly, while the target has `P_LINTRANSIT`, which
+    `exec_activate_image` holds from `proc_transstart` through the image
+    activator: permission checks, reading the header, loading the Mach-O
+    and validating its code signature). One exec stalled inside that window
+    therefore holds every `kern.proc.all` caller, and the sleep cannot be
+    interrupted, which is why a caller could not be killed. `KERN_PROC_PID`
+    filters to one pid before taking any reference, and `proc_listallpids`
+    copies the pid table under the list lock without waiting on a process,
+    which is why those kept working. Which process stalled is not
+    established: no stackshot or spindump was taken, and none from that
+    hour is in the diagnostic reports. The stored samples put the gap from
+    01:07:16 to 01:12:27 local (311 s), right after a loadmon redeploy at
+    about 01:06:58; only 11 processes that started during the gap were ever
+    seen, against 12 to 55 a minute in the five minutes before it; the session's probe at the
+    time found one stopped process (`gouml`, pid 89923) and nothing stuck
+    in per-pid lookups after the block cleared. Under load 300 to 400 with
+    memory at 84% and pressure level 2, a page-in or code-signature
+    validation (an upcall to `amfid`) during an exec is the likely stall;
+    this is an inference, not a measurement. To establish it next time,
+    take `sudo spindump` or a stackshot while `process_list.blocked` is
+    true and find the thread in `exec_activate_image`.
+  - Residue: a per-pid lookup still waits while its own pid is mid-exec;
+    the 2-second wait bounds the tick, not that thread. The coverage
+    rule-0 system row skips ticks taken while the list was blocked.
 
 - 2026-12-04: the pre-FSEvents census caches the finished ranked tree and
   checkpoints the live traversal in atomic chunks about every 30 seconds.
@@ -1887,11 +1963,12 @@ Add a dated line here whenever the build departs from this document or a
   T3's own files (`T3Store`), not `t3 thread show`: from this daemon that
   command ran past its 20-second timeout at this load (0.5 s from a terminal),
   so the names were missing exactly when needed. The driver-state poll of
-  section 7.5 still uses the command and has the same weakness (🎯T31).
+  section 7.5 still used the command and had the same weakness; it reads
+  T3's database since 2026-12-07 (🎯T31).
   Measured: one `/v1/culprits` reply cost 10–24 ms of CPU with about 1,050
   processes. Seen the same night: `sysctl kern.proc.all` blocked system-wide
   for about five minutes, and the sampler with it (314 s without a sample);
-  cause not established (🎯T31).
+  see the 2026-12-07 entry (🎯T31).
 
 ## 22. Owner gates
 
