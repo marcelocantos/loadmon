@@ -495,6 +495,28 @@ public final class Daemon: @unchecked Sendable {
         return ledger.resolve(pid: pid, source: GatheredSource(procs: listed, facts: facts))
     }
 
+    /// The workload and last-read working directory of every live process (🎯T46): what a
+    /// directory is matched against to find the workload that works in it.
+    func liveProcessDirectories() -> [(workload: String, cwd: String)] {
+        ledgerLock.lock()
+        defer { ledgerLock.unlock() }
+        return ledger.liveProcesses().compactMap { $0.cwd.isEmpty ? nil : ($0.workload, $0.cwd) }
+    }
+
+    /// The processes connected to any of the Unix sockets `paths` right now, each with its workload (🎯T46).
+    /// Read from the kernel, not the ledger: a `docker` command can be gone before the next tick.
+    /// This daemon and its own children (the `curl` that reads the Engine) are not clients. Nothing
+    /// is read while the process list is blocked (🎯T31), so a launch then is attributed to no one.
+    func socketClients(of paths: Set<String>) -> [(pid: Int32, workload: String?)] {
+        stateLock.lock()
+        let blocked = published.processList.blockedSince != nil
+        stateLock.unlock()
+        guard !blocked, let listed = kernelProbe.list() else { return [] }
+        let own = getpid()
+        let candidates = listed.filter { $0.pid != own && $0.ppid != own }.map(\.pid)
+        return DockerSocketClients.connected(to: paths, among: candidates).map { ($0, resolve(pid: $0)) }
+    }
+
     /// The history sample nearest `at`, when that sample is inside the last `within` seconds and
     /// within one tick of `at`. Workload rings keep the same hour, so a culprits scrub can follow it.
     func graphSample(nearest at: Double, now: Double, within: Double) -> GraphInstant? {

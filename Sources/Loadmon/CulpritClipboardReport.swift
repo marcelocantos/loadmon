@@ -35,6 +35,11 @@ struct CulpritClipboardReport {
             facts.append("Flagged for: " + culprit.flagged.map(\.label).joined(separator: ", "))
         }
         if load.incidentsOpen > 0 { facts.append("Open incidents: \(load.incidentsOpen)") }
+        for container in load.containers ?? [] {
+            facts.append("Container \(Self.oneLine(container.name)) (\(Self.oneLine(container.id.prefix(12).description))), "
+                + "started by this workload (\(container.source)): \(CulpritFormat.cores(container.cores)) cores, "
+                + "\(CulpritFormat.bytes(container.memBytes)) memory")
+        }
         self.facts = facts
         processes = culprit.processes.map { process in
             let state = process.live ? "live" : "ended"

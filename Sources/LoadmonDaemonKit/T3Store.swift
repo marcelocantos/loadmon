@@ -23,6 +23,16 @@ public final class T3Store: @unchecked Sendable {
     public static let activeRunStates = ["preparing", "starting", "running", "waiting"]
     static let activeRunSQL = "SELECT run_id, status FROM orchestration_v2_projection_runs WHERE thread_id = ?1 AND status IN ("
         + activeRunStates.map { "'\($0)'" }.joined(separator: ", ") + ") ORDER BY ordinal DESC LIMIT 1"
+    /// The threads, not archived or deleted, whose worktree is `?1` or contains it (🎯T46).
+    static let worktreeSQL = "SELECT thread_id FROM orchestration_v2_projection_threads "
+        + "WHERE archived_at IS NULL AND deleted_at IS NULL "
+        + "AND json_extract(payload_json, '$.worktreePath') IS NOT NULL "
+        + "AND length(json_extract(payload_json, '$.worktreePath')) > 1 "
+        + "AND (json_extract(payload_json, '$.worktreePath') = ?1 "
+        + "OR substr(?1, 1, length(json_extract(payload_json, '$.worktreePath')) + 1) "
+        + "= json_extract(payload_json, '$.worktreePath') || '/') LIMIT ?2"
+    /// More threads than this on one worktree is already ambiguous.
+    static let worktreeThreadLimit = 3
     /// T3 is writing the file. Give up at once rather than wait on it.
     static let busyTimeoutMs: Int32 = 50
     /// The state directory under the home directory.
@@ -80,6 +90,24 @@ public final class T3Store: @unchecked Sendable {
         }
         return T3Thread(status: status, activeRunID: runID, archived: archived, settled: false, title: title,
                         link: link(id, now: now) ?? "")
+    }
+
+    /// The ids of the live threads whose worktree is `path` or holds it. Empty when T3's store
+    /// cannot be read or has no such column. Not cached: callers ask once per unplaced container.
+    public func threads(forWorktree path: String) -> [String] {
+        guard path.hasPrefix("/"), let db = open() else { return [] }
+        defer { sqlite3_close(db) }
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, T3Store.worktreeSQL, -1, &statement, nil) == SQLITE_OK else { return [] }
+        defer { sqlite3_finalize(statement) }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        sqlite3_bind_text(statement, 1, path, -1, transient)
+        sqlite3_bind_int(statement, 2, Int32(T3Store.worktreeThreadLimit))
+        var ids: [String] = []
+        while sqlite3_step(statement) == SQLITE_ROW {
+            if let text = sqlite3_column_text(statement, 0) { ids.append(String(cString: text)) }
+        }
+        return ids
     }
 
     /// The thread's title, or nil when T3's store does not have one.

@@ -66,6 +66,24 @@ public struct MachineLoad: Codable, Equatable, Sendable {
     }
 }
 
+/// A container credited to the workload that started it (🎯T46).
+public struct ContainerShare: Codable, Equatable, Sendable {
+    public var id: String
+    public var name: String
+    public var cores: Double
+    public var memBytes: Double
+    /// How the owner was found: `label`, `mount` or `launch`.
+    public var source: String
+
+    public init(id: String, name: String, cores: Double, memBytes: Double, source: String) {
+        self.id = id
+        self.name = name
+        self.cores = cores
+        self.memBytes = memBytes
+        self.source = source
+    }
+}
+
 /// One workload's use over the window.
 public struct WorkloadLoad: Codable, Equatable, Sendable {
     public var key: String
@@ -92,11 +110,14 @@ public struct WorkloadLoad: Codable, Equatable, Sendable {
     public var iconFile: String?
     /// The VM a guest process runs in.
     public var vmName: String?
+    /// The containers whose CPU and memory are counted in this workload, heaviest first.
+    public var containers: [ContainerShare]?
 
     public init(key: String, kind: String, title: String, threadTitle: String? = nil, driverState: String? = nil,
                 link: String? = nil, project: String? = nil, cores: Double = 0, peakCores: Double = 0,
                 memBytes: Double = 0, writtenBytes: Double = 0, readBytes: Double = 0, liveProcesses: Int = 0,
-                incidentsOpen: Int = 0, simulatorOwner: String? = nil, iconFile: String? = nil, vmName: String? = nil) {
+                incidentsOpen: Int = 0, simulatorOwner: String? = nil, iconFile: String? = nil, vmName: String? = nil,
+                containers: [ContainerShare]? = nil) {
         self.key = key
         self.kind = kind
         self.title = title
@@ -114,6 +135,7 @@ public struct WorkloadLoad: Codable, Equatable, Sendable {
         self.simulatorOwner = simulatorOwner
         self.iconFile = iconFile
         self.vmName = vmName
+        self.containers = containers
     }
 
     /// What a person calls it: the thread's title where there is one.
