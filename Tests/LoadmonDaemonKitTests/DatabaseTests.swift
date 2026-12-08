@@ -646,6 +646,114 @@ func aLongShutdownPreservesUnfoldedProcessHoursWithinRetention(checkpointExists:
     }
 }
 
+/// 🎯T59. A stored incident is one of three phases: open with `resolved` nil
+/// (clear timer nil or set), or resolved with `resolved` set and `clear_since`
+/// nil. The other five combinations can already sit in a user's database.
+/// They stay on disk, they are not opened or reopened, and the legal rows
+/// around them still load. `nextID` stays past the highest id, skipped rows
+/// included, so a later incident does not reuse one.
+@Test func anIllegalStoredIncidentIsLeftInPlaceAndIsNotOpenOrReopenable() throws {
+    let (db, root) = try tempDatabase()
+    defer { db.close(); try? FileManager.default.removeItem(at: root) }
+    let evidence = Evidence(window: 60, finding: "load", numbers: ["cores": 2])
+    #expect(Incident.legalPhase(state: .open, resolved: nil, clearSince: nil))
+    #expect(Incident.legalPhase(state: .open, resolved: nil, clearSince: 140))
+    #expect(Incident.legalPhase(state: .resolved, resolved: 400, clearSince: nil))
+    #expect(!Incident.legalPhase(state: .open, resolved: 150, clearSince: nil))
+    #expect(!Incident.legalPhase(state: .open, resolved: 150, clearSince: 160))
+    #expect(!Incident.legalPhase(state: .resolved, resolved: nil, clearSince: nil))
+    #expect(!Incident.legalPhase(state: .resolved, resolved: nil, clearSince: 160))
+    #expect(!Incident.legalPhase(state: .resolved, resolved: 500, clearSince: 160))
+    #expect(Incident(id: 4, workload: "svc:d", rule: .cpuRunaway, severity: .warn, state: .open,
+                     opened: 100, resolved: 150, evidence: evidence) == nil)
+    #expect(Incident(id: 6, workload: "svc:f", rule: .memory, severity: .info, state: .resolved,
+                     opened: 100, evidence: evidence) == nil)
+
+    let open = try #require(Incident(id: 1, workload: "svc:a", rule: .cpuRunaway, severity: .warn, opened: 100,
+                                    evidence: evidence))
+    let clearing = try #require(Incident(id: 2, workload: "svc:b", rule: .orphan, severity: .info, opened: 110,
+                                        clearSince: 140, evidence: evidence))
+    let resolved = try #require(Incident(id: 3, workload: "svc:c", rule: .memory, severity: .critical, state: .resolved,
+                                        opened: 120, resolved: 400, evidence: evidence))
+    let opened = IncidentEvent(incidentID: 1, ts: 100, kind: .opened, detail: ["severity": .string("warn")])
+    let closed = IncidentEvent(incidentID: 3, ts: 400, kind: .resolve, detail: ["why": .string("cleared")])
+    try db.saveIncidents([open, clearing, resolved], events: [opened, closed])
+
+    let round = try db.loadIncidents()
+    #expect(round.open.map(\.id).sorted() == [1, 2])
+    #expect(round.open.first { $0.id == 1 }?.state == .open)
+    #expect(round.open.first { $0.id == 1 }?.resolved == nil)
+    #expect(round.open.first { $0.id == 1 }?.clearSince == nil)
+    #expect(round.open.first { $0.id == 2 }?.clearSince == 140)
+    #expect(round.lastResolved.map(\.id) == [3])
+    #expect(round.lastResolved.first?.state == .resolved)
+    #expect(round.lastResolved.first?.resolved == 400)
+    #expect(round.lastResolved.first?.clearSince == nil)
+    #expect(db.incidentEvents(1) == [opened])
+    #expect(db.incidentEvents(3) == [closed])
+
+    // The five illegal phases, written as rows rather than through `Incident.init`,
+    // plus a legal open neighbour (id 9) and a newer illegal resolved row (id 8)
+    // for the same pair as id 3.
+    let sql = try SQLiteDB(path: db.path)
+    defer { sql.close() }
+    let bad = #"{"window":60,"finding":"bad","numbers":{}}"#
+    try sql.exec("""
+        INSERT INTO incident (id, workload, rule, severity, state, opened, resolved, clear_since, evidence) VALUES
+          (4, 'svc:d', 'cpu_runaway', 'warn', 'open', 100, 150, NULL, '\(bad)'),
+          (5, 'svc:e', 'orphan', 'warn', 'open', 100, 150, 160, '\(bad)'),
+          (6, 'svc:f', 'memory', 'info', 'resolved', 100, NULL, NULL, '\(bad)'),
+          (7, 'svc:g', 'cpu_runaway', 'info', 'resolved', 100, NULL, 160, '\(bad)'),
+          (8, 'svc:c', 'memory', 'critical', 'resolved', 120, 500, 160, '\(bad)'),
+          (9, 'svc:h', 'orphan', 'warn', 'open', 200, NULL, NULL, '\(bad)');
+        INSERT INTO incident_event (incident_id, ts, kind, detail) VALUES
+          (4, 150, 'resolve', '{}'),
+          (9, 200, 'opened', '{"severity":"warn"}');
+        """)
+
+    let stored = try db.loadIncidents()
+    #expect(stored.open.map(\.id).sorted() == [1, 2, 9])
+    #expect(stored.lastResolved.map(\.id) == [3])
+    #expect(stored.nextID == 10)
+    for illegal in [Int64(4), 5, 6, 7, 8] {
+        #expect(db.storedIncident(illegal) == nil)
+    }
+    #expect(db.incidents(openOnly: false, workload: nil, limit: 20).map(\.id).sorted() == [1, 2, 3, 9])
+    #expect(try sql.scalarInt("SELECT count(*) FROM incident") == 9)
+    #expect(db.incidentEvents(1) == [opened])
+    #expect(db.incidentEvents(9).map(\.kind) == [.opened])
+
+    var book = IncidentBook(open: stored.open, lastResolved: stored.lastResolved, nextID: stored.nextID)
+    let again = Finding(workload: "svc:c", rule: .memory, severity: .critical,
+                        evidence: Evidence(window: 60, finding: "load", numbers: [:]))
+    let step = book.step(now: 500, evaluation: Evaluation(system: SystemState(), findings: [again], clears: [], loaded: []),
+                         live: ["svc:a", "svc:b", "svc:c", "svc:h"], rules: RuleConfig())
+    #expect(step.events.map(\.kind) == [.reopened])
+    #expect(book.incident(3)?.state == .open)
+    #expect(book.incident(3)?.id == 3)
+    #expect(book.incident(8) == nil)
+}
+
+/// 🎯T59. A skipped row is not silent: the ids that cannot load are listed so the daemon can log them.
+@Test func storedIncidentRowsThatCannotLoadAreListed() throws {
+    let (db, root) = try tempDatabase()
+    defer { db.close(); try? FileManager.default.removeItem(at: root) }
+    #expect(db.unloadableIncidentIDs().isEmpty)
+    let sql = try SQLiteDB(path: db.path)
+    defer { sql.close() }
+    let json = #"{"window":60,"finding":"x","numbers":{}}"#
+    try sql.exec("""
+        INSERT INTO incident (id, workload, rule, severity, state, opened, resolved, clear_since, evidence) VALUES
+          (1, 'svc:a', 'cpu_runaway', 'warn', 'open', 100, NULL, NULL, '\(json)'),
+          (2, 'svc:b', 'cpu_runaway', 'warn', 'open', 100, NULL, 140, '\(json)'),
+          (3, 'svc:c', 'memory', 'info', 'resolved', 100, 400, NULL, '\(json)'),
+          (4, 'svc:d', 'cpu_runaway', 'warn', 'open', 100, 150, NULL, '\(json)'),
+          (5, 'svc:e', 'memory', 'info', 'resolved', 100, NULL, NULL, '\(json)'),
+          (6, 'svc:f', 'no_such_rule', 'warn', 'open', 100, NULL, NULL, '\(json)');
+        """)
+    #expect(db.unloadableIncidentIDs() == [4, 5, 6])
+}
+
 @Test func executableScheduleParsesCronRestrictedDaysAndSteps() throws {
     let pattern = try #require(ExecutableSchedules.cronCalendar(["*/15", "3-5", "1", "*", "7"]))
     #expect(pattern.matches([30, 4, 1, 12, 3]))

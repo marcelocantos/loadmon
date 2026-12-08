@@ -760,14 +760,22 @@ public final class Database: @unchecked Sendable {
         try writer.run("SELECT \(Database.incidentColumns) FROM incident WHERE state <> 'resolved'") { row in
             if let incident = Database.incident(row) { open.append(incident) }
         }
+        // Newest legal resolved row per pair. An illegal newer row is skipped,
+        // so it does not hide the previous legal one.
         try writer.run(
             """
             SELECT \(Database.incidentColumns)
             FROM incident
-            WHERE id IN (SELECT max(id) FROM incident WHERE state = 'resolved' GROUP BY workload, rule)
+            WHERE state = 'resolved'
+            ORDER BY id
             """
         ) { row in
-            if let incident = Database.incident(row) { resolved.append(incident) }
+            guard let incident = Database.incident(row) else { return }
+            if let index = resolved.firstIndex(where: { $0.pair == incident.pair }) {
+                resolved[index] = incident
+            } else {
+                resolved.append(incident)
+            }
         }
         let next = (try writer.scalarInt("SELECT max(id) FROM incident") ?? 0) + 1
         return (open, resolved, next)
@@ -788,6 +796,19 @@ public final class Database: @unchecked Sendable {
             args.append(.int(limit))
             try db.run(sql, args) { row in
                 if let incident = Database.incident(row) { out.append(incident) }
+            }
+        }
+        return out
+    }
+
+    /// Ids of stored incident rows that cannot load: an unknown rule, severity or state, or a phase
+    /// combination outside the three legal ones. The rows stay in the table and are skipped by every
+    /// reader, so the daemon logs these at start rather than letting them vanish without a trace.
+    public func unloadableIncidentIDs() -> [Int64] {
+        var out: [Int64] = []
+        read { db in
+            try db.run("SELECT \(Database.incidentColumns) FROM incident ORDER BY id") { row in
+                if Database.incident(row) == nil { out.append(row.int(0)) }
             }
         }
         return out
@@ -821,10 +842,16 @@ public final class Database: @unchecked Sendable {
               let state = IncidentState(rawValue: row.text(4))
         else { return nil }
         func time(_ column: Int32) -> Double? { row.isNull(column) ? nil : Double(row.int(column)) }
+        let resolved = time(6)
+        let clearSince = time(7)
+        // Illegal rows stay in the table. Returning nil keeps this one out of
+        // the open set and out of the reopen candidate without dropping the
+        // other rows or aborting the load.
+        guard Incident.legalPhase(state: state, resolved: resolved, clearSince: clearSince) else { return nil }
         let stored = IncidentJSON.parseEvidence(row.text(8))
-        var incident = Incident(id: row.int(0), workload: row.isNull(1) ? nil : row.text(1), rule: rule, severity: severity,
-                                state: state, opened: Double(row.int(5)), resolved: time(6), clearSince: time(7),
-                                evidence: stored.evidence)
+        guard var incident = Incident(id: row.int(0), workload: row.isNull(1) ? nil : row.text(1), rule: rule,
+                                      severity: severity, state: state, opened: Double(row.int(5)), resolved: resolved,
+                                      clearSince: clearSince, evidence: stored.evidence) else { return nil }
         incident.processes = stored.processes
         return incident
     }

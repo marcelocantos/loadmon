@@ -169,10 +169,10 @@ private func play(_ episode: Episode, on detector: Detector) {
 
 @Test func aMemorySampleLeavesOtherRulesClearTimersAlone() throws {
     let evidence = Evidence(window: 5, finding: "seeded", numbers: [:])
-    let cpu = Incident(id: 7, workload: threadKey, rule: .cpuRunaway, severity: .warn, opened: 10,
-                       clearSince: 50, evidence: evidence)
-    let unexplained = Incident(id: 8, workload: nil, rule: .unattributed, severity: .info, opened: 10,
-                               clearSince: nil, evidence: evidence)
+    let cpu = try #require(Incident(id: 7, workload: threadKey, rule: .cpuRunaway, severity: .warn, opened: 10,
+                                   clearSince: 50, evidence: evidence))
+    let unexplained = try #require(Incident(id: 8, workload: nil, rule: .unattributed, severity: .info, opened: 10,
+                                           clearSince: nil, evidence: evidence))
     let root = FileManager.default.temporaryDirectory.appendingPathComponent("loadmon-memory-seed-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     let path = root.appendingPathComponent("config.json").path
@@ -188,8 +188,8 @@ private func play(_ episode: Episode, on detector: Detector) {
     #expect(firing.live(8)?.clearSince == 100)
     #expect(firing.openIncidents().contains { $0.rule == .memory })
 
-    let stillUnexplained = Incident(id: 8, workload: nil, rule: .unattributed, severity: .info, opened: 10,
-                                   clearSince: 40, evidence: evidence)
+    let stillUnexplained = try #require(Incident(id: 8, workload: nil, rule: .unattributed, severity: .info, opened: 10,
+                                               clearSince: 40, evidence: evidence))
     let quiet = Detector(configFile: ConfigFile(path: path, development: true, home: root.path), development: true,
                          home: root.path, ncpu: 16, ramBytes: ram, tickSeconds: 5,
                          stored: ([cpu, stillUnexplained], [], 9), persist: { _, _ in })
@@ -204,8 +204,8 @@ private func play(_ episode: Episode, on detector: Detector) {
 private let threadKey = "t3:00000000-0000-4000-8000-000000000001"
 
 @Test func argumentVectorsRoundTripAndStopBeforeTheEnvironment() throws {
-    var incident = Incident(id: 1, workload: "t3:x", rule: .memory, severity: .warn, opened: 1,
-                            evidence: Evidence(window: 5, finding: "git (pid 1)", numbers: ["pid": 1]))
+    var incident = try #require(Incident(id: 1, workload: "t3:x", rule: .memory, severity: .warn, opened: 1,
+                                        evidence: Evidence(window: 5, finding: "git (pid 1)", numbers: ["pid": 1])))
     incident.processes = [EvidenceProcess(id: "p", pid: 1, name: "git", cpuCores: 0, memBytes: 1, writtenBytes: 0,
                                           cwd: "/tmp", argv: ["git", "grep"], argvTruncated: true)]
     let parsed = IncidentJSON.parseEvidence(IncidentJSON.text(IncidentJSON.evidence(incident)))

@@ -250,6 +250,10 @@ public final class Daemon: @unchecked Sendable {
         self.locations = locations
         let t3 = T3Store(directory: config.t3State)
         self.t3 = t3
+        let unloadable = database.unloadableIncidentIDs()
+        if !unloadable.isEmpty {
+            fputs("loadmon: skipped \(unloadable.count) stored incident rows that cannot load (ids \(unloadable.map(String.init).joined(separator: ", "))); they stay in the database\n", stderr)
+        }
         detector = Detector(
             configFile: configFile, development: options.development, home: options.home,
             ncpu: system.ncpu, ramBytes: ProcessInfo.processInfo.physicalMemory,

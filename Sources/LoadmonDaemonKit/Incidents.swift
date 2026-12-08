@@ -56,8 +56,21 @@ public struct Incident: Equatable, Sendable {
     /// The heaviest processes when the evidence was taken; filled by the daemon.
     public var processes: [EvidenceProcess] = []
 
-    public init(id: Int64, workload: String?, rule: RuleName, severity: Severity, state: IncidentState = .open,
-                opened: Double, resolved: Double? = nil, clearSince: Double? = nil, evidence: Evidence) {
+    /// The three phases `IncidentBook.step` writes. Open may be clearing
+    /// (`clearSince` set) and has no `resolved`. Resolved has `resolved` set
+    /// and no clear timer. A stored row outside these stays in the database
+    /// and is skipped on load: the daemon keeps running, and every other
+    /// incident still loads. See `Database.incident`.
+    public static func legalPhase(state: IncidentState, resolved: Double?, clearSince: Double?) -> Bool {
+        switch state {
+        case .open: return resolved == nil
+        case .resolved: return resolved != nil && clearSince == nil
+        }
+    }
+
+    public init?(id: Int64, workload: String?, rule: RuleName, severity: Severity, state: IncidentState = .open,
+                 opened: Double, resolved: Double? = nil, clearSince: Double? = nil, evidence: Evidence) {
+        guard Self.legalPhase(state: state, resolved: resolved, clearSince: clearSince) else { return nil }
         self.id = id
         self.workload = workload
         self.rule = rule
@@ -148,8 +161,11 @@ public struct IncidentBook: Sendable {
                 lastResolved.removeValue(forKey: pair)
                 incident = previous
             } else {
-                incident = Incident(id: nextID, workload: finding.workload, rule: finding.rule, severity: finding.severity,
-                                    opened: now, evidence: finding.evidence)
+                // Open, with neither timestamp: one of the three legal phases.
+                guard let openedIncident = Incident(id: nextID, workload: finding.workload, rule: finding.rule,
+                                                    severity: finding.severity, opened: now, evidence: finding.evidence)
+                else { preconditionFailure("opening an incident is a legal phase") }
+                incident = openedIncident
                 nextID += 1
                 out.events.append(IncidentEvent(incidentID: incident.id, ts: now, kind: .opened,
                                                 detail: ["severity": .string(finding.severity.rawValue)]))
