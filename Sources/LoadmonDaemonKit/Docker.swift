@@ -88,12 +88,11 @@ final class DockerContainers {
     private func assignOwners(_ rows: [[String: Any]], ownership: DockerOwnership, socket: String) -> [[String: Any]] {
         let now = Date().timeIntervalSince1970
         let ids = rows.compactMap { $0["id"] as? String }
-        let paths = socketPaths(socket)
         for id in ids where ownership.store.owner(id) == nil {
             let known = lock.withLock { inspected[id] }
             let details = known ?? inspect(id, socket: socket)
             if known == nil, let details { lock.withLock { inspected[id] = details } }
-            ownership.establish(id, inspected: details, atLaunch: false, socketPaths: paths, now: now)
+            ownership.establish(id, inspected: details, now: now)
         }
         let listed = Set(ids)
         lock.withLock { inspected = inspected.filter { listed.contains($0.key) } }
@@ -107,13 +106,19 @@ final class DockerContainers {
         }
     }
 
-    /// A container was just created or started: its launcher may still be connected (🎯T46).
+    /// A container was just created or started: its launcher may still be connected (🎯T46). The
+    /// clients are read first, before the Engine is asked anything, because a `docker run -d`
+    /// exits within milliseconds of the start.
     private func launched(_ event: DockerEvent) {
         guard let ownership, let socket = socket(), ownership.store.owner(event.id) == nil else { return }
+        let clients = ownership.connectedClients(socketPaths: socketPaths(socket))
         let details = inspect(event.id, socket: socket)
         if let details { lock.withLock { inspected[event.id] = details } }
-        ownership.establish(event.id, inspected: details, atLaunch: true, socketPaths: socketPaths(socket),
-                            now: Date().timeIntervalSince1970)
+        let owner = ownership.establish(event.id, inspected: details, launchClients: clients, now: Date().timeIntervalSince1970)
+        if owner == nil {
+            let seen = clients.map { "\($0.pid) \($0.workload ?? "unplaced")" }.joined(separator: ", ")
+            FileHandle.standardError.write(Data("loadmon: docker \(event.action.rawValue) \(event.id.prefix(12)): no owner (clients: \(seen.isEmpty ? "none" : seen))\n".utf8))
+        }
     }
 
     /// The socket as listed and as the kernel records it for a client (the real path).

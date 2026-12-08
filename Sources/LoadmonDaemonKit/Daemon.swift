@@ -505,15 +505,15 @@ public final class Daemon: @unchecked Sendable {
 
     /// The processes connected to any of the Unix sockets `paths` right now, each with its workload (🎯T46).
     /// Read from the kernel, not the ledger: a `docker` command can be gone before the next tick.
-    /// This daemon and its own children (the `curl` that reads the Engine) are not clients. Nothing
-    /// is read while the process list is blocked (🎯T31), so a launch then is attributed to no one.
+    /// Only docker CLI processes are looked at (`DockerSocketClients.launchers`), which also keeps the
+    /// scan to a handful of processes. Nothing is read while the process list is blocked (🎯T31),
+    /// so a launch then is attributed to no one.
     func socketClients(of paths: Set<String>) -> [(pid: Int32, workload: String?)] {
         stateLock.lock()
         let blocked = published.processList.blockedSince != nil
         stateLock.unlock()
         guard !blocked, let listed = kernelProbe.list() else { return [] }
-        let own = getpid()
-        let candidates = listed.filter { $0.pid != own && $0.ppid != own }.map(\.pid)
+        let candidates = DockerSocketClients.launchers(in: listed, ownPid: getpid())
         return DockerSocketClients.connected(to: paths, among: candidates).map { ($0, resolve(pid: $0)) }
     }
 

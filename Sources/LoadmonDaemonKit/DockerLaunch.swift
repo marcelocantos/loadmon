@@ -13,6 +13,17 @@ enum DockerSocketClients {
     static let processLimit = 4096
     /// The whole scan gives up after this long, keeping what it found.
     static let budgetSeconds = 1.0
+    /// Only these programs count as launchers. Anything else connected to the socket (a `curl`
+    /// that polls stats, an IDE's Docker plugin, another monitor) says nothing about who created
+    /// a container, and a lone one of them must not be mistaken for the launcher that was missed.
+    /// A program that uses the Engine API directly is not found this way; the label and mount
+    /// metadata cover what they can of it.
+    static let launcherNames: Set<String> = ["docker", "docker-compose", "com.docker.cli"]
+
+    /// The pids that may have launched a container: docker CLI processes, not this daemon or its children.
+    static func launchers(in processes: [KernelProc], ownPid: Int32) -> [Int32] {
+        processes.filter { launcherNames.contains($0.kname) && $0.pid != ownPid && $0.ppid != ownPid }.map(\.pid)
+    }
 
     /// The pids among `processes` with a socket connected to one of `paths`, in the order given.
     static func connected(to paths: Set<String>, among processes: [Int32],

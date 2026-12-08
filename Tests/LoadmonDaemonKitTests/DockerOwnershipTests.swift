@@ -44,6 +44,11 @@ private func ownership(_ locator: DirectoryLocator, clients: [LaunchClient] = []
     DockerOwnership(store: store, locator: locator, clients: { _ in clients })
 }
 
+/// What the daemon does at a launch event: read the clients, then decide.
+private func launch(_ owner: DockerOwnership, _ id: String, inspected: InspectedContainer?) -> ContainerOwner? {
+    owner.establish(id, inspected: inspected, launchClients: owner.connectedClients(socketPaths: ["/s"]), now: 1)
+}
+
 private func temporaryFile(_ name: String = "docker-owners.json") -> String {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("loadmon-owners-\(UUID().uuidString)")
     try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -136,7 +141,7 @@ private func temporaryFile(_ name: String = "docker-owners.json") -> String {
     let owner = ownership(fixed)
     let found = owner.establish(containerA, inspected: InspectedContainer(
         labelDirectories: [worktree + "/server"], mountDirectories: [worktree + "/data"]),
-        atLaunch: false, socketPaths: [], now: 1)
+        now: 1)
     #expect(found == ContainerOwner(workload: threadKey, source: .label))
     #expect(owner.store.owner(containerA)?.source == .label)
     // Labels are not requireCheckout, mounts are.
@@ -146,60 +151,60 @@ private func temporaryFile(_ name: String = "docker-owners.json") -> String {
 @Test func aMountDecidesWhenThereIsNoLabelAndDisagreeingDirectoriesDecideNothing() {
     let fixed = FixedLocator([worktree + "/src": .workload(threadKey), "/p/other": .workload(otherThreadKey)])
     let mount = ownership(fixed).establish(containerA, inspected: InspectedContainer(
-        labelDirectories: [], mountDirectories: [worktree + "/src"]), atLaunch: false, socketPaths: [], now: 1)
+        labelDirectories: [], mountDirectories: [worktree + "/src"]), now: 1)
     #expect(mount == ContainerOwner(workload: threadKey, source: .mount))
     #expect(fixed.asked.map(\.1) == [true])
 
     let split = ownership(fixed).establish(containerB, inspected: InspectedContainer(
-        labelDirectories: [], mountDirectories: [worktree + "/src", "/p/other"]), atLaunch: false, socketPaths: [], now: 1)
+        labelDirectories: [], mountDirectories: [worktree + "/src", "/p/other"]), now: 1)
     #expect(split == nil)
     // An ambiguous label does not fall through to a mount that would guess.
     fixed.answers[worktree + "/server"] = .ambiguous
     let blocked = ownership(fixed).establish(containerB, inspected: InspectedContainer(
-        labelDirectories: [worktree + "/server"], mountDirectories: [worktree + "/src"]), atLaunch: false, socketPaths: [], now: 1)
+        labelDirectories: [worktree + "/server"], mountDirectories: [worktree + "/src"]), now: 1)
     #expect(blocked == nil)
 }
 
 @Test func theOneWorkloadOnTheSocketAtLaunchOwnsAContainerWithNoMetadata() {
     let bare = InspectedContainer(labelDirectories: [], mountDirectories: [])
     let one = ownership(FixedLocator([:]), clients: [LaunchClient(pid: 10, workload: threadKey)])
-    #expect(one.establish(containerA, inspected: bare, atLaunch: true, socketPaths: ["/s"], now: 1)
+    #expect(launch(one, containerA, inspected: bare)
         == ContainerOwner(workload: threadKey, source: .launch))
 
     // The same workload through two processes (a CLI and its plugin) is still one candidate.
     let twice = ownership(FixedLocator([:]), clients: [LaunchClient(pid: 10, workload: threadKey),
                                                       LaunchClient(pid: 11, workload: threadKey)])
-    #expect(twice.establish(containerA, inspected: bare, atLaunch: true, socketPaths: ["/s"], now: 1)?.workload == threadKey)
+    #expect(launch(twice, containerA, inspected: bare)?.workload == threadKey)
 
     // Not at a launch event (the periodic pass), the sockets say nothing about this container.
     let later = ownership(FixedLocator([:]), clients: [LaunchClient(pid: 10, workload: threadKey)])
-    #expect(later.establish(containerA, inspected: bare, atLaunch: false, socketPaths: ["/s"], now: 1) == nil)
+    #expect(later.establish(containerA, inspected: bare, now: 1) == nil)
 }
 
 @Test func aLaunchWithSeveralWorkloadsOrAnUnplacedClientOrNoneAttributesNothing() {
     let bare = InspectedContainer(labelDirectories: [], mountDirectories: [])
     let rival = ownership(FixedLocator([:]), clients: [LaunchClient(pid: 10, workload: threadKey),
                                                       LaunchClient(pid: 11, workload: otherThreadKey)])
-    #expect(rival.establish(containerA, inspected: bare, atLaunch: true, socketPaths: [], now: 1) == nil)
+    #expect(launch(rival, containerA, inspected: bare) == nil)
     let unplaced = ownership(FixedLocator([:]), clients: [LaunchClient(pid: 10, workload: threadKey),
                                                          LaunchClient(pid: 11, workload: nil)])
-    #expect(unplaced.establish(containerA, inspected: bare, atLaunch: true, socketPaths: [], now: 1) == nil)
+    #expect(launch(unplaced, containerA, inspected: bare) == nil)
     let nobody = ownership(FixedLocator([:]), clients: [])
-    #expect(nobody.establish(containerA, inspected: bare, atLaunch: true, socketPaths: [], now: 1) == nil)
-    #expect(nobody.establish(containerA, inspected: nil, atLaunch: true, socketPaths: [], now: 1) == nil)
+    #expect(launch(nobody, containerA, inspected: bare) == nil)
+    #expect(launch(nobody, containerA, inspected: nil) == nil)
     // The runtime's own helper is not a launcher.
     let helper = ownership(FixedLocator([:]), clients: [LaunchClient(pid: 10, workload: "app:OrbStack")])
     helper.setRuntime("app:OrbStack")
-    #expect(helper.establish(containerA, inspected: bare, atLaunch: true, socketPaths: [], now: 1) == nil)
+    #expect(launch(helper, containerA, inspected: bare) == nil)
 }
 
 @Test func metadataBeatsTheLaunchAndTheFirstOwnerStands() {
     let fixed = FixedLocator([worktree: .workload(threadKey)])
     let owner = ownership(fixed, clients: [LaunchClient(pid: 10, workload: otherThreadKey)])
     let labelled = InspectedContainer(labelDirectories: [worktree], mountDirectories: [])
-    #expect(owner.establish(containerA, inspected: labelled, atLaunch: true, socketPaths: [], now: 1)?.source == .label)
+    #expect(launch(owner, containerA, inspected: labelled)?.source == .label)
     fixed.answers[worktree] = .workload(otherThreadKey)
-    #expect(owner.establish(containerA, inspected: labelled, atLaunch: false, socketPaths: [], now: 2)?.workload == threadKey)
+    #expect(owner.establish(containerA, inspected: labelled, now: 2)?.workload == threadKey)
 }
 
 // MARK: Persistence
@@ -337,6 +342,15 @@ private func recordedHistory(owners: Bool) -> DockerCPUHistory {
     #expect(DockerSocketClients.connected(to: ["/tmp/other.sock"], among: [me]).isEmpty)
     #expect(DockerSocketClients.connected(to: [], among: [me]).isEmpty)
     #expect(DockerSocketClients.connected(to: [path], among: [], budget: 1).isEmpty)
+}
+
+@Test func onlyDockerCLIProcessesOtherThanThisDaemonAreLaunchers() {
+    func proc(_ pid: Int32, _ ppid: Int32, _ name: String) -> KernelProc {
+        KernelProc(pid: pid, ppid: ppid, uid: 501, startUs: 1, kname: name, pgid: pid, tdev: 0, tpgid: 0)
+    }
+    let listed = [proc(10, 1, "docker"), proc(11, 10, "docker-compose"), proc(12, 1, "curl"), proc(13, 99, "docker"),
+                  proc(99, 1, "loadmon-api"), proc(14, 1, "node"), proc(15, 1, "com.docker.cli")]
+    #expect(DockerSocketClients.launchers(in: listed, ownPid: 99) == [10, 11, 15])
 }
 
 // MARK: T3's worktrees

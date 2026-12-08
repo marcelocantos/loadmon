@@ -352,18 +352,26 @@ final class DockerOwnership {
         return nil
     }
 
-    /// The one workload whose process held the Engine's socket, or nil for none or several.
-    func launchOwner(socketPaths: Set<String>, runtime: String?) -> String? {
-        let candidates = clients(socketPaths).filter { $0.workload == nil || $0.workload != runtime }
-        guard !candidates.isEmpty, !candidates.contains(where: { $0.workload == nil }) else { return nil }
-        let workloads = Set(candidates.compactMap(\.workload))
+    /// The processes connected to the Engine right now, minus the runtime's own. A launcher can
+    /// exit within milliseconds, so the caller reads this the instant an event arrives.
+    func connectedClients(socketPaths: Set<String>) -> [LaunchClient] {
+        lock.lock()
+        let runtime = runtimeWorkload
+        lock.unlock()
+        return clients(socketPaths).filter { $0.workload == nil || $0.workload != runtime }
+    }
+
+    /// The one workload among `clients`, or nil for none, several, or any client the daemon could not place.
+    static func launchOwner(_ clients: [LaunchClient]) -> String? {
+        guard !clients.isEmpty, !clients.contains(where: { $0.workload == nil }) else { return nil }
+        let workloads = Set(clients.compactMap(\.workload))
         return workloads.count == 1 ? workloads.first : nil
     }
 
-    /// Finds and stores a container's owner unless it has one. `atLaunch`: the container was
-    /// created or started this instant, so the socket's clients are evidence.
+    /// Finds and stores a container's owner unless it has one. `launchClients`: who was connected
+    /// to the Engine when the container was created or started, for a launch event; nil otherwise.
     @discardableResult
-    func establish(_ id: String, inspected: InspectedContainer?, atLaunch: Bool, socketPaths: Set<String>,
+    func establish(_ id: String, inspected: InspectedContainer?, launchClients: [LaunchClient]? = nil,
                    now: Double) -> ContainerOwner? {
         lock.lock()
         defer { lock.unlock() }
@@ -372,7 +380,7 @@ final class DockerOwnership {
             let owner = ContainerOwner(workload: found.workload, source: found.source)
             return store.record(id, owner: owner, now: now) ? owner : store.owner(id)
         }
-        if atLaunch, let workload = launchOwner(socketPaths: socketPaths, runtime: runtimeWorkload) {
+        if let launchClients, let workload = Self.launchOwner(launchClients) {
             let owner = ContainerOwner(workload: workload, source: .launch)
             return store.record(id, owner: owner, now: now) ? owner : store.owner(id)
         }

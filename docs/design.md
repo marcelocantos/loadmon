@@ -1253,6 +1253,86 @@ executable comes from the ledger. The reply gives `in_use`, the processes
 give: another user's, or gone). It does not cover open files or mapped
 libraries; `lsof` stays the authority for those.
 
+### 13.11 Container owners (🎯T46)
+
+A container is not a process of the ledger: Docker's Engine measures it (the
+10-second snapshot of `Docker.swift`), the runtime's VM is the only process the
+host sees, and the `docker` command that started it exits within a second. So
+the workload that started a container is found once, from evidence that is
+there at that moment, and **stored by container id** in `docker-owners.json`
+in the data directory (`{"version":1,"owners":{id:{workload,source,established,seen}}}`,
+written atomically). It survives a daemon restart and the launcher's exit. An
+entry is dropped when its container has not been listed for a week; a file
+that does not parse is ignored and logged. The first owner found stands.
+
+**Evidence, in this order.** The owner is "none" when no step decides, and a
+step that finds conflicting workloads decides nothing and does not fall
+through to a weaker one. Nothing is guessed.
+
+1. `label`: the directories in `com.docker.compose.project.working_dir`, then
+   `devcontainer.local_folder` (`/containers/{id}/json`, `Config.Labels`).
+2. `mount`: the `Source` of each `bind` mount, which must lie inside a git
+   checkout ("inside a known project"). Volumes and relative sources are
+   ignored.
+3. `launch`: at each container `create` and `start` event (`GET /events` with
+   `filters={"type":["container"],"event":["create","start"]}`, one `curl`
+   restarted ten seconds after it ends), the daemon reads which `docker`,
+   `docker-compose` or `com.docker.cli` processes have a socket connected to the
+   Engine's socket (`proc_pidfdinfo` with `PROC_PIDFDSOCKETINFO`; a connected
+   client's `unsi_caddr` is the path it connected to; probe on 2026-12-08:
+   the client's `caddr` is `~/.orbstack/run/docker.sock`, the server's
+   accepted sockets have none). The clients are read before the Engine is
+   asked anything, because a `docker run -d` exits milliseconds after the
+   start. Each client is placed in a workload with the ledger's attribution
+   (`Daemon.resolve(pid:)`, which follows its parents). Exactly one distinct
+   workload owns the container. Two or more workloads, a client that could not
+   be placed, or no client at all, mean no owner from this event; the `start`
+   event gets a second look. This daemon and its children are never clients,
+   and neither is the container runtime's own workload. The scan is bounded
+   (1 second, 4096 processes, 1024 descriptors per process), runs on the event
+   thread, never on the sampler, and reads nothing while the process list is
+   blocked (🎯T31). Only the docker CLI family is looked at: a `curl` that polls
+   the Engine, an IDE plugin or another monitor says nothing about who created
+   a container, and a lone one of them would be mistaken for the launcher that
+   was missed. A program that uses the Engine API directly is covered only by
+   steps 1 and 2.
+
+The deviation from "exactly one client process": two processes of one workload
+(`docker` and its `docker-compose` plugin) count as one candidate, since
+crediting that workload is not a choice between owners.
+
+**Directory to workload** (`DirectoryWorkloadLocator`). The checkout root of
+the directory is the nearest ancestor with a `.git` entry (a linked worktree's
+own root). The workloads with a live process whose cwd, as the ledger last
+read it, is at or below that root are the candidates; the cwd is the fact the
+ledger already keeps for every process and that `ProjectResolver` maps to a
+project. Candidates of an agent kind (`t3`, `claude`, `owner`, `agent`, `job`)
+win; one is the owner, several are ambiguous. With none, a T3 thread whose
+worktree (`payload_json.worktreePath` in T3's state, `T3Store.threads(forWorktree:)`)
+is or contains the root and is not archived or deleted is the owner, which
+lets an idle thread keep its worktree's containers. With none of those, a lone
+other workload (a terminal) is the owner. A label's directory without a
+checkout is its own root; the home directory, `/` and the system prefixes
+never match.
+
+**Rolling up.** `GET /v1/culprits` is the only view that splits the
+runtime's CPU (`DockerCPUHistory.attribute`). An owned container is no longer a
+`container:<id>` row. Its CPU for the window, and the most memory it held in the
+window (Engine stats, `memory_bytes`), up to what the runtime row holds, are
+moved from the runtime's row (`app:OrbStack` or `app:Docker`) to the owner's row.
+An owner with no measured process in the window gets a row of its own, named
+from the ledger or T3 (`WorkloadAPI.containerOwnerRow`). The owner's row lists
+the containers in `containers` (`id`, `name`, `cores`, `mem_bytes`, `source`),
+which the popover shows when the row is expanded and the clipboard report
+includes. A container with no owner keeps its `container:<id>` row and moves
+only CPU, as before. `/v1/workloads` measures host processes and is unchanged.
+Owners are looked up at the request, so an owner found late credits the
+window's earlier CPU too.
+
+`GET /v1/containers` adds `owner` and `owner_source` (`label`, `mount`,
+`launch`; both `null` when unowned). A launch that finds no owner logs one
+line: `docker create <id>: no owner (clients: …)`.
+
 ## 14. `loadmonctl`
 
 A thin client of the API on `127.0.0.1:18746` (`--addr` overrides).
@@ -2156,6 +2236,32 @@ Add a dated line here whenever the build departs from this document or a
   `proc_1h` rows. The same shape on 2026-11-15 is `spyder` pid 77940, workload
   48621 then 75314 then 81134 MiB, pressure 1, swap 405929984: the incident
   opens on the 75314 MiB sample. The historical argument vector was never stored.
+
+- 2026-12-08, container owners (🎯T46): a container's CPU moved from the runtime
+  to `container:<id>` rows (🎯T45) with nothing to say who started it. Probed on
+  this host (OrbStack 29.x): the compose container `server-db-1` carries
+  `com.docker.compose.project.working_dir` under a T3 worktree and a bind mount
+  under it; a client of the socket has `unsi_caddr` = `~/.orbstack/run/docker.sock`
+  and the listener's accepted sockets have none; `docker run -d` leaves no client
+  at the `create` event, but the CLI is still connected at `start`. Built as
+  section 13.11 describes. Live, with a second daemon on `--data-dir`:
+  `docker run -d` and an attached `docker run` were owned by the launching
+  session by `launch`, and kept the owner after the CLI exited and across a daemon
+  restart; a container labelled with a directory, and one that bind-mounts a
+  checkout, whose only live process was a `sleep` there, were owned by that
+  process's workload by `label` and `mount`; a busy container's 0.4 cores
+  moved from `app:OrbStack` to its owner's row in `/v1/culprits`;
+  `server-db-1` (both its threads archived, no process in its worktree) stayed
+  unowned. A first version let any socket client count as the launcher, and a
+  `curl` of the installed daemon's stats poll was credited with two containers
+  when the real `docker` was missed; only docker CLI processes count now. The
+  daemon that polls stats and the one under test are both clients of the
+  socket, so a development run next to the installed daemon reports more
+  ambiguity than production will. Residue: a program that uses the Engine API
+  (testcontainers, an IDE) is owned only by label or mount; a launcher alongside
+  another workload's docker command in the same second makes the launch
+  ambiguous; owner memory is the Engine's `usage` less inactive file, and the
+  runtime's memory is capped, not reconciled.
 
 ## 22. Owner gates
 
