@@ -172,6 +172,29 @@ public final class Detector: @unchecked Sendable {
         hints.send(SentinelHint.hints(for: step.events), senPath: senPath)
     }
 
+    // Fold, poll and driver() (🎯T58). gone of .some(nil) clears. archived and settled are not inputs.
+    private static func driverReading(kind given: String?,
+                                      entry: (thread: T3Thread?, polledAt: Double, idleSince: Double?)?,
+                                      previous: (thread: T3Thread?, polledAt: Double, idleSince: Double?)? = nil,
+                                      gone stored: Double?, agentLive: Bool, now: Double)
+        -> (rules: DriverState?, label: (state: String, link: String?, title: String?)?, gone: Double??, idle: Double?) {
+        let kind = given ?? (entry != nil ? "t3" : (stored != nil ? "agent" : ""))
+        let idle: Double? = (kind == "t3" && entry?.thread?.running == false) ? ((previous?.thread?.running == false) ? (previous?.idleSince ?? now) : now) : nil
+        switch kind {
+        case "t3":
+            guard let entry else { return (.unknown, nil, nil, idle) }
+            guard let thread = entry.thread else { return (.unknown, ("unknown", nil, nil), nil, idle) }
+            let state: DriverState = thread.running ? .active : .idle(since: entry.idleSince ?? entry.polledAt)
+            return (state, (state.name, thread.link, thread.title.isEmpty ? nil : thread.title), nil, idle)
+        case "claude", "owner", "agent":
+            guard !agentLive else { return (.active, nil, .some(nil), nil) }
+            let since = stored ?? now
+            return (.gone(since: since), ("gone", nil, nil), .some(since), nil)
+        default:
+            return (nil, nil, nil, nil)
+        }
+    }
+
     /// One fold: evaluate, step the incidents, hint Sentinel about what changed.
     /// `processes` gives a workload's heaviest processes over a window by a dimension.
     public func fold(now: Double, seconds: Double, batch: FoldBatch,
@@ -201,26 +224,10 @@ public final class Detector: @unchecked Sendable {
         // Driver state (section 7.5).
         var drivers: [String: DriverState] = [:]
         for (key, kind) in batch.liveKinds {
-            switch kind {
-            case "t3":
-                guard let entry = threads[key] else { drivers[key] = .unknown; continue }
-                if let thread = entry.thread {
-                    drivers[key] = thread.running ? .active : .idle(since: entry.idleSince ?? entry.polledAt)
-                } else {
-                    drivers[key] = .unknown
-                }
-            case "claude", "owner", "agent":
-                if batch.agentLive.contains(key) {
-                    goneSince.removeValue(forKey: key)
-                    drivers[key] = .active
-                } else {
-                    let since = goneSince[key] ?? now
-                    goneSince[key] = since
-                    drivers[key] = .gone(since: since)
-                }
-            default:
-                break
-            }
+            let reading = Self.driverReading(kind: kind, entry: threads[key], gone: goneSince[key], agentLive: batch.agentLive.contains(key), now: now)
+            if let rules = reading.rules { drivers[key] = rules }
+            if case let since?? = reading.gone { goneSince[key] = since }
+            else if reading.gone != nil { goneSince.removeValue(forKey: key) }
         }
         goneSince = goneSince.filter { live.contains($0.key) }
 
@@ -500,10 +507,8 @@ public final class Detector: @unchecked Sendable {
             defer { self.lock.unlock() }
             self.polling.remove(key)
             let previous = self.threads[key]
-            var idleSince: Double?
-            if let thread, !thread.running {
-                idleSince = previous?.thread.map { $0.running ? now : (previous?.idleSince ?? now) } ?? now
-            }
+            let idleSince = Self.driverReading(kind: "t3", entry: (thread, now, nil), previous: previous,
+                                               gone: nil, agentLive: false, now: now).idle
             self.threads[key] = (thread, now, idleSince)
         }
     }
@@ -545,12 +550,7 @@ public final class Detector: @unchecked Sendable {
     public func driver(_ key: String) -> (state: String, link: String?, title: String?)? {
         lock.lock()
         defer { lock.unlock() }
-        if let entry = threads[key] {
-            guard let thread = entry.thread else { return ("unknown", nil, nil) }
-            return (thread.running ? "active" : "idle", thread.link, thread.title.isEmpty ? nil : thread.title)
-        }
-        if goneSince[key] != nil { return ("gone", nil, nil) }
-        return nil
+        return Self.driverReading(kind: nil, entry: threads[key], gone: goneSince[key], agentLive: false, now: 0).label
     }
 
     /// The repository a workload's processes worked in when last seen, for up to an hour.
