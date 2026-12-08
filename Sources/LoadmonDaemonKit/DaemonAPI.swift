@@ -13,6 +13,8 @@ public struct DaemonAPI {
     public static let defaultLifeLimit = 100
     public static let maxLifeLimit = 1000
     public static let maxColumns = 2000
+    /// Which workload started each container, by container id (🎯T46), in the data directory.
+    static let dockerOwnersFile = "docker-owners.json"
 
     public let daemon: Daemon
     public let disk: () -> OccupancyView?
@@ -24,7 +26,13 @@ public struct DaemonAPI {
     public init(daemon: Daemon, disk: @escaping () -> OccupancyView?) {
         self.daemon = daemon
         self.disk = disk
-        self.docker = DockerContainers(home: daemon.options.home)
+        self.docker = DockerContainers(home: daemon.options.home, ownership: DockerOwnership(
+            store: DockerOwnerStore(path: (daemon.options.dataDirectory as NSString).appendingPathComponent(DaemonAPI.dockerOwnersFile)),
+            locator: DirectoryWorkloadLocator(
+                home: daemon.options.home,
+                live: { daemon.liveProcessDirectories() },
+                worktreeThreads: { daemon.t3.threads(forWorktree: $0) }),
+            clients: { paths in daemon.socketClients(of: paths).map { LaunchClient(pid: $0.pid, workload: $0.workload) } }))
         self.guests = GuestReports()
     }
 

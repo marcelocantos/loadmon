@@ -424,7 +424,10 @@ extension DaemonAPI {
                 liveProcesses: (row["live_processes"] as? Int) ?? 0, incidentsOpen: (row["incidents_open"] as? Int) ?? 0,
                 simulatorOwner: row["simulator_owner"] as? String)
         }
-        let split = docker.attributeCPU(hostLoads, since: end - seconds, until: end)
+        let measured = Set(hostLoads.map(\.key))
+        let split = docker.attributeCPU(hostLoads, since: end - seconds, until: end).map { load -> WorkloadLoad in
+            measured.contains(load.key) || load.containers == nil ? load : containerOwnerRow(load, now: now)
+        }
         // `end` is the sample's time. A frame from the present is not a report about an older sample.
         let loads = guests.attribute(split, config: daemon.configFile.config,
                                      dataDirectory: daemon.options.dataDirectory, now: end)
@@ -475,6 +478,21 @@ extension DaemonAPI {
         encoder.outputFormatting = [.sortedKeys]
         guard let body = try? encoder.encode(report) else { return LoadmonAPI.badRequest("could not encode") }
         return APIReply(status: 200, contentType: "application/json; charset=utf-8", body: body)
+    }
+
+    /// A workload with no measured process in the window that owns containers (🎯T46): the row
+    /// `DockerCPUHistory` made for it carries only a key. Name it as the measured rows are named.
+    private func containerOwnerRow(_ load: WorkloadLoad, now: Double) -> WorkloadLoad {
+        var row = load
+        if let title = daemon.workloadView(load.key)?.title { row.title = title }
+        if load.kind == "t3" {
+            let thread = String(load.key.dropFirst("t3:".count))
+            let known = daemon.detector.driver(load.key)
+            row.threadTitle = known?.title ?? daemon.t3.title(thread, now: now)
+            row.link = known?.link ?? daemon.t3.link(thread, now: now)
+            row.driverState = known?.state
+        }
+        return row
     }
 
     private func workload(key: String, query: [String: String], now: Double) -> APIReply {

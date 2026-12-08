@@ -356,10 +356,32 @@ struct CulpritsView: View {
 
     private func processes(_ culprit: Culprit) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            if culprit.processes.isEmpty {
+            if culprit.processes.isEmpty && (culprit.load.containers ?? []).isEmpty {
                 Text("No process of this workload used anything in the window.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
+            }
+            ForEach(culprit.load.containers ?? [], id: \.id) { container in
+                HStack(spacing: 6) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(verbatim: "container \(container.name)")
+                            .font(.caption.monospaced())
+                            .lineLimit(1)
+                        Text("started by this workload (\(container.source))")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    Group {
+                        Text(CulpritFormat.cores(container.cores))
+                        Text(CulpritFormat.bytes(container.memBytes))
+                        Text("")
+                    }
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .frame(width: Self.column, alignment: .trailing)
+                }
             }
             ForEach(culprit.processes, id: \.pid) { process in
                 HStack(spacing: 6) {
