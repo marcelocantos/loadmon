@@ -136,6 +136,9 @@ public final class LocationMonitor: @unchecked Sendable {
     private let save: @Sendable (String, String) -> Void
     private let watchRoot: String
     private let queue = DispatchQueue(label: "com.marcelocantos.loadmon.locations", qos: .background)
+    /// Spyder's polls are quick HTTP calls. On `queue` they waited behind walks that can take
+    /// half an hour, and leased devices stopped folding into their requesters (🎯T64).
+    private let spyderQueue = DispatchQueue(label: "com.marcelocantos.loadmon.spyder", qos: .utility)
     private let lock = NSLock()
 
     private var spec = LocationSpec()
@@ -289,6 +292,7 @@ public final class LocationMonitor: @unchecked Sendable {
             candidates.fold(now: now, changed: changed, writes: bookWrites, active: context.active)
         }
         var jobs: [() -> Void] = []
+        var spyderJobs: [() -> Void] = []
         if !resolving, now - resolvedAt >= LocationMonitor.resolveSeconds {
             resolving = true
             // Scope covers locations too: a test daemon must not run the owner's tools or walk their caches.
@@ -316,7 +320,7 @@ public final class LocationMonitor: @unchecked Sendable {
            now - (spyder.fetchedAt ?? -Double.infinity) >= lc.spyder.pollSeconds, inFlight.insert("spyder").inserted {
             let url = lc.spyder.url
             let spyderConfig = lc.spyder
-            jobs.append { [weak self] in self?.pollSpyder(url, config: spyderConfig) }
+            spyderJobs.append { [weak self] in self?.pollSpyder(url, config: spyderConfig) }
         }
         if hasSimulators, lc.spyder.enabled, spyderKeys.contains(where: scope.includes),
            now - simulatorLeasesAt >= Self.simulatorLeasePollSeconds,
@@ -324,7 +328,7 @@ public final class LocationMonitor: @unchecked Sendable {
            inFlight.insert("simulator-leases").inserted {
             endpoint.path = String(endpoint.path.dropLast("sim_inventory".count)) + "sim_leases"
             let url = endpoint.string ?? ""
-            jobs.append { [weak self] in self?.pollSimulatorLeases(url) }
+            spyderJobs.append { [weak self] in self?.pollSimulatorLeases(url) }
         }
         let persist = now - savedAt >= LocationMonitor.saveSeconds
         let persistCandidates = now - candidatesSavedAt >= LocationMonitor.candidateSaveSeconds
@@ -333,6 +337,7 @@ public final class LocationMonitor: @unchecked Sendable {
         lock.unlock()
 
         for job in jobs { queue.async(execute: job) }
+        for job in spyderJobs { spyderQueue.async(execute: job) }
         if persist || persistCandidates { saveState(candidates: persistCandidates) }
     }
 
@@ -362,7 +367,10 @@ public final class LocationMonitor: @unchecked Sendable {
     }
 
     /// Waits for queued walks, commands and fetches. For tests.
-    public func settle() { queue.sync {} }
+    public func settle() {
+        queue.sync {}
+        spyderQueue.sync {}
+    }
 
     // MARK: Spec
 
