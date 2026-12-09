@@ -179,6 +179,19 @@ private func leaseEnvelope(_ rows: [[String: Any]]) -> Data {
     #expect(lease.requester?.threadID == thread)
 }
 
+@Test func spydersEmulatorBootRecordNeverExpires() throws {
+    // The row spyder's `emu_boot` writes (spyder 🎯T307): no TTL, zero expiry, empty udid.
+    let leases = LocationMonitor.SimulatorLease.parse(leaseEnvelope([
+        ["id": "e5614bf3b39e877c", "name": "spyder_fold", "avd": "spyder_fold", "pid": 600, "owner": "agent",
+         "action": "booted", "descriptive": true, "requester": ["name": "claude", "pid": 4242, "t3_thread_id": thread],
+         "acquired_at": "2027-01-15T19:00:00+11:00", "renewed_at": "2027-01-15T19:00:00+11:00",
+         "expires_at": "0001-01-01T00:00:00Z", "ttl_s": 0, "udid": "", "device_type": "", "runtime": ""],
+    ]))
+    let lease = try #require(leases[emulatorKey])
+    #expect(lease.expires == .infinity)
+    #expect(lease.pid == 600 && lease.requester?.threadID == thread)
+}
+
 // MARK: Owner resolution
 
 private func lease(requester: LocationMonitor.LeaseRequester?, pid: Int32? = nil) -> LocationMonitor.SimulatorLease {

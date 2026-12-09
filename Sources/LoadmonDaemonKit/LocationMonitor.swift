@@ -85,8 +85,11 @@ public final class LocationMonitor: @unchecked Sendable {
                   let body = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any],
                   let leases = body["leases"] as? [[String: Any]] else { return [:] }
             return Dictionary(leases.compactMap { row in
+                // Spyder's emulator boot record (`descriptive`) has no TTL and a zero `expires_at`:
+                // it stands until spyder drops it, so it never expires here.
+                let descriptive = row["descriptive"] as? Bool == true
                 guard row["pending"] as? Bool != true,
-                      let expires = SpyderInventory.time(row["expires_at"]) else { return nil }
+                      let expires = descriptive ? .infinity : SpyderInventory.time(row["expires_at"]) else { return nil }
                 let owner = (row["owner"] as? String).map { TextSafety.clean($0) } ?? ""
                 let requester = LeaseRequester.parse(row["requester"])
                 guard !owner.isEmpty || requester != nil else { return nil }
@@ -149,6 +152,9 @@ public final class LocationMonitor: @unchecked Sendable {
     private var simulatorLeases: [String: SimulatorLease] = [:]
     private var simulatorLeasesAt = -Double.infinity
     private static let simulatorLeasePollSeconds = 60.0
+    /// How long a lease reading stays current. The poll rides the location fold, which runs about
+    /// every two minutes, so twice the poll interval dropped the leases between most polls (🎯T64).
+    private static let simulatorLeaseStaleSeconds = 5 * simulatorLeasePollSeconds
     private var spyderAlerts: [String: RetainedAlert] = [:]
     private var inFlight = Set<String>()
     private var watch: DirectoryWatch?
@@ -641,7 +647,7 @@ public final class LocationMonitor: @unchecked Sendable {
     func currentSimulatorLeases(now: Double) -> [String: SimulatorLease] {
         lock.lock()
         defer { lock.unlock() }
-        guard now - simulatorLeasesAt <= 2 * Self.simulatorLeasePollSeconds else { return [:] }
+        guard now - simulatorLeasesAt <= Self.simulatorLeaseStaleSeconds else { return [:] }
         return simulatorLeases.filter { now < $0.value.expires }
     }
 
