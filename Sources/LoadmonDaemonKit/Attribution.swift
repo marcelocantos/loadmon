@@ -46,9 +46,11 @@ public struct AttributionInput: Sendable {
     public var stamps: [String: String]
     public var parent: Relative?
     public var responsible: Relative?
+    /// The `-avd` name in an Android emulator's argument vector, empty for any other process (🎯T64).
+    public var avd: String
 
     public init(pid: Int32, startUs: UInt64, names: [String], displayName: String, exe: String,
-                stamps: [String: String], parent: Relative?, responsible: Relative?) {
+                stamps: [String: String], parent: Relative?, responsible: Relative?, avd: String = "") {
         self.pid = pid
         self.startUs = startUs
         self.names = names
@@ -57,6 +59,25 @@ public struct AttributionInput: Sendable {
         self.stamps = stamps
         self.parent = parent
         self.responsible = responsible
+        self.avd = avd
+    }
+}
+
+/// The workloads that stand for one simulator or emulator device (🎯T64).
+public enum DeviceWorkload {
+    public static let simulatorKind = "simulator"
+    public static let emulatorKind = "emulator"
+    public static let simulatorPrefix = "sim:"
+    public static let emulatorPrefix = "emu:"
+    public static let kinds: Set<String> = [simulatorKind, emulatorKind]
+
+    public static func isDevice(_ key: String) -> Bool {
+        key.hasPrefix(simulatorPrefix) || key.hasPrefix(emulatorPrefix)
+    }
+
+    /// The workload key of the Android emulator running AVD `name`.
+    public static func emulatorKey(avd name: String) -> String {
+        emulatorPrefix + WorkloadKey.sanitize(TextSafety.clean(name))
     }
 }
 
@@ -94,7 +115,7 @@ public enum Attributor {
     /// `import:claudeAgent:<uuid>` and `mcp:launch:<hex>`.
     static let t3Prefixed = try! NSRegularExpression(pattern: "^[A-Za-z][A-Za-z0-9._-]{0,31}(:[A-Za-z0-9._-]{1,80}){1,3}$")
     static let owner = try! NSRegularExpression(pattern: "^[a-z][a-z0-9_]{0,15}:[A-Za-z0-9._@][A-Za-z0-9._@-]{0,119}$")
-    static let key = try! NSRegularExpression(pattern: "^(t3|claude|owner|agent|app|svc|job|sim):[A-Za-z0-9._@:-]{1,160}$")
+    static let key = try! NSRegularExpression(pattern: "^(t3|claude|owner|agent|app|svc|job|sim|emu):[A-Za-z0-9._@:-]{1,160}$")
 
     static func matches(_ regex: NSRegularExpression, _ text: String) -> Bool {
         regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
@@ -133,6 +154,7 @@ public enum Attributor {
     /// its accounting owner when present; all of the job's descendants inherit it.
     public static func attribute(_ input: AttributionInput, config: AttributionConfig) -> Attribution {
         if let simulator = simulator(input) { return simulator }
+        if let emulator = emulator(input) { return emulator }
         if let parent = input.parent {
             if let tag = config.orchestratorTag(in: parent.names) {
                 let key = JobWorkload.key(tag: tag, pid: input.pid, startUs: input.startUs)
@@ -204,6 +226,22 @@ public enum Attributor {
                                title: name.isEmpty ? "iOS Simulator " + deviceID.prefix(8) : name)
         }
         if let parent, parent.kind == "simulator" {
+            return Attribution(workload: parent, creates: false, title: "")
+        }
+        return nil
+    }
+
+    /// An Android emulator is its own workload, `emu:<avd>`, and so are the processes under it. Only
+    /// the qemu process carries the AVD name, in `-avd <name>` (🎯T64).
+    private static func emulator(_ input: AttributionInput) -> Attribution? {
+        let name = TextSafety.clean(input.avd)
+        let parent = input.parent?.workload
+        if !name.isEmpty {
+            let key = DeviceWorkload.emulatorKey(avd: name)
+            if parent?.key == key, let parent { return Attribution(workload: parent, creates: false, title: "") }
+            return Attribution(workload: WorkloadRef(key: key, kind: DeviceWorkload.emulatorKind, rule: 8), creates: true, title: name)
+        }
+        if let parent, parent.kind == DeviceWorkload.emulatorKind {
             return Attribution(workload: parent, creates: false, title: "")
         }
         return nil

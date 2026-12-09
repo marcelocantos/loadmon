@@ -44,11 +44,38 @@ public final class LocationMonitor: @unchecked Sendable {
         public var error: String?
     }
 
+    /// Who asked spyder for a leased device (🎯T64). Each part may be absent, and an older spyder sends none.
+    struct LeaseRequester: Equatable, Sendable {
+        let pid: Int32?
+        let threadID: String?
+        let name: String?
+
+        static func parse(_ value: Any?) -> LeaseRequester? {
+            guard let object = value as? [String: Any] else { return nil }
+            let thread = (object["t3_thread_id"] as? String).map { TextSafety.clean($0) }.flatMap { $0.isEmpty ? nil : $0 }
+            let name = (object["name"] as? String).map { TextSafety.clean($0) }.flatMap { $0.isEmpty ? nil : $0 }
+            let requester = LeaseRequester(pid: SimulatorLease.pid(object["pid"]), threadID: thread, name: name)
+            return requester.pid == nil && thread == nil && name == nil ? nil : requester
+        }
+    }
+
     struct SimulatorLease: Sendable {
+        /// Spyder's free-form owner string. Empty when a lease names only its requester.
         let owner: String
         let project: String?
         let expires: Double
+        let requester: LeaseRequester?
+        /// The emulator's own pid, for an Android lease that does not name its AVD.
+        let pid: Int32?
 
+        static func pid(_ value: Any?) -> Int32? {
+            guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+                  let pid = Int32(exactly: number.int64Value), pid > 0 else { return nil }
+            return pid
+        }
+
+        /// Leases by the device's workload key: `sim:<udid>`, `emu:<avd>`, or `pid:<n>` for an Android
+        /// lease that names only the emulator's pid (matched to a workload later).
         static func parse(_ data: Data) -> [String: SimulatorLease] {
             guard data.count <= 256 * 1024,
                   let envelope = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
@@ -58,14 +85,28 @@ public final class LocationMonitor: @unchecked Sendable {
                   let body = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any],
                   let leases = body["leases"] as? [[String: Any]] else { return [:] }
             return Dictionary(leases.compactMap { row in
-                guard row["pending"] as? Bool != true, let raw = row["udid"] as? String,
-                      let id = UUID(uuidString: raw), let owner = row["owner"] as? String, !owner.isEmpty,
+                guard row["pending"] as? Bool != true,
                       let expires = SpyderInventory.time(row["expires_at"]) else { return nil }
-                return ("sim:" + id.uuidString.lowercased(),
-                        SimulatorLease(owner: TextSafety.clean(owner), project: (row["project"] as? String).map { TextSafety.clean($0) },
-                                       expires: expires))
+                let owner = (row["owner"] as? String).map { TextSafety.clean($0) } ?? ""
+                let requester = LeaseRequester.parse(row["requester"])
+                guard !owner.isEmpty || requester != nil else { return nil }
+                let pid = pid(row["pid"])
+                let key: String
+                if let raw = row["udid"] as? String, let id = UUID(uuidString: raw) {
+                    key = DeviceWorkload.simulatorPrefix + id.uuidString.lowercased()
+                } else if let avd = (row["avd"] as? String).map({ TextSafety.clean($0) }), !avd.isEmpty {
+                    key = DeviceWorkload.emulatorKey(avd: avd)
+                } else if let pid {
+                    key = pidKeyPrefix + String(pid)
+                } else {
+                    return nil
+                }
+                return (key, SimulatorLease(owner: owner, project: (row["project"] as? String).map { TextSafety.clean($0) },
+                                            expires: expires, requester: requester, pid: pid))
             }, uniquingKeysWith: { first, _ in first })
         }
+
+        static let pidKeyPrefix = "pid:"
     }
 
     public struct FetchFailure: Error, Sendable {
@@ -587,6 +628,14 @@ public final class LocationMonitor: @unchecked Sendable {
                         ignores: spec.ignores, spyder: spyder, spyderAlerts: spyderAlerts.values.sorted { $0.key < $1.key },
                         droppedEvents: droppedEvents, lastChanged: lastChanged, foldCPUNs: foldCPUNs &+ (watch?.callbackCPUNs ?? 0),
                         foldCount: foldCount, stageNs: stageNs, callbackNs: watch?.callbackCPUNs ?? 0, stageDirs: stageDirs)
+    }
+
+    /// What a lease poll would have stored, for tests of the routes that read leases.
+    func storeSimulatorLeases(_ leases: [String: SimulatorLease], at time: Double) {
+        lock.lock()
+        simulatorLeases = leases
+        simulatorLeasesAt = time
+        lock.unlock()
     }
 
     func currentSimulatorLeases(now: Double) -> [String: SimulatorLease] {

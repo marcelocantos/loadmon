@@ -55,16 +55,25 @@ public struct ProcFacts: Equatable, Sendable {
     public var cwd: String
     public var stamps: [String: String]
     public var responsible: Int32
+    /// The AVD an Android emulator's qemu process was started with (`-avd <name>`), else empty (🎯T64).
+    public var avd: String
 
     public init(exe: String = "", invoked: String = "", script: String = "", cwd: String = "",
-                stamps: [String: String] = [:], responsible: Int32 = 0) {
+                stamps: [String: String] = [:], responsible: Int32 = 0, avd: String = "") {
         self.exe = exe
         self.invoked = invoked
         self.script = script
         self.cwd = cwd
         self.stamps = stamps
         self.responsible = responsible
+        self.avd = avd
     }
+}
+
+/// How an Android emulator's qemu process names its virtual device (🎯T64).
+enum EmulatorArguments {
+    static let programPrefix = "qemu-system"
+    static let avdFlag = "-avd"
 }
 
 /// The kernel, or a fake of it in tests.
@@ -248,6 +257,7 @@ public final class KernelProbe: ProcessSource {
             facts.invoked = args.invoked
             facts.script = args.script
             facts.stamps = args.stamps
+            facts.avd = args.avd
         }
         facts.cwd = cwd(proc.pid) ?? ""
         if let responsibleFn {
@@ -282,7 +292,7 @@ public final class KernelProbe: ProcessSource {
     }
 
     /// Reads `KERN_PROCARGS2` for `pid` and keeps only what section 7.2 allows.
-    static func readArguments(pid: Int32, kname: String) -> (invoked: String, script: String, stamps: [String: String])? {
+    static func readArguments(pid: Int32, kname: String) -> (invoked: String, script: String, stamps: [String: String], avd: String)? {
         var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
         var size = 0
         guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else { return nil }
@@ -296,7 +306,7 @@ public final class KernelProbe: ProcessSource {
     /// The block is: argc, the exec path, padding NULs, argc arguments, then the environment.
     /// Only the exec path, one argument when the program is an interpreter, and the values
     /// of `StampKeys.all` become Swift strings. Every other byte stays in the kernel's copy.
-    static func parseArguments(_ raw: UnsafeRawBufferPointer, kname: String) -> (invoked: String, script: String, stamps: [String: String])? {
+    static func parseArguments(_ raw: UnsafeRawBufferPointer, kname: String) -> (invoked: String, script: String, stamps: [String: String], avd: String)? {
         let count = raw.count
         guard count > 4 else { return nil }
         let argc = Int(raw.loadUnaligned(fromByteOffset: 0, as: Int32.self))
@@ -314,9 +324,18 @@ public final class KernelProbe: ProcessSource {
         let invoked = (execPath as NSString).lastPathComponent
 
         var script = ""
+        var avd = ""
+        var afterAVDFlag = false
+        let isEmulator = invoked.hasPrefix(EmulatorArguments.programPrefix) || kname.hasPrefix(EmulatorArguments.programPrefix)
         var argumentIndex = 0
         while argumentIndex < argc, index < count {
             let end = stringEnd(from: index)
+            if isEmulator, avd.isEmpty {
+                // The value of `-avd` is the one other argument that becomes a Swift string.
+                let text = String(decoding: UnsafeRawBufferPointer(rebasing: raw[index..<min(end, index + WorkloadKey.maxID)]), as: UTF8.self)
+                if afterAVDFlag { avd = text }
+                afterAVDFlag = text == EmulatorArguments.avdFlag
+            }
             if argumentIndex == 1, Interpreters.contains(invoked) || Interpreters.contains(kname),
                end > index, raw[index] != UInt8(ascii: "-") {
                 let text = String(decoding: UnsafeRawBufferPointer(rebasing: raw[index..<min(end, index + Int(MAXPATHLEN))]), as: UTF8.self)
@@ -346,7 +365,7 @@ public final class KernelProbe: ProcessSource {
             }
             index = end + 1
         }
-        return (invoked, script, stamps)
+        return (invoked, script, stamps, avd)
     }
 
     /// The argument vector of one pid, from `KERN_PROCARGS2`. The environment is not copied.

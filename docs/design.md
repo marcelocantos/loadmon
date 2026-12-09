@@ -496,7 +496,12 @@ The probe parses the `KERN_PROCARGS2` block in place and copies out only:
 the exec path, the one argument that may become `script` (section 6.2), and
 the values of exactly these environment keys:
 
-`LOADMON_OWNER`, `T3CODE_THREAD_ID`, `CLAUDE_CODE_SESSION_ID`
+`LOADMON_OWNER`, `T3CODE_THREAD_ID`, `CLAUDE_CODE_SESSION_ID`, `SIMULATOR_UDID`,
+`SIMULATOR_DEVICE_NAME`
+
+and, for a process whose program name starts with `qemu-system`, the one
+argument that follows `-avd` (the Android emulator's AVD name, at most 160
+bytes; 🎯T64).
 
 No other byte of the block is copied into any Swift value, stored, logged
 or returned by this read, which runs for every process. A unit test feeds a
@@ -513,7 +518,7 @@ Validation, before use; an invalid value is ignored:
 - `LOADMON_OWNER`: `^[a-z][a-z0-9_]{0,15}:[A-Za-z0-9._@][A-Za-z0-9._@-]{0,119}$`.
   The part before the colon is the **sub-kind**.
 
-Workload key grammar: `^(t3|claude|owner|agent|app|svc):[A-Za-z0-9._@:-]{1,160}$`.
+Workload key grammar: `^(t3|claude|owner|agent|app|svc|job|sim|emu):[A-Za-z0-9._@:-]{1,160}$`.
 A key never contains `/` or a space. When an id is built from a name (rules
 4, 7, 8), every character outside `[A-Za-z0-9._@-]` becomes `_`, and the
 real name goes in `title`.
@@ -1332,6 +1337,49 @@ window's earlier CPU too.
 `GET /v1/containers` adds `owner` and `owner_source` (`label`, `mount`,
 `launch`; both `null` when unowned). A launch that finds no owner logs one
 line: `docker create <id>: no owner (clients: …)`.
+
+### 13.12 Device owners (🎯T64)
+
+A simulator is `sim:<udid>` (kind `simulator`, rule 8, from its `launchd_sim`
+bootstrap). An Android emulator is `emu:<avd>` (kind `emulator`, rule 8, title
+the AVD name): the `qemu-system-*` process whose argument vector has `-avd
+<name>` is its anchor, the key id is the name made key-safe (section 7.2), and
+the processes under it (`netsimd`, `crashpad_handler`) inherit. It is not part
+of `svc:spyder` or whatever spawned it. The emulator wrapper that only execs
+qemu carries no `-avd` and stays where it was.
+
+The device is credited to the workload that asked spyder for it. Loadmon polls
+spyder's `sim_leases` tool each 60 seconds while a `simulator` or `emulator`
+workload is live. A row may carry `requester` (`pid`, `t3_thread_id`, `name`,
+each optional), and an Android row `avd` and `pid` (the emulator's qemu pid),
+each optional. A lease is matched to a device by `udid` (iOS), by `avd`, or by
+the emulator `pid` placed in a workload with `Daemon.resolve(pid:)` (Android).
+The owner, in order:
+
+1. `lease_thread`: `requester.t3_thread_id`, if T3 would recognise it
+   (`Attributor.validStamp`), is workload `t3:<id>`.
+2. `lease_pid`: `requester.pid`, placed in a workload with `Daemon.resolve(pid:)`
+   (the ledger's own attribution, following parents). A pid nobody can place, or
+   one placed in a device workload, decides nothing.
+3. None. Nothing is guessed: a lease with only `owner` (what an older spyder
+   sends), a lease with only a requester `name`, no lease, or an expired or
+   unfetched one leaves the device as its own row, with the free-form `owner`
+   still shown as "leased to …".
+
+`GET /v1/culprits` is the only view that rolls up (`DeviceOwnership.apply`),
+after the container roll-up (section 13.11) and the same way. The owner's row
+lists the device in `devices` (`key`, `name`, `cores`, `mem_bytes`, `source`),
+and the device's cores and memory (and its disk read and written bytes, which
+containers have no figure for, so nothing leaves the report) are added to the
+owner's figures. The device's own row gives up exactly what it held and is
+dropped; a device that held nothing in the window is left alone, and a
+device not measured in the window is not invented. An owner with no measured
+process in the window gets a row named by the ledger or T3
+(`WorkloadAPI.containerOwnerRow`). The popover shows each device under the
+owner's expanded row and the clipboard report lists it. `/v1/workloads` is
+unchanged. Leases are read at the request, so a request with `at` (a past
+sample) does not roll up: today's lease says nothing about who held the device
+then.
 
 ## 14. `loadmonctl`
 
@@ -2262,6 +2310,25 @@ Add a dated line here whenever the build departs from this document or a
   another workload's docker command in the same second makes the launch
   ambiguous; owner memory is the Engine's `usage` less inactive file, and the
   runtime's memory is capped, not reconciled.
+
+- 2026-12-09, device owners (🎯T64): the lease's free-form `owner` string said
+  "leased to …" but the CPU of a leased simulator or emulator still showed under
+  the device, and an emulator under `svc:spyder`, so the thread that asked for it
+  looked idle. Probed on this host: the running `spyder_fold` emulator is pid
+  37603, `qemu-system-aarch64-headless -avd spyder_fold -no-window -no-audio`
+  (kernel name `qemu-system-aar`), a child of spyder; `netsimd` and
+  `crashpad_handler` are its children. Built as section 13.12 describes, against
+  fixtures of the spyder contract (`requester`, `avd`, `pid` on lease rows),
+  which spyder was still building. Live, a second daemon on a scratch
+  `--data-dir` showed `emu:spyder_fold` (kind `emulator`, title `spyder_fold`,
+  0.95 cores, 8.7 GiB, processes `qemu-system-aarch64-headless` and `netsimd`)
+  as its own row, and `svc:spyder` no longer held it. The fold itself is covered by
+  route tests with injected leases; it has not run against a real lease with a
+  requester. Residue: a lease is looked at once a minute and kept two minutes, so
+  a device is folded from up to a minute after it is leased; a requester pid that
+  has exited is not found; `requester.name` is read but not used; past samples
+  (`at`) are not folded; a restart of the emulator under a new AVD name is a new
+  workload.
 
 ## 22. Owner gates
 

@@ -521,8 +521,9 @@ public final class Ledger {
                         // An exec may give the process a stamp or an agent name. It moves at most once,
                         // and only from an inherited or program-named workload to an agent one.
                         let result = attribute(entry, live: currentByPid)
-                        let gainedSimulator = result.workload.kind == "simulator" && entry.workloadRef.kind != "simulator"
-                        if gainedSimulator || (entry.jobTag == nil && result.creates && result.workload.rule <= 4 && entry.ownRule >= 5),
+                        let gainedDevice = DeviceWorkload.kinds.contains(result.workload.kind)
+                            && entry.workloadRef.kind != result.workload.kind
+                        if gainedDevice || (entry.jobTag == nil && result.creates && result.workload.rule <= 4 && entry.ownRule >= 5),
                            result.workload.key != entry.workload {
                             leave(entry)
                             join(entry, result, now: now)
@@ -987,7 +988,8 @@ public final class Ledger {
             exe: entry.facts.exe,
             stamps: entry.facts.stamps,
             parent: relative(entry.parent),
-            responsible: responsible == entry.id ? nil : relative(responsible)
+            responsible: responsible == entry.id ? nil : relative(responsible),
+            avd: entry.facts.avd
         )
         return Attributor.attribute(input, config: config)
     }
