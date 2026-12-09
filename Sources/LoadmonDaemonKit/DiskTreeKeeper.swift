@@ -45,8 +45,8 @@ public final class DiskTreeKeeper: @unchecked Sendable {
     public static let costGapFactor = 100.0
     /// Each worker thread sleeps enough that its CPU stays under this share of one core.
     public static let workerCoreShare = 0.05
-    /// A re-list pass stops once it has used this much CPU, so the sleep that keeps the share
-    /// is seconds, not minutes, and a fresh event waits behind little.
+    /// A re-list pass or a re-walk slice stops once it has used this much CPU, so the sleep
+    /// that keeps the share is seconds, not minutes, and a fresh event waits behind little.
     public static let passCPUSeconds = 0.25
     /// A single re-list or leaf re-walk slower than this is logged with its path.
     public static let slowListSeconds = 1.0
@@ -99,6 +99,8 @@ public final class DiskTreeKeeper: @unchecked Sendable {
     private var rewalk: [String: UInt64] = [:]
     /// Re-walks in progress, so a save resumes from before them.
     private var walking: [String: UInt64] = [:]
+    /// The subtree re-walk a slice has not finished. The tree is replaced only when it finishes.
+    private var openSubtree: OpenSubtree?
     /// When each recently re-listed directory may be re-listed again.
     private var nextList: [String: Double] = [:]
     /// When each directory was last re-listed, kept `recentSeconds`, to put quiet ones first.
@@ -512,6 +514,13 @@ public final class DiskTreeKeeper: @unchecked Sendable {
 
     // MARK: Worker
 
+    /// How long a worker sleeps after a pass that used `cpu` seconds of thread CPU across
+    /// `wall` seconds, so the pass and the sleep take `cpu / workerCoreShare` seconds.
+    static func pause(afterCPU cpu: Double, wall: Double) -> Double {
+        let rest = cpu / workerCoreShare - wall
+        return rest > 0 ? rest : 0
+    }
+
     private func work(walks: Bool) {
         _ = setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, IOPOL_THROTTLE)
         while true {
@@ -533,7 +542,8 @@ public final class DiskTreeKeeper: @unchecked Sendable {
             // The CPU bound: a pass that used c seconds is followed by enough sleep that the
             // pass and the sleep together take c / workerCoreShare seconds.
             let cpu = Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) &- cpuBefore) / 1e9
-            let rest = cpu / DiskTreeKeeper.workerCoreShare - (ProcessInfo.processInfo.systemUptime - wallBefore)
+            let wall = ProcessInfo.processInfo.systemUptime - wallBefore
+            let rest = Self.pause(afterCPU: cpu, wall: wall)
             if rest > 0 { Thread.sleep(forTimeInterval: rest) }
         }
     }
@@ -545,11 +555,66 @@ public final class DiskTreeKeeper: @unchecked Sendable {
         return drainLists(now: now) || walked
     }
 
-    /// One whole-subtree re-walk, if one is queued. Returns whether there was one.
+    /// One slice of a subtree re-walk, stopped at `passCPUSeconds` the way a re-list pass is.
+    /// The tree is replaced only on the slice that finishes the walk. Returns whether there was work.
     @discardableResult
     func drainWalk(now: Double) -> Bool {
         let startedNs = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
         absorb(now: now)
+        if openSubtree == nil {
+            if !beginSubtree(now: now, startedNs: startedNs) { return false }
+            guard openSubtree != nil else { return true }
+        }
+        guard var open = openSubtree else { return false }
+        if !fs.exists(open.path) {
+            openSubtree = nil
+            if open.newName == nil {
+                installReplacement(open.node, path: open.path, gen: open.gen, now: now, census: nil)
+            }
+            chargeSubtree(startedNs: startedNs, finishedKey: open.key)
+            return true
+        }
+        var finished = false
+        while Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) &- startedNs) / 1e9 < DiskTreeKeeper.passCPUSeconds {
+            if !open.progress.advance(volumeID: volumeID, fs: fs) {
+                finished = true
+                break
+            }
+        }
+        if !finished {
+            openSubtree = open
+            chargeSubtree(startedNs: startedNs, finishedKey: nil)
+            return true
+        }
+        openSubtree = nil
+        if let name = open.newName {
+            installNew(parent: open.node, name: name, path: open.path, gen: open.gen, now: now, census: open.progress.census)
+        } else {
+            let census = fs.exists(open.path) ? open.progress.census : nil
+            installReplacement(open.node, path: open.path, gen: open.gen, now: now, census: census)
+        }
+        let took = ProcessInfo.processInfo.systemUptime - open.startedWall
+        if took >= DiskTreeKeeper.slowWalkSeconds {
+            fputs(String(format: "loadmon: disk tree re-walked %@ in %.1f s\n", open.key, took), stderr)
+        }
+        chargeSubtree(startedNs: startedNs, finishedKey: open.key)
+        return true
+    }
+
+    /// A subtree listing that has not been installed. `newName` is set when the directory
+    /// is not in the tree yet and `node` is the parent it will hang from.
+    private struct OpenSubtree {
+        var key: String
+        var path: String
+        var gen: Int
+        var node: DiskTree.Node
+        var newName: String?
+        var progress: VolumeWalk.Progress
+        var startedWall: Double
+    }
+
+    /// Takes the next queued subtree and starts its listing. Returns false when there was nothing to do.
+    private func beginSubtree(now: Double, startedNs: UInt64) -> Bool {
         lock.lock()
         guard tree != nil, let next = rewalk.min(by: { $0.value < $1.value }) else {
             lock.unlock()
@@ -558,17 +623,52 @@ public final class DiskTreeKeeper: @unchecked Sendable {
         rewalk.removeValue(forKey: next.key)
         walking[next.key] = next.value
         lock.unlock()
-        let started = ProcessInfo.processInfo.systemUptime
-        apply(next.key, id: next.value, now: now, wholeSubtree: true)
-        let took = ProcessInfo.processInfo.systemUptime - started
-        if took >= DiskTreeKeeper.slowWalkSeconds {
-            fputs(String(format: "loadmon: disk tree re-walked %@ in %.1f s\n", next.key, took), stderr)
+        guard let found = lookup(next.key, id: next.value, now: now, listing: false) else {
+            lock.lock()
+            walking.removeValue(forKey: next.key)
+            stats.workerNs &+= clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) &- startedNs
+            lock.unlock()
+            return true
+        }
+        let walkPath: String
+        let newName: String?
+        if found.folded || found.missing.isEmpty {
+            walkPath = found.nodePath
+            newName = nil
+        } else {
+            let first = found.missing[0]
+            walkPath = (found.nodePath == "/" ? "" : found.nodePath) + "/" + first
+            newName = String(first)
+            lock.lock()
+            empty.remove(walkPath)
+            lock.unlock()
+        }
+        guard fs.exists(walkPath) else {
+            if newName == nil {
+                installReplacement(found.node, path: walkPath, gen: found.gen, now: now, census: nil)
+            }
+            chargeSubtree(startedNs: startedNs, finishedKey: next.key)
+            return true
         }
         lock.lock()
-        walking.removeValue(forKey: next.key)
-        stats.workerNs &+= clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) &- startedNs
+        stats.walks += 1
         lock.unlock()
+        openSubtree = OpenSubtree(key: next.key, path: walkPath, gen: found.gen, node: found.node, newName: newName,
+                                  progress: VolumeWalk.Progress(root: walkPath),
+                                  startedWall: ProcessInfo.processInfo.systemUptime)
         return true
+    }
+
+    private func chargeSubtree(startedNs: UInt64, finishedKey: String?) {
+        let cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) &- startedNs
+        lock.lock()
+        stats.costNs["subtree", default: 0] &+= cpu
+        stats.workerNs &+= cpu
+        if let finishedKey {
+            stats.counts["subtree", default: 0] += 1
+            walking.removeValue(forKey: finishedKey)
+        }
+        lock.unlock()
     }
 
     /// At most one second's worth of re-lists, then the periodic publish, save and trend.
@@ -710,7 +810,10 @@ public final class DiskTreeKeeper: @unchecked Sendable {
 
     private func walkReplace(_ node: DiskTree.Node, path: String, gen: Int, now: Double) {
         let gone = !fs.exists(path)
-        let census = gone ? nil : walk(path)
+        installReplacement(node, path: path, gen: gen, now: now, census: gone ? nil : walk(path))
+    }
+
+    private func installReplacement(_ node: DiskTree.Node, path: String, gen: Int, now: Double, census: VolumeCensus?) {
         lock.lock()
         defer { lock.unlock() }
         guard gen == generation, var current = tree, current.node(at: path) == node else { return }
@@ -734,7 +837,10 @@ public final class DiskTreeKeeper: @unchecked Sendable {
 
     private func walkNew(parent: DiskTree.Node, name: String, path: String, gen: Int, now: Double) {
         guard fs.exists(path) else { return }
-        let census = walk(path)
+        installNew(parent: parent, name: name, path: path, gen: gen, now: now, census: walk(path))
+    }
+
+    private func installNew(parent: DiskTree.Node, name: String, path: String, gen: Int, now: Double, census: VolumeCensus) {
         let bytes = census.observations.reduce(UInt64(0)) { $0 &+ $1.bytes }
         lock.lock()
         defer { lock.unlock() }
