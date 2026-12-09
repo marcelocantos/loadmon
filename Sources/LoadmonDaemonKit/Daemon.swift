@@ -1027,7 +1027,7 @@ public final class Daemon: @unchecked Sendable {
             }
         )
         let context = detector.locationContext(now: now, batch: batch)
-        let hasSimulators = batch.liveKinds.values.contains("simulator")
+        let hasSimulators = !DeviceWorkload.kinds.isDisjoint(with: batch.liveKinds.values)
         locationQueue.async { [locations] in locations.fold(now: now, context: context, hasSimulators: hasSimulators) }
         let config = configFile.config
         ledgerLock.lock()

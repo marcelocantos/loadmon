@@ -40,6 +40,11 @@ struct CulpritClipboardReport {
                 + "started by this workload (\(container.source)): \(CulpritFormat.cores(container.cores)) cores, "
                 + "\(CulpritFormat.bytes(container.memBytes)) memory")
         }
+        for device in load.devices ?? [] {
+            facts.append("\(device.key.hasPrefix("emu:") ? "Emulator" : "Simulator") \(Self.oneLine(device.name)) (\(Self.oneLine(device.key))), "
+                + "leased by this workload (\(device.source)): \(CulpritFormat.cores(device.cores)) cores, "
+                + "\(CulpritFormat.bytes(device.memBytes)) memory")
+        }
         self.facts = facts
         processes = culprit.processes.map { process in
             let state = process.live ? "live" : "ended"

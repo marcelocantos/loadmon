@@ -84,10 +84,29 @@ public struct ContainerShare: Codable, Equatable, Sendable {
     }
 }
 
+/// A simulator or emulator credited to the workload that leased it (🎯T64).
+public struct DeviceShare: Codable, Equatable, Sendable {
+    /// The device's own workload key: `sim:<udid>` or `emu:<avd>`.
+    public var key: String
+    public var name: String
+    public var cores: Double
+    public var memBytes: Double
+    /// How the owner was found: `lease_thread` or `lease_pid`.
+    public var source: String
+
+    public init(key: String, name: String, cores: Double, memBytes: Double, source: String) {
+        self.key = key
+        self.name = name
+        self.cores = cores
+        self.memBytes = memBytes
+        self.source = source
+    }
+}
+
 /// One workload's use over the window.
 public struct WorkloadLoad: Codable, Equatable, Sendable {
     public var key: String
-    /// `t3`, `claude`, `agent`, `owner`, `app`, `svc`, `container` or `guest`.
+    /// `t3`, `claude`, `agent`, `owner`, `app`, `svc`, `container`, `simulator`, `emulator` or `guest`.
     public var kind: String
     public var title: String
     /// The T3 thread's own title, once T3 has been asked.
@@ -112,12 +131,14 @@ public struct WorkloadLoad: Codable, Equatable, Sendable {
     public var vmName: String?
     /// The containers whose CPU and memory are counted in this workload, heaviest first.
     public var containers: [ContainerShare]?
+    /// The simulators and emulators whose CPU and memory are counted in this workload, heaviest first.
+    public var devices: [DeviceShare]?
 
     public init(key: String, kind: String, title: String, threadTitle: String? = nil, driverState: String? = nil,
                 link: String? = nil, project: String? = nil, cores: Double = 0, peakCores: Double = 0,
                 memBytes: Double = 0, writtenBytes: Double = 0, readBytes: Double = 0, liveProcesses: Int = 0,
                 incidentsOpen: Int = 0, simulatorOwner: String? = nil, iconFile: String? = nil, vmName: String? = nil,
-                containers: [ContainerShare]? = nil) {
+                containers: [ContainerShare]? = nil, devices: [DeviceShare]? = nil) {
         self.key = key
         self.kind = kind
         self.title = title
@@ -136,6 +157,7 @@ public struct WorkloadLoad: Codable, Equatable, Sendable {
         self.iconFile = iconFile
         self.vmName = vmName
         self.containers = containers
+        self.devices = devices
     }
 
     /// What a person calls it: the thread's title where there is one.
@@ -151,6 +173,7 @@ public struct WorkloadLoad: Codable, Equatable, Sendable {
         case "app": return "App"
         case "container": return "Container"
         case "simulator": return "Simulator"
+        case "emulator": return "Emulator"
         case "guest": return vmName ?? "VM"
         default: return "Service"
         }

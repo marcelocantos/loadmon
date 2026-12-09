@@ -356,7 +356,7 @@ struct CulpritsView: View {
 
     private func processes(_ culprit: Culprit) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            if culprit.processes.isEmpty && (culprit.load.containers ?? []).isEmpty {
+            if culprit.processes.isEmpty && (culprit.load.containers ?? []).isEmpty && (culprit.load.devices ?? []).isEmpty {
                 Text("No process of this workload used anything in the window.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
@@ -376,6 +376,28 @@ struct CulpritsView: View {
                     Group {
                         Text(CulpritFormat.cores(container.cores))
                         Text(CulpritFormat.bytes(container.memBytes))
+                        Text("")
+                    }
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .frame(width: Self.column, alignment: .trailing)
+                }
+            }
+            ForEach(culprit.load.devices ?? [], id: \.key) { device in
+                HStack(spacing: 6) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(verbatim: "\(device.key.hasPrefix("emu:") ? "emulator" : "simulator") \(device.name)")
+                            .font(.caption.monospaced())
+                            .lineLimit(1)
+                        Text("leased by this workload (\(device.source))")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    Group {
+                        Text(CulpritFormat.cores(device.cores))
+                        Text(CulpritFormat.bytes(device.memBytes))
                         Text("")
                     }
                     .font(.caption2.monospacedDigit())

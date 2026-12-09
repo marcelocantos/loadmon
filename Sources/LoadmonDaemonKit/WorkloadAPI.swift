@@ -156,7 +156,7 @@ extension DaemonAPI {
             storedSeconds = seconds
         }
         seconds = max(daemon.tickSeconds, seconds)
-        let simulatorLeases = acc.keys.contains { $0.hasPrefix("sim:") }
+        let simulatorLeases = acc.keys.contains(where: DeviceWorkload.isDevice)
             ? daemon.locations.currentSimulatorLeases(now: now) : [:]
         let rows = acc.values.map { a -> [String: Any] in
             var row: [String: Any] = [
@@ -176,7 +176,7 @@ extension DaemonAPI {
                 "project": daemon.detector.project(of: a.key).map { $0 as Any } ?? NSNull(),
             ]
             if let lease = simulatorLeases[a.key] {
-                row["simulator_owner"] = lease.owner
+                if !lease.owner.isEmpty { row["simulator_owner"] = lease.owner }
                 if let project = lease.project { row["project"] = project }
             }
             // A workload read only from stored rows has no view, but T3 may still know its thread.
@@ -425,8 +425,15 @@ extension DaemonAPI {
                 simulatorOwner: row["simulator_owner"] as? String)
         }
         let measured = Set(hostLoads.map(\.key))
-        let split = docker.attributeCPU(hostLoads, since: end - seconds, until: end).map { load -> WorkloadLoad in
-            measured.contains(load.key) || load.containers == nil ? load : containerOwnerRow(load, now: now)
+        let contained = docker.attributeCPU(hostLoads, since: end - seconds, until: end)
+        // Leases are read now. A past sample's device was leased to whoever held it then, so it is not folded.
+        let deviceOwners = instant == nil
+            ? DeviceOwnership.owners(devices: contained.map(\.key).filter(DeviceWorkload.isDevice),
+                                     leases: daemon.locations.currentSimulatorLeases(now: now),
+                                     resolve: { daemon.resolve(pid: $0) })
+            : [:]
+        let split = DeviceOwnership.apply(contained, owners: deviceOwners).map { load -> WorkloadLoad in
+            measured.contains(load.key) || (load.containers == nil && load.devices == nil) ? load : containerOwnerRow(load, now: now)
         }
         // `end` is the sample's time. A frame from the present is not a report about an older sample.
         let loads = guests.attribute(split, config: daemon.configFile.config,
@@ -480,8 +487,8 @@ extension DaemonAPI {
         return APIReply(status: 200, contentType: "application/json; charset=utf-8", body: body)
     }
 
-    /// A workload with no measured process in the window that owns containers (🎯T46): the row
-    /// `DockerCPUHistory` made for it carries only a key. Name it as the measured rows are named.
+    /// A workload with no measured process in the window that owns containers or devices (🎯T46,
+    /// 🎯T64): the row `DockerCPUHistory` or `DeviceOwnership` made for it carries only a key. Name it as the measured rows are named.
     private func containerOwnerRow(_ load: WorkloadLoad, now: Double) -> WorkloadLoad {
         var row = load
         if let title = daemon.workloadView(load.key)?.title { row.title = title }
