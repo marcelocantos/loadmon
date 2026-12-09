@@ -498,8 +498,11 @@ func journeyAProjectsUsualBurstStaysQuietUnlessTheDiskIsLow() throws {
             "dev": ["force_disk_state": disk],
             // One run trains the profile; a burst within twice its peak is usual. The floor is
             // far above this host's free space only when the test asks for it.
+            // `floor_gib` 0: the host's own free space must not set the profile aside (the default
+            // floor, 60 GiB, is above a nearly full disk); only the forced critical level does.
             "profiles": ["min_runs": 1, "margin": 2, "run_quiet_seconds": 8, "run_min_cores": 50,
-                         "run_min_written_mib": 60, "measure_reuse_seconds": 0, "retained_min_gib": 100],
+                         "run_min_written_mib": 60, "measure_reuse_seconds": 0, "retained_min_gib": 100,
+                         "floor_gib": 0],
         ]
     }
     let journey = try Journey(config: config(disk: "low"), thread: thread, scope: ["project:{root}/*"])
