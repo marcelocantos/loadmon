@@ -174,9 +174,14 @@ var peer: PeerInfo?
 
 // MARK: HTTP
 
+/// How long one request may take. `selfcheck` waits longer: it runs for ten minutes on a host
+/// that may be at a load average in the hundreds, where a kernel process-list stall makes any
+/// one answer slow, and one slow answer must not end the measurement (🎯T5).
+let requestSeconds: TimeInterval = CommandLine.arguments.contains("selfcheck") ? 60 : 15
+
 let session: URLSession = {
     let config = URLSessionConfiguration.ephemeral
-    config.timeoutIntervalForRequest = 10
+    config.timeoutIntervalForRequest = requestSeconds
     config.urlCache = nil
     return URLSession(configuration: config)
 }()
@@ -197,7 +202,7 @@ func loadAverage() -> Double {
 }
 
 func get(_ path: String) -> Response {
-    guard let request = endpoint.request(path, timeout: 15) else { fail("bad path \(path)") }
+    guard let request = endpoint.request(path, timeout: requestSeconds) else { fail("bad path \(path)") }
     let done = DispatchSemaphore(value: 0)
     var result: Response?
     session.dataTask(with: request) { data, response, _ in
@@ -207,7 +212,7 @@ func get(_ path: String) -> Response {
         }
         done.signal()
     }.resume()
-    _ = done.wait(timeout: .now() + 15)
+    _ = done.wait(timeout: .now() + requestSeconds)
     guard let result else {
         if let peer {
             fail("\(peer.name) does not answer through its SSH forward (\(peer.state)\(peer.error.map { ": " + $0 } ?? ""))",

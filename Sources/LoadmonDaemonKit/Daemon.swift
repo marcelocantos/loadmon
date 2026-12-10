@@ -493,21 +493,21 @@ public final class Daemon: @unchecked Sendable {
         let known = ledger.workloadKey(pid: pid)
         ledgerLock.unlock()
         if let known { return known }
-        stateLock.lock()
-        let blocked = published.processList.blockedSince != nil
-        stateLock.unlock()
-        guard !blocked, let listed = kernelProbe.list() else { return nil }
-        let byPid = Dictionary(listed.map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first })
+        // Only the process and its ancestors are needed, read one pid at a time: the whole list
+        // (kern.proc.all) is what blocks on a loaded host, so a new process still resolves then.
+        var chain: [KernelProc] = []
         var facts: [Int32: ProcFacts] = [:]
-        var cursor = byPid[pid]
-        while let proc = cursor, facts.count < LedgerLimits.maxChain, facts[proc.pid] == nil {
+        var next = pid
+        while chain.count < LedgerLimits.maxChain, facts[next] == nil, let proc = KernelProbe.kinfo(next) {
+            chain.append(proc)
             facts[proc.pid] = kernelProbe.facts(proc)
             guard proc.ppid > 0, proc.ppid != proc.pid else { break }
-            cursor = byPid[proc.ppid]
+            next = proc.ppid
         }
+        guard !chain.isEmpty else { return nil }
         ledgerLock.lock()
         defer { ledgerLock.unlock() }
-        return ledger.resolve(pid: pid, source: GatheredSource(procs: listed, facts: facts))
+        return ledger.resolve(pid: pid, source: GatheredSource(procs: chain, facts: facts))
     }
 
     /// The workload and last-read working directory of every live process (🎯T46): what a
