@@ -113,9 +113,11 @@ public enum Attributor {
     static let uuid = try! NSRegularExpression(pattern: "^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$")
     /// T3 thread ids that are not bare UUIDs: imported and agent-launched threads are
     /// `import:claudeAgent:<uuid>` and `mcp:launch:<hex>`.
-    static let t3Prefixed = try! NSRegularExpression(pattern: "^[A-Za-z][A-Za-z0-9._-]{0,31}(:[A-Za-z0-9._-]{1,80}){1,3}$")
+    /// A delegated task's id URL-encodes its own colons (`thread:delegated-task:command%3Amcp%3A…`), so `%`
+    /// is allowed and one segment can carry two UUIDs.
+    static let t3Prefixed = try! NSRegularExpression(pattern: "^[A-Za-z][A-Za-z0-9._-]{0,31}(:[A-Za-z0-9._%-]{1,120}){1,3}$")
     static let owner = try! NSRegularExpression(pattern: "^[a-z][a-z0-9_]{0,15}:[A-Za-z0-9._@][A-Za-z0-9._@-]{0,119}$")
-    static let key = try! NSRegularExpression(pattern: "^(t3|claude|owner|agent|app|svc|job|sim|emu):[A-Za-z0-9._@:-]{1,160}$")
+    static let key = try! NSRegularExpression(pattern: "^(t3|claude|owner|agent|app|svc|job|sim|emu):[A-Za-z0-9._@:%-]{1,160}$")
 
     static func matches(_ regex: NSRegularExpression, _ text: String) -> Bool {
         regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
@@ -141,7 +143,7 @@ public enum Attributor {
             return Attribution(workload: WorkloadRef(key: "owner:" + value, kind: "owner", rule: 1), creates: true, title: value)
         }
         if let value = validStamp(StampKeys.t3Thread, input.stamps[StampKeys.t3Thread]) {
-            return Attribution(workload: WorkloadRef(key: "t3:" + value, kind: "t3", rule: 2), creates: true, title: "T3 thread " + (value.split(separator: ":").last ?? "").prefix(8))
+            return Attribution(workload: WorkloadRef(key: "t3:" + value, kind: "t3", rule: 2), creates: true, title: "T3 thread " + ((value.removingPercentEncoding ?? value).split(separator: ":").last ?? "").prefix(8))
         }
         if let value = validStamp(StampKeys.claudeSession, input.stamps[StampKeys.claudeSession]),
            !(parentRule.map { [1, 2, 4].contains($0) } ?? false) {

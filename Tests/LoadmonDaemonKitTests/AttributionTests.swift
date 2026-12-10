@@ -249,6 +249,12 @@ private func stamped(_ h: Harness, _ pid: Int32, parent: Int32, name: String = "
     let launched = "mcp:launch:8a27544105bb836a364dad7a0af2e4f18c84297d7be477b97f6803b9b1b7f0a1"
     #expect(Attributor.validStamp(StampKeys.t3Thread, launched) == launched)
     #expect(Attributor.isValidKey("t3:" + launched))
+    // A delegated task: T3 URL-encodes the colons of the command id inside its own id (2026-12-10).
+    let delegated = "thread:delegated-task:command%3Amcp%3A40203354-fcf0-452d-be7e-193f62352d34%3Adelegate-task%3A56144ad6-dfc1-4bcd-88a5-4d6c5b39b585"
+    let child = Attributor.attribute(input(names: ["claude"], stamps: ["T3CODE_THREAD_ID": delegated]), config: config)
+    #expect(child.workload == WorkloadRef(key: "t3:" + delegated, kind: "t3", rule: 2))
+    #expect(child.title == "T3 thread 56144ad6")
+    #expect(Attributor.isValidKey(child.workload.key))
     #expect(Attributor.validStamp(StampKeys.t3Thread, "7B38366A-2202-4E96-ACB7-59CCE6DAE6AD") == "7b38366a-2202-4e96-acb7-59cce6dae6ad")
     for bad in ["-rf", "import:", "a b:c", "x:../../etc", "import:claudeAgent:" + String(repeating: "a", count: 200)] {
         #expect(Attributor.validStamp(StampKeys.t3Thread, bad) == nil, "\(bad)")
