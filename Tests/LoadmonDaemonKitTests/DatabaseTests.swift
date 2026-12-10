@@ -362,18 +362,32 @@ func storageCountsUnusedReservationsWithoutDoubleCountingSharedSpace(shared: UIn
     #expect(start?.ts == minute + 5 && start?.swapAllocatedBytes == 1 << 30 && start?.swapUsedBytes == 200 << 20)
 }
 
-@Test func eachHourlyPruneScansOnlyItsOwnTableOnce() throws {
+@Test func eachHourlyPruneScansOnlyOncePerSetNeverPerRow() throws {
     let (db, root) = try tempDatabase()
     defer { db.close(); try? FileManager.default.removeItem(at: root) }
     let check = try SQLiteDB(path: root.appendingPathComponent("loadmon.sqlite").path)
     defer { check.close() }
-    try check.exec("PRAGMA foreign_keys = ON")
-    // The outer pass is the only scan; the subqueries and the foreign-key work on each
-    // deleted row search an index. A scan anywhere else is per row.
-    for (sql, table) in [(Database.pruneEndedProcs, "proc"), (Database.pruneTextValues, "text_value")] {
-        var plan: [String] = []
-        try check.run("EXPLAIN QUERY PLAN " + sql) { row in plan.append(row.text(3)) }
-        #expect(plan.filter { $0.hasPrefix("SCAN") } == ["SCAN \(table)"], "\(table): \(plan)")
+    // The prune runs with foreign keys off (schema step seventeen dropped the indexes their
+    // checks needed). A scan is allowed only as the outer pass or as an uncorrelated list
+    // subquery, which runs once; a correlated subquery must search an index, or it scans per
+    // row, which once held every write for over 10 minutes (20 Nov).
+    try check.exec("PRAGMA foreign_keys = OFF")
+    for (sql, table) in [(Database.pruneEndedProcs, "proc"), (Database.clearPrunedParents, "proc"),
+                         (Database.pruneTextValues, "text_value")] {
+        var plan: [(id: Int, parent: Int, detail: String)] = []
+        try check.run("EXPLAIN QUERY PLAN " + sql) { row in plan.append((Int(row.int(0)), Int(row.int(1)), row.text(3))) }
+        let byID = Dictionary(plan.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        func underCorrelated(_ step: (id: Int, parent: Int, detail: String)) -> Bool {
+            var cursor = byID[step.parent]
+            while let node = cursor {
+                if node.detail.hasPrefix("CORRELATED") { return true }
+                cursor = node.parent == node.id ? nil : byID[node.parent]
+            }
+            return false
+        }
+        let details = plan.map(\.detail)
+        #expect(details.first == "SCAN \(table)", "\(table): \(details)")
+        #expect(!plan.contains { $0.detail.hasPrefix("SCAN") && underCorrelated($0) }, "\(table): \(details)")
     }
 }
 
@@ -455,6 +469,55 @@ func storageCountsUnusedReservationsWithoutDoubleCountingSharedSpace(shared: UIn
     #expect(db.procSeries(dbID: 1, from: hour, to: hour + 60, hourly: false, limit: 10).isEmpty)
     #expect(db.procSeries(dbID: 1, from: hour, to: hour + 3600, hourly: true, limit: 10).map(\.ts) == [hour])
     #expect(db.storedProc(worker)?.dbID == 1)
+}
+
+@Test func thePruneClearsAPrunedParentAndDropsOnlyUnusedTextWithForeignKeysRestored() throws {
+    let (db, root) = try tempDatabase()
+    defer { db.close(); try? FileManager.default.removeItem(at: root) }
+    // 1: an old ended parent; 2: its child, still running; 3: an old ended process whose minute
+    // row keeps it. Text 1–3 are used, 4 is not.
+    try db.writer.exec("""
+        INSERT INTO workload (id, key, kind, rule, first_seen, last_seen) VALUES (1, 'svc:x', 'svc', 8, 0, 0);
+        INSERT INTO text_value (id, value) VALUES (1, 'name'), (2, '/bin/x'), (3, '/'), (4, 'unused');
+        INSERT INTO proc (id, pid, start_us, parent_id, workload_id, uid, name_id, exe_id, cwd_id, first_seen, ended)
+          VALUES (1, 10, 1, NULL, 1, 501, 1, 2, 3, 0, 10),
+                 (2, 11, 2, 1, 1, 501, 1, 2, 3, 5, NULL),
+                 (3, 12, 3, NULL, 1, 501, 1, 2, 3, 0, 10);
+        INSERT INTO proc_1h (ts, proc_id, cpu_ms, reaped_ms, cpu_peak, mem_mb, read_kb, written_kb, gpu_ms, net_kb)
+          VALUES (999992800, 3, 1, 0, 1, 0, 0, 0, 0, 0);
+        """)
+    try db.hourly(now: 1_000_000_000)
+    let sql = try SQLiteDB(path: db.path)
+    defer { sql.close() }
+    // The parent is kept while its child runs (the child-check), so nothing is cleared yet.
+    #expect(try sql.scalarInt("SELECT count(*) FROM proc WHERE id = 1") == 1)
+    try db.writer.exec("UPDATE proc SET ended = 20 WHERE id = 2")
+    try db.hourly(now: 1_000_000_000)
+    // Both ended processes without stored rows are gone; the one with an hour row stays.
+    #expect(try sql.scalarInt("SELECT group_concat(id) FROM proc") == 3)
+    #expect(try sql.scalarInt("SELECT count(*) FROM text_value WHERE id = 4") == 0)
+    #expect(try sql.scalarInt("SELECT count(*) FROM text_value WHERE id IN (1, 2, 3)") == 3)
+    #expect(try db.writer.scalarInt("PRAGMA foreign_keys") == 1)
+}
+
+@Test func aPrunedParentLeavesItsKeptChildWithoutADanglingParent() throws {
+    let (db, root) = try tempDatabase()
+    defer { db.close(); try? FileManager.default.removeItem(at: root) }
+    try db.writer.exec("""
+        INSERT INTO workload (id, key, kind, rule, first_seen, last_seen) VALUES (1, 'svc:x', 'svc', 8, 0, 0);
+        INSERT INTO text_value (id, value) VALUES (1, 'name'), (2, '/bin/x'), (3, '/');
+        INSERT INTO proc (id, pid, start_us, parent_id, workload_id, uid, name_id, exe_id, cwd_id, first_seen, ended)
+          VALUES (1, 10, 1, NULL, 1, 501, 1, 2, 3, 0, 10),
+                 (2, 11, 2, 1, 1, 501, 1, 2, 3, 5, 10);
+        INSERT INTO proc_1h (ts, proc_id, cpu_ms, reaped_ms, cpu_peak, mem_mb, read_kb, written_kb, gpu_ms, net_kb)
+          VALUES (999992800, 2, 1, 0, 1, 0, 0, 0, 0, 0);
+        """)
+    try db.hourly(now: 1_000_000_000)
+    let sql = try SQLiteDB(path: db.path)
+    defer { sql.close() }
+    #expect(try sql.scalarInt("SELECT count(*) FROM proc WHERE id = 1") == 0)
+    #expect(try sql.scalarInt("SELECT count(*) FROM proc WHERE id = 2 AND parent_id IS NULL") == 1)
+    #expect(try sql.scalarInt("SELECT count(*) FROM pragma_foreign_key_check('proc')") == 0)
 }
 
 @Test func processHourSumsSeparateMinutesAndKeepsTheirPeak() throws {

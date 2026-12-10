@@ -378,16 +378,22 @@ public final class Database: @unchecked Sendable {
         return id
     }
 
-    /// Drops ended processes nothing refers to. Every lookup in it, including the
-    /// `ON DELETE SET NULL` on children, must use an index (schema step eight): it runs on
-    /// the database queue, and a scan per row held every write for over 10 minutes (20 Nov).
+    /// Drops ended processes nothing refers to. Runs with foreign keys off (`prune`): the
+    /// parent, name and cwd columns have no index (schema step seventeen), so the checks are
+    /// set-based, never a scan per row, which once held every write for over 10 minutes (20 Nov).
     static let pruneEndedProcs = """
         DELETE FROM proc
         WHERE ended IS NOT NULL
           AND ended < ?
           AND NOT EXISTS (SELECT 1 FROM proc_1m WHERE proc_1m.proc_id = proc.id)
           AND NOT EXISTS (SELECT 1 FROM proc_1h WHERE proc_1h.proc_id = proc.id)
-          AND NOT EXISTS (SELECT 1 FROM proc AS child WHERE child.parent_id = proc.id AND child.ended IS NULL)
+          AND id NOT IN (SELECT parent_id FROM proc WHERE ended IS NULL AND parent_id IS NOT NULL)
+        """
+
+    /// What `ON DELETE SET NULL` did for a pruned parent, in one pass.
+    static let clearPrunedParents = """
+        UPDATE proc SET parent_id = NULL
+        WHERE parent_id IS NOT NULL AND parent_id NOT IN (SELECT id FROM proc)
         """
 
     /// Drops file generations no process row refers to (schema step fifteen indexes the lookup).
@@ -396,13 +402,13 @@ public final class Database: @unchecked Sendable {
         WHERE NOT EXISTS (SELECT 1 FROM proc WHERE proc.gen_id = exe_gen.id)
         """
 
-    /// Drops text values no process names. Its lookups and the foreign-key checks on
-    /// deletion search indexes (schema step nine); the same rule as `pruneEndedProcs`.
+    /// Drops text values no process names, against one set of the ids in use per column. Runs with
+    /// foreign keys off, like `pruneEndedProcs`: the referring columns are not indexed.
     static let pruneTextValues = """
         DELETE FROM text_value
-        WHERE NOT EXISTS (SELECT 1 FROM proc WHERE proc.name_id = text_value.id)
-          AND NOT EXISTS (SELECT 1 FROM proc WHERE proc.exe_id = text_value.id)
-          AND NOT EXISTS (SELECT 1 FROM proc WHERE proc.cwd_id = text_value.id)
+        WHERE id NOT IN (SELECT name_id FROM proc)
+          AND id NOT IN (SELECT exe_id FROM proc)
+          AND id NOT IN (SELECT cwd_id FROM proc)
         """
 
     /// Rolls complete hours into the hourly tables, then applies retention. Safe to repeat.
@@ -475,8 +481,13 @@ public final class Database: @unchecked Sendable {
         try writer.transaction { try writer.run("DELETE FROM proc_1h WHERE ts < ?", [.int(now - Retention.proc1h)]) }
         try writer.transaction { try writer.run("DELETE FROM wl_1m WHERE ts < ?", [.int(now - Retention.wl1m)]) }
         try writer.transaction { try writer.run("DELETE FROM rule_1m WHERE ts < ?", [.int(now - Retention.wl1m)]) }
+        // Foreign keys off for the prune: their checks would scan the unindexed columns once per
+        // deleted row. The statements keep the references whole themselves.
+        try writer.exec("PRAGMA foreign_keys = OFF")
+        defer { try? writer.exec("PRAGMA foreign_keys = ON") }
         try writer.transaction {
             try writer.run(Database.pruneEndedProcs, [.int(now - Retention.executableHistory)])
+            try writer.run(Database.clearPrunedParents)
         }
         try writer.transaction { try writer.run(Database.pruneGenerations) }
         try writer.transaction { try writer.run(Database.pruneTextValues) }

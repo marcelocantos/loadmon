@@ -8,7 +8,17 @@ import Foundation
 enum Schema {
     static let steps: [String] = [stepOne, stepTwo, stepThree, stepFour, stepFive, stepSix, stepSeven, stepEight, stepNine,
                                   "ALTER TABLE sys_5s ADD COLUMN external_disk_io REAL;", stepEleven, stepTwelve, stepThirteen,
-                                  stepFourteen, stepFifteen, stepSixteen]
+                                  stepFourteen, stepFifteen, stepSixteen, stepSeventeen]
+
+    /// Each new process row updated six indexes, three of them (name, cwd, parent) keyed so that
+    /// every insert dirtied pages across a million-row table: 28.7 MiB/h of WAL for 65 inserts a
+    /// minute on a copy of the live database, 9.6 without them (🎯T5). Only the hourly prune read
+    /// them, and it now works in set-based passes with foreign keys off (Database.hourly).
+    private static let stepSeventeen = """
+        DROP INDEX IF EXISTS proc_by_name;
+        DROP INDEX IF EXISTS proc_by_cwd;
+        DROP INDEX IF EXISTS proc_by_parent;
+        """
 
     /// The first build with history-root start records (schema 15, never released) recorded a root
     /// already being collected as starting at the upgrade. Dropping the records lets the next sync
