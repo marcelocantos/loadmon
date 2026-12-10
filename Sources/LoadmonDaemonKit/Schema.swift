@@ -8,7 +8,12 @@ import Foundation
 enum Schema {
     static let steps: [String] = [stepOne, stepTwo, stepThree, stepFour, stepFive, stepSix, stepSeven, stepEight, stepNine,
                                   "ALTER TABLE sys_5s ADD COLUMN external_disk_io REAL;", stepEleven, stepTwelve, stepThirteen,
-                                  stepFourteen, stepFifteen]
+                                  stepFourteen, stepFifteen, stepSixteen]
+
+    /// The first build with history-root start records (schema 15, never released) recorded a root
+    /// already being collected as starting at the upgrade. Dropping the records lets the next sync
+    /// seed each from the earliest process stored only for its root (🎯T50).
+    private static let stepSixteen = "DELETE FROM meta WHERE key LIKE 'exe_history_root:%';"
 
     /// File generations of sampled executables (🎯T50): which version of a file a process was first
     /// observed running from. A generation is a file identity (device, inode, size, mtime), not a

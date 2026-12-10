@@ -153,6 +153,28 @@ private func procRow(_ id: Int64, pid: Int32, start: UInt64, exe: String, first:
     #expect(db.historyRootStarts() == ["/a": 100, "/b": 300])
 }
 
+@Test func aRootFirstRecordedAfterItsCollectionBeganStartsAtItsEarliestHistoryOnlyProcess() throws {
+    // Before schema 15 there was no start record, but idle processes under a configured root were
+    // already stored. A process with no minute row was stored only for the root; one with a minute
+    // row may have been stored for its load alone, before the root was configured.
+    let (db, root) = try tempDatabase()
+    defer { db.close(); try? FileManager.default.removeItem(at: root) }
+    try db.writer.exec("""
+        INSERT INTO workload (id, key, kind, rule, first_seen, last_seen) VALUES (1, 'svc:x', 'svc', 7, 0, 0);
+        INSERT INTO text_value (id, value) VALUES (1, 'tool'), (2, '/r/tool/1/bin/tool'), (3, '/'), (4, '/rx/tool');
+        INSERT INTO proc (id, pid, start_us, workload_id, uid, name_id, exe_id, cwd_id, first_seen)
+          VALUES (1, 10, 1, 1, 501, 1, 2, 3, 50),
+                 (2, 11, 2, 1, 501, 1, 2, 3, 80),
+                 (3, 12, 3, 1, 501, 1, 4, 3, 20);
+        INSERT INTO proc_1m (ts, proc_id, cpu_ms, reaped_ms, cpu_peak, mem_mb, read_kb, written_kb, gpu_ms, net_kb)
+          VALUES (60, 1, 1000, 0, 1, 1, 0, 0, 0, 0);
+        """)
+    try db.syncHistoryRoots(["/r", "/rx/other", "/empty"], now: 500)
+    // /r: process 1 had load of its own, so the earliest history-only process (80) is the start.
+    // /rx/other does not cover /rx/tool, and /empty has nothing, so both start now.
+    #expect(db.historyRootStarts() == ["/r": 80, "/rx/other": 500, "/empty": 500])
+}
+
 // MARK: Forecast and replay
 
 private var utc: Calendar {

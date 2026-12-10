@@ -1045,8 +1045,19 @@ public final class Database: @unchecked Sendable {
                 try writer.run("DELETE FROM meta WHERE key = ?", [.text(Self.historyRootKey + root)])
             }
             for root in roots where known[root] == nil {
+                // Collection may predate this record (schema 15 added it): a process under the root
+                // that has no minute row was stored only because the root was configured, so the
+                // earliest such process is when collection began.
+                let prefix = root.hasSuffix("/") ? root : root + "/"
+                let earliest = try writer.scalarInt("""
+                    SELECT min(proc.first_seen) FROM proc JOIN text_value ON text_value.id = proc.exe_id
+                    WHERE substr(text_value.value, 1, length(?1)) = ?1
+                      AND NOT EXISTS (SELECT 1 FROM proc_1m WHERE proc_1m.proc_id = proc.id)
+                      AND NOT EXISTS (SELECT 1 FROM proc_1h WHERE proc_1h.proc_id = proc.id)
+                    """, [.text(prefix)])
+                let start = earliest.map { min($0, now) } ?? now
                 try writer.run("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO NOTHING",
-                               [.text(Self.historyRootKey + root), .text(String(now))])
+                               [.text(Self.historyRootKey + root), .text(String(start))])
             }
         }
     }
