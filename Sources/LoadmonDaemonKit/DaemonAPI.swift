@@ -307,7 +307,7 @@ public struct DaemonAPI {
             "disk_device": tick.diskDevice,
             "root": snap.rootProbe,
             "processes": snap.ranked.map(processJSON),
-            "directories": [],
+            "directories": growingDirectories(now: at).rows,
         ])
     }
 

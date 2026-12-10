@@ -35,8 +35,8 @@ public enum LoadmonAPI {
     public static let maxLifeLimit = 1000
 
     /// The routes this module renders. Everything else belongs to the daemon.
-    /// `/v1/directories/growth` and `/v1/directories` answer an empty window until
-    /// the disk tree of phase 8 records growth again.
+    /// Without a disk tree, `/v1/directories/growth` and `/v1/directories` answer an
+    /// empty window; with one, the daemon answers them from the tree.
     public static func reply(
         method: String,
         target: String,

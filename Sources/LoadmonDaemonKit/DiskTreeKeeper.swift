@@ -41,6 +41,9 @@ public final class DiskTreeKeeper: @unchecked Sendable {
     public static let slowWalkSeconds = 5.0
     /// Dropped events for the whole volume are logged at most this often.
     public static let dropLogSeconds = 3600.0
+    /// A stream is re-opened to replay events fseventsd dropped at most this often (🎯T2.12).
+    /// Under a heavy build it drops many times a minute; each replay covers every drop before it.
+    public static let replayGapSeconds = 60.0
     /// A re-list that cost `c` seconds of CPU waits at least `c` times this before the next.
     public static let costGapFactor = 100.0
     /// Each worker thread sleeps enough that its CPU stays under this share of one core.
@@ -61,6 +64,18 @@ public final class DiskTreeKeeper: @unchecked Sendable {
         public var overflows = 0
         /// Must-scan events for the whole volume: FSEvents dropped events.
         public var rootDrops = 0
+        /// Of `rootDrops`, those the kernel made. fseventsd never saw those events, so its
+        /// history cannot give them back; a replay still recovers what it did record.
+        public var kernelDrops = 0
+        /// Streams re-opened from the last event before a drop, so fseventsd's history gives
+        /// back what was dropped, and how many of those replays reached the end of the history.
+        public var replays = 0
+        public var repairs = 0
+        /// For the last finished replay, seconds from the first drop it covered to the end of
+        /// its history: from then on every dropped directory is queued like any other event.
+        public var repairSeconds: Double?
+        /// When the oldest drop not yet covered by a finished replay happened.
+        public var unrepairedSince: Double?
         public var callbackNs: UInt64 = 0
         public var workerNs: UInt64 = 0
         /// The part of `workerNs` spent re-ranking the published cut and excerpts.
@@ -75,6 +90,60 @@ public final class DiskTreeKeeper: @unchecked Sendable {
         public var savedAt: Double?
         public var savedBytes = 0
         public var eventID: UInt64 = 0
+    }
+
+    /// What the FSEvents callback leaves for the workers. Directories are merged as they
+    /// arrive, so a burst or a replayed history costs one entry per directory, not per event.
+    /// Drops are judged here, in delivery order: a drop loses the events between the last one
+    /// delivered before it and itself.
+    struct Inbox {
+        var paths: [String: (first: UInt64, last: UInt64, flags: UInt32)] = [:]
+        var events = 0
+        var ns: UInt64 = 0
+        /// The latest id this stream delivered with nothing dropped since it opened, or since
+        /// the replay that covers the drops before it.
+        var good: UInt64 = 0
+        /// The highest id seen before this stream opened. A drop at or below it, delivered
+        /// before the history is done, is a record of an old one and is not replayed again.
+        var seen: UInt64 = 0
+        var historyDone = false
+        /// The stream's good id at its first drop since the last pass.
+        var dropFrom: UInt64?
+        var drops = 0
+        var kernelDrops = 0
+        var wrapped = false
+
+        static let dropFlags = UInt32(kFSEventStreamEventFlagUserDropped | kFSEventStreamEventFlagKernelDropped)
+
+        mutating func take(_ path: String, flags: UInt32, id: UInt64) {
+            events += 1
+            if flags & UInt32(kFSEventStreamEventFlagHistoryDone) != 0 {
+                historyDone = true
+                return
+            }
+            if flags & UInt32(kFSEventStreamEventFlagEventIdsWrapped) != 0 { wrapped = true }
+            if flags & Inbox.dropFlags != 0 {
+                if !historyDone, id != 0, id <= seen { return }
+                drops += 1
+                if flags & UInt32(kFSEventStreamEventFlagKernelDropped) != 0 { kernelDrops += 1 }
+                dropFrom = min(dropFrom ?? good, good)
+                return
+            }
+            good = max(good, id)
+            if let known = paths[path] {
+                paths[path] = (min(known.first, id), max(known.last, id), known.flags | flags)
+            } else {
+                paths[path] = (id, id, flags)
+            }
+        }
+
+        /// A new stream starts delivering after `from`.
+        mutating func restart(from: UInt64) {
+            seen = max(seen, good)
+            good = from
+            historyDone = false
+            dropFrom = nil
+        }
     }
 
     public let root: String
@@ -109,9 +178,14 @@ public final class DiskTreeKeeper: @unchecked Sendable {
     private var dayDelta: [String: Int64] = [:]
     private var lastEventID: UInt64 = 0
     private let inboxLock = NSLock()
-    private var inbox: [(path: String, flags: UInt32, id: UInt64)] = []
-    private var inboxNs: UInt64 = 0
-    private var lastDropLog = 0.0
+    private var inbox = Inbox()
+    /// Where a replay must start: the last event before the oldest drop not yet replayed.
+    private var repairFrom: UInt64?
+    private var repairSince: Double?
+    /// The replay in progress, until its stream says the history is done.
+    private var replaying: (from: UInt64, since: Double)?
+    private var lastReplay = -Double.infinity
+    private var lastDropLog = -Double.infinity
     private var lastLargest = 0.0
     private var largest: [String: [DirectoryLargest]] = [:]
     private var dirty = false
@@ -169,6 +243,7 @@ public final class DiskTreeKeeper: @unchecked Sendable {
         defer { lock.unlock() }
         var out = stats
         out.eventID = lastEventID
+        out.unrepairedSince = repairSince ?? replaying?.since
         return out
     }
 
@@ -237,7 +312,7 @@ public final class DiskTreeKeeper: @unchecked Sendable {
         let current = stream
         stream = nil
         lock.unlock()
-        if let current { Self.close(current) }
+        if let current { close(current) }
         _ = finished.wait(timeout: .now() + 2)
         save(now: Date().timeIntervalSince1970)
     }
@@ -303,13 +378,18 @@ public final class DiskTreeKeeper: @unchecked Sendable {
         let old = stream
         stream = nil
         lock.unlock()
-        if let old { Self.close(old) }
+        if let old { close(old) }
         // The new stream replays from `since`; what the old one left in the inbox is stale.
+        let start = since ?? (watchesEvents ? FSEventsGetCurrentEventId() : 0)
         inboxLock.lock()
-        inbox = []
+        inbox.paths = [:]
+        inbox.restart(from: start)
         inboxLock.unlock()
         lock.lock()
         tree = next
+        repairFrom = nil
+        repairSince = nil
+        replaying = nil
         generation += 1
         pending = [:]
         latest = [:]
@@ -370,10 +450,13 @@ public final class DiskTreeKeeper: @unchecked Sendable {
         return created
     }
 
-    private static func close(_ stream: FSEventStreamRef) {
+    /// Stops a stream and waits out a callback already running, so nothing it delivers lands
+    /// in the inbox after the caller resets it. Never called on the stream's queue.
+    private func close(_ stream: FSEventStreamRef) {
         FSEventStreamStop(stream)
         FSEventStreamInvalidate(stream)
         FSEventStreamRelease(stream)
+        streamQueue.sync {}
     }
 
     /// FSEvents reports `/System/Volumes/Data` paths in their firmlinked form (`/Users/…`,
@@ -407,56 +490,127 @@ public final class DiskTreeKeeper: @unchecked Sendable {
     private func received(_ batch: [(path: String, flags: UInt32, id: UInt64)]) {
         let started = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
         inboxLock.lock()
-        inbox.append(contentsOf: batch)
-        inboxNs &+= clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) &- started
+        for event in batch { inbox.take(event.path, flags: event.flags, id: event.id) }
+        inbox.ns &+= clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) &- started
         inboxLock.unlock()
     }
 
     /// Moves the inbox into the queue. Called by each worker pass.
     private func absorb(now: Double) {
         inboxLock.lock()
-        let batch = inbox
-        inbox = []
-        let callback = inboxNs
+        let paths = inbox.paths
+        let events = inbox.events
+        let drops = inbox.drops
+        let kernelDrops = inbox.kernelDrops
+        let dropFrom = inbox.dropFrom
+        let historyDone = inbox.historyDone
+        let wrapped = inbox.wrapped
+        inbox.paths = [:]
+        inbox.events = 0
+        inbox.drops = 0
+        inbox.kernelDrops = 0
+        inbox.dropFrom = nil
+        inbox.wrapped = false
+        let callback = inbox.ns
         inboxLock.unlock()
-        guard !batch.isEmpty else { return }
-        var census: String?
         lock.lock()
         stats.callbackNs = callback
-        for event in batch {
-            stats.events += 1
-            lastEventID = max(lastEventID, event.id)
-            if event.flags & UInt32(kFSEventStreamEventFlagHistoryDone) != 0 { continue }
-            if event.flags & UInt32(kFSEventStreamEventFlagEventIdsWrapped) != 0 { census = "event ids wrapped" }
-            guard let path = treePath(event.path) else { continue }
+        stats.events += events
+        for (eventPath, event) in paths {
+            lastEventID = max(lastEventID, event.last)
+            guard let path = treePath(eventPath) else { continue }
             if event.flags & UInt32(kFSEventStreamEventFlagMustScanSubDirs) != 0 {
                 if path == root {
-                    // Events were dropped for the whole volume. Re-walking it would be a census
-                    // each time (371 s here); the daily census corrects what was missed.
+                    // A must-scan for the whole volume with no drop behind it: re-walking it
+                    // would be a census (371 s here); the daily census corrects the tree.
                     stats.rootDrops += 1
-                    if now - lastDropLog >= DiskTreeKeeper.dropLogSeconds {
-                        lastDropLog = now
-                        let cause = event.flags & UInt32(kFSEventStreamEventFlagKernelDropped) != 0 ? "the kernel"
-                            : event.flags & UInt32(kFSEventStreamEventFlagUserDropped) != 0 ? "fseventsd" : "FSEvents"
-                        fputs("loadmon: disk tree: \(cause) dropped events for the whole volume (\(stats.rootDrops) times so far); the daily census corrects the tree\n", stderr)
-                    }
                 } else {
-                    rewalk[path] = min(rewalk[path] ?? event.id, event.id)
+                    rewalk[path] = min(rewalk[path] ?? event.first, event.first)
                 }
             } else {
-                pending[path] = min(pending[path] ?? event.id, event.id)
-                latest[path] = max(latest[path] ?? event.id, event.id)
+                pending[path] = min(pending[path] ?? event.first, event.first)
+                latest[path] = max(latest[path] ?? event.last, event.last)
             }
+        }
+        if let dropFrom {
+            // Events were dropped for the whole volume. fseventsd keeps them in its history, so
+            // a stream re-opened from the last event before the drop gives them back (checked
+            // 2026-12-10: a write lost to a drop came back in the replay). Re-walking the volume
+            // instead would be a census each time.
+            stats.rootDrops += drops
+            stats.kernelDrops += kernelDrops
+            repairFrom = min(repairFrom ?? dropFrom, dropFrom)
+            if repairSince == nil { repairSince = now }
+            if now - lastDropLog >= DiskTreeKeeper.dropLogSeconds {
+                lastDropLog = now
+                let cause = kernelDrops > 0 ? "the kernel" : "fseventsd"
+                fputs("loadmon: disk tree: \(cause) dropped events for the whole volume (\(stats.rootDrops) times so far, \(stats.kernelDrops) by the kernel); replaying from event \(repairFrom ?? dropFrom)\n", stderr)
+            }
+        }
+        if historyDone, let replay = replaying {
+            replaying = nil
+            stats.repairs += 1
+            stats.repairSeconds = now - replay.since
         }
         if pending.count > DiskTreeKeeper.pendingLimit { overflow() }
         let request = walkRequest
         lock.unlock()
-        if let census { request?(census) }
+        if wrapped { request?("event ids wrapped") }
     }
 
-    /// Queues a directory as if FSEvents had named it. For tests and development.
-    func enqueue(_ path: String, id: UInt64 = 0, scanSubdirectories: Bool = false) {
-        received([(path, scanSubdirectories ? UInt32(kFSEventStreamEventFlagMustScanSubDirs) : 0, id)])
+    /// Queues a directory as if FSEvents had named it. For tests and development. `dropped`
+    /// makes it the drop fseventsd reports for the whole stream; `historyDone` the marker a
+    /// stream sends when it has replayed its history.
+    func enqueue(_ path: String, id: UInt64 = 0, scanSubdirectories: Bool = false, dropped: Bool = false,
+                 historyDone: Bool = false) {
+        var flags: UInt32 = 0
+        if scanSubdirectories || dropped { flags |= UInt32(kFSEventStreamEventFlagMustScanSubDirs) }
+        if dropped { flags |= UInt32(kFSEventStreamEventFlagUserDropped) }
+        if historyDone { flags |= UInt32(kFSEventStreamEventFlagHistoryDone) }
+        received([(path, flags, id)])
+    }
+
+    /// Re-opens the stream from the last event before the oldest unreplayed drop. Its history
+    /// gives back what was dropped; events delivered twice cost one more re-list at most.
+    private func replay(now: Double) {
+        lock.lock()
+        guard let from = repairFrom, !stopped, tree != nil, now - lastReplay >= DiskTreeKeeper.replayGapSeconds else {
+            lock.unlock()
+            return
+        }
+        let old = stream
+        stream = nil
+        lastReplay = now
+        replaying = (from, repairSince ?? now)
+        repairFrom = nil
+        repairSince = nil
+        stats.replays += 1
+        lock.unlock()
+        if let old { close(old) }
+        // What the old stream delivered stays queued. Its drops after `from` are covered.
+        inboxLock.lock()
+        let lateDrops = inbox.drops
+        let lateKernel = inbox.kernelDrops
+        inbox.drops = 0
+        inbox.kernelDrops = 0
+        inbox.restart(from: from)
+        inboxLock.unlock()
+        lock.lock()
+        stats.rootDrops += lateDrops
+        stats.kernelDrops += lateKernel
+        let stopping = stopped
+        lock.unlock()
+        guard watchesEvents, !stopping else { return }
+        let started = openStream(since: from)
+        lock.lock()
+        stream = started
+        if started == nil, let current = replaying {
+            // Try again at the next gap.
+            replaying = nil
+            repairFrom = min(repairFrom ?? current.from, current.from)
+            repairSince = min(repairSince ?? current.since, current.since)
+        }
+        lock.unlock()
     }
 
     /// Too many directories queued: replace them with a bounded set of ancestors to re-walk.
@@ -508,6 +662,9 @@ public final class DiskTreeKeeper: @unchecked Sendable {
         for entry in deferred.values { oldest = min(oldest, entry.id) }
         for id in rewalk.values { oldest = min(oldest, id) }
         for id in walking.values { oldest = min(oldest, id) }
+        // Dropped events not yet replayed, or a replay whose history has not all arrived.
+        if let repairFrom { oldest = min(oldest, repairFrom &+ 1) }
+        if let replaying { oldest = min(oldest, replaying.from &+ 1) }
         guard oldest != UInt64.max else { return lastEventID }
         return oldest > 0 ? oldest - 1 : 0
     }
@@ -719,6 +876,7 @@ public final class DiskTreeKeeper: @unchecked Sendable {
             apply(item.path, id: item.id, now: now, wholeSubtree: false)
         }
         housekeeping(now: now)
+        replay(now: now)
         lock.lock()
         stats.workerNs &+= clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) &- startedNs
         lock.unlock()

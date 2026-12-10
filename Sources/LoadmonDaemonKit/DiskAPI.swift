@@ -24,6 +24,9 @@ extension DaemonAPI {
             rewritten["path"] = below.path
             return LoadmonAPI.reply(method: "GET", target: Self.target("/v1/directories/problems", rewritten),
                                     disk: view, now: now)
+        case "/v1/directories":
+            let growing = growingDirectories(now: now)
+            return LoadmonAPI.jsonOK(["window_seconds": growing.seconds, "directories": growing.rows])
         case "/v1/directories/trend":
             return trend(keeper: keeper, query: query, now: now)
         case "/v1/directories/tree":
@@ -31,6 +34,52 @@ extension DaemonAPI {
         default:
             return nil
         }
+    }
+
+    /// The directories that grew over the growth window, largest first (section 16.4): the rows
+    /// of `/v1/directories` and of `/v1/latest`'s `directories`. Each keeps the fields the
+    /// census-era rows had; `hottest_file` is null, as the tree does not track files.
+    func growingDirectories(now: Double) -> (seconds: Double, rows: [[String: Any]]) {
+        guard let snapshot = diskKeeper?.growing(now: now) else { return (0, []) }
+        let total = snapshot.directories.reduce(UInt64(0)) { $0 &+ $1.bytes }
+        let rows = snapshot.directories.map { dir -> [String: Any] in
+            [
+                "path": dir.path,
+                "bytes": NSNumber(value: dir.bytes),
+                "bytes_per_sec": snapshot.seconds > 0 ? Double(dir.bytes) / snapshot.seconds : 0,
+                "share": total > 0 ? Double(dir.bytes) / Double(total) : 0,
+                "scattered": false,
+                "hottest_file": NSNull(),
+            ]
+        }
+        return (snapshot.seconds, rows)
+    }
+
+    /// `/v1/workloads/{key}`'s `dirs`: the growing directories linked to this workload, each
+    /// with its confidence (section 16.5). Every live workload is a candidate, so a directory
+    /// goes to the one that wrote most; files open for writing are read for this workload only.
+    func linkedDirectories(workload key: String, now: Double) -> [[String: Any]] {
+        guard let snapshot = diskKeeper?.growing(now: now), !snapshot.directories.isEmpty else { return [] }
+        let live = daemon.liveProcessCwds()
+        var seen: [String: [String]] = [:]
+        for process in live where !process.cwd.isEmpty { seen[process.workload, default: []].append(process.cwd) }
+        let (cwds, anchors) = DiskLinks.candidates(seen, treeForm: snapshot.treeForm,
+                                                   access: PathAccess(home: daemon.options.home))
+        var writing: [String: [String]] = [:]
+        for process in live where process.workload == key {
+            writing[key, default: []].append(contentsOf: OpenFiles.writing(process.pid).map(snapshot.treeForm))
+        }
+        let written = daemon.detector.written(over: snapshot.seconds, now: now)
+        return DiskLinks.link(snapshot.directories, cwds: cwds, anchors: anchors, writing: writing, written: written)
+            .filter { $0.workload == key }
+            .map { link -> [String: Any] in
+                [
+                    "path": link.path,
+                    "bytes": NSNumber(value: link.bytes),
+                    "bytes_per_sec": snapshot.seconds > 0 ? Double(link.bytes) / snapshot.seconds : 0,
+                    "confidence": link.confidence.rawValue,
+                ]
+            }
     }
 
     private static func contains(_ node: OccupancyNode, _ path: String) -> Bool {
@@ -91,6 +140,11 @@ extension DaemonAPI {
             "walks": stats.walks,
             "overflows": stats.overflows,
             "root_drops": stats.rootDrops,
+            "kernel_drops": stats.kernelDrops,
+            "replays": stats.replays,
+            "repairs": stats.repairs,
+            "repair_seconds": stats.repairSeconds.map { $0 as Any } ?? NSNull(),
+            "unrepaired_since": stats.unrepairedSince.map { $0 as Any } ?? NSNull(),
             "pending": size?.pending ?? 0,
             "callback_cpu_ms": Double(stats.callbackNs) / 1e6,
             "worker_cpu_ms": Double(stats.workerNs) / 1e6,

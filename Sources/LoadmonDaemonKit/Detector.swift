@@ -62,6 +62,13 @@ public final class Detector: @unchecked Sendable {
     /// Called under `lock`.
     func growthSnapshot(_ now: Double) -> GrowthSnapshot? { growth?(now) }
 
+    /// Each workload's writes over the folds of the last `window` seconds, for a reader outside the lock.
+    public func written(over window: Double, now: Double) -> [String: UInt64] {
+        lock.lock()
+        defer { lock.unlock() }
+        return writtenOver(window, now: now)
+    }
+
     /// Each workload's writes over the folds of the last `window` seconds. Called under `lock`.
     func writtenOver(_ window: Double, now: Double) -> [String: UInt64] {
         var out: [String: UInt64] = [:]

@@ -612,6 +612,7 @@ extension DaemonAPI {
             ]
         }
         body["processes_total"] = processes.count
+        body["dirs"] = linkedDirectories(workload: key, now: now)
         return LoadmonAPI.jsonOK(body)
     }
 

@@ -69,6 +69,7 @@ struct CensusStore {
         walk.progress.cursor = latest.cursor
         walk.nextChunk = numbers.count
         walk.savedObservations = walk.progress.observations.count
+        walk.progress.sealed = walk.savedObservations
         return walk
     }
 
@@ -86,6 +87,7 @@ struct CensusStore {
         try write(chunk, to: chunkURL(walk.nextChunk))
         walk.nextChunk += 1
         walk.savedObservations = walk.progress.observations.count
+        walk.progress.sealed = walk.savedObservations
         walk.progress.newLinks.removeAll(keepingCapacity: true)
     }
 

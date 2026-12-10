@@ -517,6 +517,14 @@ public final class Daemon: @unchecked Sendable {
         return ledger.liveProcesses().compactMap { $0.cwd.isEmpty ? nil : ($0.workload, $0.cwd) }
     }
 
+    /// The pid, workload and last-read working directory of every live process: what a growing
+    /// directory is linked to (section 16.5).
+    func liveProcessCwds() -> [(pid: Int32, workload: String, cwd: String)] {
+        ledgerLock.lock()
+        defer { ledgerLock.unlock() }
+        return ledger.liveProcesses().map { ($0.pid, $0.workload, $0.cwd) }
+    }
+
     /// The processes connected to any of the Unix sockets `paths` right now, each with its workload (🎯T46).
     /// Read from the kernel, not the ledger: a `docker` command can be gone before the next tick.
     /// Only docker CLI processes are looked at (`DockerSocketClients.launchers`), which also keeps the

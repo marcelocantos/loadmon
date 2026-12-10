@@ -1,6 +1,7 @@
 // Copyright 2026 Marcelo Cantos
 // SPDX-License-Identifier: Apache-2.0
 
+import CoreServices
 import Foundation
 @testable import LoadmonDaemonKit
 import LoadmonKit
@@ -557,4 +558,208 @@ private final class Persisted: @unchecked Sendable {
     #expect(hard.linkCount == 2)
     #expect(hard.hardLinkInode != nil)
     #expect(OSVolumeFS().readDir(root.appendingPathComponent("missing").path) == nil)
+}
+
+// MARK: Folding census (🎯T2.12)
+
+/// A volume with what a census meets: large directories, many small subtrees that fold,
+/// a directory with too many files to fold, empty files and empty directories.
+private func foldingVolume() -> FakeVolume {
+    let fs = FakeVolume()
+    fs.dirs["/vol"] = []
+    fs.mkdir("/vol/big")
+    fs.write("/vol/big/blob", 100 * mib)
+    for a in 0..<12 {
+        fs.mkdir("/vol/big/s\(a)")
+        for b in 0..<4 {
+            fs.mkdir("/vol/big/s\(a)/t\(b)")
+            fs.write("/vol/big/s\(a)/t\(b)/f", UInt64(a * 4 + b + 1) * 4_096)
+            fs.mkdir("/vol/big/s\(a)/t\(b)/empty")
+        }
+        if a % 3 == 0 { fs.write("/vol/big/s\(a)/own", 8_192) }
+    }
+    fs.mkdir("/vol/big/s5/t1/heavy")
+    fs.write("/vol/big/s5/t1/heavy/x", 40 * mib)
+    fs.mkdir("/vol/many")
+    for index in 0..<2_500 { fs.write("/vol/many/f\(index)", 4_096) }
+    fs.mkdir("/vol/zero")
+    fs.write("/vol/zero/a", 0)
+    fs.mkdir("/vol/zero/sub")
+    fs.write("/vol/zero/sub/b", 4_096)
+    fs.write("/vol/top", 4_096)
+    return fs
+}
+
+@Test func aFoldingCensusBuildsTheSameTreeFromFewerRows() throws {
+    let fs = foldingVolume()
+    let plain = VolumeWalk.list(root: "/vol", volumeID: fs.id, fs: fs)
+    var walk = VolumeWalk.Progress(root: "/vol")
+    walk.folds = true
+    while walk.advance(volumeID: fs.id, fs: fs) {}
+    let folded = walk.census
+    #expect(folded.directories == plain.directories)
+    #expect(folded.files == plain.files)
+    #expect(folded.observations.count < plain.observations.count / 2, "\(folded.observations.count) of \(plain.observations.count)")
+    let expected = DiskTree.build(root: "/vol", observations: plain.observations)
+    let built = DiskTree.build(root: "/vol", observations: folded.observations)
+    #expect(try built.encoded() == expected.encoded(), "the same nodes, folds and bytes in the same order")
+    #expect(built.node(at: "/vol/big/s5/t1/heavy").map(built.bytes) == 40 * mib, "a large subtree keeps its directories")
+    #expect(built.node(at: "/vol/big/s0").map(built.isFolded) == true)
+}
+
+@Test func aFoldingWalkResumedFromCheckpointsBuildsTheSameTree() throws {
+    let fs = foldingVolume()
+    let expected = DiskTree.build(root: "/vol", observations: VolumeWalk.list(root: "/vol", volumeID: fs.id, fs: fs).observations)
+    // Checkpoint every few directories, as a long walk does every 30 s, and resume from each
+    // in turn: a subtree that straddles a checkpoint is left for the build to fold.
+    for every in [1, 3, 7, 40] {
+        let cache = FileManager.default.temporaryDirectory.appendingPathComponent("loadmon-fold-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: cache) }
+        let store = CensusStore(directory: cache, identity: .init(root: "/vol", volume: fs.id))
+        var walk = CensusStore.Walk(startedAt: Date(), progress: VolumeWalk.Progress(root: "/vol"))
+        walk.progress.folds = true
+        var steps = 0
+        var resumes = 0
+        while walk.progress.advance(volumeID: fs.id, fs: fs) {
+            steps += 1
+            guard steps % every == 0 else { continue }
+            try store.checkpoint(&walk)
+            if steps % (every * 5) == 0 {
+                walk = try #require(try store.loadWalk(completed: nil))
+                walk.progress.folds = true
+                resumes += 1
+            }
+        }
+        #expect(resumes > 0)
+        let built = DiskTree.build(root: "/vol", observations: walk.progress.census.observations)
+        #expect(try built.encoded() == expected.encoded(), "checkpoint every \(every)")
+    }
+}
+
+// MARK: Dropped events (🎯T2.12)
+
+@Test func aDropIsRepairedByReplayingFromTheLastEventBeforeIt() throws {
+    let (fs, keeper, _) = keeperFixture()
+    keeper.censusFinished(VolumeWalk.list(root: "/vol", volumeID: fs.id, fs: fs), startedAt: Date(), at: 1_000)
+    fs.write("/vol/work/early", 10 * mib)
+    keeper.enqueue("/vol/work", id: 10)
+    keeper.drainOnce(now: 1_010)
+    #expect(keeper.size?.bytes == 111 * mib)
+
+    // fseventsd drops the events for a new directory: the stream says only that it dropped.
+    fs.mkdir("/vol/work/fresh")
+    fs.write("/vol/work/fresh/blob", 2 * gib)
+    keeper.enqueue("/vol/work/other", id: 12)
+    keeper.enqueue("/vol", id: 20, dropped: true)
+    keeper.enqueue("/vol/work/other", id: 25)
+    keeper.drainOnce(now: 1_020)
+    var stats = keeper.currentStats
+    #expect(stats.rootDrops == 1)
+    #expect(stats.replays == 1, "the stream is re-opened at once")
+    #expect(stats.unrepairedSince == 1_020)
+    #expect(keeper.size?.bytes == 111 * mib, "nothing named the new directory")
+
+    // A second drop inside the gap waits; the replay under way already covers it.
+    keeper.enqueue("/vol", id: 30, dropped: true)
+    keeper.drainOnce(now: 1_030)
+    #expect(keeper.currentStats.replays == 1)
+
+    // The re-opened stream replays its history from event 12, then says it is done.
+    keeper.enqueue("/vol/work/fresh", id: 15)
+    keeper.enqueue("/vol/work/other", id: 25)
+    keeper.enqueue("/vol", id: 40, historyDone: true)
+    keeper.drainOnce(now: 1_040)
+    stats = keeper.currentStats
+    #expect(stats.repairs == 1)
+    #expect(stats.repairSeconds == 20, "from the first drop to the end of the replayed history")
+    #expect(keeper.size?.bytes == 111 * mib + 2 * gib)
+    let growth = keeper.growthTree(now: 1_050, cutoff: 0.6)
+    #expect(DiskGrowth.growing(growth.tree, limit: 3).first?.path == "/vol/work/fresh", "the write made during the drop")
+
+    // The drop at 30 came on the re-opened stream, so it needs a replay of its own, from the
+    // last event that stream delivered before it.
+    #expect(stats.unrepairedSince == 1_030)
+    keeper.drainOnce(now: 1_040 + DiskTreeKeeper.replayGapSeconds)
+    #expect(keeper.currentStats.replays == 2)
+}
+
+@Test func aReplayedHistoryDoesNotReplayAnOldDropAgain() {
+    var inbox = DiskTreeKeeper.Inbox()
+    inbox.restart(from: 100)
+    inbox.take("/a", flags: 0, id: 150)
+    inbox.take("/", flags: UInt32(kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagUserDropped), id: 160)
+    inbox.take("/a", flags: 0, id: 500)
+    #expect(inbox.dropFrom == 150, "the last event delivered before the drop")
+    inbox.restart(from: 150)
+    #expect(inbox.dropFrom == nil)
+    // Re-delivered from history: an id already seen is not a new drop.
+    inbox.take("/", flags: UInt32(kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagKernelDropped), id: 160)
+    #expect(inbox.dropFrom == nil)
+    inbox.take("/a", flags: 0, id: 300)
+    inbox.take("/", flags: UInt32(kFSEventStreamEventFlagHistoryDone), id: 0)
+    inbox.take("/", flags: UInt32(kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagKernelDropped), id: 600)
+    #expect(inbox.dropFrom == 300)
+    #expect(inbox.kernelDrops == 1)
+    #expect(inbox.paths["/a"]?.first == 150 && inbox.paths["/a"]?.last == 500, "one entry per directory")
+}
+
+@Test func aSaveWhileADropIsUnrepairedResumesFromBeforeIt() throws {
+    let store = FileManager.default.temporaryDirectory.appendingPathComponent("loadmon-drop-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: store) }
+    let (fs, keeper, _) = keeperFixture(store: store)
+    keeper.censusFinished(VolumeWalk.list(root: "/vol", volumeID: fs.id, fs: fs), startedAt: Date(), at: 1_000)
+    keeper.enqueue("/vol/work", id: 10)
+    keeper.enqueue("/vol", id: 20, dropped: true)
+    keeper.enqueue("/vol/work/small", id: 90)
+    keeper.drainOnce(now: 1_000 + DiskTreeKeeper.relistGapSeconds)
+    keeper.save(now: 1_100)
+    let saved = try #require(try DiskTreeStore(directory: store, root: "/vol", volume: fs.id).load())
+    #expect(saved.1.eventID <= 10, "a restart replays what the drop lost")
+}
+
+// MARK: Routes filled from the tree (🎯T2.12)
+
+@Test func theDirectoryRoutesAreFilledFromTheTree() throws {
+    let fixture = try SamplerFixture()
+    defer { fixture.close() }
+    let (fs, keeper, _) = keeperFixture()
+    keeper.censusFinished(VolumeWalk.list(root: "/vol", volumeID: fs.id, fs: fs), startedAt: Date(), at: fixture.start)
+    fixture.kernel.facts[fixture.pid] = ProcFacts(exe: "/bin/worker", cwd: "/vol/work")
+    fixture.tick(0)
+    fixture.tick(5)
+    let key = try #require(fixture.daemon.snapshot().processes.values.first?.workload)
+
+    fs.mkdir("/vol/work/fresh")
+    fs.write("/vol/work/fresh/blob", 2 * gib)
+    keeper.enqueue("/vol/work/fresh")
+    keeper.drainOnce(now: fixture.start + 5)
+
+    var api = DaemonAPI(daemon: fixture.daemon, disk: { nil })
+    api.diskKeeper = keeper
+    func object(_ target: String) throws -> [String: Any] {
+        let reply = api.reply(method: "GET", target: target, now: fixture.start + 10)
+        #expect(reply.status == 200, "\(target)")
+        return try #require(JSONSerialization.jsonObject(with: reply.body) as? [String: Any])
+    }
+    let directories = try object("/v1/directories")
+    #expect(directories["window_seconds"] as? Double == 10)
+    let row = try #require((directories["directories"] as? [[String: Any]])?.first)
+    #expect(row["path"] as? String == "/vol/work/fresh")
+    #expect((row["bytes"] as? NSNumber)?.uint64Value == 2 * gib)
+    #expect(row["bytes_per_sec"] as? Double == Double(2 * gib) / 10)
+    #expect(row["share"] as? Double == 1)
+
+    let latest = try object("/v1/latest")
+    #expect((latest["directories"] as? [[String: Any]])?.first?["path"] as? String == "/vol/work/fresh")
+
+    let detail = try object("/v1/workloads/\(key)")
+    let dirs = try #require(detail["dirs"] as? [[String: Any]])
+    #expect(dirs.map { $0["path"] as? String } == ["/vol/work/fresh"])
+    #expect(dirs.first?["confidence"] as? String == "cwd", "its working directory contains the directory that grew")
+
+    // Without a tree the routes keep their empty shape.
+    let bare = DaemonAPI(daemon: fixture.daemon, disk: { nil })
+    let empty = try #require(JSONSerialization.jsonObject(with: bare.reply(method: "GET", target: "/v1/directories",
+                                                                           now: fixture.start + 10).body) as? [String: Any])
+    #expect((empty["directories"] as? [Any])?.isEmpty == true)
 }

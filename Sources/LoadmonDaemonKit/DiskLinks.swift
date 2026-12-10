@@ -64,6 +64,29 @@ public enum DiskLinks {
         return cwd
     }
 
+    /// Each workload's working directories and their anchors, in tree form, from the working
+    /// directories its live processes were seen in.
+    public static func candidates(_ seen: [String: [String]], treeForm: (String) -> String, access: PathAccess)
+        -> (cwds: [String: [String]], anchors: [String: [String]]) {
+        var cwds: [String: [String]] = [:]
+        var anchors: [String: [String]] = [:]
+        var repositories: [String: Bool] = [:]
+        func isRepository(_ path: String) -> Bool {
+            if let known = repositories[path] { return known }
+            // A privacy-protected path or an ungranted volume is not opened (🎯T27, 🎯T28).
+            let found = access.permits(path) && FileManager.default.fileExists(atPath: path + "/.git")
+            repositories[path] = found
+            return found
+        }
+        for (key, list) in seen {
+            for cwd in Set(list) where !cwd.isEmpty {
+                cwds[key, default: []].append(treeForm(cwd))
+                anchors[key, default: []].append(treeForm(anchor(cwd, isRepository: isRepository)))
+            }
+        }
+        return (cwds, anchors)
+    }
+
     static func inside(_ path: String, _ directory: String) -> Bool {
         path == directory || path.hasPrefix(directory == "/" ? "/" : directory + "/")
     }
@@ -109,21 +132,8 @@ extension Detector {
             evaluation.findings[$0].rule == .diskWriter && evaluation.findings[$0].workload != nil
         }
         guard !indices.isEmpty, let snapshot = growthSnapshot(now) else { return }
-        var cwds: [String: [String]] = [:]
-        var anchors: [String: [String]] = [:]
-        var repositories: [String: Bool] = [:]
-        func isRepository(_ path: String) -> Bool {
-            if let known = repositories[path] { return known }
-            let found = resolver.access.permits(path) && FileManager.default.fileExists(atPath: path + "/.git")
-            repositories[path] = found
-            return found
-        }
-        for (key, seen) in batch.cwds {
-            for cwd in seen.keys {
-                cwds[key, default: []].append(snapshot.treeForm(cwd))
-                anchors[key, default: []].append(snapshot.treeForm(DiskLinks.anchor(cwd, isRepository: isRepository)))
-            }
-        }
+        let (cwds, anchors) = DiskLinks.candidates(batch.cwds.mapValues { Array($0.keys) }, treeForm: snapshot.treeForm,
+                                                   access: resolver.access)
         // Open files are read only for the workloads a finding names: one `proc_pidinfo` per process.
         var writing: [String: [String]] = [:]
         for index in indices {

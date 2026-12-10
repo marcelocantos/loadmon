@@ -92,6 +92,13 @@ public enum VolumeWalk {
         var own: UInt64 = 0
         /// Optional so checkpoints written before it existed still resume.
         var files: UInt32? = nil
+        /// Where this directory's observations begin, and what its finished children hold: their
+        /// bytes and their entries as `DiskTree.build` counts them. A folding walk collapses a
+        /// finished subtree small enough to be one leaf. Nil in checkpoints written before them,
+        /// and such a frame is never collapsed.
+        var start: Int? = nil
+        var below: UInt64? = nil
+        var belowEntries: UInt32? = nil
     }
 
     struct Cursor: Codable {
@@ -108,6 +115,15 @@ public enum VolumeWalk {
         var observations: [DirectoryObservation] = []
         var countedLinks: Set<ino_t> = []
         var newLinks: [ino_t] = []
+        /// Collapse each finished subtree that `DiskTree.build` would fold into one observation
+        /// of its directory, so a census of the volume holds a few hundred thousand rows rather
+        /// than one per directory (🎯T2.12). The tree built from either is the same. Only the
+        /// disk tree's census folds: growth re-walks need every directory, and the census
+        /// ranker without a tree reads the rows themselves.
+        var folds = false
+        /// Observations before this index are checkpointed and are never rewritten, so a resumed
+        /// walk reads back exactly the rows its cursor refers to.
+        var sealed = 0
 
         init(root: String) {
             cursor = Cursor(stack: [Frame(path: root)])
@@ -142,6 +158,9 @@ public enum VolumeWalk {
                 }
                 cursor.directories += 1
                 frame.entries = entries.sorted { $0.name < $1.name }
+                frame.start = observations.count
+                frame.below = 0
+                frame.belowEntries = 0
             }
             guard let entries = frame.entries else { return true }
             let prefix = frame.path == "/" ? "/" : frame.path + "/"
@@ -169,7 +188,28 @@ public enum VolumeWalk {
             if frame.own > 0 {
                 observations.append(DirectoryObservation(directory: frame.path, bytes: frame.own, files: frame.files ?? 0))
             }
+            finish(frame)
             return true
+        }
+
+        /// Hands a finished directory's totals to its parent and, in a folding walk, collapses
+        /// it when `DiskTree.build` would fold it. Entries count as the tree counts them: a
+        /// directory is a node only when it holds bytes, and then it is itself plus its files.
+        private mutating func finish(_ frame: Frame) {
+            guard let start = frame.start, let below = frame.below, let belowEntries = frame.belowEntries,
+                  !cursor.stack.isEmpty else { return }
+            let bytes = frame.own &+ below
+            let entries: UInt32 = bytes == 0 ? 0 : (frame.own > 0 ? frame.files ?? 0 : 0) &+ 1 &+ belowEntries
+            let parent = cursor.stack.count - 1
+            if cursor.stack[parent].below != nil {
+                cursor.stack[parent].below = (cursor.stack[parent].below ?? 0) &+ bytes
+                cursor.stack[parent].belowEntries = (cursor.stack[parent].belowEntries ?? 0) &+ entries
+            }
+            guard folds, bytes > 0, bytes < DiskTree.foldBytes, entries <= DiskTree.foldEntries,
+                  start >= sealed, observations.count - start > 1 || observations.last?.directory != frame.path
+            else { return }
+            observations.removeSubrange(start...)
+            observations.append(DirectoryObservation(directory: frame.path, bytes: bytes, files: entries - 1))
         }
     }
 }
@@ -716,6 +756,7 @@ public final class OccupancyWalker: @unchecked Sendable {
             }
         }
         var walk = resume ?? CensusStore.Walk(startedAt: Date(), progress: VolumeWalk.Progress(root: root))
+        walk.progress.folds = onCensus != nil
         resume = nil
         onWalkStart?(walk.startedAt)
         condition.lock()

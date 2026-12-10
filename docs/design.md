@@ -1006,7 +1006,12 @@ These keep their paths: `/health`, `/v1`, `/v1/latest`, `/v1/samples`,
   same empty shape it gives today when nothing is recorded, `/v1/directories`
   is an empty list, and `/v1/latest` has an empty `directories`. (Today the
   growth route is empty whenever the popover is closed, so Sentinel already
-  handles this.) Phase 8 restores them.
+  handles this.) Phase 8 restores them. From 🎯T2.12 `/v1/directories` is
+  `{"window_seconds": s, "directories": [...]}` and `/v1/latest`'s
+  `directories` is the same list: the directories that grew over the growth
+  window (section 16.4), largest first, at most 20, each
+  `{"path", "bytes", "bytes_per_sec", "share", "scattered": false,
+  "hottest_file": null}`. Without a disk tree both stay empty.
 
 `/health` stays one plain-text line under 512 bytes. The seven existing
 fields keep their order and meaning (`writer` is always `user`); new fields
@@ -1121,7 +1126,10 @@ blocks that ended since the daemon started; `last_block_at` and
 `GET /v1/workloads/{key}?window=900` returns the same object for one
 workload plus `"processes"`: its heaviest processes for the window (from
 phase 7, its heavy subtrees, section 15), and from phase 8 `"dirs"`:
-directories linked to it (section 16.5).
+directories linked to it (section 16.5): each growing directory whose
+best candidate is this workload, as `{"path", "bytes", "bytes_per_sec",
+"confidence"}`. Every live workload is a candidate; open files are read
+for this workload's processes only.
 
 `GET /v1/workloads/{key}/series?from=<ts>&to=<ts>` returns
 `{"step": 5|60|3600, "rows": [[ts, cpu_cores, mem_bytes, written_bytes, procs], ...]}`
@@ -1217,7 +1225,11 @@ descendant, and `folded` counts the processes inside `value`. For `mem`,
 exact. The `other` row has a null id and pid.
 
 `GET /v1/directories/trend?path=<abs path>&days=90` (section 16.4, phase 8).
-`GET /v1/directories/tree` reports the disk tree's size and upkeep cost.
+`GET /v1/directories/tree` reports the disk tree's size and upkeep cost,
+and its drop repair: `root_drops`, `kernel_drops`, `replays`, `repairs`,
+`repair_seconds` (the last finished replay, from the first drop it covered
+to the end of its history) and `unrepaired_since` (null when every drop is
+covered).
 
 ### 13.9 Overview (🎯T7.4)
 
@@ -1614,7 +1626,13 @@ already reports (`/System/Volumes/Data/…`).
   folded leaf is re-walked whole when touched, which the entry limit
   bounds.
 - First build: the existing walk (`VolumeWalk`), switched to
-  `getattrlistbulk`, at utility QoS with `IOPOL_THROTTLE`.
+  `getattrlistbulk`, at utility QoS with `IOPOL_THROTTLE`. The census walk
+  folds as it goes (🎯T2.12): a finished subtree that the fold rule would
+  make one leaf is collapsed into one observation of its directory, so the
+  walk holds one row per tree node rather than one per directory. Rows
+  already checkpointed are never rewritten, so a resumed walk reads back
+  what its cursor refers to; a subtree that straddles a checkpoint is left
+  for the build to fold. The tree built is the same either way.
 - Budget: at most 150 MiB resident for the tree. Measure the directory
   count on the first walk and record it in section 21. If the budget is
   exceeded, raise the fold size until it fits and record the value.
@@ -1660,12 +1678,25 @@ already reports (`/System/Volumes/Data/…`).
   whose re-list cost `c` seconds of CPU waits at least `100c` seconds; a
   pass stops after 0.25 s of CPU; each of the two worker threads (re-lists,
   and whole-subtree re-walks) sleeps so it stays under 5% of a core; 150
-  of each pass's 200 are taken by latest event, the rest by first; and a
-  `MustScanSubDirs` for the volume root is counted and logged hourly, not
-  re-walked: on this host fseventsd flagged it repeatedly, a re-walk is a
-  census (371 s), and the daily census corrects what was missed. The
-  FSEvents callback only appends to an inbox under its own lock.
-  Directories are read with `getattrlistbulk`.
+  of each pass's 200 are taken by latest event, the rest by first. The
+  FSEvents callback only merges events into an inbox under its own lock,
+  one entry per directory. Directories are read with `getattrlistbulk`.
+- **Dropped events (🎯T2.12).** On this host fseventsd drops events for the
+  whole volume repeatedly under heavy file churn (a root event flagged
+  `MustScanSubDirs | UserDropped`; 199 in 45 minutes of a go build). A
+  re-walk would be a census (371 s) each time. fseventsd still records the
+  dropped events in its history (checked 2026-12-10), so the callback
+  notes, in delivery order, the last event id delivered before the first
+  drop, and the worker re-opens the stream from that id, at most once a
+  minute. The replayed history queues the dropped directories like any
+  other event; a later drop needs a replay of its own, from the last event
+  the re-opened stream delivered before it. A drop re-delivered from
+  history (an id already seen, before the history is done) is not replayed
+  again. A save while a replay is owed resumes from before the drop.
+  `KernelDropped` events never reached fseventsd and are not in its
+  history; a replay recovers what it did record, and they are counted
+  (`kernel_drops`) for the daily census to correct. A must-scan event for
+  the volume root without a drop flag is counted, not re-walked.
 - Persist on shutdown and once a day: the tree as one compressed blob, the
   last processed FSEvents id, and the volume's FSEvents UUID
   (`FSEventsCopyUUIDForDevice`). On start, load them and resume the stream
