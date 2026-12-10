@@ -27,6 +27,9 @@ public final class ProjectResolver: @unchecked Sendable {
 
     let fs: ProjectFS
     let home: String
+    /// Paths a lookup may touch. A working directory under a volume that is not permitted, or
+    /// under a privacy-protected folder, has no project and is not looked at (🎯T27, 🎯T28).
+    let access: PathAccess
     private let lock = NSLock()
     private var cache: [String: String?] = [:]
     /// Bounded lookups resolve here, one at a time, so a volume that has stopped answering
@@ -38,9 +41,10 @@ public final class ProjectResolver: @unchecked Sendable {
     private var busy: (since: Date, cwd: String)?
     private var reportedStall: String?
 
-    public init(fs: ProjectFS = OSProjectFS(), home: String) {
+    public init(fs: ProjectFS = OSProjectFS(), home: String, volumes: VolumeAccess = .system) {
         self.fs = fs
         self.home = home
+        self.access = PathAccess(home: home, volumes: volumes)
     }
 
     public func project(_ cwd: String) -> String? {
@@ -50,7 +54,7 @@ public final class ProjectResolver: @unchecked Sendable {
             return hit
         }
         lock.unlock()
-        let found = ProjectResolver.resolve(cwd, home: home, fs: fs)
+        let found = ProjectResolver.resolve(cwd, home: home, fs: fs, access: access)
         lock.lock()
         if cache.count >= ProjectResolver.cacheLimit { cache.removeAll() }
         cache[cwd] = .some(found)
@@ -84,7 +88,7 @@ public final class ProjectResolver: @unchecked Sendable {
             lock.lock()
             busy = (Date(), cwd)
             lock.unlock()
-            let found = ProjectResolver.resolve(cwd, home: home, fs: fs)
+            let found = ProjectResolver.resolve(cwd, home: home, fs: fs, access: access)
             lock.lock()
             busy = nil
             pending.remove(cwd)
@@ -113,15 +117,20 @@ public final class ProjectResolver: @unchecked Sendable {
     /// The directories whose bytes make up the project's size: its own tree and its linked
     /// worktrees outside it.
     public func roots(_ project: String) -> [String] {
-        [project] + fs.worktrees(project).filter { $0 != project && !$0.hasPrefix(project + "/") }.sorted()
+        guard access.permits(project) else { return [project] }
+        return [project] + fs.worktrees(project)
+            .filter { $0 != project && !$0.hasPrefix(project + "/") && access.permits($0) }.sorted()
     }
 
-    static func resolve(_ cwd: String, home: String, fs: ProjectFS) -> String? {
+    static func resolve(_ cwd: String, home: String, fs: ProjectFS, access: PathAccess) -> String? {
         guard cwd.hasPrefix("/"), cwd != "/" else { return nil }
         if systemPrefixes.contains(where: { cwd.hasPrefix($0) || cwd + "/" == $0 }) { return nil }
         var dir = cwd
         while dir.count > 1, dir.hasSuffix("/") { dir.removeLast() }
+        // Nothing under a volume that may raise a prompt, nor a protected folder, is looked at.
+        guard access.permits(dir) else { return nil }
         while dir != "/", !dir.isEmpty, dir != home {
+            guard access.permits(dir) else { return nil }
             switch fs.gitEntry(dir) {
             case .directory:
                 return dir
@@ -148,9 +157,14 @@ public final class ProjectResolver: @unchecked Sendable {
 }
 
 public struct OSProjectFS: ProjectFS {
-    public init() {}
+    let access: PathAccess
+
+    public init(access: PathAccess = PathAccess(home: NSHomeDirectory())) {
+        self.access = access
+    }
 
     public func gitEntry(_ directory: String) -> GitEntry? {
+        guard access.permits(directory) else { return nil }
         let path = (directory as NSString).appendingPathComponent(".git")
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) else { return nil }
@@ -164,6 +178,7 @@ public struct OSProjectFS: ProjectFS {
 
     /// `<project>/.git/worktrees/*/gitdir` names each linked worktree's `.git` file.
     public func worktrees(_ project: String) -> [String] {
+        guard access.permits(project) else { return [] }
         let base = (project as NSString).appendingPathComponent(".git/worktrees")
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: base) else { return [] }
         var out: [String] = []
@@ -173,7 +188,7 @@ public struct OSProjectFS: ProjectFS {
             let gitFile = text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard gitFile.hasPrefix("/") else { continue }
             let dir = (gitFile as NSString).deletingLastPathComponent
-            if FileManager.default.fileExists(atPath: dir) { out.append(dir) }
+            if access.permits(dir), FileManager.default.fileExists(atPath: dir) { out.append(dir) }
         }
         return out
     }
@@ -186,12 +201,15 @@ public struct OSProjectFS: ProjectFS {
 public enum ProjectSize {
     /// `extra`: the project's own locations outside its tree, from the spec (section 25.2).
     public static func bytes(_ project: String, resolver: ProjectResolver, extra: [String] = []) -> UInt64? {
+        guard resolver.access.permits(project) else { return nil }
         var info = stat()
         guard lstat(project, &info) == 0 else { return nil }
         let device = info.st_dev
         var total: UInt64 = 0
         let roots = resolver.roots(project)
-        let outside = extra.filter { path in !roots.contains { CandidateRoot.covers($0, path) } }
+        let outside = extra.filter { path in
+            resolver.access.permits(path) && !roots.contains { CandidateRoot.covers($0, path) }
+        }
         for root in roots + Array(Set(outside)).sorted() {
             var rootInfo = stat()
             guard lstat(root, &rootInfo) == 0, rootInfo.st_dev == device else { continue }

@@ -28,6 +28,7 @@ extension DaemonAPI {
             }
             historySeconds = seconds
         }
+        let access = PathAccess(home: daemon.options.home)
         var scopes: [(index: Int, root: Bool, path: String, canonical: String?)] = []
         for (key, encoded) in query where !options.contains(key) {
             let parts = key.split(separator: ".", omittingEmptySubsequences: false)
@@ -39,7 +40,7 @@ extension DaemonAPI {
                 return LoadmonAPI.badRequest("expected exe.N or root.N with an absolute path")
             }
             var canonical: String?
-            if let resolved = realpath(path, nil) {
+            if access.permits(path), let resolved = realpath(path, nil) {
                 canonical = String(cString: resolved)
                 free(resolved)
             }

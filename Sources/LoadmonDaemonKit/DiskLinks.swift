@@ -114,7 +114,7 @@ extension Detector {
         var repositories: [String: Bool] = [:]
         func isRepository(_ path: String) -> Bool {
             if let known = repositories[path] { return known }
-            let found = FileManager.default.fileExists(atPath: path + "/.git")
+            let found = resolver.access.permits(path) && FileManager.default.fileExists(atPath: path + "/.git")
             repositories[path] = found
             return found
         }

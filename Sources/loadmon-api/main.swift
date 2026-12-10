@@ -145,25 +145,13 @@ do {
 }
 daemon.start()
 if walking, !development, walkRoot == nil {
-    let homeFolders = [
-        "Desktop", "Documents", "Downloads", "Library/Mobile Documents/com~apple~CloudDocs",
-        "Pictures/Photos Library.photoslibrary", "Music/Music",
-    ]
-    var paths = homeFolders.map { home + "/" + $0 }
-    var mounts: UnsafeMutablePointer<statfs>?
-    let count = getmntinfo(&mounts, MNT_NOWAIT)
-    if let mounts {
-        for index in 0..<Int(count) {
-            let flags = mounts[index].f_flags
-            guard flags & UInt32(MNT_DONTBROWSE | MNT_AUTOMOUNTED) == 0 else { continue }
-            let mount = withUnsafeBytes(of: mounts[index].f_mntonname) { bytes in
-                String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self)
-            }
-            if mount.hasPrefix("/Volumes/") || flags & UInt32(MNT_LOCAL) == 0 {
-                paths.append(mount)
-            }
-        }
-    }
+    // Ask now, on probe threads, for the folders the census must read, so that no prompt
+    // arrives mid-walk. Photos and Music libraries, other apps' containers and every volume
+    // under /Volumes are not asked about: the census skips them (PrivacyPaths, VolumeAccess),
+    // and a prompt for one stalls readers of that volume until it is answered (🎯T27, 🎯T28).
+    let access = PathAccess(home: home)
+    let homeFolders = ["Desktop", "Documents", "Downloads", "Library/Mobile Documents/com~apple~CloudDocs"]
+    let paths = homeFolders.map { home + "/" + $0 }.filter { access.permits($0) }
     // Each prompt can hold its directory read until the user answers. Give
     // every location its own thread so one prompt cannot delay the others.
     let probePaths = Set(paths)

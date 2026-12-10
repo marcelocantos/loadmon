@@ -40,7 +40,7 @@ private final class HungFS: ProjectFS, @unchecked Sendable {
 
 @Test func aHungVolumeDoesNotHoldUpAFold() {
     let fs = HungFS()
-    let resolver = ProjectResolver(fs: fs, home: "/Users/me")
+    let resolver = ProjectResolver(fs: fs, home: "/Users/me", volumes: .granted)
     let hung = "/Volumes/Storage/worktrees/racing"
     var started = Date()
     #expect(resolver.project(hung, within: 0.2) == nil)
@@ -67,7 +67,7 @@ private final class HungFS: ProjectFS, @unchecked Sendable {
         "\(repo)/vendor/lib": .file("gitdir: ../../.git/modules/lib"),
         "/Users/me": .directory,
     ], linked: [repo: ["/Users/me/.t3/worktrees/racing/autodrive", "\(repo)/nested", "/Volumes/Storage/worktrees/racing-3.28"]])
-    let resolver = ProjectResolver(fs: fs, home: "/Users/me")
+    let resolver = ProjectResolver(fs: fs, home: "/Users/me", volumes: .granted)
     #expect(resolver.project(repo) == repo)
     #expect(resolver.project("\(repo)/Library/Bee/Android/Prj/IL2CPP/Gradle/launcher") == repo)
     // A linked worktree, on any volume, belongs to the repository it was made from.
@@ -451,7 +451,7 @@ private func run(_ book: inout ProfileBook, at t: Double, before: UInt64, after:
     defer { fs.release.signal() }
     let detector = Detector(configFile: config, development: true, home: root.path, ncpu: 8, ramBytes: 16 * gib,
                             tickSeconds: 5, stored: ([], [], 1),
-                            resolver: ProjectResolver(fs: fs, home: "/Users/me"), persist: { _, _ in })
+                            resolver: ProjectResolver(fs: fs, home: "/Users/me", volumes: .granted), persist: { _, _ in })
     var input = FoldBatch(minute: Int64(now))
     input.cwds = ["svc:worker": ["/Volumes/Storage/worktrees/racing": 1]]
     let batch = input

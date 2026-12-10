@@ -129,7 +129,7 @@ public struct DaemonAPI {
         }
         // The kernel reports real paths (/private/var, not /var), so compare against the real one.
         var resolved = raw
-        if let real = realpath(raw, nil) {
+        if PathAccess(home: daemon.options.home).permits(raw), let real = realpath(raw, nil) {
             resolved = String(cString: real)
             free(real)
         }
