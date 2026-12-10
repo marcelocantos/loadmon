@@ -10,7 +10,8 @@ final class CulpritIncidentWindow {
     private(set) var window: NSWindow?
 
     @MainActor
-    func show(_ load: WorkloadLoad) {
+    /// `machine` names a peer whose incidents these are (🎯T49); nil is this Mac.
+    func show(_ load: WorkloadLoad, endpoint: DaemonEndpoint = .local, machine: String? = nil) {
         let window: NSWindow
         if let existing = self.window {
             window = existing
@@ -26,10 +27,10 @@ final class CulpritIncidentWindow {
             window.center()
             self.window = window
         }
-        window.title = "Loadmon incidents — \(load.name)"
+        window.title = "Loadmon incidents — \(load.name)" + (machine.map { " on \($0)" } ?? "")
         window.contentViewController = NSHostingController(rootView:
             ScrollView {
-                CulpritIncidentsView(workload: load.key)
+                CulpritIncidentsView(workload: load.key, endpoint: endpoint)
                     .padding(16)
             }
         )
@@ -99,6 +100,7 @@ struct CulpritIncident: Decodable, Identifiable {
 
 struct CulpritIncidentsView: View {
     var workload: String
+    var endpoint: DaemonEndpoint = .local
     @State private var page: CulpritIncidentPage?
     @State private var failed = false
     @State private var retry = 0
@@ -161,10 +163,10 @@ struct CulpritIncidentsView: View {
     private func load() async {
         failed = false
         do {
-            guard let url = CulpritIncidentPage.requestURL(base: DaemonClient.base, workload: workload) else {
+            guard let url = CulpritIncidentPage.requestURL(base: endpoint.base, workload: workload) else {
                 throw URLError(.badURL)
             }
-            let (data, response) = try await DaemonClient.session.data(from: url)
+            let (data, response) = try await DaemonClient.session.data(for: endpoint.request(url))
             guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
             let decoder = JSONDecoder()
             decoder.keyDecodingStrategy = .convertFromSnakeCase

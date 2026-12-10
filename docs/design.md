@@ -1381,9 +1381,39 @@ unchanged. Leases are read at the request, so a request with `at` (a past
 sample) does not roll up: today's lease says nothing about who held the device
 then.
 
+### 13.13 Peers (🎯T49)
+
+The app can show another Mac's own load. Each entry of `peers` in
+`config.json` (section 18) is a Mac running its own loadmon. The daemon keeps
+one `ssh -N -L 127.0.0.1:<local>:127.0.0.1:<port> -- <ssh>` child per peer
+(`PeerTunnels`), with `BatchMode=yes`, `ExitOnForwardFailure=yes` and
+keepalives, so a missing key or unknown host key ends ssh instead of
+prompting. The local port is chosen by the kernel. A child that ends is
+started again after 5 s, doubling to 5 minutes, and back to 5 s once a
+forward has lasted a minute. The peer list is reread every 5 s, so adding or
+removing a peer needs no restart. The peer's API stays on its own loopback;
+nothing is opened to the network.
+
+`GET /v1/peers` lists `id` (the name lower-cased, runs of anything else as
+`-`), `name`, `ssh`, `remote_port`, `local_port`, `state` (`up`: the forward
+accepts connections; `connecting`; `down`) and, when down, `error` (ssh's
+last stderr line) and `retry_at`.
+
+The local port is the peer's whole API. A client sends
+`Host: 127.0.0.1:<remote_port>`, because the peer refuses any other Host
+(section 13.1). Nothing the peer reports enters this daemon: no samples, no
+history, no workloads, no capacity. The app's host picker switches every
+popover fetch (status, graph, culprits, processes, disk, incidents) to the
+peer's forward and clears what it showed before; the menu-bar meters stay
+this Mac's. `loadmonctl --host <peer>` does the same for the CLI. A guest
+whose load should debit a host workload is a different thing: section 7 and
+🎯T48.
+
 ## 14. `loadmonctl`
 
 A thin client of the API on `127.0.0.1:18746` (`--addr` overrides).
+`--host <peer>` asks a peer (section 13.13) through its forward instead;
+`selfcheck` and `me` measure this Mac and refuse it.
 Installed to `~/.local/bin` by `make supervise` from phase 4. Supports
 `--version`, `--help`, `--help-agent`, and `--json` on every command.
 Durations accept `s`, `m`, `h`.
@@ -1391,6 +1421,8 @@ Durations accept `s`, `m`, `h`.
 | Command | Does | Exit status | Phase |
 |---|---|---|---|
 | `loadmonctl status` | health line, pressure, open incidents | 0 | 4 |
+| `loadmonctl peers` | the peers the daemon forwards to, with state and local port | 0 | 🎯T49 |
+| `loadmonctl culprits [--window 15m] [--limit 8]` | `GET /v1/culprits` as a table | 0 | 🎯T49 |
 | `loadmonctl pressure` | `GET /v1/pressure` | 0 ok, 1 busy, 2 critical | 4 |
 | `loadmonctl me` | resolves the caller's workload from its own pid, prints it | 0, or 3 when unresolved | 4 |
 | `loadmonctl workloads [--window 15m] [--sort cpu]` | table of workloads | 0 | 4 |
@@ -1683,10 +1715,17 @@ good configuration and is reported on `/health` as `config=bad`.
     "spyder": {"enabled": true, "url": "http://127.0.0.1:3030/api/v1/sim_inventory",
                "poll_seconds": 3600, "idle_days": 7, "min_gib": 5}
   },
+  "peers": [{"name": "Monkey Man", "ssh": "monkey-man.local", "port": 18746}],
   "timing": {"tick_seconds": 5, "fold_seconds": 60},
   "dev": {"force_memory_state": null, "force_disk_state": null}
 }
 ```
+
+`peers` (default none, at most 8) names other Macs the app can show
+(section 13.13). `ssh` is a destination as `ssh` takes it (a host, an alias
+from `~/.ssh/config`, or `user@host`; letters, digits and `.-_@` only) and
+`port` the peer's API port (default 18746). The key must work without a
+prompt.
 
 `rules.memory.ram_share` is the fraction of physical memory (above 0 and at
 most 1; default 0.5). `swap_growth_gib` is the one-sample swap growth that

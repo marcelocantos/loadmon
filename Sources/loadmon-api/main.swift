@@ -45,6 +45,9 @@ if CommandLine.arguments.contains("--help") || CommandLine.arguments.contains("-
         of light children is one row. Rows stay in rank order of that window total,
         ties broken by process id. threshold defaults to 0.02; limit defaults to 50
         and stops at 200, and the rest folds into a row named other.
+        /v1/peers lists the other Macs in config.json `peers` and the local port of each
+        one's SSH forward. That port is the peer's own API; send `Host: 127.0.0.1:<its
+        remote_port>`, because the peer accepts only loopback Host headers.
         /v1/overview is the one-call summary; /v1/workloads and
         /v1/incidents say who drives the load and what has been flagged.
         GET /v1 lists the rest.
@@ -132,8 +135,11 @@ if !CommandLine.arguments.contains("--no-disk-walk") {
 }
 let walking = walker != nil
 
+// SSH forwards to the peers in config.json, so the app can show another Mac's own API (🎯T49).
+let peerTunnels = PeerTunnels(peers: { daemon.configFile.config.peers })
 var api = DaemonAPI(daemon: daemon, disk: { walking ? occupancy.view() : nil })
 api.diskKeeper = keeper
+api.peers = peerTunnels
 let routes = api
 let server = LoadmonServer(request: { request in routes.reply(request) })
 let port: UInt16
@@ -170,6 +176,7 @@ if walking, !development, walkRoot == nil {
 }
 keeper?.start()
 walker?.start()
+peerTunnels.start()
 fputs("loadmon-api \(version) listening on \(address.host):\(port) data \(dataDirectory)\(development ? " (development)" : "")\n", stderr)
 
 var signalSources: [DispatchSourceSignal] = []
@@ -178,6 +185,7 @@ for number in [SIGTERM, SIGINT] {
     let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
     source.setEventHandler {
         server.stop()
+        peerTunnels.stop()
         walker?.stop()
         keeper?.stop()
         daemon.stop()

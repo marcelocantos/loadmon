@@ -22,6 +22,8 @@ public struct DaemonAPI {
     let guests: GuestReports
     /// The incrementally maintained disk tree (section 16), when the daemon walks the disk.
     public var diskKeeper: DiskTreeKeeper?
+    /// SSH forwards to other Macs' APIs (🎯T49). Nil lists no peers.
+    public var peers: PeerTunnels?
 
     public init(daemon: Daemon, disk: @escaping () -> OccupancyView?) {
         self.daemon = daemon
@@ -77,6 +79,8 @@ public struct DaemonAPI {
             return status(query: query, snap: snap, now: now)
         case "/v1/pressure":
             return pressure()
+        case "/v1/peers":
+            return LoadmonAPI.jsonOK(["peers": (peers?.states() ?? []).map { $0.json() }])
         case "/v1/directories", "/v1/directories/growth", "/v1/directories/problems":
             if let reply = diskRoute(path: path, query: query, now: now) { return reply }
             return LoadmonAPI.reply(method: method, target: target,
@@ -261,6 +265,7 @@ public struct DaemonAPI {
                 "/v1/resolve?pid=|thread=",
                 "/v1/coverage?window=",
                 "/v1/pressure",
+                "/v1/peers",
                 "/v1/incidents?state=open|all&workload=&limit=",
                 "/v1/incidents/{id}",
                 "/v1/profiles?project=",

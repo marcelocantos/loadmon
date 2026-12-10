@@ -52,11 +52,90 @@ public struct DaemonStatus: Equatable, Sendable {
     }
 }
 
-/// A blocking client of the daemon's loopback API. Call it off the main thread.
+/// Where a loadmon API answers, and the Host header it expects. The local daemon is
+/// `127.0.0.1:18746`. A peer (🎯T49) is a local SSH forward to the peer's own loopback API,
+/// which accepts only its own loopback Host header, so the header names the far port.
+public struct DaemonEndpoint: Equatable, Hashable, Sendable {
+    public var base: String
+    public var hostHeader: String
+
+    public init(port: UInt16) {
+        base = "http://127.0.0.1:\(port)"
+        hostHeader = "127.0.0.1:\(port)"
+    }
+
+    /// A forward listening on `localPort` to a daemon on its own machine's `remotePort`.
+    public init(localPort: UInt16, remotePort: UInt16) {
+        base = "http://127.0.0.1:\(localPort)"
+        hostHeader = "127.0.0.1:\(remotePort)"
+    }
+
+    public static let local = DaemonEndpoint(port: LoadmonAPI.defaultPort)
+
+    /// A GET for `path` (which includes any query).
+    public func request(_ path: String, timeout: TimeInterval = DaemonClient.timeout) -> URLRequest? {
+        guard let url = URL(string: base + path) else { return nil }
+        return request(url, timeout: timeout)
+    }
+
+    public func request(_ url: URL, timeout: TimeInterval = DaemonClient.timeout) -> URLRequest {
+        var request = URLRequest(url: url, timeoutInterval: timeout)
+        request.httpMethod = "GET"
+        request.setValue(hostHeader, forHTTPHeaderField: "Host")
+        return request
+    }
+}
+
+/// Another Mac the local daemon forwards to, as `/v1/peers` lists it (🎯T49).
+public struct PeerInfo: Equatable, Hashable, Sendable, Identifiable {
+    public var id: String
+    public var name: String
+    public var ssh: String
+    public var localPort: UInt16
+    public var remotePort: UInt16
+    /// `up`, `connecting` or `down`.
+    public var state: String
+    public var error: String?
+
+    public init(id: String, name: String, ssh: String, localPort: UInt16, remotePort: UInt16, state: String, error: String? = nil) {
+        self.id = id
+        self.name = name
+        self.ssh = ssh
+        self.localPort = localPort
+        self.remotePort = remotePort
+        self.state = state
+        self.error = error
+    }
+
+    public var endpoint: DaemonEndpoint { DaemonEndpoint(localPort: localPort, remotePort: remotePort) }
+
+    /// Whether `text` names this peer: its id, name or SSH destination, or that destination's
+    /// first label (`monkey-man` for `monkey-man.local`). Case does not matter.
+    public func matches(_ text: String) -> Bool {
+        let wanted = text.lowercased()
+        let host = ssh.split(separator: "@").last.map(String.init) ?? ssh
+        return [id, name.lowercased(), ssh.lowercased(), host.lowercased(),
+                host.split(separator: ".").first.map { $0.lowercased() } ?? ""].contains(wanted)
+    }
+
+    public static func decode(_ object: [String: Any]) -> [PeerInfo] {
+        guard let rows = object["peers"] as? [[String: Any]] else { return [] }
+        return rows.compactMap { row in
+            guard let id = row["id"] as? String, let name = row["name"] as? String,
+                  let local = (row["local_port"] as? NSNumber)?.intValue, let port = UInt16(exactly: local),
+                  let remote = (row["remote_port"] as? NSNumber)?.intValue, let far = UInt16(exactly: remote)
+            else { return nil }
+            return PeerInfo(id: id, name: name, ssh: row["ssh"] as? String ?? "", localPort: port, remotePort: far,
+                            state: row["state"] as? String ?? "down", error: row["error"] as? String)
+        }
+    }
+}
+
+/// A blocking client of a loadmon API. Call it off the main thread. Every call takes the
+/// endpoint to ask; the default is the local daemon.
 public enum DaemonClient {
-    public static var base = "http://127.0.0.1:\(LoadmonAPI.defaultPort)"
     public static let apiVersion = 2
-    static let timeout: TimeInterval = 2
+    public static let timeout: TimeInterval = 2
     /// Ephemeral: no cookie store and no on-disk response cache for loopback JSON.
     public static let session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
@@ -66,15 +145,21 @@ public enum DaemonClient {
     }()
 
     /// The decoded JSON object at `path` (which includes any query), or nil on any failure.
-    public static func get(_ path: String) -> [String: Any]? {
-        guard let body = data(path) else { return nil }
+    public static func get(_ path: String, from endpoint: DaemonEndpoint = .local) -> [String: Any]? {
+        guard let body = data(path, from: endpoint) else { return nil }
         return (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
+    }
+
+    /// The peers the local daemon forwards to. Empty when it has none or predates `/v1/peers`.
+    public static func peers() -> [PeerInfo]? {
+        get("/v1/peers").map(PeerInfo.decode)
     }
 
     /// What is straining the machine over the last `window` seconds, and which workloads do it.
     /// `at` asks for the one sample nearest that unix time instead of the window.
-    public static func culprits(window: Double, limit: Int, at: Double? = nil) -> CulpritReport? {
-        if case .report(let report) = culpritsReply(window: window, limit: limit, at: at) { return report }
+    public static func culprits(window: Double, limit: Int, at: Double? = nil,
+                                from endpoint: DaemonEndpoint = .local) -> CulpritReport? {
+        if case .report(let report) = culpritsReply(window: window, limit: limit, at: at, from: endpoint) { return report }
         return nil
     }
 
@@ -85,10 +170,11 @@ public enum DaemonClient {
         case failed
     }
 
-    public static func culpritsReply(window: Double, limit: Int, at: Double? = nil) -> CulpritsReply {
+    public static func culpritsReply(window: Double, limit: Int, at: Double? = nil,
+                                     from endpoint: DaemonEndpoint = .local) -> CulpritsReply {
         var path = "/v1/culprits?window=\(Int(window))&limit=\(limit)"
         if let at { path += "&at=\(Int(at.rounded()))" }
-        let (status, body) = response(path)
+        let (status, body) = response(path, from: endpoint)
         if status == 404 { return .noStoredRows }
         guard status == 200, let body else { return .failed }
         let decoder = JSONDecoder()
@@ -97,16 +183,25 @@ public enum DaemonClient {
     }
 
     /// The body of a 200 reply at `path`, or nil on any failure.
-    public static func data(_ path: String) -> Data? {
-        let (status, body) = response(path)
+    public static func data(_ path: String, from endpoint: DaemonEndpoint = .local) -> Data? {
+        let (status, body) = response(path, from: endpoint)
+        return status == 200 ? body : nil
+    }
+
+    /// The body of a 200 reply to `request`, or nil on any failure. Waits at most its timeout.
+    public static func data(_ request: URLRequest) -> Data? {
+        let (status, body) = response(request)
         return status == 200 ? body : nil
     }
 
     /// The status (0 when there was no reply) and body of a GET at `path`.
-    static func response(_ path: String) -> (status: Int, body: Data?) {
-        guard let url = URL(string: base + path) else { return (0, nil) }
-        var request = URLRequest(url: url, timeoutInterval: timeout)
-        request.httpMethod = "GET"
+    static func response(_ path: String, from endpoint: DaemonEndpoint = .local) -> (status: Int, body: Data?) {
+        guard let request = endpoint.request(path) else { return (0, nil) }
+        return response(request)
+    }
+
+    /// The status (0 when there was no reply) and body of `request`. Waits at most its timeout.
+    static func response(_ request: URLRequest) -> (status: Int, body: Data?) {
         let done = DispatchSemaphore(value: 0)
         var body: Data?
         var status = 0
@@ -115,13 +210,13 @@ public enum DaemonClient {
             status = (response as? HTTPURLResponse)?.statusCode ?? 0
             done.signal()
         }.resume()
-        guard done.wait(timeout: .now() + timeout) == .success else { return (0, nil) }
+        guard done.wait(timeout: .now() + request.timeoutInterval) == .success else { return (0, nil) }
         return (status, body)
     }
 
     /// Nil when the daemon does not answer, has no sample yet, or speaks another API version.
-    public static func status(detail: Bool) -> DaemonStatus? {
-        guard let object = get("/v1/ui/status" + (detail ? "?detail=1" : "")),
+    public static func status(detail: Bool, from endpoint: DaemonEndpoint = .local) -> DaemonStatus? {
+        guard let object = get("/v1/ui/status" + (detail ? "?detail=1" : ""), from: endpoint),
               let api = (object["api"] as? NSNumber)?.intValue, api == apiVersion,
               object["cpu"] != nil
         else { return nil }
@@ -148,13 +243,14 @@ public enum DaemonClient {
 
     /// Graph columns, oldest first. `process` is a 16-byte process id; nil is the whole machine.
     /// `hourOnly` reads only the daemon's in-memory last hour, which is cheap enough for sparklines.
-    public static func graph(process: Data?, columns: Int, hourOnly: Bool) -> [SeriesBin]? {
+    public static func graph(process: Data?, columns: Int, hourOnly: Bool,
+                             from endpoint: DaemonEndpoint = .local) -> [SeriesBin]? {
         var path = "/v1/graph?columns=\(columns)"
         if let process {
             path += "&process=" + ProcessKey(bytes: process).text
             if hourOnly { path += "&history=hour" }
         }
-        guard let object = get(path), let series = object["series"] as? [String: Any] else { return nil }
+        guard let object = get(path, from: endpoint), let series = object["series"] as? [String: Any] else { return nil }
         return bins(series, columns: columns)
     }
 
