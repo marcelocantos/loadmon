@@ -274,3 +274,25 @@ private func render(_ report: CulpritReport?, expanded: Set<String> = [], width:
     #expect(released.unavailable)
     #expect(released.scrubAt == nil)
 }
+
+@MainActor
+@Test func diskAlertChipsUseTheGraphsOrangeForInternalAndBrownForExternal() throws {
+    var report = badNight()
+    report.machine.diskBusyPercent = 82
+    report.machine.externalDiskBusyPercent = 71
+    report.findings = Culprits.findings(machine: report.machine, loads: report.workloads.map(\.load))
+        .filter { $0.resource == .disk }
+    #expect(report.findings.map(\.diskGroup) == [.internal, .external])
+    #expect(report.findings[0].color == Palette.colors[3])
+    #expect(report.findings[1].color == Palette.colors[6])
+    #expect(Palette.channels[3].name == "Int")
+    #expect(Palette.channels[6].name == "Ext")
+    // The brown is a much darker orange: same hue family, far lower brightness.
+    let orange = Palette.channels[3], brown = Palette.channels[6]
+    #expect(brown.r < orange.r && brown.g < orange.g && brown.b < orange.b)
+    #expect(brown.r > brown.g && brown.g > brown.b)
+    let image = try render(report, name: "culprits-disk-groups")
+    // Both chips share the row with the window selector.
+    let one = { () -> CulpritReport in var r = report; r.findings = [report.findings[0]]; return r }()
+    #expect(image.pixelsHigh == (try render(one, name: "culprits-disk-int-only")).pixelsHigh)
+}

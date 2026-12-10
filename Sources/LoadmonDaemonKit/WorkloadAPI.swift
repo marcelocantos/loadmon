@@ -482,7 +482,8 @@ extension DaemonAPI {
                 seconds: seconds, ncpu: daemon.ncpu, ramBytes: Double(ProcessInfo.processInfo.physicalMemory),
                 usedCores: usedCores, unobservedCores: max(0, usedCores - loads.reduce(0) { $0 + $1.cores }),
                 loadAverage: nil, cpuBusy: false, memPercent: instant.memPercent, memState: "ok",
-                swapBytes: 0, diskBusyPercent: instant.diskBusyPercent)
+                swapBytes: 0, diskBusyPercent: instant.diskBusyPercent,
+                externalDiskBusyPercent: instant.externalDiskBusyPercent)
         } else {
             let system = daemon.systemTotals(since: now - seconds)
             let usedCores = system.coreSeconds / seconds
@@ -493,7 +494,8 @@ extension DaemonAPI {
                 usedCores: usedCores, unobservedCores: max(0, usedCores - loads.reduce(0) { $0 + $1.cores }),
                 loadAverage: getloadavg(&averages, 3) == 3 ? averages[0] : nil,
                 cpuBusy: state.cpu != .ok, memPercent: state.memPercent, memState: state.memory.rawValue,
-                swapBytes: Double(state.swapBytes), diskBusyPercent: daemon.snapshot().tick?.sample.diskIO ?? 0)
+                swapBytes: Double(state.swapBytes), diskBusyPercent: daemon.snapshot().tick?.sample.diskIO ?? 0,
+                externalDiskBusyPercent: daemon.snapshot().tick?.sample.externalDiskIO)
         }
         var report = Culprits.report(machine: machine, loads: loads, limit: limit)
         report.resolution = minute == nil ? CulpritReport.ringResolution : CulpritReport.minuteResolution

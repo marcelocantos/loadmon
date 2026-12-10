@@ -97,6 +97,7 @@ struct GraphInstant {
     var elapsed: Double
     var cpuPercent: Double
     var diskBusyPercent: Double
+    var externalDiskBusyPercent: Double?
     var memPercent: Double
 }
 
@@ -562,7 +563,9 @@ public final class Daemon: @unchecked Sendable {
         let elapsed = best.elapsed ?? tickSeconds
         guard elapsed > 0 else { return nil }
         return GraphInstant(ts: best.ts, elapsed: elapsed, cpuPercent: best.values[0],
-                            diskBusyPercent: best.values[3], memPercent: best.values[4])
+                            diskBusyPercent: best.values[3],
+                            externalDiskBusyPercent: best.values.count > 6 && !best.values[6].isNaN ? best.values[6] : nil,
+                            memPercent: best.values[4])
     }
 
     /// System CPU (core-seconds) and memory (byte-seconds) over the in-memory history since `since`.

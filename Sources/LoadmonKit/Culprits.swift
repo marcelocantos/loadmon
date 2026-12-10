@@ -28,6 +28,19 @@ public struct CulpritReport: Codable, Equatable, Sendable {
     public static let minuteResolution = "minute"
 }
 
+/// Which physical drives a disk reading or alert covers (🎯T32): the laptop's internal drive, or
+/// every external drive combined.
+public enum DiskGroup: String, Codable, Sendable, CaseIterable {
+    case `internal`, external
+
+    public var label: String {
+        switch self {
+        case .internal: return "Int Disk"
+        case .external: return "Ext Disk"
+        }
+    }
+}
+
 public enum Resource: String, Codable, Sendable, CaseIterable {
     case cpu, memory, disk
 
@@ -54,11 +67,15 @@ public struct MachineLoad: Codable, Equatable, Sendable {
     /// `ok`, `warn` or `critical`.
     public var memState: String
     public var swapBytes: Double
+    /// The internal drive's I/O time as a percent of wall time.
     public var diskBusyPercent: Double
+    /// The same for every external drive combined (🎯T32). Nil when it was not measured, which is
+    /// also what an older daemon sends.
+    public var externalDiskBusyPercent: Double?
 
     public init(seconds: Double, ncpu: Int, ramBytes: Double, usedCores: Double, unobservedCores: Double,
                 loadAverage: Double?, cpuBusy: Bool, memPercent: Double, memState: String, swapBytes: Double,
-                diskBusyPercent: Double) {
+                diskBusyPercent: Double, externalDiskBusyPercent: Double? = nil) {
         self.seconds = seconds
         self.ncpu = ncpu
         self.ramBytes = ramBytes
@@ -70,6 +87,16 @@ public struct MachineLoad: Codable, Equatable, Sendable {
         self.memState = memState
         self.swapBytes = swapBytes
         self.diskBusyPercent = diskBusyPercent
+        self.externalDiskBusyPercent = externalDiskBusyPercent
+    }
+
+    /// The busy percent of one drive group. Without an external reading the internal figure stands
+    /// for the whole disk and no group is named.
+    public func diskBusy(_ group: DiskGroup) -> Double {
+        switch group {
+        case .internal: return diskBusyPercent
+        case .external: return externalDiskBusyPercent ?? 0
+        }
     }
 }
 
@@ -243,8 +270,20 @@ public struct Finding: Codable, Equatable, Sendable, Identifiable {
     public var resource: Resource
     public var headline: String
     public var culprits: [Share]
+    /// For a disk finding when the machine reports the two drive groups separately.
+    public var diskGroup: DiskGroup?
 
-    public var id: String { resource.rawValue }
+    public init(resource: Resource, headline: String, culprits: [Share], diskGroup: DiskGroup? = nil) {
+        self.resource = resource
+        self.headline = headline
+        self.culprits = culprits
+        self.diskGroup = diskGroup
+    }
+
+    public var id: String { diskGroup.map { resource.rawValue + ":" + $0.rawValue } ?? resource.rawValue }
+
+    /// The chip's name: `Int Disk` or `Ext Disk` for a grouped disk finding, else the resource's.
+    public var label: String { diskGroup?.label ?? resource.label }
 }
 
 public enum Culprits {
@@ -273,7 +312,8 @@ public enum Culprits {
         let cpu = machine.cpuBusy ? 1 : min(1, max(machine.usedCores / ncpu, queue))
         // Memory in use is high on a healthy Mac, so the level alone counts half.
         let memory = machine.memState == "ok" ? min(1, machine.memPercent / 100) / 2 : 1
-        return [.cpu: cpu, .memory: memory, .disk: min(1, max(0, machine.diskBusyPercent / 100))]
+        let disk = max(machine.diskBusyPercent, machine.externalDiskBusyPercent ?? 0)
+        return [.cpu: cpu, .memory: memory, .disk: min(1, max(0, disk / 100))]
     }
 
     public static func strained(_ machine: MachineLoad) -> Set<Resource> {
@@ -284,8 +324,13 @@ public enum Culprits {
             out.insert(.cpu)
         }
         if machine.memState != "ok" || machine.memPercent >= memStrainPercent { out.insert(.memory) }
-        if machine.diskBusyPercent >= diskStrainPercent { out.insert(.disk) }
+        if !strainedDiskGroups(machine).isEmpty { out.insert(.disk) }
         return out
+    }
+
+    /// The drive groups busy for at least `diskStrainPercent` of the time, internal first.
+    public static func strainedDiskGroups(_ machine: MachineLoad) -> [DiskGroup] {
+        DiskGroup.allCases.filter { machine.diskBusy($0) >= diskStrainPercent }
     }
 
     static func diskBytes(_ load: WorkloadLoad) -> Double { load.writtenBytes + load.readBytes }
@@ -341,10 +386,21 @@ public enum Culprits {
             }))
         }
         if hot.contains(.disk) {
-            let headline = "Disk: busy \(Int(machine.diskBusyPercent.rounded()))% of the time"
-            out.append(Finding(resource: .disk, headline: headline, culprits: named(.disk, machine, loads).map {
+            // Per-process rusage has no volume breakdown, so a group's finding names the workloads that
+            // moved the most bytes overall, not those that wrote to that group (design.md section 21).
+            let shares = named(.disk, machine, loads).map {
                 Finding.Share(key: $0.key, name: $0.name, amount: CulpritFormat.bytes($0.writtenBytes) + " written")
-            }))
+            }
+            if machine.externalDiskBusyPercent == nil {
+                let headline = "Disk: busy \(Int(machine.diskBusyPercent.rounded()))% of the time"
+                out.append(Finding(resource: .disk, headline: headline, culprits: shares))
+            } else {
+                for group in strainedDiskGroups(machine) {
+                    let name = group == .internal ? "Internal disk" : "External disks"
+                    let headline = "\(name): busy \(Int(machine.diskBusy(group).rounded()))% of the time"
+                    out.append(Finding(resource: .disk, headline: headline, culprits: shares, diskGroup: group))
+                }
+            }
         }
         return out
     }
@@ -358,7 +414,9 @@ public enum Culprits {
         let moved = max(loads.reduce(0) { $0 + diskBytes($1) }, diskFloorBytesPerSecond * max(1, machine.seconds))
         var flags: [String: [Resource]] = [:]
         for finding in findings {
-            for share in finding.culprits { flags[share.key, default: []].append(finding.resource) }
+            for share in finding.culprits where !(flags[share.key]?.contains(finding.resource) ?? false) {
+                flags[share.key, default: []].append(finding.resource)
+            }
         }
         let ranked = loads.map { load -> Culprit in
             let shares: [(Resource, Double)] = [
@@ -412,7 +470,7 @@ public enum CulpritFormat {
     }
 
     /// Compact alert text for the popover chip: just the numbers, without the resource prefix.
-    public static func alert(_ resource: Resource, machine: MachineLoad) -> String {
+    public static func alert(_ resource: Resource, machine: MachineLoad, diskGroup: DiskGroup? = nil) -> String {
         switch resource {
         case .cpu:
             var text = "\(cores(machine.usedCores))/\(machine.ncpu) busy"
@@ -426,7 +484,7 @@ public enum CulpritFormat {
             if machine.swapBytes >= Culprits.minMemBytes { parts.append("\(bytes(machine.swapBytes)) swap") }
             return parts.joined(separator: ", ")
         case .disk:
-            return "\(Int(machine.diskBusyPercent.rounded()))% busy"
+            return "\(Int(machine.diskBusy(diskGroup ?? .internal).rounded()))% busy"
         }
     }
 }

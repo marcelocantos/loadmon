@@ -2499,6 +2499,29 @@ Add a dated line here whenever the build departs from this document or a
   ambiguous; owner memory is the Engine's `usage` less inactive file, and the
   runtime's memory is capped, not reconciled.
 
+- 2026-12-10, 🎯T32: disk I/O is split by drive group in the graph and in the
+  alerts, but a workload's Written bar stays one bar.
+  - System disk I/O was already split: `disk_io` is the internal APFS physical
+    store and `external_disk_io` sums every physical external drive
+    (`/Volumes/Storage`, Time Machine), with Int orange and Ext brown on the
+    shared history chart.
+  - `/v1/culprits` `machine` gains `external_disk_busy_percent` (absent from an
+    older daemon, and null when not measured). `findings` carry `disk_group`
+    (`internal` or `external`) when that figure is present: the disk finding
+    becomes one per drive group at or above the 60 percent strain line, drawn
+    as an orange `Int Disk` or brown `Ext Disk` chip. Without the figure the
+    single `Disk` finding is unchanged. `diskBusyPercent` is still the
+    internal drive.
+  - Not split: the per-workload Written bar. `proc_pid_rusage`'s
+    `ri_diskio_byteswritten` counts bytes a process caused to be written with
+    no destination, and the collector has no other per-process source of the
+    volume (no `fs_usage`, DTrace or Endpoint Security, and attributing by cwd
+    or open paths would guess). The acceptance clause allows a split only when
+    the destination drive can be measured, so each workload keeps one measured
+    Written bar. Consequence: a drive group's finding names the workloads that
+    moved the most bytes overall, not those that wrote to that group, and the
+    tooltip's "written" amount is the same for both.
+
 - 2026-12-09, device owners (🎯T64): the lease's free-form `owner` string said
   "leased to …" but the CPU of a leased simulator or emulator still showed under
   the device, and an emulator under `svc:spyder`, so the thread that asked for it

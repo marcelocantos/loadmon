@@ -151,3 +151,56 @@ private let badNightLoads = [
     #expect(CulpritFormat.alert(.cpu, machine: calmQueue) == "13/16 busy")
     #expect(CulpritFormat.alert(.memory, machine: calmQueue) == "92% used")
 }
+
+@Test func internalAndExternalDiskAlertsAreSeparateFindingsWhenBothAreMeasured() throws {
+    var both = machine(diskIO: 80)
+    both.externalDiskBusyPercent = 75
+    #expect(Culprits.strainedDiskGroups(both) == [.internal, .external])
+    let findings = Culprits.findings(machine: both, loads: badNightLoads)
+    #expect(findings.map(\.diskGroup) == [.internal, .external])
+    #expect(findings.map(\.headline) == ["Internal disk: busy 80% of the time", "External disks: busy 75% of the time"])
+    #expect(findings.map(\.label) == ["Int Disk", "Ext Disk"])
+    #expect(Set(findings.map(\.id)).count == 2)
+    #expect(CulpritFormat.alert(.disk, machine: both, diskGroup: .internal) == "80% busy")
+    #expect(CulpritFormat.alert(.disk, machine: both, diskGroup: .external) == "75% busy")
+
+    // Only the external drives are busy: one finding, for them.
+    var external = machine(diskIO: 5)
+    external.externalDiskBusyPercent = 90
+    #expect(Culprits.strained(external) == [.disk])
+    #expect(Culprits.findings(machine: external, loads: badNightLoads).map(\.diskGroup) == [.external])
+    #expect(Culprits.strain(external)[.disk] == 0.9)
+
+    // A workload named by both findings is flagged for disk once.
+    let report = Culprits.report(machine: both, loads: badNightLoads, limit: 5)
+    let flagged = try #require(report.workloads.first { $0.load.key == "t3:import:claudeAgent:d74036b6" })
+    #expect(flagged.flagged.filter { $0 == .disk }.count == 1)
+}
+
+@Test func anExternalDriveAtRestRaisesNoAlertAndAnUnmeasuredOneKeepsTheOldFinding() {
+    var quiet = machine(diskIO: 5)
+    quiet.externalDiskBusyPercent = 3
+    #expect(Culprits.findings(machine: quiet, loads: badNightLoads).isEmpty)
+    // No external reading: the legacy single finding, with no group.
+    let legacy = Culprits.findings(machine: machine(diskIO: 70), loads: badNightLoads)
+    #expect(legacy.map(\.diskGroup) == [nil])
+    #expect(legacy.first?.headline == "Disk: busy 70% of the time")
+    #expect(legacy.first?.id == "disk")
+}
+
+@Test func theReportKeepsDecodingWithoutTheExternalFields() throws {
+    var both = machine(diskIO: 80)
+    both.externalDiskBusyPercent = 75
+    let report = Culprits.report(machine: both, loads: badNightLoads, limit: 3)
+    let round = try JSONDecoder().decode(CulpritReport.self, from: JSONEncoder().encode(report))
+    #expect(round == report)
+    // An older daemon's reply has neither `externalDiskBusyPercent` nor `diskGroup`.
+    let old = Culprits.report(machine: machine(diskIO: 70), loads: badNightLoads, limit: 3)
+    var json = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(old)) as? [String: Any])
+    var m = try #require(json["machine"] as? [String: Any])
+    m.removeValue(forKey: "externalDiskBusyPercent")
+    json["machine"] = m
+    let decoded = try JSONDecoder().decode(CulpritReport.self, from: JSONSerialization.data(withJSONObject: json))
+    #expect(decoded.machine.externalDiskBusyPercent == nil)
+    #expect(decoded.findings.first?.diskGroup == nil)
+}

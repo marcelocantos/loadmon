@@ -175,3 +175,39 @@ private func changedColumns(_ a: NSBitmapImageRep, _ b: NSBitmapImageRep, xs: Cl
     #expect(smoothed[5] == 50)
     #expect(HistoryGraph.smoothed(values, weights: HistoryGraph.gaussianWeights(sigma: 0), durations: durations) == values)
 }
+
+/// Pixels that are `channel`'s palette colour over white at half coverage or more. A thin line
+/// is antialiased, so a pixel matches when it lies on the blend between white and the colour.
+private func pixels(near channel: Int, in rep: NSBitmapImageRep, residual limit: CGFloat = 0.06) -> Int {
+    let want = Palette.channels[channel]
+    let d = [1 - want.r, 1 - want.g, 1 - want.b]
+    let dd = d.reduce(0) { $0 + $1 * $1 }
+    var count = 0
+    for x in 0..<rep.pixelsWide {
+        for y in 0..<rep.pixelsHigh {
+            guard let color = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+            let v = [1 - color.redComponent, 1 - color.greenComponent, 1 - color.blueComponent]
+            let alpha = (zip(v, d).reduce(0) { $0 + $1.0 * $1.1 }) / dd
+            let off = zip(v, d).reduce(0) { $0 + ($1.0 - alpha * $1.1) * ($1.0 - alpha * $1.1) }.squareRoot()
+            if alpha >= 0.5, off < limit { count += 1 }
+        }
+    }
+    return count
+}
+
+@MainActor
+@Test func internalDiskIsDrawnOrangeAndExternalBrownOnTheSharedChart() throws {
+    // Internal disk busy 20%, external 70%: two flat lines, nothing else.
+    let bins = (0..<TimeScale.columns).map { _ in SeriesBin(disk: 20, count: 1, externalDiskIO: 70) }
+    let both = try render(hoverX: nil, bins: bins)
+    #expect(pixels(near: Palette.internalDiskIO, in: both) > 200)
+    #expect(pixels(near: Palette.externalDiskIO, in: both) > 200)
+
+    // Hiding one group removes only its line.
+    let noExternal = try render(hoverX: nil, bins: bins, hidden: [Palette.externalDiskIO])
+    #expect(pixels(near: Palette.externalDiskIO, in: noExternal) == 0)
+    #expect(pixels(near: Palette.internalDiskIO, in: noExternal) > 200)
+    let noInternal = try render(hoverX: nil, bins: bins, hidden: [Palette.internalDiskIO])
+    #expect(pixels(near: Palette.internalDiskIO, in: noInternal) == 0)
+    #expect(pixels(near: Palette.externalDiskIO, in: noInternal) > 200)
+}

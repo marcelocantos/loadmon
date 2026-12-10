@@ -21,6 +21,9 @@ enum Palette {
         ("Ext", 0.36, 0.48, 0.64),
     ]
     static let meters = 4
+    /// Indexes into `channels` of the two disk I/O lines: orange internal, brown external (🎯T32).
+    static let internalDiskIO = 3
+    static let externalDiskIO = 6
 
     static var nsColors: [NSColor] {
         channels.map { NSColor(srgbRed: $0.r, green: $0.g, blue: $0.b, alpha: 1) }

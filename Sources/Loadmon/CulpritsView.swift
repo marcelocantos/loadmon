@@ -86,6 +86,14 @@ private extension Resource {
     }
 }
 
+extension Finding {
+    /// The chip's colour: the graph's orange for the internal drive and brown for external drives.
+    var color: Color {
+        guard resource == .disk, let diskGroup else { return resource.color }
+        return Palette.colors[diskGroup == .external ? Palette.externalDiskIO : Palette.internalDiskIO]
+    }
+}
+
 /// What is straining the machine, and the workloads behind it, heaviest first.
 struct CulpritsView: View {
     var report: CulpritReport?
@@ -197,13 +205,13 @@ struct CulpritsView: View {
 
     private func findingChip(_ finding: Finding, machine: MachineLoad) -> some View {
         HStack(spacing: 5) {
-            Text(finding.resource.label)
+            Text(finding.label)
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(.white)
                 .padding(.horizontal, 5)
                 .padding(.vertical, 1)
-                .background(Capsule().fill(finding.resource.color))
-            Text(CulpritFormat.alert(finding.resource, machine: machine))
+                .background(Capsule().fill(finding.color))
+            Text(CulpritFormat.alert(finding.resource, machine: machine, diskGroup: finding.diskGroup))
                 .font(.caption.weight(.medium))
                 .lineLimit(1)
         }
@@ -211,7 +219,7 @@ struct CulpritsView: View {
         .padding(.leading, 4)
         .padding(.trailing, 8)
         .padding(.vertical, 3)
-        .background(RoundedRectangle(cornerRadius: 6).fill(finding.resource.color.opacity(0.12)))
+        .background(RoundedRectangle(cornerRadius: 6).fill(finding.color.opacity(0.12)))
         .help(findingTooltip(finding))
     }
 
