@@ -131,7 +131,7 @@ private final class Journey {
         }())
         try process.run()
         daemon = process
-        #expect(waitUntil(60) { self.get("/health")?.hasPrefix("ok ") == true }, "the daemon did not come up")
+        #expect(waitUntil(60) { self.get("/health")?.hasPrefix("ok ") == true }, "the daemon did not come up: \(daemonLog)")
     }
 
     func stop() {
@@ -156,7 +156,7 @@ private final class Journey {
             if (response as? HTTPURLResponse)?.statusCode == 200, let data { text = String(decoding: data, as: UTF8.self) }
             done.signal()
         }.resume()
-        _ = done.wait(timeout: .now() + 5)
+        _ = done.wait(timeout: .now() + requestSeconds)
         return text
     }
 
@@ -200,7 +200,7 @@ private final class Journey {
             status = (response as? HTTPURLResponse)?.statusCode ?? 0
             done.signal()
         }.resume()
-        _ = done.wait(timeout: .now() + 5)
+        _ = done.wait(timeout: .now() + requestSeconds)
         return status
     }
 
@@ -213,13 +213,28 @@ private final class Journey {
         }
     }
 
+    /// True once the daemon has committed a fold, which is when its detector has evaluated at
+    /// least once: a change of the disk level before that is its first reading, not a change.
+    var hasFolded: Bool {
+        guard let line = get("/health"), let range = line.range(of: " rows=") else { return false }
+        return (Int(line[range.upperBound...].prefix { $0.isNumber }) ?? 0) > 0
+    }
+
     var daemonLog: String { (try? String(contentsOf: root.appendingPathComponent("daemon.log"), encoding: .utf8)) ?? "" }
 
     var stubText: String { (try? String(contentsOf: stubLog, encoding: .utf8)) ?? "" }
 }
 
+/// Every deadline below is the one that holds on a quiet host. A host at a load average of
+/// several hundred schedules the daemon, its folds and the test's own processes late, so a
+/// deadline is stretched by this factor. A condition is polled, so a quiet host still returns
+/// the moment it holds; the factor only bounds how long a broken product is waited for.
+private let loadStretch = 4.0
+/// An API call on a loaded host can take far longer than on a quiet one before it answers.
+private let requestSeconds = 30.0
+
 private func waitUntil(_ seconds: Double, _ condition: () -> Bool) -> Bool {
-    let deadline = ProcessInfo.processInfo.systemUptime + seconds
+    let deadline = ProcessInfo.processInfo.systemUptime + seconds * loadStretch
     while ProcessInfo.processInfo.systemUptime < deadline {
         if condition() { return true }
         Thread.sleep(forTimeInterval: 0.5)
@@ -238,7 +253,7 @@ private func burn(_ arguments: [String], environment: [String: String], in direc
     return process
 }
 
-@Test(.enabled(if: enabled), .timeLimit(.minutes(1)))
+@Test(.enabled(if: enabled), .timeLimit(.minutes(6)))
 func journeyRejectsOutOfRangeTimestampsAndKeepsServing() async throws {
     let journey = try Journey(config: ["locations": ["enabled": false]])
     defer { journey.stop() }
@@ -268,17 +283,20 @@ func journeyRejectsOutOfRangeTimestampsAndKeepsServing() async throws {
 
 /// Journeys 1 and 2: a stamped burner opens a `cpu_runaway` incident, Sentinel is hinted and
 /// no one else is told, and the incident resolves when the burner exits.
-@Test(.enabled(if: enabled), .timeLimit(.minutes(3)))
+@Test(.enabled(if: enabled), .timeLimit(.minutes(12)))
 func journeyDetectHintAndResolve() throws {
     let thread = threadID(1)
     let journey = try Journey(config: [
-        // 0.5 cores, not 2: on a host already at 100% the four burn threads get about one core.
-        "rules": ["cpu_runaway": ["cores": 0.5, "seconds": 20], "clear_after_seconds": 5],
+        // cpu_runaway wants the threshold in every fold of its window. A host at a load average of
+        // hundreds gives each runnable thread a few thousandths of a core, so the burner has many
+        // threads and the threshold is a fraction of a core: 32 threads at a load of 1000 still
+        // get about half a core between them, and on a quiet host they get all of it.
+        "rules": ["cpu_runaway": ["cores": 0.2, "seconds": 20], "clear_after_seconds": 5],
     ], thread: thread)
     defer { journey.stop() }
     try journey.start()
     let key = "t3:\(thread)"
-    let burner = try burn(["--cpu", "4", "--seconds", "120"], environment: ["T3CODE_THREAD_ID": thread])
+    let burner = try burn(["--cpu", "32", "--seconds", "900"], environment: ["T3CODE_THREAD_ID": thread])
     defer { if burner.isRunning { burner.terminate() } }
 
     // The caller's own workload resolves through its stamp.
@@ -293,7 +311,7 @@ func journeyDetectHintAndResolve() throws {
     }, "no cpu_runaway incident for \(key); workload: \(journey.get("/v1/workloads/\(key)?window=60") ?? "")")
     let id = (incident?["id"] as? NSNumber)?.intValue ?? 0
     #expect(incident?["state"] as? String == "open")
-    #expect(journey.get("/health")?.contains("incidents=1") == true)
+    #expect(waitUntil(20) { journey.get("/health")?.contains("incidents=1") == true }, "health: \(journey.get("/health") ?? "none")")
     let health = journey.object("/v1/health")
     #expect(health?["state"] as? String == "ok" && health?["config_ok"] as? Bool == true)
     #expect(waitUntil(15) { journey.hints.contains("incident.opened \(id)") }, "Sentinel was not hinted: \(journey.stubText)")
@@ -340,12 +358,13 @@ func journeyDetectHintAndResolve() throws {
 }
 
 /// A change of the disk level is a hint to Sentinel; a level that holds is not.
-@Test(.enabled(if: enabled), .timeLimit(.minutes(1)))
+@Test(.enabled(if: enabled), .timeLimit(.minutes(6)))
 func journeyADiskLevelChangeHintsSentinel() throws {
     let journey = try Journey(config: [:])
     defer { journey.stop() }
     try journey.start()
     // Two folds at the real level, then force it low.
+    try #require(waitUntil(30) { journey.hasFolded }, "no fold was committed: \(journey.daemonLog)")
     Thread.sleep(forTimeInterval: 12)
     let path = journey.root.appendingPathComponent("config.json")
     var object = (try JSONSerialization.jsonObject(with: Data(contentsOf: path))) as? [String: Any] ?? [:]
@@ -360,7 +379,7 @@ func journeyADiskLevelChangeHintsSentinel() throws {
 
 /// A disk level that gets worse starts a fresh census, so an alert is not read against
 /// yesterday's (🎯T11).
-@Test(.enabled(if: enabled), .timeLimit(.minutes(1)))
+@Test(.enabled(if: enabled), .timeLimit(.minutes(6)))
 func journeyAWorseDiskLevelStartsACensus() throws {
     let journey = try Journey(config: [:])
     defer { journey.stop() }
@@ -374,6 +393,7 @@ func journeyAWorseDiskLevelStartsACensus() throws {
     }
     #expect(waitUntil(20) { measuredAt() != nil }, "no census at start: \(journey.daemonLog)")
     let first = measuredAt() ?? 0
+    try #require(waitUntil(30) { journey.hasFolded }, "no fold was committed: \(journey.daemonLog)")
     Thread.sleep(forTimeInterval: 12)
     let path = journey.root.appendingPathComponent("config.json")
     var object = (try JSONSerialization.jsonObject(with: Data(contentsOf: path))) as? [String: Any] ?? [:]
@@ -389,7 +409,7 @@ func journeyAWorseDiskLevelStartsACensus() throws {
     #expect((disk?["burst"] as? [String: Any])?["projection_seconds"] as? NSNumber == 300)
 }
 
-@Test(.enabled(if: enabled), .timeLimit(.minutes(1)))
+@Test(.enabled(if: enabled), .timeLimit(.minutes(6)))
 func journeyRestartKeepsTheLastDiskCensus() throws {
     let journey = try Journey(config: [:])
     defer { journey.stop() }
@@ -418,7 +438,7 @@ func journeyRestartKeepsTheLastDiskCensus() throws {
 /// Journey 5 (section 19.3): a write under the walked tree shows in the growth window from
 /// FSEvents alone, with no popover and no root helper; a restart resumes the saved tree from
 /// its event id without walking, and replays a write made while it was down.
-@Test(.enabled(if: enabled), .timeLimit(.minutes(4)))
+@Test(.enabled(if: enabled), .timeLimit(.minutes(15)))
 func journeyTheDiskTreeKeepsGrowthCurrentAndSurvivesARestart() throws {
     let journey = try Journey(config: [:])
     defer { journey.stop() }
@@ -486,7 +506,7 @@ private func incidents(_ journey: Journey, _ key: String, _ rule: String) -> [[S
 
 /// Journey 6: a project learns its runs. A burst the size of its last one stays quiet; the same
 /// burst with the disk below the floor fires.
-@Test(.enabled(if: enabled), .timeLimit(.minutes(5)))
+@Test(.enabled(if: enabled), .timeLimit(.minutes(20)))
 func journeyAProjectsUsualBurstStaysQuietUnlessTheDiskIsLow() throws {
     let thread = threadID(6)
     let key = "t3:\(thread)"
@@ -573,12 +593,12 @@ func journeyAProjectsUsualBurstStaysQuietUnlessTheDiskIsLow() throws {
 
 /// Journey 7: a run that leaves space behind in its project opens an incident and hints
 /// Sentinel; the incident resolves when the space is freed.
-@Test(.enabled(if: enabled), .timeLimit(.minutes(5)))
+@Test(.enabled(if: enabled), .timeLimit(.minutes(20)))
 func journeySpaceAProjectKeepsAfterARunIsAnIncident() throws {
     let thread = threadID(7)
     let journey = try Journey(config: [
         "rules": ["clear_after_seconds": 3, "cpu_busy_seconds": 100_000],
-        "profiles": ["run_quiet_seconds": 8, "run_min_cores": 0.3, "run_min_written_mib": 100_000,
+        "profiles": ["run_quiet_seconds": 8, "run_min_cores": 0.05, "run_min_written_mib": 100_000,
                      "measure_reuse_seconds": 0, "retained_min_gib": 0.05, "remeasure_seconds": 3],
     ], thread: thread, scope: ["project:{root}/*"])
     defer { journey.stop() }
@@ -588,7 +608,7 @@ func journeySpaceAProjectKeepsAfterARunIsAnIncident() throws {
 
     // Keep the workload alive through the daemon's before-size measurement and
     // the output write. The wall-clock limit bounds the fixture if either fails.
-    let burner = try burn(["--cpu", "2", "--seconds", "90"], environment: ["T3CODE_THREAD_ID": thread], in: repo)
+    let burner = try burn(["--cpu", "32", "--seconds", "900"], environment: ["T3CODE_THREAD_ID": thread], in: repo)
     defer { if burner.isRunning { burner.terminate() } }
     // Once the size before the run is known, the run leaves 160 MiB behind.
     try #require(waitUntil(60) {
@@ -619,12 +639,12 @@ func journeySpaceAProjectKeepsAfterARunIsAnIncident() throws {
 
 /// Journey 8: a run that leaves space in its project's own location outside the tree (its
 /// DerivedData folder, named in the curator's spec) is counted, and Sentinel is hinted.
-@Test(.enabled(if: enabled), .timeLimit(.minutes(5)))
+@Test(.enabled(if: enabled), .timeLimit(.minutes(20)))
 func journeySpaceKeptInAProjectsLocationOutsideItsTreeIsAnIncident() throws {
     let thread = threadID(8)
     let journey = try Journey(config: [
         "rules": ["clear_after_seconds": 3, "cpu_busy_seconds": 100_000],
-        "profiles": ["run_quiet_seconds": 8, "run_min_cores": 0.3, "run_min_written_mib": 100_000,
+        "profiles": ["run_quiet_seconds": 8, "run_min_cores": 0.05, "run_min_written_mib": 100_000,
                      "measure_reuse_seconds": 0, "retained_min_gib": 0.05, "remeasure_seconds": 3],
         "locations": ["spec": "{root}/locations.json", "builtin": false, "watch": false, "spyder": ["enabled": false]],
     ], thread: thread, scope: ["project:{root}/*"])
@@ -645,7 +665,7 @@ func journeySpaceKeptInAProjectsLocationOutsideItsTreeIsAnIncident() throws {
         return list.contains { ($0["paths"] as? [String]) == [derived.path] }
     }, "the spec's location was not resolved: \(journey.get("/v1/locations") ?? "")")
 
-    let burner = try burn(["--cpu", "2", "--seconds", "90"], environment: ["T3CODE_THREAD_ID": thread], in: repo)
+    let burner = try burn(["--cpu", "32", "--seconds", "900"], environment: ["T3CODE_THREAD_ID": thread], in: repo)
     defer { if burner.isRunning { burner.terminate() } }
     // 🎯T7.7: the burner works in the repository, so the repository is in use, under either spelling of the path.
     for spelling in [repo.path, journey.root.appendingPathComponent("repo").path] {
@@ -688,7 +708,7 @@ func journeySpaceKeptInAProjectsLocationOutsideItsTreeIsAnIncident() throws {
 
 /// Journey 9: a workload's hour of writes survives a restart of the daemon (🎯T7.1). After the
 /// restart the in-memory hour is empty; stored rows fill the part before it.
-@Test(.enabled(if: enabled), .timeLimit(.minutes(4)))
+@Test(.enabled(if: enabled), .timeLimit(.minutes(15)))
 func journeyAWorkloadsHourSurvivesARestart() throws {
     let thread = threadID(9)
     let journey = try Journey(config: [:], thread: thread)
@@ -699,7 +719,7 @@ func journeyAWorkloadsHourSurvivesARestart() throws {
         let list = journey.object("/v1/workloads?window=3600&sort=written&limit=500")?["workloads"] as? [[String: Any]] ?? []
         return (list.first { $0["key"] as? String == key }?["written_bytes"] as? NSNumber)?.doubleValue ?? 0
     }
-    let burner = try burn(["--delay", "3", "--write", "300", "--hold", "8"], environment: ["T3CODE_THREAD_ID": thread],
+    let burner = try burn(["--delay", "3", "--write", "300", "--hold", "30"], environment: ["T3CODE_THREAD_ID": thread],
                           in: journey.root)
     burner.waitUntilExit()
     #expect(waitUntil(60) { written() >= 290 * 1_048_576 }, "the writes were never counted: \(written())")
@@ -736,7 +756,7 @@ func journeyAWorkloadsHourSurvivesARestart() throws {
     #expect(journey.get("/v1/overview?window=5") == nil)
 }
 
-@Test(.enabled(if: enabled), .timeLimit(.minutes(3)))
+@Test(.enabled(if: enabled), .timeLimit(.minutes(12)))
 func journeyRecoversCapturedSystemTickAfterKill() throws {
     let journey = try Journey(config: ["timing": ["fold_seconds": 120]])
     defer { journey.stop() }
@@ -747,7 +767,7 @@ func journeyRecoversCapturedSystemTickAfterKill() throws {
         journey.object(path)?["samples"] as? [[String: Any]] ?? []
     }
     let captured: Int64 = try #require({
-        let deadline = Date().addingTimeInterval(20)
+        let deadline = Date().addingTimeInterval(20 * loadStretch)
         while Date() < deadline {
             if let bytes = try? Data(contentsOf: capture), bytes.count >= 156 {
                 let ts = bytes.withUnsafeBytes { Int64(littleEndian: $0.loadUnaligned(fromByteOffset: 16, as: Int64.self)) }
@@ -774,7 +794,7 @@ func journeyRecoversCapturedSystemTickAfterKill() throws {
 }
 
 @Test(.enabled(if: ProcessInfo.processInfo.environment["LOADMON_SIMULATOR_JOURNEY"] == "1"),
-      .timeLimit(.minutes(1)))
+      .timeLimit(.minutes(6)))
 func journeyLoadmonReportsEachBootedCoreSimulator() throws {
     let simctl = Process()
     simctl.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
@@ -804,7 +824,7 @@ func journeyLoadmonReportsEachBootedCoreSimulator() throws {
 }
 
 @Test(.enabled(if: ProcessInfo.processInfo.environment["LOADMON_DOCKER_JOURNEY"] == "1"),
-      .timeLimit(.minutes(1)))
+      .timeLimit(.minutes(6)))
 func journeyLoadmonReportsRealOrbStackContainerCounters() throws {
     let socket = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent(".orbstack/run/docker.sock").path
@@ -870,7 +890,7 @@ func journeyLoadmonReportsRealOrbStackContainerCounters() throws {
     }, "Loadmon did not refresh the inventory after removal")
 }
 
-@Test(.enabled(if: enabled), .timeLimit(.minutes(1)))
+@Test(.enabled(if: enabled), .timeLimit(.minutes(6)))
 func journeyExecutableEvidenceMatchesLiveAliasAndKegWithoutBasenameCollision() throws {
     let journey = try Journey(config: [:])
     defer { journey.stop() }
@@ -878,7 +898,7 @@ func journeyExecutableEvidenceMatchesLiveAliasAndKegWithoutBasenameCollision() t
     let alias = journey.root.appendingPathComponent("probe")
     let executable = binary("loadmon-burn")
     try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: executable)
-    let process = try burn(["--hold", "25"], environment: [:])
+    let process = try burn(["--hold", "300"], environment: [:])
     defer { if process.isRunning { process.terminate(); process.waitUntilExit() } }
     let args = ["executable-evidence", "exe:\(alias.path)", "root:\(executable.deletingLastPathComponent().path)",
                 "exe:/missing/loadmon-burn"]
@@ -895,7 +915,7 @@ func journeyExecutableEvidenceMatchesLiveAliasAndKegWithoutBasenameCollision() t
     #expect(journey.get("/v1/executables/evidence?exe.0=%2F%00") == nil)
 }
 
-@Test(.enabled(if: enabled), .timeLimit(.minutes(1)))
+@Test(.enabled(if: enabled), .timeLimit(.minutes(6)))
 func journeySampledExecutableHistorySurvivesDaemonRestart() throws {
     let executable = binary("loadmon-burn").resolvingSymlinksInPath()
     let journey = try Journey(config: ["executable_history_roots": [executable.deletingLastPathComponent().path]])
@@ -903,7 +923,7 @@ func journeySampledExecutableHistorySurvivesDaemonRestart() throws {
     try journey.start()
     var observedPids = Set<Int>()
     for _ in 0..<2 {
-        let process = try burn(["--hold", "4"], environment: [:])
+        let process = try burn(["--hold", "120"], environment: [:])
         let pid = Int(process.processIdentifier)
         defer { if process.isRunning { process.terminate(); process.waitUntilExit() } }
         try #require(waitUntil(6) {
@@ -913,6 +933,7 @@ func journeySampledExecutableHistorySurvivesDaemonRestart() throws {
             return (scopes?.first?["instances"] as? [[String: Any]])?.contains { $0["pid"] as? Int == pid } == true
         })
         observedPids.insert(pid)
+        process.terminate()
         process.waitUntilExit()
     }
     journey.halt()
@@ -929,7 +950,7 @@ func journeySampledExecutableHistorySurvivesDaemonRestart() throws {
     #expect(history["collection"] as? String == "full")
 }
 
-@Test(.enabled(if: enabled), .timeLimit(.minutes(1)))
+@Test(.enabled(if: enabled), .timeLimit(.minutes(6)))
 func journeyExecutableEvidenceIdentifiesLaunchdManagedJob() throws {
     let journey = try Journey(config: [:])
     defer { journey.stop() }
@@ -944,7 +965,7 @@ func journeyExecutableEvidenceIdentifiesLaunchdManagedJob() throws {
         command.waitUntilExit()
         return command.terminationStatus
     }
-    let status = try launchctl(["submit", "-l", label, "--", executable.path, "--hold", "25"])
+    let status = try launchctl(["submit", "-l", label, "--", executable.path, "--hold", "300"])
     try #require(status == 0)
     defer { _ = try? launchctl(["remove", label]) }
     try #require(waitUntil(15) {
@@ -957,7 +978,7 @@ func journeyExecutableEvidenceIdentifiesLaunchdManagedJob() throws {
     })
 }
 
-@Test(.enabled(if: enabled), .timeLimit(.minutes(1)))
+@Test(.enabled(if: enabled), .timeLimit(.minutes(6)))
 func journeyExecutableEvidenceFindsLiveLaunchAgentCalendar() throws {
     let journey = try Journey(config: [:])
     defer { journey.stop() }
@@ -1004,7 +1025,7 @@ private func json(_ output: String) throws -> [String: Any] {
     try #require(JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any])
 }
 
-@Test(.enabled(if: enabled), .timeLimit(.minutes(3)))
+@Test(.enabled(if: enabled), .timeLimit(.minutes(6)))
 func journeyExecutableEvidenceNamesKegRootAndFileGenerationChange() throws {
     let fm = FileManager.default
     let prefix = fm.temporaryDirectory.appendingPathComponent("loadmon-keg-journey-\(UUID().uuidString)")

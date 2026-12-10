@@ -3,8 +3,11 @@
 build:
 	swift build -c release
 
+# The default gate runs every test, the daemon journeys included. A journey that is skipped
+# is not a pass, so the gate sets LOADMON_JOURNEY itself; a bare `swift test` still skips them.
 test:
-	swift test
+	swift build
+	LOADMON_JOURNEY=1 swift test
 
 journey:
 	swift build

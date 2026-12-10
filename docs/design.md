@@ -1952,8 +1952,9 @@ a fixture `statev2.sqlite` holding the journey's thread, idle (one
 `completed` run), titled `journey`.
 Each journey names its rule and thresholds in its config.
 
-1. **Detect and resolve** (phase 4). `cpu_runaway` at 0.5 cores for 20
-   seconds (on a host already at 100% the burner gets about one core). Start `loadmon-burn --cpu 4` stamped
+1. **Detect and resolve** (phase 4). `cpu_runaway` at 0.2 cores for 20
+   seconds (a host at a load average of hundreds gives each burn thread a
+   sliver of a core, so the burner has 32 threads). Start `loadmon-burn --cpu 32` stamped
    `T3CODE_THREAD_ID=00000000-0000-4000-8000-000000000001`. An incident for
    that workload appears on `GET /v1/incidents`. Stop the burner; the
    incident becomes `resolved`.
@@ -1969,6 +1970,13 @@ Each journey names its rule and thresholds in its config.
    under it; within 2 minutes `/v1/directories/growth` includes that
    directory. Restart the daemon; `/v1/ui/status` shows `disk.walks`
    unchanged at 1 and the tree still answers.
+
+Journeys must pass on a host at a load average of 50 or more (🎯T2.11): every
+deadline is polled on observable state and stretched for load, burners have
+many threads and thresholds a fraction of a core, and a journey never relies
+on a fixed sleep or a short-lived process for something the daemon must see.
+`make test` runs them (`LOADMON_JOURNEY=1`); a skipped journey is not a pass
+(🎯T36).
 
 Journeys use the real kernel, the real daemon binary and the real API. Only
 the outbound commands are stubs. The real `sen event` is Sentinel's (🎯T17.5).
