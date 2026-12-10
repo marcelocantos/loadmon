@@ -36,10 +36,16 @@ enum Gate {
 
 let usage = """
     loadmonctl \(version)
-    usage: loadmonctl [--addr 127.0.0.1:\(LoadmonAPI.defaultPort)] [--json] <command> [args]
+    usage: loadmonctl [--addr 127.0.0.1:\(LoadmonAPI.defaultPort)] [--host PEER] [--json] <command> [args]
+
+    --host PEER asks another Mac's own daemon through the SSH forward the local daemon keeps
+    for it (config.json `peers`). PEER is its id, name or SSH host. `selfcheck` and `me`
+    measure this Mac and refuse --host.
 
     Commands:
       status                              health line, pressure and open incidents
+      peers                               the other Macs the local daemon forwards to
+      culprits [--window 15m] [--limit N] what strains the machine and which workloads do it
       containers                          live Docker container resource usage
       executable-evidence [--history-seconds N] [--schedule-minutes N] [--services] <exe:PATH|root:PATH> ...
       pressure                            machine pressure; exit 0 ok, 1 busy, 2 critical
@@ -149,8 +155,12 @@ let addr = take("--addr") ?? "\(LoadmonAPI.defaultHost):\(LoadmonAPI.defaultPort
 guard addr.hasPrefix("127.0.0.1:") || addr.hasPrefix("localhost:"), UInt16(addr.split(separator: ":").last ?? "") != nil else {
     fail("--addr must be 127.0.0.1:<port>")
 }
-let base = "http://\(addr)"
 let json = flag("--json")
+/// The local daemon. `--host` swaps in a peer's forward once the local daemon has named it.
+var endpoint = DaemonEndpoint(port: UInt16(addr.split(separator: ":").last ?? "") ?? LoadmonAPI.defaultPort)
+let hostArgument = take("--host")
+/// The peer `--host` named, for messages and the machine line.
+var peer: PeerInfo?
 
 // MARK: HTTP
 
@@ -177,10 +187,10 @@ func loadAverage() -> Double {
 }
 
 func get(_ path: String) -> Response {
-    guard let url = URL(string: base + path) else { fail("bad path \(path)") }
+    guard let request = endpoint.request(path, timeout: 15) else { fail("bad path \(path)") }
     let done = DispatchSemaphore(value: 0)
     var result: Response?
-    session.dataTask(with: URLRequest(url: url)) { data, response, _ in
+    session.dataTask(with: request) { data, response, _ in
         if let response = response as? HTTPURLResponse {
             result = Response(status: response.statusCode, data: data ?? Data(),
                               cpuMs: (response.value(forHTTPHeaderField: "X-Loadmon-CPU-Ms")).flatMap(Double.init))
@@ -188,7 +198,13 @@ func get(_ path: String) -> Response {
         done.signal()
     }.resume()
     _ = done.wait(timeout: .now() + 15)
-    guard let result else { fail("the daemon at \(base) does not answer", Exit.unreachable) }
+    guard let result else {
+        if let peer {
+            fail("\(peer.name) does not answer through its SSH forward (\(peer.state)\(peer.error.map { ": " + $0 } ?? ""))",
+                 Exit.unreachable)
+        }
+        fail("the daemon at \(endpoint.base) does not answer", Exit.unreachable)
+    }
     return result
 }
 
@@ -286,7 +302,61 @@ func cpuNs(_ pid: pid_t) -> UInt64? {
 guard !arguments.isEmpty else { fail("no command") }
 let command = arguments.removeFirst()
 
+if let hostArgument {
+    guard command != "selfcheck", command != "me", command != "peers" else { fail("\(command) does not take --host") }
+    let peers = PeerInfo.decode(getObject("/v1/peers"))
+    guard let found = peers.first(where: { $0.matches(hostArgument) }) else {
+        fail("no peer \(hostArgument); the local daemon forwards to: "
+             + (peers.isEmpty ? "none (config.json peers)" : peers.map(\.id).joined(separator: ", ")))
+    }
+    peer = found
+    endpoint = found.endpoint
+    if !json { print("machine: \(found.name) (ssh \(found.ssh), forward \(found.state))") }
+}
+
 switch command {
+case "peers":
+    let object = getObject("/v1/peers")
+    if json {
+        printJSON(object)
+        exit(Exit.ok)
+    }
+    let rows = object["peers"] as? [[String: Any]] ?? []
+    if rows.isEmpty { print("no peers (config.json peers)") }
+    for row in rows {
+        print(pad(row["id"] as? String ?? "", 16) + pad(row["state"] as? String ?? "", 12)
+            + pad("127.0.0.1:\(Int(number(row["local_port"])))", 18) + (row["ssh"] as? String ?? "")
+            + ((row["error"] as? String).map { "  " + $0 } ?? ""))
+    }
+    exit(Exit.ok)
+
+case "culprits":
+    let window = durationOption("--window", default: 900)
+    let limit = intOption("--limit", default: 8)
+    let response = get("/v1/culprits?window=\(Int(window))&limit=\(limit)")
+    guard response.status == 200 else { fail("GET /v1/culprits: \(response.status) \(response.text.prefix(200))", Exit.fail) }
+    if json {
+        print(response.text)
+        exit(Exit.ok)
+    }
+    let decoder = JSONDecoder()
+    decoder.keyDecodingStrategy = .convertFromSnakeCase
+    guard let report = try? decoder.decode(CulpritReport.self, from: response.data) else {
+        fail("GET /v1/culprits: the reply does not decode as a culprit report", Exit.fail)
+    }
+    let machine = report.machine
+    print(String(format: "machine: %.1f of %d cores busy, memory %.0f%% of %@ (%@), disk busy %.0f%% over %.0f s",
+                 machine.usedCores, machine.ncpu, machine.memPercent, bytes(machine.ramBytes), machine.memState,
+                 machine.diskBusyPercent, machine.seconds))
+    for finding in report.findings { print("finding: \(finding.headline)") }
+    print(pad("CORES", 8) + pad("MEMORY", 10) + pad("WRITTEN", 10) + pad("KIND", 10) + "WORKLOAD")
+    for load in report.workloads.map(\.load) {
+        print(pad(String(format: "%.2f", load.cores), 8) + pad(bytes(load.memBytes), 10) + pad(bytes(load.writtenBytes), 10)
+            + pad(load.kindLabel, 10) + load.name)
+    }
+    print("\(report.workloads.count) of \(report.workloadsTotal) workloads")
+    exit(Exit.ok)
+
 case "status":
     let health = get("/health")
     let pressure = getObject("/v1/pressure")

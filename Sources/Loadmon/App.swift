@@ -48,7 +48,9 @@ enum Main {
                 The status item is four meters: CPU, GPU, network, disk I/O. Click opens an
                 NSPopover. Every figure comes from the loadmon daemon's API on
                 http://127.0.0.1:18746 (LaunchAgent com.marcelocantos.loadmon). The app reads no
-                files and samples nothing itself.
+                files and samples nothing itself. When config.json lists `peers`, the popover
+                header has a host picker: choosing another Mac shows that Mac's own API through
+                the SSH forward the daemon keeps (GET /v1/peers). The meters stay this Mac's.
                 """
             )
             exit(0)
@@ -120,7 +122,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             let menu = NSMenu()
             let probeItem = NSMenuItem(title: "System-Wide Monitoring…", action: #selector(configureSystemProbe), keyEquivalent: "")
             probeItem.target = self
-            let probeState = systemProbe.state(daemonConnected: model.reading?.rootProbe ?? false)
+            let probeState = systemProbe.state(daemonConnected: model.localRootProbe)
             probeItem.state = probeState.isEnabled ? .on : .off
             menu.addItem(probeItem)
             menu.addItem(.separator())
@@ -135,7 +137,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     @objc private func configureSystemProbe() {
         MainActor.assumeIsolated {
-            systemProbe.presentDialog(daemonConnected: model.reading?.rootProbe ?? false, popover: popover) { [weak self] in
+            systemProbe.presentDialog(daemonConnected: model.localRootProbe, popover: popover) { [weak self] in
                 self?.syncSystemProbeState()
                 self?.model.refreshNow()
             }
@@ -144,7 +146,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private func syncSystemProbeState() {
         MainActor.assumeIsolated {
-            model.systemProbeState = systemProbe.state(daemonConnected: model.reading?.rootProbe ?? false)
+            model.systemProbeState = systemProbe.state(daemonConnected: model.localRootProbe)
         }
     }
 
@@ -196,8 +198,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 rootView: Dashboard(model: model, onConfigureSystemProbe: { [weak self] in
                     self?.configureSystemProbe()
                 }, onInspectIncidents: { [weak self] load in
-                    self?.popover?.performClose(nil)
-                    self?.incidentWindow.show(load)
+                    guard let self else { return }
+                    self.popover?.performClose(nil)
+                    self.incidentWindow.show(load, endpoint: self.model.endpoint,
+                                             machine: self.model.host?.name)
                 })
             )
         }
@@ -212,8 +216,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if let popover, popover.isShown {
             popover.contentSize = NSSize(width: Panel.width, height: Panel.height(focused: model.focus != nil))
         }
-        statusItem?.button?.image = MeterImage.make(values: values, offline: model.daemonDown)
-        let text = model.daemonDown
+        statusItem?.button?.image = MeterImage.make(values: values, offline: model.localDown)
+        let text = model.localDown
             ? "Loadmon daemon is not running"
             : zip(["CPU", "GPU", "Net", "Internal disk I/O"], values)
                 .map { "\($0.0) \(RateFormat.percent($0.1))" }
@@ -297,10 +301,19 @@ enum MeterImage {
 }
 
 final class DashboardModel: ObservableObject {
+    /// The menu-bar meters. Always this Mac, whichever machine the popover shows.
     @Published var values: [Double] = [0, 0, 0, 0]
-    /// The latest `/v1/ui/status`. Nil until the daemon has answered.
+    /// This Mac's daemon did not answer the last status request. The meters draw offline.
+    @Published var localDown = false
+    /// This Mac's daemon reports a connected root probe.
+    @Published var localRootProbe = false
+    /// Other Macs the local daemon forwards to (🎯T49). Empty hides the host picker.
+    @Published var peers: [PeerInfo] = []
+    /// The machine the popover shows. Nil is this Mac.
+    @Published private(set) var host: PeerInfo?
+    /// The latest `/v1/ui/status` of the machine the popover shows. Nil until it has answered.
     @Published var reading: DaemonStatus?
-    /// The daemon did not answer the last status request.
+    /// The machine the popover shows did not answer the last status request.
     @Published var daemonDown = false
     @Published var bins: [SeriesBin] = []
     /// History of the selected process. Empty when the system graph is the only one.
@@ -369,6 +382,63 @@ final class DashboardModel: ObservableObject {
     private var diskMeasuredAt = -1.0
     /// A status request is in flight. The main thread does not wait for it.
     private var probeInFlight = false
+    /// This Mac's daemon has answered once. Until then the status is asked every tick.
+    private var localAnswered = false
+
+    /// Where every popover fetch goes. Replies from an endpoint that is no longer selected are dropped.
+    var endpoint: DaemonEndpoint { host?.endpoint ?? .local }
+
+    /// The name the popover shows for the machine it reads.
+    var hostName: String { host?.name ?? "This Mac" }
+
+    /// Shows another Mac's own API in the popover, or this Mac's for nil. Nothing is merged:
+    /// every view is cleared and fetched again from the selected machine.
+    func selectHost(_ id: String?) {
+        let next = id.flatMap { id in peers.first { $0.id == id } }
+        guard next?.id != host?.id else { return }
+        host = next
+        historyGeneration += 1
+        focusRequest?.cancel()
+        reading = nil
+        daemonDown = false
+        status = "Connecting to \(hostName)…"
+        bins = []
+        focus = nil
+        focusBins = []
+        sparklines = [:]
+        processTree = []
+        processOmitted = 0
+        processLimit = 80
+        loadedProcess = []
+        hiddenProcess = [:]
+        diskTree = nil
+        diskPartial = false
+        diskLoading = false
+        diskMeasuredAt = -1
+        loadedDisk = []
+        hiddenDisk = [:]
+        culprits = nil
+        culpritInstant = false
+        pinnedAt = nil
+        scrubAt = nil
+        culpritUnavailable = false
+        treeEvery = 5
+        diskEvery = 5
+        refreshNow()
+        if detail { setDetail(true) }
+        onChange?()
+    }
+
+    /// Fresh peer rows keep the selection, which follows its peer to a new local port.
+    private func applyPeers(_ fresh: [PeerInfo]) {
+        if fresh != peers { peers = fresh }
+        guard let host else { return }
+        if let same = fresh.first(where: { $0.id == host.id }) {
+            if same != host { self.host = same }
+        } else {
+            selectHost(nil)
+        }
+    }
 
     func refreshNow() {
         historyTick = 0
@@ -389,41 +459,66 @@ final class DashboardModel: ObservableObject {
             refreshDiskTree()
         }
         historyTick += 1
-        let due = historyTick % max(1, Int(TimeScale.interval.rounded())) == 1 || reading == nil
+        let due = historyTick % max(1, Int(TimeScale.interval.rounded())) == 1 || !localAnswered || (detail && reading == nil)
         guard due, !probeInFlight else { return }
         probeInFlight = true
         let wantDetail = detail
+        // A peer is asked only while the popover is open. The meters always ask this Mac.
+        let remote = detail ? host?.endpoint : nil
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let status = DaemonClient.status(detail: wantDetail)
+            let local = DaemonClient.status(detail: wantDetail && remote == nil)
+            let peers = wantDetail ? DaemonClient.peers() : nil
+            let viewed = remote.map { DaemonClient.status(detail: true, from: $0) }
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.probeInFlight = false
-                self.applyStatus(status)
+                self.applyLocal(local)
+                if let peers { self.applyPeers(peers) }
+                if let remote {
+                    guard remote == self.endpoint else { return }
+                    self.applyStatus(viewed ?? nil)
+                } else if self.host == nil {
+                    self.applyStatus(local)
+                }
+                self.onChange?()
             }
         }
+    }
+
+    private func applyLocal(_ fetched: DaemonStatus?) {
+        localDown = fetched == nil
+        guard let fetched else { return }
+        localAnswered = true
+        localRootProbe = fetched.rootProbe
+        values = [fetched.cpu, fetched.gpu, fetched.net, fetched.diskIO]
     }
 
     private func applyStatus(_ fetched: DaemonStatus?) {
         guard let fetched else {
             daemonDown = true
-            status = "The loadmon daemon is not answering. Run make supervise in the loadmon repo."
-            onChange?()
+            if let host {
+                let why = host.state == "up" ? "its loadmon API did not answer"
+                    : host.error.map { "the SSH forward is \(host.state): \($0)" } ?? "the SSH forward is \(host.state)"
+                status = "\(host.name) is not answering: \(why)."
+            } else {
+                status = "The loadmon daemon is not answering. Run make supervise in the loadmon repo."
+            }
             return
         }
         daemonDown = false
         reading = fetched
-        values = [fetched.cpu, fetched.gpu, fetched.net, fetched.diskIO]
         status = ""
         if detail { refreshHistory() }
-        onChange?()
     }
 
     private var focusRequest: URLSessionDataTask?
 
+    /// `loadmon://focus?pid=` names a process on this Mac, so it shows this Mac.
     func focusProcess(pid: Int32) {
+        selectHost(nil)
         focusRequest?.cancel()
-        let url = URL(string: "http://127.0.0.1:18746/v1/processes")!
-        focusRequest = DaemonClient.session.dataTask(with: url) { [weak self] data, _, _ in
+        guard let request = DaemonEndpoint.local.request("/v1/processes") else { return }
+        focusRequest = DaemonClient.session.dataTask(with: request) { [weak self] data, _, _ in
             guard let data,
                   let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let rows = object["processes"] as? [[String: Any]],
@@ -544,13 +639,15 @@ final class DashboardModel: ObservableObject {
         nextCulpritsAt = Date().timeIntervalSince1970 + DashboardModel.culpritEvery
         let window = culpritWindow
         let at = scrubAt
+        let endpoint = endpoint
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let report = DaemonClient.culprits(window: window, limit: CulpritWindow.rows, at: at)
+            let report = DaemonClient.culprits(window: window, limit: CulpritWindow.rows, at: at, from: endpoint)
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.culpritFetch = false
-                // The pointer or the window moved. One follow-up uses whatever is current.
-                guard window == self.culpritWindow, at == self.scrubAt, !self.culpritUnavailable else {
+                // The pointer, the window or the machine moved. One follow-up uses whatever is current.
+                guard window == self.culpritWindow, at == self.scrubAt, endpoint == self.endpoint,
+                      !self.culpritUnavailable else {
                     self.refreshCulprits()
                     return
                 }
@@ -587,13 +684,14 @@ final class DashboardModel: ObservableObject {
         let limit = processLimit
         let started = Date()
         let open = loadedProcess
+        let endpoint = endpoint
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let fetched = Self.fetchProcessTree(pid: nil, hidden: false, limit: limit)
+            let fetched = Self.fetchProcessTree(pid: nil, hidden: false, limit: limit, from: endpoint)
             let seconds = Date().timeIntervalSince(started)
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.treeFetch = false
-                if self.processHold {
+                if self.processHold || endpoint != self.endpoint {
                     self.refreshProcessTree()
                     return
                 }
@@ -618,12 +716,13 @@ final class DashboardModel: ObservableObject {
         guard !childFetches.contains(key) else { return }
         childFetches.insert(key)
         let limit = processLimit
+        let endpoint = endpoint
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let fetched = Self.fetchProcessTree(pid: pid, hidden: hidden, limit: limit)
+            let fetched = Self.fetchProcessTree(pid: pid, hidden: hidden, limit: limit, from: endpoint)
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.childFetches.remove(key)
-                guard let fetched else { return }
+                guard let fetched, endpoint == self.endpoint else { return }
                 if hidden {
                     self.hiddenProcess[pid] = fetched.nodes
                 } else {
@@ -704,20 +803,11 @@ final class DashboardModel: ObservableObject {
         var omitted: Int
     }
 
-    private static func fetchProcessTree(pid: Int32?, hidden: Bool, limit: Int) -> ProcessFetch? {
-        var address = "http://127.0.0.1:18746/v1/processes/tree?cutoff=1&depth=1&limit=\(limit)"
-        if let pid { address += "&pid=\(pid)" }
-        if hidden { address += "&hidden=1" }
-        guard let url = URL(string: address) else { return nil }
-        var request = URLRequest(url: url, timeoutInterval: 2)
-        request.httpMethod = "GET"
-        let done = DispatchSemaphore(value: 0)
-        var body: Data?
-        DaemonClient.session.dataTask(with: request) { data, _, _ in
-            body = data
-            done.signal()
-        }.resume()
-        guard done.wait(timeout: .now() + 2) == .success, let body,
+    private static func fetchProcessTree(pid: Int32?, hidden: Bool, limit: Int, from endpoint: DaemonEndpoint) -> ProcessFetch? {
+        var path = "/v1/processes/tree?cutoff=1&depth=1&limit=\(limit)"
+        if let pid { path += "&pid=\(pid)" }
+        if hidden { path += "&hidden=1" }
+        guard let body = DaemonClient.data(path, from: endpoint),
               let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
               let rows = object["processes"] as? [[String: Any]]
         else { return nil }
@@ -754,12 +844,13 @@ final class DashboardModel: ObservableObject {
         let key = hidden ? "hidden:" + path : path
         guard !diskChildFetches.contains(key) else { return }
         diskChildFetches.insert(key)
+        let endpoint = endpoint
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let fetched = Self.fetchDiskTree(path: path, depth: hidden ? 1 : 2, hidden: hidden)
+            let fetched = Self.fetchDiskTree(path: path, depth: hidden ? 1 : 2, hidden: hidden, from: endpoint)
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.diskChildFetches.remove(key)
-                guard let node = fetched?.tree else { return }
+                guard let node = fetched?.tree, endpoint == self.endpoint else { return }
                 if hidden {
                     self.hiddenDisk[path] = node.children
                 } else {
@@ -775,11 +866,16 @@ final class DashboardModel: ObservableObject {
         diskFetch = true
         nextDiskAt = Date().timeIntervalSince1970 + Double(diskEvery)
         let open = loadedDisk
+        let endpoint = endpoint
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let fetched = Self.fetchDiskTree(path: nil, depth: 1, hidden: false)
+            let fetched = Self.fetchDiskTree(path: nil, depth: 1, hidden: false, from: endpoint)
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.diskFetch = false
+                guard endpoint == self.endpoint else {
+                    self.nextDiskAt = 0
+                    return
+                }
                 guard let fetched else { return }
                 if fetched.scanning {
                     self.diskEvery = 5
@@ -892,24 +988,15 @@ final class DashboardModel: ObservableObject {
         var measuredAt: Double
     }
 
-    private static func fetchDiskTree(path: String?, depth: Int, hidden: Bool) -> DiskFetch? {
+    private static func fetchDiskTree(path: String?, depth: Int, hidden: Bool, from endpoint: DaemonEndpoint) -> DiskFetch? {
         var items = [
             URLQueryItem(name: "depth", value: String(depth)),
         ]
         if hidden { items.append(URLQueryItem(name: "hidden", value: "1")) }
         if let path { items.append(URLQueryItem(name: "path", value: path)) }
-        var components = URLComponents(string: "http://127.0.0.1:18746/v1/directories/problems")
+        var components = URLComponents(string: endpoint.base + "/v1/directories/problems")
         components?.queryItems = items
-        guard let url = components?.url else { return nil }
-        var request = URLRequest(url: url, timeoutInterval: 2)
-        request.httpMethod = "GET"
-        let done = DispatchSemaphore(value: 0)
-        var body: Data?
-        DaemonClient.session.dataTask(with: request) { data, _, _ in
-            body = data
-            done.signal()
-        }.resume()
-        guard done.wait(timeout: .now() + 2) == .success, let body,
+        guard let url = components?.url, let body = DaemonClient.data(endpoint.request(url)),
               let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
         else { return nil }
         let tree = (object["tree"] as? [String: Any]).flatMap(decodeDirectory)
@@ -950,12 +1037,15 @@ final class DashboardModel: ObservableObject {
         let generation = historyGeneration
         let focusID = focus?.id
         let sparkIDs = detail ? processIdentifiers(in: processTree, limit: 24) : []
+        let endpoint = endpoint
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let bins = DaemonClient.graph(process: nil, columns: TimeScale.columns, hourOnly: false)
-            let focused = focusID.flatMap { DaemonClient.graph(process: $0, columns: TimeScale.columns, hourOnly: false) } ?? []
+            let bins = DaemonClient.graph(process: nil, columns: TimeScale.columns, hourOnly: false, from: endpoint)
+            let focused = focusID.flatMap {
+                DaemonClient.graph(process: $0, columns: TimeScale.columns, hourOnly: false, from: endpoint)
+            } ?? []
             var sparks: [Data: [SeriesBin]] = [:]
             for id in sparkIDs {
-                sparks[id] = DaemonClient.graph(process: id, columns: 48, hourOnly: true) ?? []
+                sparks[id] = DaemonClient.graph(process: id, columns: 48, hourOnly: true, from: endpoint) ?? []
             }
             DispatchQueue.main.async {
                 guard let self, self.historyGeneration == generation else { return }
@@ -984,7 +1074,8 @@ final class DashboardModel: ObservableObject {
         if diskWanted { refreshDiskTree() }
     }
 
-    var home: String { NSHomeDirectory() }
+    /// Paths under it are shown from `~`. A peer's home is not known here, so its paths stay whole.
+    var home: String { host == nil ? NSHomeDirectory() : "" }
 
     private func processIdentifiers(in nodes: [ProcessNode], limit: Int) -> [Data] {
         var ranked: [(Data, Double)] = []
@@ -1056,6 +1147,61 @@ struct Dashboard: View {
     private var header: some View {
         HStack(alignment: .center, spacing: 8) {
             Text("Loadmon").font(.headline)
+            if !model.peers.isEmpty || model.host != nil {
+                hostPicker
+            }
+            if model.host == nil {
+                systemProbeBadge
+            }
+            Spacer()
+            if let reading = model.reading, !model.daemonDown {
+                Text(reading.interface.isEmpty ? "" : "\(reading.interface) \(Int(reading.linkMbps)) Mbps")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                Text(model.status).font(.caption).foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .help(model.status)
+            }
+        }
+    }
+
+    /// Which machine the popover reads (🎯T49). A peer is tinted so it is never mistaken for this Mac.
+    var hostPicker: some View {
+        Menu {
+            Button {
+                model.selectHost(nil)
+            } label: {
+                Label("This Mac", systemImage: model.host == nil ? "checkmark" : "laptopcomputer")
+            }
+            Divider()
+            ForEach(model.peers) { peer in
+                Button {
+                    model.selectHost(peer.id)
+                } label: {
+                    Label(peer.name + (peer.state == "up" ? "" : " (\(peer.state))"),
+                          systemImage: model.host?.id == peer.id ? "checkmark" : "network")
+                }
+            }
+        } label: {
+            Label(model.hostName, systemImage: model.host == nil ? "laptopcomputer" : "network")
+                .font(.caption.weight(.semibold))
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.visible)
+        .tint(model.host == nil ? Color.secondary : Color.accentColor)
+        .fixedSize()
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(Capsule().fill(model.host == nil ? Color.primary.opacity(0.07) : Color.accentColor.opacity(0.22)))
+        .accessibilityLabel("Machine")
+        .accessibilityValue(model.hostName)
+        .help(model.host.map { "Showing \($0.name) through ssh \($0.ssh). Its own figures, history and capacity; nothing is merged with this Mac." }
+              ?? "Showing this Mac. Choose another machine to see its own load.")
+    }
+
+    private var systemProbeBadge: some View {
+        HStack(spacing: 0) {
             Button(action: onConfigureSystemProbe) {
                 HStack(spacing: 4) {
                     Image(systemName: model.systemProbeState.symbolName)
@@ -1076,14 +1222,6 @@ struct Dashboard: View {
             }
             .buttonStyle(.plain)
             .help(model.systemProbeState.tooltip)
-            Spacer()
-            if let reading = model.reading, !model.daemonDown {
-                Text(reading.interface.isEmpty ? "" : "\(reading.interface) \(Int(reading.linkMbps)) Mbps")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else {
-                Text(model.status).font(.caption).foregroundStyle(.secondary)
-            }
         }
     }
 

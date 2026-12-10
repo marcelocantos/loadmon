@@ -95,6 +95,8 @@ public struct DaemonConfig: Equatable, Sendable {
     public var attribution = AttributionConfig()
     /// Explicit guest-to-host mappings. Empty: every frame is a peer and debits nothing.
     public var guests: [GuestVMConfig] = []
+    /// Other Macs whose own API the app can show, each through an SSH forward (🎯T49).
+    public var peers: [PeerConfig] = []
     public var rules = RuleConfig()
     /// T3 Code's state directory, read for the `orphan` rule's driver state and for thread
     /// titles and links (section 7.5). Replaces `t3_path`: the daemon no longer runs `t3`.
@@ -167,6 +169,9 @@ public struct DaemonConfig: Equatable, Sendable {
         }
         if let guests = try reader.array("guests") {
             config.guests = try guestMappings(guests, home: home)
+        }
+        if let peers = try reader.array("peers") {
+            config.peers = try peerList(peers)
         }
         if let rules = try reader.object("rules") {
             var r = config.rules
