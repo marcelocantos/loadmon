@@ -19,10 +19,10 @@ import Testing
 /// - `fold`'s `DriverState` is a local dictionary. The rows record `driver()`
 ///   and the orphan incident that state produces. There is no accessor to
 ///   assert the enum value itself.
-/// - `requestGap` is applied only inside `OccupancyWalker.takeRequest`, which
-///   is private and runs from `loop` on a real volume walk. The census cells
-///   🎯T56 names are `restore` and the checkpoint cursor. The hard-link half of
-///   the cursor round-trip stays in `aCheckpointResumesAtTheNextDirectoryAndRemembersHardLinks`.
+/// - The census cells 🎯T56 names are `restore` and the checkpoint cursor. The
+///   hard-link half of the cursor round-trip stays in
+///   `aCheckpointResumesAtTheNextDirectoryAndRemembersHardLinks`. The walker's
+///   phase and `requestGap` are driven in CensusWalkerTests.swift (🎯T57).
 
 private let origin = 1_000_000.0
 private let repo = "/Users/me/work/github.com/acme/racing"

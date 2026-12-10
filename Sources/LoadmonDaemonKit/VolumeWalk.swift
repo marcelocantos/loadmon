@@ -497,34 +497,72 @@ public final class OccupancyTree: @unchecked Sendable {
 /// Walks the home volume on a background thread and publishes into `OccupancyTree`.
 /// Reuses its last census on start, then walks daily or when disk pressure worsens (🎯T11).
 /// The menu bar does not walk.
+///
+/// The walker is in one phase at a time, and the census's `scanning` is that phase: true
+/// exactly while `walking`. What it owes is a desired freshness: the daily census is due at a
+/// time, and a request asks for one sooner. `CensusStore` checkpoints let a stopped walk resume.
 public final class OccupancyWalker: @unchecked Sendable {
+    public enum Phase: Equatable, Sendable {
+        /// Waiting until a census is owed.
+        case idle
+        case walking
+        /// Asked to stop. The walk, if any, ends at its next directory without publishing.
+        case stopping
+    }
+
+    /// The census the walker owes. The daily one is due at `due`; `request` asks for one now,
+    /// and is dropped when taken within `requestGap` of the last walk's start.
+    struct Freshness {
+        var due: Date
+        var request: String?
+    }
+
     public static let interval: TimeInterval = 24 * 60 * 60
-    private static let checkpointSeconds: TimeInterval = 30
+    static let checkpointSeconds: TimeInterval = 30
     /// A requested walk starts at most this long after the previous one started.
     public nonisolated(unsafe) static var requestGap: TimeInterval = 30 * 60
+    /// The longest an idle walker sleeps before it looks at the clock again.
+    private static let idleSeconds: TimeInterval = 60
 
     private let tree: OccupancyTree
     private let root: String
     private let volumeID: VolumeID
     private let fs: VolumeFS
     private let store: CensusStore?
-    private var stopped = false
-    private let lock = NSLock()
-    private let completion = DispatchGroup()
-    private var requested: String?
+    private let checkpointSeconds: TimeInterval
+    private let requestGap: TimeInterval
+    /// Guards `state`, `wanted` and `lastStarted`, and wakes an idle walker.
+    private let condition = NSCondition()
+    private var state = Phase.idle
+    private var wanted = Freshness(due: .distantPast)
     private var lastStarted: Date?
+    private let completion = DispatchGroup()
     /// Receives each finished census instead of the observation ranking: the disk tree
     /// (section 16) builds from it and publishes. Set before `start`.
     public var onCensus: (@Sendable (VolumeCensus, Date, Double) -> Void)?
     /// Told when a walk starts or resumes, with the walk's original start.
     public var onWalkStart: (@Sendable (Date) -> Void)?
 
-    public init(tree: OccupancyTree, root: String, volumeID: VolumeID, cacheDirectory: URL? = nil) {
+    public convenience init(tree: OccupancyTree, root: String, volumeID: VolumeID, cacheDirectory: URL? = nil) {
+        self.init(tree: tree, root: root, volumeID: volumeID, fs: OSVolumeFS(), cacheDirectory: cacheDirectory)
+    }
+
+    init(tree: OccupancyTree, root: String, volumeID: VolumeID, fs: VolumeFS, cacheDirectory: URL?,
+         checkpointSeconds: TimeInterval = OccupancyWalker.checkpointSeconds,
+         requestGap: TimeInterval = OccupancyWalker.requestGap) {
         self.tree = tree
         self.root = root
         self.volumeID = volumeID
-        self.fs = OSVolumeFS()
+        self.fs = fs
         self.store = cacheDirectory.map { CensusStore(directory: $0, identity: .init(root: root, volume: volumeID)) }
+        self.checkpointSeconds = checkpointSeconds
+        self.requestGap = requestGap
+    }
+
+    public var phase: Phase {
+        condition.lock()
+        defer { condition.unlock() }
+        return state
     }
 
     public func start() {
@@ -538,42 +576,71 @@ public final class OccupancyWalker: @unchecked Sendable {
         thread.start()
     }
 
+    /// Stops for good. The census stops scanning at once, even while a volume read is stuck.
     public func stop() {
-        lock.lock()
-        stopped = true
-        lock.unlock()
+        condition.lock()
+        enter(.stopping)
+        condition.unlock()
     }
 
     /// Give a cooperative stop time to save its latest chunk, but let launchd
-    /// finish stopping even when a volume read is stuck.
-    public func waitForStop() {
-        _ = completion.wait(timeout: .now() + 2)
-    }
-
-    private var isStopping: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return stopped
+    /// finish stopping even when a volume read is stuck. True when the walker finished.
+    @discardableResult
+    public func waitForStop(seconds: TimeInterval = 2) -> Bool {
+        completion.wait(timeout: .now() + seconds) == .success
     }
 
     /// Asks for a walk now. Ignored while one runs or within `requestGap` of the last start:
     /// the census then is fresh enough, and a walk costs minutes of disk.
     public func request(reason: String) {
-        lock.lock()
-        requested = reason
-        lock.unlock()
+        condition.lock()
+        wanted.request = reason
+        condition.broadcast()
+        condition.unlock()
     }
 
+    /// Called with `condition` held. The only place the phase changes, so `scanning` follows it.
+    private func enter(_ next: Phase) {
+        guard state != .stopping else { return }
+        state = next
+        tree.setScanning(next == .walking)
+        condition.broadcast()
+    }
+
+    private var isStopping: Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        return state == .stopping
+    }
+
+    /// Called with `condition` held.
     private func takeRequest() -> String? {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let reason = requested else { return nil }
-        requested = nil
-        if let last = lastStarted, Date().timeIntervalSince(last) < Self.requestGap {
+        guard let reason = wanted.request else { return nil }
+        wanted.request = nil
+        if let last = lastStarted, Date().timeIntervalSince(last) < requestGap {
             fputs("loadmon: volume census not repeated for \(reason): the last one started \(Int(Date().timeIntervalSince(last))) s ago\n", stderr)
             return nil
         }
         return reason
+    }
+
+    /// Waits, idle, until a census is owed: a walk to resume, the daily one, or a request taken
+    /// outside `requestGap`. Enters `walking` and returns why, or nil once stopping.
+    private func awaitWalk(resuming: Bool, scheduled: String) -> String? {
+        condition.lock()
+        defer { condition.unlock() }
+        while state != .stopping {
+            if resuming || Date() >= wanted.due {
+                enter(.walking)
+                return scheduled
+            }
+            if let asked = takeRequest() {
+                enter(.walking)
+                return asked
+            }
+            _ = condition.wait(until: min(wanted.due, Date().addingTimeInterval(Self.idleSeconds)))
+        }
+        return nil
     }
 
     private func loop() {
@@ -586,29 +653,24 @@ public final class OccupancyWalker: @unchecked Sendable {
             snapshot = nil
             fputs("loadmon: cannot restore census: \(error)\n", stderr)
         }
-        var deadline = Date()
+        condition.lock()
+        wanted.due = Date()
         if let snapshot, let measuredAt = snapshot.view.measuredAt {
             tree.restore(snapshot.view)
             lastStarted = snapshot.startedAt
-            deadline = Date(timeIntervalSince1970: measuredAt).addingTimeInterval(Self.interval)
+            wanted.due = Date(timeIntervalSince1970: measuredAt).addingTimeInterval(Self.interval)
             fputs("loadmon: restored volume census\n", stderr)
         }
+        condition.unlock()
         var resume: CensusStore.Walk?
         do {
             resume = try store?.loadWalk(completed: snapshot?.walkID)
         } catch {
             fputs("loadmon: cannot resume census: \(error)\n", stderr)
         }
-        var reason = snapshot == nil ? "start" : "daily"
-        if resume != nil { reason = "resume" }
-        while !isStopping {
-            if resume == nil, Date() < deadline {
-                guard let asked = takeRequest() else {
-                    Thread.sleep(forTimeInterval: 1)
-                    continue
-                }
-                reason = asked
-            }
+        var scheduled = snapshot == nil ? "start" : "daily"
+        if resume != nil { scheduled = "resume" }
+        while let reason = awaitWalk(resuming: resume != nil, scheduled: scheduled) {
             fputs("loadmon: volume census started (\(reason))\n", stderr)
             guard let completed = walk(resuming: &resume) else { break }
             // The observations are freed when walk returns. Keep the published
@@ -623,13 +685,15 @@ public final class OccupancyWalker: @unchecked Sendable {
             }
             fputs(String(format: "loadmon: volume census settled %.1f s after it was published\n",
                          settled - (view.measuredAt ?? settled)), stderr)
-            deadline = Date(timeIntervalSince1970: view.measuredAt ?? settled).addingTimeInterval(Self.interval)
-            reason = "daily"
+            condition.lock()
+            wanted.due = Date(timeIntervalSince1970: view.measuredAt ?? settled).addingTimeInterval(Self.interval)
+            enter(.idle)
+            condition.unlock()
+            scheduled = "daily"
         }
     }
 
     private func walk(resuming resume: inout CensusStore.Walk?) -> (id: UUID, startedAt: Date)? {
-        tree.setScanning(true)
         var cache = store
         if resume == nil {
             do {
@@ -642,23 +706,21 @@ public final class OccupancyWalker: @unchecked Sendable {
         var walk = resume ?? CensusStore.Walk(startedAt: Date(), progress: VolumeWalk.Progress(root: root))
         resume = nil
         onWalkStart?(walk.startedAt)
-        lock.lock()
+        condition.lock()
         lastStarted = walk.startedAt
-        requested = nil
-        lock.unlock()
-        var nextCheckpoint = ProcessInfo.processInfo.systemUptime + Self.checkpointSeconds
+        wanted.request = nil
+        condition.unlock()
+        var nextCheckpoint = ProcessInfo.processInfo.systemUptime + checkpointSeconds
         while !isStopping, walk.progress.advance(volumeID: volumeID, fs: fs) {
             if cache != nil, ProcessInfo.processInfo.systemUptime >= nextCheckpoint {
                 checkpoint(&walk, cache: cache)
-                nextCheckpoint = ProcessInfo.processInfo.systemUptime + Self.checkpointSeconds
+                nextCheckpoint = ProcessInfo.processInfo.systemUptime + checkpointSeconds
             }
         }
         // The final cursor is also useful if shutdown interrupts ranking.
         checkpoint(&walk, cache: cache)
-        if isStopping {
-            tree.setScanning(false)
-            return nil
-        }
+        // A cancelled walk does not publish. `stop` already cleared `scanning`.
+        if isStopping { return nil }
         let census = walk.progress.census
         if let onCensus {
             onCensus(census, walk.startedAt, Date().timeIntervalSince1970)
