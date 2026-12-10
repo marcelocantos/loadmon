@@ -288,3 +288,56 @@ private func stamped(_ h: Harness, _ pid: Int32, parent: Int32, name: String = "
         stamps: [StampKeys.simulatorID: deviceA], responsible: parent), config: config)
     #expect(helper.workload.key == "svc:SimulatorTrampoline")
 }
+
+/// 🎯T55: the host's shared CoreSimulator helpers serve every booted device, so none of their load may
+/// land in a device total. Each runs from the framework, not a device directory, and is a child of
+/// launchd; a hostile mix of responsible process and stamps must not pull it into a `sim:` workload.
+@Test func sharedCoreSimulatorHelpersStayOutOfDeviceTotals() {
+    let deviceA = "484e666e-2924-4546-816c-fccddaeb6fc5"
+    let deviceB = "d18a9c0d-0e1e-43f2-b20e-caee94096c68"
+    let trampoline = relative(9, "svc:SimulatorTrampoline", rule: 8)
+    let bootA = Attributor.attribute(input(pid: 200, names: ["launchd_sim"],
+        stamps: [StampKeys.simulatorID: deviceA, StampKeys.simulatorName: "iPhone A"], responsible: trampoline), config: config)
+    let bootB = Attributor.attribute(input(pid: 300, names: ["launchd_sim"],
+        stamps: [StampKeys.simulatorID: deviceB, StampKeys.simulatorName: "iPhone B"], responsible: trampoline), config: config)
+    let bootstrapA = AttributionInput.Relative(pid: 200, names: ["launchd_sim"], workload: bootA.workload)
+    let bootstrapB = AttributionInput.Relative(pid: 300, names: ["launchd_sim"], workload: bootB.workload)
+    let launchd = AttributionInput.Relative(pid: 1, names: ["launchd"], workload: WorkloadRef(key: "svc:launchd", kind: "svc", rule: 8))
+    let framework = "/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A"
+    let helpers: [(name: String, exe: String)] = [
+        ("com.apple.CoreSimulator.CoreSimulatorService", "\(framework)/XPCServices/com.apple.CoreSimulator.CoreSimulatorService.xpc/Contents/MacOS/com.apple.CoreSimulator.CoreSimulatorService"),
+        ("SimulatorTrampoline", "\(framework)/XPCServices/SimulatorTrampoline.xpc/Contents/MacOS/SimulatorTrampoline"),
+        ("simdiskimaged", "/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Resources/simdiskimaged"),
+        ("Simulator", "/Applications/Xcode.app/Contents/Developer/Applications/Simulator.app/Contents/MacOS/Simulator"),
+    ]
+    var deviceLoad: [String: Double] = [bootA.workload.key: 0, bootB.workload.key: 0]
+    var hostLoad = 0.0
+    for helper in helpers {
+        // Every way a helper could be tied to a device: a bootstrap as the responsible process, a bootstrap
+        // as the parent, and the device's identity in the environment.
+        let variants: [AttributionInput] = [
+            input(names: [helper.name], exe: helper.exe, parent: launchd, responsible: bootstrapA),
+            input(names: [helper.name], exe: helper.exe, stamps: [StampKeys.simulatorID: deviceB, StampKeys.simulatorName: "iPhone B"],
+                  parent: launchd, responsible: bootstrapB),
+            input(names: [helper.name], exe: helper.exe, stamps: [StampKeys.simulatorID: deviceA], parent: launchd, responsible: trampoline),
+        ]
+        for variant in variants {
+            let result = Attributor.attribute(variant, config: config)
+            #expect(!result.workload.key.hasPrefix("sim:"), "\(helper.name) was attributed to \(result.workload.key)")
+            #expect(result.workload.kind == "svc" || result.workload.kind == "app", "\(helper.name)")
+            let cores = 1.0
+            if deviceLoad[result.workload.key] != nil { deviceLoad[result.workload.key]! += cores } else { hostLoad += cores }
+        }
+    }
+    #expect(deviceLoad.values.allSatisfy { $0 == 0 }, "helpers leaked into device totals: \(deviceLoad)")
+    #expect(hostLoad == Double(helpers.count * 3))
+
+    // A device's own descendants, and only those, are its load: a service under A's bootstrap goes to A and
+    // an app executing from B's data directory goes to B, even when its parent is A's bootstrap.
+    let service = Attributor.attribute(input(names: ["backboardd"], parent: bootstrapA), config: config)
+    #expect(service.workload == bootA.workload)
+    let other = Attributor.attribute(input(names: ["App"],
+        exe: "/Users/x/Library/Developer/CoreSimulator/Devices/\(deviceB)/data/Containers/Bundle/Application/id/App.app/App",
+        parent: bootstrapA), config: config)
+    #expect(other.workload.key == bootB.workload.key)
+}
