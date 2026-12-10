@@ -11,6 +11,7 @@ journey:
 	LOADMON_JOURNEY=1 swift test --filter LoadmonJourneyTests
 
 app: build
+	set -e; \
 	bin=$$(swift build -c release --show-bin-path); \
 	mkdir -p .build/Loadmon.app/Contents/MacOS .build/Loadmon.app/Contents/Library/LaunchDaemons; \
 	cp "$$bin/Loadmon" .build/Loadmon.app/Contents/MacOS/.Loadmon.tmp; \

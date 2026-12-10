@@ -190,11 +190,21 @@ public enum VolumeMount {
 }
 
 struct OSVolumeFS: VolumeFS {
+    /// Directories it may not open are left out of a listing, not reported as blocked: they
+    /// are skipped on purpose (privacy-protected folders, volumes that would raise a prompt).
+    let access: PathAccess
+
+    init(access: PathAccess = PathAccess(home: NSHomeDirectory())) {
+        self.access = access
+    }
+
     func volumeID(_ path: String) -> VolumeID? {
         VolumeMount.containing(path)?.id
     }
 
     func exists(_ path: String) -> Bool {
+        // Not asked about is not touched: a path that may not be opened is taken to exist.
+        guard access.permits(path) else { return true }
         var info = stat()
         return lstat(path, &info) == 0 || errno != ENOENT
     }
@@ -204,6 +214,7 @@ struct OSVolumeFS: VolumeFS {
     /// objects. The disk tree re-lists directories with it continuously, so its cost is the
     /// tree's cost. Symbolic links are skipped. Nil means the directory could not be read.
     func readDir(_ path: String) -> [VolumeEntry]? {
+        guard access.permits(path) else { return nil }
         let fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
         guard fd >= 0 else { return nil }
         defer { close(fd) }
@@ -271,7 +282,8 @@ struct OSVolumeFS: VolumeFS {
                 entries.append(file)
             }
         }
-        return entries
+        let prefix = path == "/" ? "/" : path + "/"
+        return entries.filter { !$0.isDirectory || access.permits(prefix + $0.name) }
     }
 
     /// Room for a few hundred entries per `getattrlistbulk` call.

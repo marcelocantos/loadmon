@@ -25,9 +25,18 @@ Both steps sign what they install with Canticode's Developer ID under fixed
 identifiers (`scripts/sign.sh`: `com.marcelocantos.loadmon-api`,
 `…loadmonctl`, `…loadmond`, and the app as `com.marcelocantos.loadmon`), so
 macOS privacy grants survive a rebuild. Check the output for a `signed …`
-line per program. `could not sign` means the build stayed ad hoc and macOS
-will ask for its grants again; say so. `make release-dist` refuses to package
-a build without that signature.
+line per program. If the identity is missing or signing fails, `sign.sh`
+exits 1 and `make supervise` / `make app` stop before installing anything: an
+ad hoc build makes macOS ask for every grant again. `LOADMON_ALLOW_ADHOC=1`
+overrides that on a machine without the identity; say so if you use it.
+`make release-dist` refuses to package a build without that signature.
+
+The census, the project lookup and the startup privacy probe leave alone what
+would raise a privacy prompt loadmon does not need (`PathAccess.swift`): the
+Photos and Music libraries, other apps' containers and the Mail, Messages and
+Safari folders (`PrivacyPaths`), and everything under `/Volumes/` unless Full
+Disk Access is already granted (`VolumeAccess`; not even a `stat`). Docker's
+VM disk under `~/Library/Containers` is therefore not in the census.
 
 Do not replace the installed LaunchDaemon `loadmond`, and do not sudo, unless
 the user explicitly asks. The `loadmon-api` LaunchAgent is the only writer of

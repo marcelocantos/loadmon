@@ -75,7 +75,7 @@ public final class Detector: @unchecked Sendable {
     public static let quietLogLimit = 100
     /// The longest a fold waits to resolve one working directory's project.
     public static let projectLookupSeconds = 0.5
-    private let resolver: ProjectResolver
+    let resolver: ProjectResolver
     private let measure: @Sendable (String) -> UInt64?
     private let persistRuns: ([ProjectRun]) -> Void
     /// Shared locations and spyder's devices (section 25), read at each fold.
