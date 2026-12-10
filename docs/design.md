@@ -722,8 +722,10 @@ CREATE TABLE proc (
   ended       INTEGER,
   UNIQUE (pid, start_us)
 );
-CREATE INDEX proc_by_parent ON proc (parent_id);   -- schema 8, as are the two below
-CREATE INDEX proc_by_name ON proc (name_id);       -- schema 9, with proc_by_exe and proc_by_cwd
+-- Schema 8 and 9 indexed parent_id, name_id, exe_id and cwd_id for the hourly
+-- prune. Schema 17 drops the parent, name and cwd indexes (section 21, 🎯T5):
+-- only proc_by_exe (executable evidence) and proc_by_gen remain, and the prune
+-- runs with foreign keys off in set-based passes.
 
 -- One row per notable process per minute. proc_1h has the same shape.
 CREATE TABLE proc_1m (
@@ -1137,8 +1139,9 @@ at the finest stored resolution that covers the range.
 
 `GET /v1/resolve?pid=<pid>` or `?thread=<t3 thread id>` returns
 `{"workload": "<key>"}` or 404. For a pid the ledger has not seen yet, the
-daemon probes that pid and its parent chain at once and attributes them
-(the same code path as a tick), so a just-started caller resolves.
+daemon reads that pid and its parent chain one pid at a time and attributes
+them (the same code path as a tick), so a just-started caller resolves, also
+while the full process list is blocked (🎯T2.11).
 
 `GET /v1/coverage?window=86400` (section 7.6):
 
@@ -2345,6 +2348,11 @@ Add a dated line here whenever the build departs from this document or a
 - 2026-11-15, 🎯T2.10, deployed: walks run at background QoS. The first
   live walk, of golang/go (4.6 GiB) at a load average of 50, took 67 s of
   wall time.
+  Superseded 2026-12-11 (🎯T2.11): at a load average in the hundreds a
+  background-QoS walk got no CPU for minutes, so an ended run stayed settling
+  with its size owed and a location spec stayed unresolved. Project and
+  location walks now run at utility QoS, as the census does, with their disk
+  reads throttled (`IOPOL_THROTTLE`) and the thread's policy restored after.
 
 - 2026-11-15, 🎯T3: the location spec is JSON, not the YAML the target
   first named, to match `config.json` and need no parser. It lives at
