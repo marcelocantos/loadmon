@@ -385,7 +385,7 @@ public final class Database: @unchecked Sendable {
         DELETE FROM proc
         WHERE ended IS NOT NULL
           AND ended < ?
-          AND NOT EXISTS (SELECT 1 FROM proc_1m WHERE proc_1m.proc_id = proc.id)
+          AND id NOT IN (SELECT proc_id FROM proc_1m)
           AND NOT EXISTS (SELECT 1 FROM proc_1h WHERE proc_1h.proc_id = proc.id)
           AND id NOT IN (SELECT parent_id FROM proc WHERE ended IS NULL AND parent_id IS NOT NULL)
         """
@@ -700,7 +700,18 @@ public final class Database: @unchecked Sendable {
     public func procSeries(dbID: Int64, from: Int64, to: Int64, hourly: Bool, limit: Int) -> [ProcSeriesRow] {
         var rows: [ProcSeriesRow] = []
         let table = hourly ? "proc_1h" : "proc_1m"
+        var from = from
+        var to = to
         read { db in
+            // proc_1m has no (proc_id, ts) index (schema step eighteen): its key is (ts, proc_id),
+            // so the range read is bounded by the process's own life, a few minutes for most.
+            if !hourly {
+                try db.run("SELECT first_seen, ended FROM proc WHERE id = ?", [.int(dbID)]) { row in
+                    from = max(from, row.int(0) / 60 * 60)
+                    if !row.isNull(1) { to = min(to, row.int(1) + 60) }
+                }
+            }
+            guard from < to else { return }
             try db.run(
                 """
                 SELECT ts, cpu_ms, reaped_ms, mem_mb, written_kb, gpu_ms, net_kb
@@ -1063,7 +1074,7 @@ public final class Database: @unchecked Sendable {
                 let earliest = try writer.scalarInt("""
                     SELECT min(proc.first_seen) FROM proc JOIN text_value ON text_value.id = proc.exe_id
                     WHERE substr(text_value.value, 1, length(?1)) = ?1
-                      AND NOT EXISTS (SELECT 1 FROM proc_1m WHERE proc_1m.proc_id = proc.id)
+                      AND proc.id NOT IN (SELECT proc_id FROM proc_1m)
                       AND NOT EXISTS (SELECT 1 FROM proc_1h WHERE proc_1h.proc_id = proc.id)
                     """, [.text(prefix)])
                 let start = earliest.map { min($0, now) } ?? now

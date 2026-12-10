@@ -20,7 +20,15 @@ enum Exit {
 
 /// The gates of section 19.4.
 enum Gate {
+    /// The daemon's own CPU, the disk tree's work aside: that has its own budget below.
     static let daemonCPUPercent = 1.0
+    /// The disk tree's accepted budget (🎯T2.8): at most 5% of a core for each of its two
+    /// workers. Rebased into its own gate on 2026-12-11 (🎯T5, owner decision); the 1% above
+    /// predates the tree.
+    static let diskTreeCPUPercent = 2 * 5.0
+    /// The disk tree's resident cost per node, from 🎯T2.8's measurement (110 MiB for 704k
+    /// nodes). The memory gate is `residentMiB` plus this for each node the tree holds.
+    static let diskTreeBytesPerNode = 164.0
     static let appCPUPercent = 0.3
     static let residentMiB = 150.0
     static let writtenMiBPerHour = 5.0
@@ -706,6 +714,11 @@ case "selfcheck":
             first = status()
         }
     }
+    // The disk tree's work and size, from its own counters, so it is gated against its budget.
+    func treeCPUMs(_ tree: [String: Any]) -> Double {
+        number(tree["worker_cpu_ms"]) + number(tree["callback_cpu_ms"]) + number(tree["publish_cpu_ms"])
+    }
+    let treeFirst = getObject("/v1/directories/tree")
     // The app's own CPU, read from the kernel: its workload is whatever launched it (a T3 thread,
     // a terminal), so no workload key names it.
     let appPid = appProcess()
@@ -714,10 +727,13 @@ case "selfcheck":
     if !json { print("measuring for \(Int(minutes)) minutes…") }
     Thread.sleep(forTimeInterval: minutes * 60)
     let last = status()
+    let treeLast = getObject("/v1/directories/tree")
     let seconds = Date().timeIntervalSince(started)
     let a = first["self"] as? [String: Any] ?? [:]
     let b = last["self"] as? [String: Any] ?? [:]
-    let cpu = 100 * (number(b["cpu_ns"]) - number(a["cpu_ns"])) / 1e9 / seconds
+    let treeCPU = max(0, 100 * (treeCPUMs(treeLast) - treeCPUMs(treeFirst)) / 1000 / seconds)
+    let cpu = 100 * (number(b["cpu_ns"]) - number(a["cpu_ns"])) / 1e9 / seconds - treeCPU
+    let residentLimit = Gate.residentMiB + number(treeLast["nodes"]) * Gate.diskTreeBytesPerNode / Double(1 << 20)
     let written = (number(b["logical_written_bytes"]) - number(a["logical_written_bytes"])) / Double(1 << 20) / seconds * 3600
     let resident = number(b["resident_bytes"]) / Double(1 << 20)
     let growth = (number(b["database_bytes"]) - number(a["database_bytes"])) / Double(1 << 20) / seconds * 86_400
@@ -752,9 +768,10 @@ case "selfcheck":
     let processes = (number(b["processes_recorded"]) - number(a["processes_recorded"])) / seconds * 3600
     let writtenLimit = Gate.writtenMiBPerHour + max(0, processes) * Gate.writtenKiBPerNewProcess / 1024
     let gates: [(String, Double, Double, String)] = [
-        ("daemon_cpu_percent", cpu, Gate.daemonCPUPercent, "% of one core"),
+        ("daemon_cpu_percent", cpu, Gate.daemonCPUPercent, "% of one core, disk tree aside"),
+        ("disk_tree_cpu_percent", treeCPU, Gate.diskTreeCPUPercent, "% of one core"),
         ("app_cpu_percent", appCPU, Gate.appCPUPercent, "% of one core"),
-        ("daemon_resident_mib", resident, Gate.residentMiB, "MiB"),
+        ("daemon_resident_mib", resident, residentLimit, "MiB"),
         ("daemon_written_mib_per_hour", written, writtenLimit, "MiB/h"),
         ("workloads_cpu_p95_ms", workloadsMs, Gate.workloadsP95Ms, "ms of the daemon's CPU"),
         ("graph_cpu_p95_ms", graphMs, Gate.graphP95Ms, "ms of the daemon's CPU"),

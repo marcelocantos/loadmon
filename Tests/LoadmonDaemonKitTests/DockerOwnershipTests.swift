@@ -441,9 +441,11 @@ private func engine() -> FakeEngine {
     let file = temporaryFile()
     defer { try? FileManager.default.removeItem(atPath: (file as NSString).deletingLastPathComponent) }
     func rows(_ containers: DockerContainers) throws -> [String: Any] {
-        for _ in 0..<100 {
+        // Ownership resolves on a background queue: up to 60 s, for a loaded host running the
+        // whole suite in parallel (🎯T2.11). A null owner is not an answer yet.
+        for _ in 0..<600 {
             let row = (containers.snapshot()["containers"] as? [[String: Any]])?.first
-            if let row, row["owner"] != nil { return row }
+            if let row, row["owner"] is String { return row }
             Thread.sleep(forTimeInterval: 0.1)
         }
         throw NSError(domain: "timeout", code: 1)
