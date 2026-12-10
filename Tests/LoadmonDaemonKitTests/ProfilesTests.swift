@@ -499,3 +499,162 @@ func aProjectWithAnUnreadableSubdirectoryHasUnknownSize() throws {
     #expect(second.completed.first?.sizeAfter == 7 * gib)
     #expect(book.runs[repo]?.map(\.ended) == [now + 60, now + 180])
 }
+
+// MARK: Run phase (🎯T61)
+
+/// Every value of `ProjectPhase` is a legal phase, and a fold or a walk moves a project
+/// through each of them: idle, running, settling, settling with the next run going.
+@Test func aProjectMovesThroughEveryPhaseAndNoOther() throws {
+    var c = config()
+    c.runQuietSeconds = 60
+    var book = ProfileBook()
+    #expect(book.phase(repo) == .idle)
+    _ = book.observe(now: now + 60, seconds: 60, activity: [repo: busyFold()], config: c)
+    guard case .running(let first) = book.phase(repo) else { Issue.record("not running"); return }
+    #expect(first.before == .owed)
+    _ = book.observe(now: now + 120, seconds: 60, activity: [:], config: c)
+    guard case .settling(let oldest, let later, nil) = book.phase(repo) else { Issue.record("not settling"); return }
+    #expect(oldest.ended == now + 60)
+    #expect(later.isEmpty)
+    _ = book.observe(now: now + 180, seconds: 60, activity: [repo: busyFold()], config: c)
+    guard case .settling(_, _, let next?) = book.phase(repo) else { Issue.record("not settling with a run"); return }
+    #expect(next.started == now + 120)
+    #expect(next.before == .owed, "a run that starts while another settles does not reuse an old size")
+    _ = book.measured(repo, bytes: 3 * gib, startedAt: now + 181, config: c)
+    guard case .running(let second) = book.phase(repo) else { Issue.record("not running again"); return }
+    #expect(second.before == .measured(3 * gib))
+    _ = book.observe(now: now + 240, seconds: 60, activity: [:], config: c)
+    _ = book.measured(repo, bytes: 4 * gib, startedAt: now + 241, config: c)
+    #expect(book.phase(repo) == .idle)
+    #expect(book.phases.isEmpty, "an idle project is not stored")
+    // The walk began after the second run started, so it is the second run's size before, not the first's after.
+    #expect(book.runs[repo]?.map(\.sizeAfter) == [nil, 4 * gib])
+    #expect(book.runs[repo]?.map(\.sizeBefore) == [nil, 3 * gib])
+
+    // The phase is built only from ended runs and the run in progress: 2 × 2 shapes, each a variant.
+    let run = RunState(started: 1, lastActive: 2)
+    let ended = ProjectRun(project: repo, source: .live, started: 0, ended: 1, writtenBytes: 0,
+                           peakWrittenHourBytes: 0, peakCores: 0, peakMemBytes: 0)
+    #expect(ProjectPhase(ended: [], run: nil) == .idle)
+    #expect(ProjectPhase(ended: [], run: run) == .running(run))
+    #expect(ProjectPhase(ended: [ended], run: nil) == .settling(oldest: ended, later: [], next: nil))
+    #expect(ProjectPhase(ended: [ended, ended], run: run) == .settling(oldest: ended, later: [ended], next: run))
+}
+
+/// A walker that dies mid-measure never reports. The size stays owed, so the next fold asks
+/// for it again, and the book converges to the run it would have reached without the loss.
+@Test func aWalkerKilledMidMeasureIsAskedAgainAndConverges() throws {
+    let c = config()
+    // Killed while measuring the size before: the run in progress is the same once the retry reports.
+    var reference = ProfileBook()
+    var killed = ProfileBook()
+    #expect(reference.observe(now: now, seconds: step, activity: [repo: busyFold()], config: c).measure == [repo])
+    #expect(killed.observe(now: now, seconds: step, activity: [repo: busyFold()], config: c).measure == [repo])
+    _ = reference.measured(repo, bytes: 70 * gib, startedAt: now + 1, config: c)
+    #expect(reference.observe(now: now + step, seconds: step, activity: [repo: busyFold()], config: c).measure.isEmpty)
+    // No report from the killed walk: the next fold owes the size still.
+    let retry = killed.observe(now: now + step, seconds: step, activity: [repo: busyFold()], config: c)
+    #expect(retry.measure == [repo])
+    _ = killed.measured(repo, bytes: 70 * gib, startedAt: now + step + 1, config: c)
+    #expect(killed.phase(repo) == reference.phase(repo))
+    #expect(killed.observe(now: now + 2 * step, seconds: step, activity: [repo: busyFold()], config: c).measure.isEmpty)
+
+    // Killed while measuring the size after: the completed run is the same once the retry reports.
+    let quiet = now + 2 * step + c.runQuietSeconds
+    _ = reference.observe(now: now + 2 * step, seconds: step, activity: [repo: busyFold()], config: c)
+    #expect(reference.observe(now: quiet, seconds: step, activity: [:], config: c).measure == [repo])
+    #expect(killed.observe(now: quiet, seconds: step, activity: [:], config: c).measure == [repo])
+    let done = reference.measured(repo, bytes: 72 * gib, startedAt: quiet + 1, config: c)
+    #expect(killed.observe(now: quiet + step, seconds: step, activity: [:], config: c).measure == [repo])
+    let late = killed.measured(repo, bytes: 72 * gib, startedAt: quiet + step + 1, config: c)
+    #expect(late.completed == done.completed)
+    #expect(late.completed.first?.sizeBefore == 70 * gib)
+    #expect(late.completed.first?.sizeAfter == 72 * gib)
+    #expect(killed.phase(repo) == .idle)
+    #expect(killed.runs == reference.runs)
+    #expect(killed.owed(now: quiet + 2 * step, config: c).isEmpty)
+}
+
+/// A failed walk is a report: it settles the size it was asked for, before or after, as
+/// unavailable, and the walker is not asked again for it.
+@Test func aFailedWalkSettlesTheSizeItWasOwed() throws {
+    var c = config()
+    c.runQuietSeconds = 60
+    var book = ProfileBook()
+    _ = book.observe(now: now, seconds: step, activity: [repo: busyFold()], config: c)
+    let failedBefore = book.measured(repo, bytes: nil, startedAt: now + 1, config: c)
+    #expect(failedBefore.measure.isEmpty)
+    #expect(book.phase(repo).run?.before == .unavailable)
+    #expect(book.observe(now: now + step, seconds: step, activity: [repo: busyFold()], config: c).measure.isEmpty)
+    #expect(book.observe(now: now + 2 * step, seconds: step, activity: [:], config: c).measure == [repo])
+    let failedAfter = book.measured(repo, bytes: nil, startedAt: now + 2 * step + 1, config: c)
+    let run = try #require(failedAfter.completed.first)
+    #expect(run.sizeBefore == nil)
+    #expect(run.sizeAfter == nil)
+    #expect(book.phase(repo) == .idle)
+    #expect(book.owed(now: now + 3 * step, config: c).isEmpty)
+    #expect(book.alerts.isEmpty)
+}
+
+/// Stored runs, as rows written before the phase existed, load into an idle book that owes nothing.
+@Test func storedRunsLoadIdleAndOweNoWalk() throws {
+    let stored = [
+        ProjectRun(project: repo, source: .seed, started: now - 900, ended: now - 800, writtenBytes: gib,
+                   peakWrittenHourBytes: gib, peakCores: 2, peakMemBytes: gib),
+        ProjectRun(project: repo, source: .live, started: now - 600, ended: now - 500, writtenBytes: gib,
+                   peakWrittenHourBytes: gib, peakCores: 2, peakMemBytes: gib, sizeBefore: 5 * gib, sizeAfter: 6 * gib),
+    ]
+    let book = ProfileBook(runs: stored)
+    #expect(book.phases.isEmpty)
+    #expect(book.runs[repo] == stored)
+    #expect(book.sizes[repo] == ProfileBook.Measured(bytes: 6 * gib, at: now - 500))
+    #expect(book.owed(now: now, config: config()).isEmpty)
+}
+
+/// The Detector has one walker. A fold while it is walking a project does not start a second
+/// walk of it, and the size it reports reaches the run.
+@Test func theDetectorWalksEachOwedProjectOnce() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("loadmon-walker-\(UUID())")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let configFile = ConfigFile(path: root.appendingPathComponent("config.json").path, development: true, home: root.path)
+    final class Walks: @unchecked Sendable {
+        let lock = NSLock()
+        let release = DispatchSemaphore(value: 0)
+        var count = 0
+    }
+    let walks = Walks()
+    let detector = Detector(configFile: configFile, development: true, home: root.path, ncpu: 8, ramBytes: 64 * gib,
+                            tickSeconds: 5, stored: ([], [], 1),
+                            resolver: ProjectResolver(fs: FakeFS(entries: [repo: .directory]), home: "/Users/me"),
+                            measure: { _ in
+                                let first = walks.lock.withLock {
+                                    walks.count += 1
+                                    return walks.count == 1
+                                }
+                                if first { walks.release.wait() }
+                                return 70 * gib
+                            },
+                            // The product walks at background priority, which a loaded host can starve for minutes.
+                            measureQueue: DispatchQueue(label: "test.measure", qos: .userInitiated),
+                            persist: { _, _ in })
+    // Walks are timed by the wall clock, so the folds are too.
+    let t0 = Date().timeIntervalSince1970 - 3 * step
+    var batch = FoldBatch(minute: Int64(t0))
+    batch.liveKinds = ["svc:worker": "svc"]
+    batch.cwds = ["svc:worker": [repo: 1]]
+    batch.detection = ["svc:worker": busyFold()]
+    for i in 0..<3 {
+        detector.fold(now: t0 + Double(i) * step, seconds: step, batch: batch) { _, _, _ in [] }
+    }
+    let deadline = Date().addingTimeInterval(10)
+    while walks.lock.withLock({ walks.count }) == 0, Date() < deadline { usleep(10_000) }
+    #expect(walks.lock.withLock { walks.count } == 1, "three folds, one walk under way")
+    walks.release.signal()
+    while detector.profilesSnapshot().projects.first(where: { $0.project == repo })?.active?.sizeBefore == nil,
+          Date() < deadline { usleep(10_000) }
+    #expect(detector.profilesSnapshot().projects.first { $0.project == repo }?.active?.sizeBefore == 70 * gib)
+    detector.fold(now: t0 + 3 * step, seconds: step, batch: batch) { _, _, _ in [] }
+    usleep(100_000)
+    #expect(walks.lock.withLock { walks.count } == 1, "nothing owed once the size reported")
+}

@@ -104,6 +104,20 @@ public struct Envelope: Equatable, Sendable {
     }
 }
 
+/// A size a run needs. `owed` is desired state: the walker converges on it, and a walk that
+/// never reports leaves it owed, so the next fold asks again. Any report settles it, a failed
+/// walk (`bytes == nil`) as `unavailable`.
+public enum SizeSlot: Equatable, Sendable {
+    case owed
+    case measured(UInt64)
+    case unavailable
+
+    public var bytes: UInt64? {
+        if case .measured(let bytes) = self { return bytes }
+        return nil
+    }
+}
+
 /// A project's run in progress.
 public struct RunState: Equatable, Sendable {
     public var started: Double
@@ -112,7 +126,52 @@ public struct RunState: Equatable, Sendable {
     public var peakWrittenHourBytes: UInt64 = 0
     public var peakCores = 0.0
     public var peakMemBytes: UInt64 = 0
-    public var sizeBefore: UInt64?
+    public var before: SizeSlot = .unavailable
+
+    public var sizeBefore: UInt64? { before.bytes }
+}
+
+/// Where one project is in its runs (section 24.2). Every value is legal: a project is idle, in a
+/// run, or settling, which is one or more ended runs waiting for the size after them, oldest
+/// first, plus the run that has started since, if one has (back-to-back runs). A standing alert
+/// is the book's `alerts`, orthogonal to this.
+public enum ProjectPhase: Equatable, Sendable {
+    case idle
+    case running(RunState)
+    case settling(oldest: ProjectRun, later: [ProjectRun], next: RunState?)
+
+    /// The run in progress, if any.
+    public var run: RunState? {
+        switch self {
+        case .idle: return nil
+        case .running(let run): return run
+        case .settling(_, _, let next): return next
+        }
+    }
+
+    /// Ended runs waiting for the size after them, oldest first.
+    public var ended: [ProjectRun] {
+        if case .settling(let oldest, let later, _) = self { return [oldest] + later }
+        return []
+    }
+
+    /// The phase holding these ended runs and this run in progress.
+    init(ended: [ProjectRun], run: RunState?) {
+        if let oldest = ended.first {
+            self = .settling(oldest: oldest, later: Array(ended.dropFirst()), next: run)
+        } else {
+            self = run.map(ProjectPhase.running) ?? .idle
+        }
+    }
+
+    /// A size the walker owes for a run: the size after an ended run, or before the one in progress.
+    var owesRunSize: Bool {
+        switch self {
+        case .idle: return false
+        case .running(let run): return run.before == .owed
+        case .settling: return true
+        }
+    }
 }
 
 /// Space a project kept after its runs. It stands until a measurement shows the space gone.
@@ -191,14 +250,14 @@ public struct ProfileBook: Sendable {
     }
 
     public private(set) var runs: [String: [ProjectRun]] = [:]
-    public private(set) var active: [String: RunState] = [:]
-    /// Ended runs waiting for the size after them.
-    private var settlingRuns: [String: [ProjectRun]] = [:]
-    public var settling: [String: ProjectRun] { settlingRuns.compactMapValues(\.first) }
+    /// Each project's phase. A project that is not here is idle.
+    public private(set) var phases: [String: ProjectPhase] = [:]
+    public var active: [String: RunState] { phases.compactMapValues(\.run) }
+    /// The oldest ended run waiting for the size after it.
+    public var settling: [String: ProjectRun] { phases.compactMapValues(\.ended.first) }
     public private(set) var sizes: [String: Measured] = [:]
     public private(set) var alerts: [String: RetainedAlert] = [:]
     private var recent: [String: [Slice]] = [:]
-    private var measuring = Set<String>()
     private let historyRuns: Int
 
     public static let hourSeconds = 3600.0
@@ -219,6 +278,8 @@ public struct ProfileBook: Sendable {
         return Envelope(Array(list.suffix(config.historyRuns)))
     }
 
+    public func phase(_ project: String) -> ProjectPhase { phases[project] ?? .idle }
+
     /// The written bytes of the last write window.
     public func writtenHour(_ project: String) -> UInt64 {
         (recent[project] ?? []).reduce(0) { $0 &+ $1.written }
@@ -226,18 +287,19 @@ public struct ProfileBook: Sendable {
 
     /// Every project the book knows anything about.
     public var projects: [String] {
-        Set(runs.keys).union(active.keys).union(settlingRuns.keys).union(alerts.keys).union(sizes.keys).sorted()
+        Set(runs.keys).union(phases.keys).union(alerts.keys).union(sizes.keys).sorted()
     }
 
     /// One fold. `activity` is each project's load in the fold, summed over its workloads.
     /// `writeWindow` is `disk_writer`'s window. With `measure` false (seeding), a run completes
-    /// when it ends, with no sizes.
+    /// when it ends, with no sizes. `Step.measure` is every project the walker owes a size now,
+    /// whether or not a walk for it is already under way.
     public mutating func observe(now: Double, seconds: Double, activity: [String: WorkloadFold],
                                  config: ProfileConfig, writeWindow: Double = ProfileBook.hourSeconds,
                                  source: ProjectRun.Source = .live, measure: Bool = true) -> Step {
         var step = Step()
         let minWritten = config.runMinWrittenMiBPerMinute * ProfileConfig.mib * seconds / 60
-        for project in Set(activity.keys).union(active.keys).union(recent.keys).sorted() {
+        for project in Set(activity.keys).union(phases.keys).union(recent.keys).sorted() {
             let load = activity[project] ?? WorkloadFold()
             let cores = Double(load.cpuNs) / 1e9 / max(1, seconds)
             var slices = recent[project] ?? []
@@ -246,7 +308,10 @@ public struct ProfileBook: Sendable {
             recent[project] = slices.isEmpty ? nil : slices
             let busy = cores >= config.runMinCores || Double(load.writtenBytes) >= minWritten
 
-            if var run = active[project] {
+            let phase = self.phase(project)
+            var ended = phase.ended
+            var current = phase.run
+            if var run = current {
                 // Only the run's own writes count toward its peak hour.
                 let hour = slices.filter { $0.ts > run.started }.reduce(0) { $0 &+ $1.written }
                 run.writtenBytes &+= load.writtenBytes
@@ -254,20 +319,18 @@ public struct ProfileBook: Sendable {
                 run.peakCores = max(run.peakCores, cores)
                 run.peakMemBytes = max(run.peakMemBytes, load.memBytes)
                 if busy { run.lastActive = now }
-                guard now - run.lastActive >= config.runQuietSeconds else {
-                    active[project] = run
-                    continue
-                }
-                active.removeValue(forKey: project)
-                let ended = ProjectRun(project: project, source: source, started: run.started, ended: run.lastActive,
-                                       writtenBytes: run.writtenBytes, peakWrittenHourBytes: run.peakWrittenHourBytes,
-                                       peakCores: run.peakCores, peakMemBytes: run.peakMemBytes,
-                                       sizeBefore: run.sizeBefore)
-                if measure {
-                    settlingRuns[project, default: []].append(ended)
-                    request(project, &step)
-                } else {
-                    step.completed.append(complete(ended, now: now, config: config))
+                current = run
+                if now - run.lastActive >= config.runQuietSeconds {
+                    current = nil
+                    let over = ProjectRun(project: project, source: source, started: run.started, ended: run.lastActive,
+                                          writtenBytes: run.writtenBytes, peakWrittenHourBytes: run.peakWrittenHourBytes,
+                                          peakCores: run.peakCores, peakMemBytes: run.peakMemBytes,
+                                          sizeBefore: run.sizeBefore)
+                    if measure {
+                        ended.append(over)
+                    } else {
+                        step.completed.append(complete(over, now: now, config: config))
+                    }
                 }
             } else if busy {
                 var run = RunState(started: now - seconds, lastActive: now)
@@ -276,32 +339,43 @@ public struct ProfileBook: Sendable {
                 run.peakCores = cores
                 run.peakMemBytes = load.memBytes
                 if measure {
-                    if let size = sizes[project], now - size.at <= config.measureReuseSeconds, settlingRuns[project] == nil {
-                        run.sizeBefore = size.bytes
+                    if let size = sizes[project], now - size.at <= config.measureReuseSeconds, ended.isEmpty {
+                        run.before = .measured(size.bytes)
                     } else {
-                        request(project, &step)
+                        run.before = .owed
                     }
                 }
-                active[project] = run
+                current = run
             }
+            let next = ProjectPhase(ended: ended, run: current)
+            phases[project] = next == .idle ? nil : next
         }
-        if measure {
-            for project in alerts.keys.sorted() where active[project] == nil && settlingRuns[project] == nil {
-                if now - (sizes[project]?.at ?? -Double.infinity) >= config.remeasureSeconds { request(project, &step) }
-            }
-        }
+        if measure { step.measure = owed(now: now, config: config) }
         return step
     }
 
-    /// A walk finished. `bytes` is nil when it failed; `startedAt` is when it began.
+    /// Every project the walker owes a size at `now`, sorted: the size before a run in progress,
+    /// the size after an ended run, and a standing alert's remeasure once it is due.
+    public func owed(now: Double, config: ProfileConfig) -> [String] {
+        var out = Set(phases.filter { $0.value.owesRunSize }.keys)
+        for project in alerts.keys where phases[project] == nil {
+            if now - (sizes[project]?.at ?? -Double.infinity) >= config.remeasureSeconds { out.insert(project) }
+        }
+        return out.sorted()
+    }
+
+    /// A walk reported. `bytes` is nil when it failed; `startedAt` is when it began. Any report
+    /// settles what it can measure, a failed one included; `Step.measure` holds the project
+    /// again only when a run still needs a walk that starts later than this one.
     public mutating func measured(_ project: String, bytes: UInt64?, startedAt: Double, config: ProfileConfig) -> Step {
         var step = Step()
-        measuring.remove(project)
         if let bytes { sizes[project] = Measured(bytes: bytes, at: startedAt) }
-        var pending = settlingRuns.removeValue(forKey: project) ?? []
+        let phase = self.phase(project)
+        var pending = phase.ended
+        var current = phase.run
         while var run = pending.first, startedAt >= run.ended {
             pending.removeFirst()
-            let nextStarted = pending.first?.started ?? active[project]?.started
+            let nextStarted = pending.first?.started ?? current?.started
             // A walk that began after the next run started cannot measure this run's aftermath.
             if nextStarted.map({ startedAt < $0 }) ?? true {
                 run.sizeAfter = bytes
@@ -312,14 +386,15 @@ public struct ProfileBook: Sendable {
             if pending[0].sizeBefore == nil, startedAt >= first.started - config.measureReuseSeconds {
                 pending[0].sizeBefore = bytes
             }
-            settlingRuns[project] = pending
-            request(project, &step)
-        } else if var run = active[project], run.sizeBefore == nil,
+        } else if var run = current, run.sizeBefore == nil,
                   startedAt >= run.started - config.measureReuseSeconds {
-            run.sizeBefore = bytes
-            active[project] = run
+            run.before = bytes.map(SizeSlot.measured) ?? .unavailable
+            current = run
         }
-        if let bytes, let alert = alerts[project], active[project] == nil, pending.isEmpty {
+        let next = ProjectPhase(ended: pending, run: current)
+        phases[project] = next == .idle ? nil : next
+        if next.owesRunSize { step.measure = [project] }
+        if let bytes, let alert = alerts[project], next == .idle {
             if bytes <= alert.baselineBytes &+ alert.limitBytes / 2 {
                 alerts.removeValue(forKey: project)
             } else {
@@ -329,10 +404,6 @@ public struct ProfileBook: Sendable {
             }
         }
         return step
-    }
-
-    private mutating func request(_ project: String, _ step: inout Step) {
-        if measuring.insert(project).inserted { step.measure.append(project) }
     }
 
     /// Files a finished run and judges what it kept.
