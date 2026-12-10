@@ -127,3 +127,36 @@ Matching rules:
 - Leave a daemon's own data (its database, backups, journals) undecided
   for the owner, even when it is large: whether loadmon should watch it
   is the owner's decision, not the curator's.
+
+## Lessons from earlier passes
+
+- **Earlier passes exist.** `yadm log` may already hold several passes, and
+  the candidate evidence window can be shorter than the spec's history:
+  the pass on 2026-12-10 found `first_seen` no earlier than 2026-12-08,
+  three weeks after the last commit, so the candidates held about two days.
+  Check the earliest `first_seen` before you count days of evidence. Do not
+  assume you are the first, and do not re-decide what an earlier pass left
+  undecided unless the evidence changed.
+- **Many candidates are plain noise.** Most uncovered candidates are apps'
+  caches, cookie stores and updater (ShipIt) downloads. An app often owns
+  several siblings (`com.vendor.app`, `com.vendor.app.ShipIt`); one `*`
+  ignore (`~/Library/Caches/com.vendor.app*`) covers them. An ignore covers
+  its own path and what is beneath it, never its siblings.
+- **Check the repository only for what you would add.** Ignores need the
+  candidate's evidence (writer, sizes, folds), not a repository read. A
+  `project` or `shared` entry needs a read of the tool or build file.
+- **A daemon's data that tests write is still the owner's.** When a
+  candidate under a daemon's directory is written by that daemon's own test
+  binaries (for example `daemon.test` writing to `~/.sawmill/stores`), the
+  data is a test leak, not the daemon's state, and it can grow fast. Leave it
+  out of the spec as the rule above says, but put it first in your report
+  with its size, growth and writer, so the owner can choose a `project`
+  entry or fix the tests.
+- **State is not cache.** A virtualenv such as `~/.py` holds installed
+  packages the owner needs. Leave it undecided; do not give it a `clean`.
+- **Do not wait in a loop.** loadmon rereads the spec on a fold, and folds
+  slow down when the machine is busy (`loadmonctl status` shows `stale`
+  and `age=`). Waiting can take several minutes. Start a monitor on
+  `loadmonctl locations` showing the new entry, and keep working.
+- **Use `dust -P` for sizes.** Without `-P` its progress output floods the
+  log.
