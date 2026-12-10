@@ -1031,7 +1031,12 @@ func journeyExecutableEvidenceNamesKegRootAndFileGenerationChange() throws {
     let prefix = fm.temporaryDirectory.appendingPathComponent("loadmon-keg-journey-\(UUID().uuidString)")
     let bin = prefix.appendingPathComponent("Cellar/burnfake/1.0/bin")
     try fm.createDirectory(at: bin, withIntermediateDirectories: true)
-    let resolved = prefix.resolvingSymlinksInPath()
+    // realpath, not resolvingSymlinksInPath: Foundation drops the /private of /private/var, and the
+    // daemon reports the kernel's path.
+    let resolved = URL(fileURLWithPath: try #require(realpath(prefix.path, nil).map { pointer in
+        defer { free(pointer) }
+        return String(cString: pointer)
+    }))
     defer { try? fm.removeItem(at: prefix) }
     let tool = resolved.appendingPathComponent("Cellar/burnfake/1.0/bin/burnfake")
     try fm.copyItem(at: binary("loadmon-burn"), to: tool)
@@ -1049,9 +1054,12 @@ func journeyExecutableEvidenceNamesKegRootAndFileGenerationChange() throws {
         try process.run()
         return process
     }
+    var lastReply = ""
     func observed(_ process: Process) -> Bool {
         let pid = Int(process.processIdentifier)
-        guard let reply = try? journey.ctl(["executable-evidence", "root:\(kegRoot)"]), reply.status == 0,
+        let reply = try? journey.ctl(["executable-evidence", "root:\(kegRoot)"])
+        lastReply = "status \(reply?.status ?? -1): \(reply?.output.prefix(1500) ?? "")"
+        guard let reply, reply.status == 0,
               let object = try? json(reply.output), object["fresh"] as? Bool == true,
               let scope = (object["scopes"] as? [[String: Any]])?.first,
               let instance = (scope["instances"] as? [[String: Any]])?.first(where: { $0["pid"] as? Int == pid }),
@@ -1062,17 +1070,19 @@ func journeyExecutableEvidenceNamesKegRootAndFileGenerationChange() throws {
 
     let first = try run(tool, ["--hold", "40"])
     defer { if first.isRunning { first.terminate(); first.waitUntilExit() } }
-    try #require(waitUntil(25) { observed(first) })
+    try #require(waitUntil(25) { observed(first) }, "pid \(first.processIdentifier) keg \(kegRoot): \(lastReply)")
     first.terminate()
     first.waitUntilExit()
 
-    // Replace the binary the way a package manager does: stage a different file and rename it over.
+    // Replace the binary the way a package manager does: stage a new file and rename it over. A
+    // fresh copy is a new file (inode) that still runs; a copied platform binary such as
+    // /bin/sleep is killed at launch outside its system path.
     let staged = tool.deletingLastPathComponent().appendingPathComponent(".burnfake.new")
-    try fm.copyItem(at: URL(fileURLWithPath: "/bin/sleep"), to: staged)
+    try fm.copyItem(at: binary("loadmon-burn"), to: staged)
     try #require(rename(staged.path, tool.path) == 0)
-    let second = try run(tool, ["40"])
+    let second = try run(tool, ["--hold", "40"])
     defer { if second.isRunning { second.terminate(); second.waitUntilExit() } }
-    try #require(waitUntil(25) { observed(second) })
+    try #require(waitUntil(25) { observed(second) }, "pid \(second.processIdentifier) keg \(kegRoot): \(lastReply)")
     second.terminate()
     second.waitUntilExit()
 
@@ -1101,7 +1111,9 @@ func journeyExecutableEvidenceNamesKegRootAndFileGenerationChange() throws {
 
     let forecast = try #require(scopes[0]["forecast"] as? [String: Any])
     #expect(forecast["state"] as? String == "available")
-    #expect((forecast["slots"] as? [[String: Any]])?.count == 4)
+    // Slots are aligned to the local clock and must end within the 120-minute horizon, so a query
+    // that is not on a half hour gets 3 whole 30-minute slots, and one exactly on it gets 4.
+    #expect([3, 4].contains((forecast["slots"] as? [[String: Any]])?.count ?? 0))
     let replay = try #require(forecast["replay"] as? [String: Any])
     #expect(replay["assessment"] as? String == "insufficient_evidence")
     // Not collected: the third scope names no installed root.

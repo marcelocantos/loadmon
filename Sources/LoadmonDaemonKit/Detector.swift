@@ -106,7 +106,9 @@ public final class Detector: @unchecked Sendable {
                 ramBytes: UInt64, tickSeconds: Double, stored: (open: [Incident], lastResolved: [Incident], nextID: Int64),
                 runs: [ProjectRun] = [], resolver: ProjectResolver? = nil,
                 measure: @escaping @Sendable (String) -> UInt64? = { _ in nil },
-                measureQueue: DispatchQueue = DispatchQueue(label: "com.marcelocantos.loadmon.measure", qos: .background),
+                // Utility, as the census: at a load average in the hundreds a background-QoS walk got
+                // no CPU for minutes, so a run stayed settling with its size owed (🎯T2.11).
+                measureQueue: DispatchQueue = DispatchQueue(label: "com.marcelocantos.loadmon.measure", qos: .utility),
                 persistRuns: @escaping ([ProjectRun]) -> Void = { _ in },
                 locationAlerts: @escaping @Sendable () -> [RetainedAlert] = { [] },
                 t3: T3Store? = nil,
