@@ -164,6 +164,8 @@ final class Entry {
     var pgid: Int32
     /// Started after the previous tick, so its whole life is inside this tick.
     let fresh: Bool
+    /// The executable's file when first observed, for processes under an executable history root.
+    var generation: FileGeneration?
 
     var measured = false
     var ownTotal: UInt64 = 0
@@ -447,9 +449,10 @@ public final class Ledger {
     private var workloads: [String: WorkloadState] = [:]
     private var ruleMinute: [Int: MinuteAcc] = [:]
     public var config: AttributionConfig
-    /// File generations of executables under the history roots of the fold in progress.
+    /// File generations of executables under the history roots, read when a process is first observed.
     private let generations = GenerationReader()
-    private var foldHistoryRoots: [String] = []
+    /// The executable history roots: set by the daemon, and by each fold's argument.
+    public var historyRoots: [String] = []
     private var previousTick: Double?
     private var openFromDB: [ProcID: Int64]
     private var nextProcID: Int64
@@ -547,6 +550,9 @@ public final class Ledger {
                 }
                 let fresh = previousTick.map { Double(proc.startUs) / 1e6 > $0 } ?? false
                 let entry = Entry(proc: proc, parent: parent, facts: source.facts(proc), now: now, fresh: fresh)
+                if historyRoots.contains(where: { CandidateRoot.covers($0, entry.facts.exe) }) {
+                    entry.generation = generations.read(path: entry.facts.exe)
+                }
                 join(entry, attribute(entry, live: currentByPid), now: now)
                 if let stored = openFromDB.removeValue(forKey: id) { entry.dbID = stored }
                 entries[id] = entry
@@ -736,7 +742,7 @@ public final class Ledger {
     /// Closes the minute: notable processes get a row, exited ones are written as ended.
     public func fold(minute: Int64, until: Double = .infinity, historyRoots: [String] = []) -> FoldBatch {
         var batch = FoldBatch(minute: minute)
-        foldHistoryRoots = historyRoots
+        self.historyRoots = historyRoots
         generations.resetBudget()
         batch.ended = pendingEnded
         pendingEnded = []
@@ -933,8 +939,7 @@ public final class Ledger {
             exe: entry.facts.exe,
             cwd: entry.facts.cwd,
             firstSeen: Int64(entry.firstSeen),
-            generation: foldHistoryRoots.contains(where: { CandidateRoot.covers($0, entry.facts.exe) })
-                ? generations.read(path: entry.facts.exe) : nil
+            generation: entry.generation
         ))
         return id
     }

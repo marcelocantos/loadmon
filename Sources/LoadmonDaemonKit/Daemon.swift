@@ -323,6 +323,9 @@ public final class Daemon: @unchecked Sendable {
         let roots = configFile.config.executableHistoryRoots
         guard roots != syncedHistoryRoots else { return }
         syncedHistoryRoots = roots
+        ledgerLock.lock()
+        ledger.historyRoots = roots
+        ledgerLock.unlock()
         try? database.syncHistoryRoots(roots, now: Int64(Date().timeIntervalSince1970))
     }
 
