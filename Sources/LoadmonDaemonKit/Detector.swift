@@ -81,8 +81,12 @@ public final class Detector: @unchecked Sendable {
     /// Shared locations and spyder's devices (section 25), read at each fold.
     private let locationAlerts: @Sendable () -> [RetainedAlert]
     /// Walks run here, one at a time: a large project takes seconds.
-    private let measureQueue = DispatchQueue(label: "com.marcelocantos.loadmon.measure", qos: .background)
+    private let measureQueue: DispatchQueue
     private var profiles: ProfileBook
+    /// The one project walker. The book says which sizes are owed; the walker only remembers
+    /// what it is walking and what it will walk next, so a fold does not queue a walk twice.
+    private enum Walker { case idle, walking(String, then: [String]) }
+    private var walker = Walker.idle
     private var projectMembers: [String: [String]] = [:]
     /// Each workload's project when last seen live, kept for an hour: a workload whose processes
     /// all ended within one fold still has that fold's load counted toward its project's run.
@@ -95,6 +99,7 @@ public final class Detector: @unchecked Sendable {
                 ramBytes: UInt64, tickSeconds: Double, stored: (open: [Incident], lastResolved: [Incident], nextID: Int64),
                 runs: [ProjectRun] = [], resolver: ProjectResolver? = nil,
                 measure: @escaping @Sendable (String) -> UInt64? = { _ in nil },
+                measureQueue: DispatchQueue = DispatchQueue(label: "com.marcelocantos.loadmon.measure", qos: .background),
                 persistRuns: @escaping ([ProjectRun]) -> Void = { _ in },
                 locationAlerts: @escaping @Sendable () -> [RetainedAlert] = { [] },
                 t3: T3Store? = nil,
@@ -111,6 +116,7 @@ public final class Detector: @unchecked Sendable {
         book = IncidentBook(open: stored.open, lastResolved: stored.lastResolved, nextID: stored.nextID)
         self.resolver = resolver ?? ProjectResolver(home: home)
         self.measure = measure
+        self.measureQueue = measureQueue
         self.persistRuns = persistRuns
         self.locationAlerts = locationAlerts
         profiles = ProfileBook(runs: runs, historyRuns: configFile.config.profiles.historyRuns)
@@ -263,7 +269,7 @@ public final class Detector: @unchecked Sendable {
         for (key, project) in projectOf {
             views[key] = ProfileView(project: project, members: members[project] ?? [key],
                                      envelope: profiles.envelope(project, config: pc),
-                                     runSeconds: profiles.active[project].map { now - $0.started })
+                                     runSeconds: profiles.phase(project).run.map { now - $0.started })
         }
         let locationAlerts = self.locationAlerts()
         let alerts = (pc.enabled ? profiles.alerts.values.sorted { $0.project < $1.project } : []) + locationAlerts
@@ -316,13 +322,14 @@ public final class Detector: @unchecked Sendable {
         }
         let toPoll = pollCandidates(now: now)
         let worseCall = diskWorse
+        let walk = assignWalks(profileStep.measure)
         lock.unlock()
 
         persist(step.changed, step.events)
         hints.send(SentinelHint.hints(for: step.events) + toSentinel, senPath: config.senPath)
         if let worse { worseCall?(worse) }
         if !profileStep.completed.isEmpty { persistRuns(profileStep.completed) }
-        for project in profileStep.measure { startMeasure(project) }
+        if let walk { startWalker(walk) }
         for key in toPoll { poll(key) }
     }
 
@@ -402,20 +409,47 @@ public final class Detector: @unchecked Sendable {
         quietNow = next
     }
 
-    /// Walks a project on `measureQueue` and hands the size to the book.
-    private func startMeasure(_ project: String) {
+    /// Called under `lock`. Hands the walker what the book owes. Returns the first project to
+    /// walk when the walker was idle and must start.
+    private func assignWalks(_ owed: [String]) -> String? {
+        switch walker {
+        case .idle:
+            guard let first = owed.first else { return nil }
+            walker = .walking(first, then: Array(owed.dropFirst()))
+            return first
+        case .walking(let current, var then):
+            for project in owed where project != current && !then.contains(project) { then.append(project) }
+            walker = .walking(current, then: then)
+            return nil
+        }
+    }
+
+    /// Walks projects on `measureQueue`, one at a time, and hands each size to the book.
+    private func startWalker(_ first: String) {
         measureQueue.async { [weak self] in
             guard let self else { return }
-            let started = Date().timeIntervalSince1970
-            let bytes = self.measure(project)
-            let took = Date().timeIntervalSince1970 - started
-            fputs("loadmon: measured \(project): \(bytes.map { Format.bytes($0) } ?? "failed") in \(String(format: "%.1f", took)) s\n", stderr)
-            let config = self.configFile.config.profiles
-            self.lock.lock()
-            let step = self.profiles.measured(project, bytes: bytes, startedAt: started, config: config)
-            self.lock.unlock()
-            if !step.completed.isEmpty { self.persistRuns(step.completed) }
-            for next in step.measure { self.startMeasure(next) }
+            var project = first
+            while true {
+                let started = Date().timeIntervalSince1970
+                let bytes = self.measure(project)
+                let took = Date().timeIntervalSince1970 - started
+                fputs("loadmon: measured \(project): \(bytes.map { Format.bytes($0) } ?? "failed") in \(String(format: "%.1f", took)) s\n", stderr)
+                let config = self.configFile.config.profiles
+                self.lock.lock()
+                let step = self.profiles.measured(project, bytes: bytes, startedAt: started, config: config)
+                var next: String?
+                if case .walking(_, var then) = self.walker {
+                    for again in step.measure where !then.contains(again) { then.append(again) }
+                    if !then.isEmpty { next = then.removeFirst() }
+                    self.walker = next.map { .walking($0, then: then) } ?? .idle
+                } else {
+                    self.walker = .idle
+                }
+                self.lock.unlock()
+                if !step.completed.isEmpty { self.persistRuns(step.completed) }
+                guard let next else { return }
+                project = next
+            }
         }
     }
 
@@ -448,7 +482,7 @@ public final class Detector: @unchecked Sendable {
         let projects = names.map { project in
             ProjectSnapshot(project: project, workloads: projectMembers[project] ?? [],
                             envelope: profiles.envelope(project, config: config),
-                            runs: profiles.runs[project] ?? [], active: profiles.active[project],
+                            runs: profiles.runs[project] ?? [], active: profiles.phase(project).run,
                             settling: profiles.settling[project], size: profiles.sizes[project],
                             alert: profiles.alerts[project], writtenHourBytes: profiles.writtenHour(project))
         }
