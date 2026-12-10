@@ -403,7 +403,10 @@ extension DaemonAPI {
         let requested: Double
         if query.keys.contains("at") {
             guard let value = query["at"].flatMap(Double.init), value.isFinite else { return LoadmonAPI.badRequest("bad at") }
-            if let sample = daemon.graphSample(nearest: value, now: now, within: DaemonAPI.ringWindow) {
+            // The graph history is restored from the database at startup, but the rings start
+            // empty, so a moment before this run began is read from the stored minute instead.
+            if value >= daemon.snapshot().started,
+               let sample = daemon.graphSample(nearest: value, now: now, within: DaemonAPI.ringWindow) {
                 instant = sample
                 requested = sample.elapsed
             } else {
