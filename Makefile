@@ -7,11 +7,14 @@ build:
 # is not a pass, so the gate sets LOADMON_JOURNEY itself; a bare `swift test` still skips them.
 test:
 	swift build
-	LOADMON_JOURNEY=1 swift test
+	swift test --skip LoadmonJourneyTests
+	$(MAKE) journey
 
+# Journeys run one at a time: each starts its own daemon and burners, and eighteen at once on a
+# loaded host starve one another rather than test the product (🎯T2.11).
 journey:
 	swift build
-	LOADMON_JOURNEY=1 swift test --filter LoadmonJourneyTests
+	LOADMON_JOURNEY=1 swift test --filter LoadmonJourneyTests --no-parallel
 
 app: build
 	set -e; \
