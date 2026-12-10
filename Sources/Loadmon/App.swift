@@ -323,8 +323,10 @@ final class DashboardModel: ObservableObject {
     @Published var culpritInstant = false
     /// Unix time held by a click. While set, leaving the graph does not return to the present.
     @Published var pinnedAt: Double?
-    /// The pointer is older than the rings. The list says it cannot follow.
+    /// The pointer is off the graph. The list says it cannot follow.
     @Published var culpritUnavailable = false
+    /// The daemon has no stored rows for the sample under the pointer (🎯T65).
+    @Published var culpritNoRows = false
     /// Combined state of the persistent root probe (`SMAppService`) and daemon connection.
     @Published var systemProbeState: SystemProbeState = .disabled
     @Published var culpritWindow = CulpritWindow.initial {
@@ -526,6 +528,7 @@ final class DashboardModel: ObservableObject {
         // A pinned sample ignores the pointer. Skip the publish so moving across the graph does not redraw.
         guard next != pointer else { return }
         let sampleChanged = next.scrubAt != scrubAt || next.unavailable != culpritUnavailable
+        if next.scrubAt != scrubAt { culpritNoRows = false }
         pinnedAt = next.pinnedAt
         scrubAt = next.scrubAt
         culpritUnavailable = next.unavailable
@@ -545,7 +548,7 @@ final class DashboardModel: ObservableObject {
         let window = culpritWindow
         let at = scrubAt
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let report = DaemonClient.culprits(window: window, limit: CulpritWindow.rows, at: at)
+            let reply = DaemonClient.culpritsReply(window: window, limit: CulpritWindow.rows, at: at)
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.culpritFetch = false
@@ -554,9 +557,15 @@ final class DashboardModel: ObservableObject {
                     self.refreshCulprits()
                     return
                 }
-                if let report {
+                switch reply {
+                case .report(let report):
                     self.culprits = report
                     self.culpritInstant = at != nil
+                    self.culpritNoRows = false
+                case .noStoredRows:
+                    self.culpritNoRows = at != nil
+                case .failed:
+                    break
                 }
             }
         }
@@ -972,6 +981,7 @@ final class DashboardModel: ObservableObject {
             scrubAt = nil
             pinnedAt = nil
             culpritUnavailable = false
+            culpritNoRows = false
             culpritInstant = false
             return
         }
@@ -1037,7 +1047,7 @@ struct Dashboard: View {
                     case .culprits:
                         CulpritsView(report: model.culprits, window: $model.culpritWindow, home: model.home,
                                      instant: model.culpritInstant, pinnedAt: model.pinnedAt,
-                                     unavailable: model.culpritUnavailable,
+                                     unavailable: model.culpritUnavailable || model.culpritNoRows,
                                      rootProbe: model.reading?.rootProbe ?? false, inspectIncidents: onInspectIncidents)
                     case .processes:
                         processSection

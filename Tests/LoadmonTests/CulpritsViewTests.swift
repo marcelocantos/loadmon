@@ -200,12 +200,18 @@ private func render(_ report: CulpritReport?, expanded: Set<String> = [], width:
     #expect(text.contains("/work/example"))
 }
 
-@Test func aHoverSnapsToAFiveSecondSampleInsideTheHour() {
+@Test func aHoverSnapsToAFiveSecondSampleInsideTheHourAndAMinuteBeyondIt() throws {
     let now = 1_800_000_000.0
     #expect(CulpritScrub.instant(age: 0, now: now) == now)
     #expect(CulpritScrub.instant(age: 2, now: now) == now)
     #expect(CulpritScrub.instant(age: 3, now: now) == now - 5)
-    #expect(CulpritScrub.instant(age: CulpritScrub.horizon, now: now) == now - CulpritScrub.horizon)
+    #expect(CulpritScrub.instant(age: CulpritScrub.ringHorizon, now: now) == now - CulpritScrub.ringHorizon)
+    // Past the rings the daemon has minute rows: the sample is the start of the minute under the pointer.
+    let threeDays = 3 * 86_400.0
+    let minute = try #require(CulpritScrub.instant(age: threeDays, now: now + 17))
+    #expect(minute.truncatingRemainder(dividingBy: 60) == 0)
+    #expect(minute <= now + 17 - threeDays && minute > now + 17 - threeDays - 60)
+    #expect(CulpritScrub.instant(age: CulpritScrub.horizon, now: now) != nil)
     #expect(CulpritScrub.instant(age: CulpritScrub.horizon + 1, now: now) == nil)
     #expect(CulpritScrub.instant(age: .infinity, now: now) == nil)
 }
@@ -217,6 +223,12 @@ private func render(_ report: CulpritReport?, expanded: Set<String> = [], width:
     state = CulpritPin.hover(age: 12, now: now, state: state)
     #expect(state.pinnedAt == nil)
     #expect(state.scrubAt == now - 10)
+
+    // An old moment is a sample too, not an "unavailable" pointer.
+    state = CulpritPin.hover(age: 2 * 86_400, now: now, state: state)
+    #expect(state.scrubAt == CulpritScrub.instant(age: 2 * 86_400, now: now))
+    #expect(!state.unavailable)
+    state = CulpritPin.hover(age: 12, now: now, state: state)
     #expect(!state.unavailable)
 
     state = CulpritPin.hover(age: nil, now: now, state: state)
@@ -238,6 +250,16 @@ private func render(_ report: CulpritReport?, expanded: Set<String> = [], width:
     #expect(!state.unavailable)
     state = CulpritPin.hover(age: nil, now: now, state: state)
     #expect(state == CulpritPin.State())
+
+    // A click on a three-day-old moment holds that minute.
+    state = CulpritPin.click(age: 3 * 86_400, now: now, state: state)
+    let old = CulpritScrub.instant(age: 3 * 86_400, now: now)
+    #expect(old != nil)
+    #expect(state.pinnedAt == old)
+    #expect(state.scrubAt == old)
+    state = CulpritPin.click(age: 3 * 86_400, now: now, state: state)
+    #expect(state.pinnedAt == nil)
+    state = CulpritPin.hover(age: nil, now: now, state: state)
 
     state = CulpritPin.click(age: CulpritScrub.horizon + 1, now: now, state: state)
     #expect(state.pinnedAt == nil)

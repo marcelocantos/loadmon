@@ -618,6 +618,44 @@ public final class Database: @unchecked Sendable {
         return out
     }
 
+    /// One process's use over a span of stored minute rows (🎯T65).
+    public struct StoredProcessTotals: Equatable, Sendable {
+        public var workload: String
+        public var pid: Int64
+        public var name: String
+        public var cwd: String
+        public var cpuMs: Int64
+        public var reapedMs: Int64
+        public var memMB: Int64
+        public var writtenKB: Int64
+    }
+
+    /// Every process's totals from the minute rows in `[from, to)`, with its workload's key.
+    public func processTotals(from: Int64, to: Int64) -> [StoredProcessTotals] {
+        var out: [StoredProcessTotals] = []
+        read { db in
+            try db.run(
+                """
+                SELECT workload.key, proc.pid, name.value, cwd.value,
+                       sum(series.cpu_ms), sum(series.reaped_ms), max(series.mem_mb), sum(series.written_kb)
+                FROM proc_1m AS series
+                JOIN proc ON proc.id = series.proc_id
+                JOIN workload ON workload.id = proc.workload_id
+                JOIN text_value AS name ON name.id = proc.name_id
+                JOIN text_value AS cwd ON cwd.id = proc.cwd_id
+                WHERE series.ts >= ? AND series.ts < ?
+                GROUP BY series.proc_id
+                """,
+                [.int(from), .int(to)]
+            ) { row in
+                out.append(StoredProcessTotals(workload: row.text(0), pid: row.int(1), name: row.text(2), cwd: row.text(3),
+                                               cpuMs: row.int(4), reapedMs: row.int(5), memMB: row.int(6),
+                                               writtenKB: row.int(7)))
+            }
+        }
+        return out
+    }
+
     /// The free bytes of the first stored sample at or after `ts`, and its time.
     /// The first stored sample at or after `ts` with a free-space reading: free bytes, and the
     /// swap figures taken at the same tick (allocated is nil in rows from before schema 7).

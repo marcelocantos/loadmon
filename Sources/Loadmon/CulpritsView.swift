@@ -14,14 +14,19 @@ enum CulpritWindow {
     static let rows = 12
 }
 
-/// Where a graph hover lands in the culprit list. The rings keep an hour of ticks.
+/// Where a graph hover lands in the culprit list. The rings keep an hour of five-second ticks;
+/// past that the daemon answers from stored minute rows, as far back as the graph goes (🎯T65).
 enum CulpritScrub {
-    static let horizon = 3600.0
+    static let ringHorizon = 3600.0
+    static let minute = 60.0
+    static let horizon = TimeScale.distantAge
 
-    /// Unix time of the 5-second sample under a hover, or nil when `age` is outside the rings.
+    /// Unix time of the sample under a hover: the 5-second tick inside the rings, the start of the
+    /// minute beyond them, or nil when `age` is off the graph.
     static func instant(age: Double, now: Double) -> Double? {
         guard age.isFinite, age >= 0, age <= horizon else { return nil }
-        return ((now - age) / TimeScale.interval).rounded() * TimeScale.interval
+        if age <= ringHorizon { return ((now - age) / TimeScale.interval).rounded() * TimeScale.interval }
+        return ((now - age) / minute).rounded(.down) * minute
     }
 }
 
@@ -90,7 +95,7 @@ struct CulpritsView: View {
     var instant = false
     /// Unix time of a click-held sample. Nil while the list follows the pointer or the present.
     var pinnedAt: Double?
-    /// The pointer is older than the rings. The list cannot follow it.
+    /// The sample under the pointer has no stored rows. The list cannot follow it.
     var unavailable = false
     /// True while the optional root probe (`loadmond`) is connected to the daemon.
     var rootProbe = false
@@ -121,7 +126,7 @@ struct CulpritsView: View {
         VStack(alignment: .leading, spacing: 8) {
             WrapLayout(horizontalSpacing: 6, verticalSpacing: 6) {
                 if unavailable {
-                    Text("Culprits are kept for the last hour.")
+                    Text("No stored rows for this moment.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .padding(.leading, 4)
@@ -131,7 +136,7 @@ struct CulpritsView: View {
                         .foregroundStyle(.secondary)
                         .padding(.leading, 4)
                 } else if instant {
-                    Text("This sample")
+                    Text(report?.resolution == CulpritReport.minuteResolution ? "This minute" : "This sample")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .padding(.leading, 4)

@@ -74,17 +74,37 @@ public enum DaemonClient {
     /// What is straining the machine over the last `window` seconds, and which workloads do it.
     /// `at` asks for the one sample nearest that unix time instead of the window.
     public static func culprits(window: Double, limit: Int, at: Double? = nil) -> CulpritReport? {
+        if case .report(let report) = culpritsReply(window: window, limit: limit, at: at) { return report }
+        return nil
+    }
+
+    /// What `/v1/culprits` answered. A moment the daemon stores nothing for is not a failure (🎯T65).
+    public enum CulpritsReply: Equatable, Sendable {
+        case report(CulpritReport)
+        case noStoredRows
+        case failed
+    }
+
+    public static func culpritsReply(window: Double, limit: Int, at: Double? = nil) -> CulpritsReply {
         var path = "/v1/culprits?window=\(Int(window))&limit=\(limit)"
         if let at { path += "&at=\(Int(at.rounded()))" }
-        guard let body = data(path) else { return nil }
+        let (status, body) = response(path)
+        if status == 404 { return .noStoredRows }
+        guard status == 200, let body else { return .failed }
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
-        return try? decoder.decode(CulpritReport.self, from: body)
+        return (try? decoder.decode(CulpritReport.self, from: body)).map(CulpritsReply.report) ?? .failed
     }
 
     /// The body of a 200 reply at `path`, or nil on any failure.
     public static func data(_ path: String) -> Data? {
-        guard let url = URL(string: base + path) else { return nil }
+        let (status, body) = response(path)
+        return status == 200 ? body : nil
+    }
+
+    /// The status (0 when there was no reply) and body of a GET at `path`.
+    static func response(_ path: String) -> (status: Int, body: Data?) {
+        guard let url = URL(string: base + path) else { return (0, nil) }
         var request = URLRequest(url: url, timeoutInterval: timeout)
         request.httpMethod = "GET"
         let done = DispatchSemaphore(value: 0)
@@ -95,8 +115,8 @@ public enum DaemonClient {
             status = (response as? HTTPURLResponse)?.statusCode ?? 0
             done.signal()
         }.resume()
-        guard done.wait(timeout: .now() + timeout) == .success, status == 200, let body else { return nil }
-        return body
+        guard done.wait(timeout: .now() + timeout) == .success else { return (0, nil) }
+        return (status, body)
     }
 
     /// Nil when the daemon does not answer, has no sample yet, or speaks another API version.

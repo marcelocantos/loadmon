@@ -930,5 +930,72 @@ func memoryAndRateUnitsAgreeAcrossAPIConsumers(elapsed: Double) throws {
     #expect(abs((late.workloads.first?.load.cores ?? -1) - 1) < 1e-6)
 
     #expect(api.reply(method: "GET", target: "/v1/culprits?at=nope", now: now).status == 400)
-    #expect(api.reply(method: "GET", target: "/v1/culprits?at=\(Int(fixture.start - 4000))", now: now).status == 400)
+    // Nothing is stored for that minute, and it is not a sample in the rings.
+    #expect(api.reply(method: "GET", target: "/v1/culprits?at=\(Int(fixture.start - 4000))", now: now).status == 404)
+}
+
+/// 🎯T65: a hover on the 7-day graph lists culprits from the stored minute rows once the rings have let go.
+@Test func culpritsAtAnOlderMomentComeFromTheStoredMinute() throws {
+    let fixture = try SamplerFixture()
+    defer { fixture.close() }
+    fixture.tick(0)
+    fixture.kernel.burn(fixture.pid, 30_000_000_000)
+    fixture.kernel.procs[fixture.pid]!.written = 30 << 20
+    fixture.tick(30)
+    fixture.kernel.burn(fixture.pid, 6_000_000_000)
+    fixture.tick(60)
+    fixture.tick(65)
+
+    func decode(_ reply: APIReply) throws -> CulpritReport {
+        #expect(reply.status == 200)
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try decoder.decode(CulpritReport.self, from: reply.body)
+    }
+
+    // Inside the rings: the nearest five-second sample, as before.
+    let live = DaemonAPI(daemon: fixture.daemon, disk: { nil })
+    let ring = try decode(live.reply(method: "GET", target: "/v1/culprits?at=\(Int(fixture.start + 30))&limit=1",
+                                      now: fixture.start + 65))
+    #expect(ring.resolution == CulpritReport.ringResolution)
+    #expect(ring.machine.seconds == 30)
+
+    // Stopping writes the folded minute; a daemon opened later has only rows for it.
+    fixture.stop()
+    // The first daemon's writer lease can take a moment to free (EAGAIN), so wait for it briefly.
+    var successor: Daemon?
+    for _ in 0..<100 where successor == nil {
+        successor = try? Daemon(options: fixture.daemon.options)
+        if successor == nil { Thread.sleep(forTimeInterval: 0.02) }
+    }
+    let reopened = try #require(successor)
+    defer { reopened.stop() }
+    let api = DaemonAPI(daemon: reopened, disk: { nil })
+    let day = 86_400.0
+    let now = fixture.start + 3 * day
+
+    // Three days on, a moment inside that minute is answered from its stored rows.
+    let stored = try decode(api.reply(method: "GET", target: "/v1/culprits?at=\(Int(fixture.start + 41))&limit=5", now: now))
+    #expect(stored.resolution == CulpritReport.minuteResolution)
+    #expect(stored.machine.seconds == 60)
+    let top = try #require(stored.workloads.first)
+    #expect(top.load.key == "svc:worker")
+    #expect(top.load.kind == "svc")
+    // 36 s of CPU over the minute.
+    #expect(abs(top.load.cores - 36.0 / 60) < 1e-6)
+    let process = try #require(top.processes.first)
+    #expect(process.pid == Int(fixture.pid))
+    #expect(process.name == "worker")
+    #expect(!process.live)
+    #expect(abs(process.cores - top.load.cores) < 1e-6)
+
+    // A minute nothing was stored for has no rows.
+    let empty = api.reply(method: "GET", target: "/v1/culprits?at=\(Int(fixture.start + 2 * 3600))", now: now)
+    #expect(empty.status == 404)
+    #expect(String(decoding: empty.body, as: UTF8.self).contains("no stored rows"))
+
+    // Past the 7 days the graph shows, even where rows exist, there is nothing to answer from.
+    let late = api.reply(method: "GET", target: "/v1/culprits?at=\(Int(fixture.start + 41))",
+                         now: fixture.start + 8 * day)
+    #expect(late.status == 404)
 }
