@@ -278,15 +278,34 @@ public final class Database: @unchecked Sendable {
             rows += 1
         }
         for proc in batch.procs {
+            var generationID: Int64?
+            if let generation = proc.generation {
+                try writer.run(
+                    """
+                    INSERT INTO exe_gen (dev, ino, size, mtime_ns, cdhash, first_seen, last_seen)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (dev, ino, size, mtime_ns) DO UPDATE SET
+                        cdhash = coalesce(exe_gen.cdhash, excluded.cdhash),
+                        first_seen = min(exe_gen.first_seen, excluded.first_seen),
+                        last_seen = max(exe_gen.last_seen, excluded.last_seen)
+                    """,
+                    [.int(generation.dev), .int(generation.ino), .int(generation.size), .int(generation.mtimeNs),
+                     generation.cdhash.map { .text($0) } ?? .null, .int(proc.firstSeen), .int(proc.firstSeen)]
+                )
+                generationID = try writer.scalarInt(
+                    "SELECT id FROM exe_gen WHERE dev = ? AND ino = ? AND size = ? AND mtime_ns = ?",
+                    [.int(generation.dev), .int(generation.ino), .int(generation.size), .int(generation.mtimeNs)])
+                rows += 1
+            }
             try writer.run(
                 """
-                INSERT INTO proc (id, pid, start_us, parent_id, workload_id, uid, name_id, exe_id, cwd_id, first_seen)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO proc (id, pid, start_us, parent_id, workload_id, uid, name_id, exe_id, cwd_id, first_seen, gen_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (start_us, pid) DO NOTHING
                 """,
                 [.int(proc.id), .int(proc.proc.pid), .int(proc.proc.startUs), .optionalInt(proc.parentID),
                  .int(proc.workloadID), .int(proc.uid), .int(try textID(proc.name)), .int(try textID(proc.exe)),
-                 .int(try textID(proc.cwd)), .int(proc.firstSeen)]
+                 .int(try textID(proc.cwd)), .int(proc.firstSeen), .optionalInt(generationID)]
             )
             rows += 1
         }
@@ -371,6 +390,12 @@ public final class Database: @unchecked Sendable {
           AND NOT EXISTS (SELECT 1 FROM proc AS child WHERE child.parent_id = proc.id AND child.ended IS NULL)
         """
 
+    /// Drops file generations no process row refers to (schema step fifteen indexes the lookup).
+    static let pruneGenerations = """
+        DELETE FROM exe_gen
+        WHERE NOT EXISTS (SELECT 1 FROM proc WHERE proc.gen_id = exe_gen.id)
+        """
+
     /// Drops text values no process names. Its lookups and the foreign-key checks on
     /// deletion search indexes (schema step nine); the same rule as `pruneEndedProcs`.
     static let pruneTextValues = """
@@ -453,6 +478,7 @@ public final class Database: @unchecked Sendable {
         try writer.transaction {
             try writer.run(Database.pruneEndedProcs, [.int(now - Retention.executableHistory)])
         }
+        try writer.transaction { try writer.run(Database.pruneGenerations) }
         try writer.transaction { try writer.run(Database.pruneTextValues) }
         textIDs.removeAll()
         try writer.exec("PRAGMA optimize")
@@ -541,28 +567,118 @@ public final class Database: @unchecked Sendable {
         return (Array(rows.prefix(limit)), rows.count > limit)
     }
 
+    /// Slash-delimited SQL filter for one path or the tree under it, in SQLite's BINARY collation.
+    private static func pathFilter(_ paths: [String], root: Bool) -> (sql: String, args: [SQLValue]) {
+        var clauses: [String] = []
+        var args: [SQLValue] = []
+        for path in paths {
+            if root {
+                let prefix = path.hasSuffix("/") ? String(path.dropLast()) : path
+                clauses.append("(exe.value = ? OR (exe.value >= ? AND exe.value < ?))")
+                args += [.text(prefix), .text(prefix + "/"), .text(prefix + "0")]
+            } else {
+                clauses.append("exe.value = ?")
+                args.append(.text(path))
+            }
+        }
+        return ("(" + (clauses.isEmpty ? "0" : clauses.joined(separator: " OR ")) + ")", args)
+    }
+
     /// First observations only. NULL ended is not proof the process still exists.
-    func executableLives(path: String, root: Bool, since: Int64, until: Int64,
+    func executableLives(paths: [String], root: Bool, since: Int64, until: Int64,
                          limit: Int) -> (rows: [[String: Any]], truncated: Bool)? {
         var result: (rows: [[String: Any]], truncated: Bool)?
+        let (filter, args) = Self.pathFilter(paths, root: root)
         read { db in
             var rows: [[String: Any]] = []
-            let prefix = path.hasSuffix("/") ? String(path.dropLast()) : path
-            // The range includes only slash-delimited children in SQLite's BINARY collation.
-            let filter = root ? "(exe.value = ? OR (exe.value >= ? AND exe.value < ?))" : "exe.value = ?"
-            let paths: [SQLValue] = root ? [.text(prefix), .text(prefix + "/"), .text(prefix + "0")] : [.text(path)]
             try db.run("""
-                SELECT p.pid, p.start_us, p.first_seen, p.ended, exe.value
+                SELECT p.pid, p.start_us, p.first_seen, p.ended, exe.value, p.gen_id
                 FROM text_value AS exe JOIN proc AS p ON p.exe_id = exe.id
                 WHERE \(filter) AND p.first_seen >= ? AND p.first_seen <= ?
                 ORDER BY p.first_seen DESC, p.id DESC LIMIT ?
-                """, paths + [.int(since), .int(until), .int(limit + 1)]) { row in
+                """, args + [.int(since), .int(until), .int(limit + 1)]) { row in
                 let process = ProcID(pid: Int32(truncatingIfNeeded: row.int(0)), startUs: UInt64(row.int(1)))
                 rows.append([
                     "id": process.key.text, "pid": process.pid, "executable": row.text(4),
                     "started_at": Double(process.startUs) / 1e6, "first_observed_at": row.int(2),
                     "first_missing_at_or_restart": row.isNull(3) ? NSNull() as Any : row.int(3),
+                    "generation_id": row.isNull(5) ? NSNull() as Any : row.int(5),
                 ])
+            }
+            result = (Array(rows.prefix(limit)), rows.count > limit)
+        }
+        return result
+    }
+
+    struct GenerationSummary {
+        /// Exact counts over the window, whatever the item limit.
+        var observations = 0
+        var withGeneration = 0
+        var distinctGenerations = 0
+        var distinctPaths = 0
+        var items: [(path: String, id: Int64?, generation: FileGeneration?, count: Int, firstObserved: Int64,
+                     lastObserved: Int64)] = []
+        var truncated = false
+    }
+
+    /// Process observations grouped by path and file generation, oldest generation of a path first.
+    /// Rows without a generation (collected before generations, or the file could not be read) group
+    /// under a nil id.
+    func executableGenerations(paths: [String], root: Bool, since: Int64, until: Int64, limit: Int) -> GenerationSummary? {
+        var summary: GenerationSummary?
+        let (filter, args) = Self.pathFilter(paths, root: root)
+        read { db in
+            var out = GenerationSummary()
+            let window: [SQLValue] = [.int(since), .int(until)]
+            try db.run("""
+                SELECT count(*), count(p.gen_id), count(DISTINCT p.gen_id), count(DISTINCT p.exe_id)
+                FROM text_value AS exe JOIN proc AS p ON p.exe_id = exe.id
+                WHERE \(filter) AND p.first_seen >= ? AND p.first_seen <= ?
+                """, args + window) { row in
+                out.observations = Int(row.int(0))
+                out.withGeneration = Int(row.int(1))
+                out.distinctGenerations = Int(row.int(2))
+                out.distinctPaths = Int(row.int(3))
+            }
+            try db.run("""
+                SELECT exe.value, g.id, g.dev, g.ino, g.size, g.mtime_ns, g.cdhash,
+                       count(*), min(p.first_seen), max(p.first_seen)
+                FROM text_value AS exe JOIN proc AS p ON p.exe_id = exe.id
+                LEFT JOIN exe_gen AS g ON g.id = p.gen_id
+                WHERE \(filter) AND p.first_seen >= ? AND p.first_seen <= ?
+                GROUP BY exe.value, g.id
+                ORDER BY exe.value, min(p.first_seen), g.id
+                LIMIT ?
+                """, args + window + [.int(limit + 1)]) { row in
+                let generation: FileGeneration? = row.isNull(1) ? nil : FileGeneration(
+                    dev: row.int(2), ino: row.int(3), size: row.int(4), mtimeNs: row.int(5),
+                    cdhash: row.isNull(6) ? nil : row.text(6))
+                out.items.append((row.text(0), row.isNull(1) ? nil : row.int(1), generation,
+                                  Int(row.int(7)), row.int(8), row.int(9)))
+            }
+            out.truncated = out.items.count > limit
+            out.items = Array(out.items.prefix(limit))
+            summary = out
+        }
+        return summary
+    }
+
+    /// Observed lifetimes overlapping the window, for forecasting. `ended` is nil while the process
+    /// was last seen alive or its end was lost to a restart.
+    func executableIntervals(paths: [String], root: Bool, since: Int64, until: Int64,
+                             limit: Int) -> (rows: [(id: ProcID, first: Int64, ended: Int64?)], truncated: Bool)? {
+        var result: (rows: [(id: ProcID, first: Int64, ended: Int64?)], truncated: Bool)?
+        let (filter, args) = Self.pathFilter(paths, root: root)
+        read { db in
+            var rows: [(id: ProcID, first: Int64, ended: Int64?)] = []
+            try db.run("""
+                SELECT p.pid, p.start_us, p.first_seen, p.ended
+                FROM text_value AS exe JOIN proc AS p ON p.exe_id = exe.id
+                WHERE \(filter) AND p.first_seen <= ? AND (p.ended IS NULL OR p.ended >= ?)
+                ORDER BY p.first_seen DESC, p.id DESC LIMIT ?
+                """, args + [.int(until), .int(since), .int(limit + 1)]) { row in
+                rows.append((ProcID(pid: Int32(truncatingIfNeeded: row.int(0)), startUs: UInt64(row.int(1))),
+                             row.int(2), row.isNull(3) ? nil : row.int(3)))
             }
             result = (Array(rows.prefix(limit)), rows.count > limit)
         }
@@ -909,6 +1025,41 @@ public final class Database: @unchecked Sendable {
         defer { writeLock.unlock() }
         try writer.run("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
                        [.text(key), .text(value)])
+    }
+
+    // MARK: Executable history coverage (🎯T50)
+
+    private static let historyRootKey = "exe_history_root:"
+
+    /// Records when each configured history root began being collected. A root dropped from the
+    /// configuration forgets its start, so adding it back again starts a new coverage period.
+    public func syncHistoryRoots(_ roots: [String], now: Int64) throws {
+        writeLock.lock()
+        defer { writeLock.unlock() }
+        var known: [String: Int64] = [:]
+        try writer.run("SELECT key, value FROM meta WHERE key LIKE 'exe_history_root:%'") { row in
+            known[String(row.text(0).dropFirst(Self.historyRootKey.count))] = Int64(row.text(1))
+        }
+        try writer.transaction {
+            for (root, _) in known where !roots.contains(root) {
+                try writer.run("DELETE FROM meta WHERE key = ?", [.text(Self.historyRootKey + root)])
+            }
+            for root in roots where known[root] == nil {
+                try writer.run("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO NOTHING",
+                               [.text(Self.historyRootKey + root), .text(String(now))])
+            }
+        }
+    }
+
+    /// Root path to the time collection of it began, as of the last `syncHistoryRoots`.
+    func historyRootStarts() -> [String: Int64] {
+        writeLock.lock()
+        defer { writeLock.unlock() }
+        var known: [String: Int64] = [:]
+        try? writer.run("SELECT key, value FROM meta WHERE key LIKE 'exe_history_root:%'") { row in
+            known[String(row.text(0).dropFirst(Self.historyRootKey.count))] = Int64(row.text(1))
+        }
+        return known
     }
 
     public func insertRuns(_ runs: [ProjectRun]) throws {

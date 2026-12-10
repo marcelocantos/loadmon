@@ -279,6 +279,16 @@ extension FoldBatch {
             data.put(row.id)
             data.put(row.at)
         }
+        // File generations (🎯T50) trail the version 1 rows, so frames written before them still decode.
+        data.putRows(procs.filter { $0.generation != nil }) { data, row in
+            guard let generation = row.generation else { return }
+            data.put(row.id)
+            data.put(generation.dev)
+            data.put(generation.ino)
+            data.put(generation.size)
+            data.put(generation.mtimeNs)
+            data.put(generation.cdhash ?? "")
+        }
         return data
     }
 
@@ -362,6 +372,21 @@ extension FoldBatch {
                 id: try row.word(),
                 at: try row.word()
             )
+        }
+        if reader.offset < payload.count {
+            let generations: [(id: Int64, generation: FileGeneration)] = try reader.rows { row in
+                let id: Int64 = try row.word()
+                let dev: Int64 = try row.word()
+                let ino: Int64 = try row.word()
+                let size: Int64 = try row.word()
+                let mtime: Int64 = try row.word()
+                let hash = try row.string()
+                return (id, FileGeneration(dev: dev, ino: ino, size: size, mtimeNs: mtime,
+                                           cdhash: hash.isEmpty ? nil : hash))
+            }
+            for entry in generations {
+                if let index = procs.firstIndex(where: { $0.id == entry.id }) { procs[index].generation = entry.generation }
+            }
         }
         guard reader.offset == payload.count else { throw CaptureLog.Failure.invalidFrame }
     }

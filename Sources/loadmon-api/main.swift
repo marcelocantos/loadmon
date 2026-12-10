@@ -50,6 +50,34 @@ if CommandLine.arguments.contains("--help") || CommandLine.arguments.contains("-
         remote_port>`, because the peer accepts only loopback Host headers.
         /v1/overview is the one-call summary; /v1/workloads and
         /v1/incidents say who drives the load and what has been flagged.
+        /v1/executables/evidence assesses executable use for quiet upgrades. One call
+        takes up to eight scopes: exe.N=PATH (an exact executable; a symlink resolves),
+        root.N=DIR (everything under DIR, e.g. a keg root) or keg.N=FORMULA (every
+        installed version of a Homebrew formula under <prefix>/Cellar/FORMULA). Read
+        `fresh` and `stale_reason` first; a stale reply says nothing about now. Each
+        scope lists `instances` (live processes: id, pid, workload, `keg`
+        {formula, version, keg_root}, and `file_now`, whose `modified_after_start`
+        true means the file was replaced while the process kept running), `match_count`
+        and, for an exe scope, `file` (current file identity against the generation
+        last seen running). `coverage` names what is unknown: unresolved executable
+        paths (`unresolved_other_user_processes` of them belong to other users),
+        scripts, open files, mapped libraries, future starts. A scope with no instances
+        is not proof of no use. history_seconds=N adds persisted sampled lifetimes and
+        `history.generations` (per path: file generations by device, inode, size, mtime
+        and cdhash; `changed` and `changes[].kind` replaced_by_new_file or
+        rewritten_in_place; exact `observations`, `distinct_generations`, and
+        `observations_without_generation`), valid only where `history.collection` is
+        full and from `history.coverage_start`, i.e. under executable_history_roots.
+        schedule_minutes=N adds user LaunchAgent and crontab entries.
+        forecast_minutes=N (1-1440, with optional forecast_slot_minutes 5-120, default 15)
+        adds `forecast` per scope: `slots` classed quiet (no process in the same local
+        clock slot on at least 3 covered earlier days and none nominally scheduled), mixed,
+        busy or unknown; merged `candidate_windows`; `uncertainty` codes; and `replay`,
+        the same rule run at earlier origins and scored on what followed
+        (`predicted_quiet.hit_rate_lower_95`, `base_rate_quiet`, `assessment`
+        insufficient_evidence|weak|supported). A window is a candidate, not a promise:
+        use it only when assessment is supported, and recheck `instances` immediately
+        before upgrading. `loadmonctl executable-evidence --help` shows the flags.
         GET /v1 lists the rest.
         Run development builds with --data-dir and another --addr port. Never
         point a second daemon at the live data directory.

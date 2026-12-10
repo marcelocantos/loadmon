@@ -143,6 +143,8 @@ public final class Daemon: @unchecked Sendable {
     private var workloadIndexError: String?
     private var pendingHourlyAt: Int64?
     private var currentMinute: Int64?
+    /// The history roots last recorded with `Database.syncHistoryRoots`; nil before the first fold.
+    private var syncedHistoryRoots: [String]?
     private var currentHour: Int64?
     private var detailRequestedAt = 0.0
     private var previous: SystemReading?
@@ -316,7 +318,16 @@ public final class Daemon: @unchecked Sendable {
         })
     }
 
+    /// Records when collection of each history root began, once per configuration change.
+    private func syncHistoryRoots() {
+        let roots = configFile.config.executableHistoryRoots
+        guard roots != syncedHistoryRoots else { return }
+        syncedHistoryRoots = roots
+        try? database.syncHistoryRoots(roots, now: Int64(Date().timeIntervalSince1970))
+    }
+
     public func start() {
+        syncHistoryRoots()
         // Disk Arbitration can wait on devices. Keep its reads off the sampler.
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "loadmon-drive-occupancy", qos: .utility))
         timer.schedule(deadline: .now(), repeating: .seconds(60), leeway: .seconds(5))
@@ -908,6 +919,7 @@ public final class Daemon: @unchecked Sendable {
         var current = first
         repeat {
             let end = current + foldSeconds
+            syncHistoryRoots()
             ledgerLock.lock()
             let batch = ledger.fold(minute: current, until: Double(end),
                                     historyRoots: configFile.config.executableHistoryRoots)
