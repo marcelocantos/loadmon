@@ -286,6 +286,74 @@ let ms: UInt64 = 1_000_000
     #expect(h.byPid[1]?.reaped == 50 * ms)
 }
 
+@Test func anOrphanOutlivingItsParentInTheSameTickIsNotCountedTwice() {
+    // zsh -> sh -> cc. sh dies, cc outlives it by a moment, and launchd reaps cc,
+    // all between two ticks. cc's last known parent is sh, so its credit first travels
+    // towards zsh, whose counter never receives it.
+    let h = Harness()
+    h.spawn(10, parent: 1, name: "zsh")
+    h.tick()
+    h.spawn(11, parent: 10, name: "sh")
+    h.spawn(12, parent: 11, name: "cc")
+    h.kernel.burn(11, 10 * ms)
+    h.kernel.burn(12, 300 * ms)
+    h.tick()
+    h.kernel.burn(12, 40 * ms)
+    h.kernel.exitAndReap(11)
+    h.kernel.exitAndReap(12)
+    h.tick()
+    // Later genuine work zsh reaps must not be cancelled by the stale credit.
+    h.spawn(13, parent: 10)
+    h.kernel.burn(13, 500 * ms)
+    h.kernel.exitAndReap(13)
+    h.tick()
+    #expect(h.counted == h.kernel.burnt)
+    #expect(h.byPid[1]?.reaped == 40 * ms)
+    #expect(h.byPid[10]?.reaped == 500 * ms)
+}
+
+@Test func launchdDoesNotTakeACreditItsRealReaperClaims() {
+    // make -> sh -> cc all reaped up the chain, while launchd reaps an unrelated
+    // child it never saw in the same tick. make keeps its tails; launchd keeps its own.
+    let h = Harness()
+    h.spawn(10, parent: 1, name: "make")
+    h.tick()
+    h.spawn(11, parent: 10, name: "sh")
+    h.spawn(12, parent: 11, name: "cc")
+    h.kernel.burn(12, 300 * ms)
+    h.tick()
+    h.kernel.burn(12, 200 * ms)
+    h.kernel.exitAndReap(12)
+    h.kernel.exitAndReap(11)
+    h.spawn(20, parent: 1, name: "xpcservice")
+    h.kernel.burn(20, 700 * ms)
+    h.kernel.exitAndReap(20)
+    h.tick()
+    #expect(h.counted == h.kernel.burnt)
+    #expect(h.byPid[10]?.reaped == 200 * ms)
+    #expect(h.byPid[1]?.reaped == 700 * ms)
+}
+
+@Test func aChildOfAnUnmeasuredParentIsNotCountedTwiceWhenBothExit() {
+    // A measured child under a parent the daemon cannot read (another user's, no probe).
+    let h = Harness()
+    h.spawn(10, parent: 1, name: "zsh")
+    h.tick()
+    h.spawn(11, parent: 10, name: "sudo")
+    h.kernel.procs[11]!.readable = false
+    h.spawn(12, parent: 11, name: "cc")
+    h.kernel.burn(12, 300 * ms)
+    h.tick()
+    h.kernel.burn(12, 60 * ms)
+    h.kernel.burn(11, 20 * ms)
+    h.kernel.exitAndReap(12)
+    h.kernel.exitAndReap(11)
+    h.tick()
+    // sudo's own 20 ms was never measured and arrives as reaped CPU on zsh, with cc's tail.
+    #expect(h.counted == h.kernel.burnt)
+    #expect(h.byPid[10]?.reaped == 80 * ms)
+}
+
 @Test func aRestartDoesNotDumpAChildsPastOntoItsParent() {
     let h = Harness()
     h.kernel.spawn(10, parent: 1)

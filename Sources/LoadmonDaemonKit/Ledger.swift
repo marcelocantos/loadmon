@@ -141,6 +141,21 @@ extension TickUsage {
     }
 }
 
+/// CPU the ledger has already counted for a vanished process, waiting to be matched against
+/// the rise of its reaper's reaped-children counter (section 6.4). A reference, because one
+/// credit can wait on two reapers at once; whichever counter rises first consumes it.
+final class Credit {
+    var amount: UInt64
+    let at: Double
+    /// Also waiting on launchd, which reaps a child that outlives its parent.
+    var offeredToLaunchd = false
+
+    init(amount: UInt64, at: Double) {
+        self.amount = amount
+        self.at = at
+    }
+}
+
 final class Entry {
     let id: ProcID
     var uid: UInt32
@@ -174,7 +189,7 @@ final class Entry {
     var writtenTotal: UInt64 = 0
     var gpuTotal: UInt64?
     var netTotal: UInt64?
-    var pending: [(amount: UInt64, at: Double)] = []
+    var pending: [Credit] = []
     var usage = TickUsage()
     var minute = MinuteAcc()
     var dbID: Int64?
@@ -460,6 +475,9 @@ public final class Ledger {
     private var nextWorkloadID: Int64
     private var pendingEnded: [(id: Int64, at: Int64)] = []
 
+    /// The kernel re-parents an orphan to launchd, which then reaps it.
+    static let launchdPid: Int32 = 1
+
     public init(seed: LedgerSeed = LedgerSeed(), config: AttributionConfig = AttributionConfig()) {
         self.config = config
         openFromDB = seed.openProcs
@@ -625,41 +643,53 @@ public final class Ledger {
 
         // 4. Carry each vanished process's known CPU to the process that will reap it.
         vanished.sort { $1.id < $0.id }
-        var carried: [ProcID: UInt64] = [:]
+        let launchd = currentByPid[Ledger.launchdPid].flatMap { entries[$0] }.flatMap { $0.measured && !vanishedIDs.contains($0.id) ? $0 : nil }
+        var carried: [ProcID: [Credit]] = [:]
         for child in vanished {
-            let carry = child.lastTotal
-                &+ child.pending.reduce(0) { $0 &+ $1.amount }
-                &+ carried[child.id, default: 0]
-            guard child.measured, child.kparent > 0,
+            var credits = child.pending + carried[child.id, default: []]
+            if child.measured, child.lastTotal > 0 { credits.append(Credit(amount: child.lastTotal, at: now)) }
+            guard child.kparent > 0, !credits.isEmpty,
                   let reaper = reaperOf(child, live: currentByPid, vanished: vanished)
             else { continue }
             if vanishedIDs.contains(reaper) {
-                carried[reaper, default: 0] &+= carry
+                // Its parent died this tick too. It was reaped by that parent, whose own reaper's
+                // counter will include it, or it outlived the parent and launchd reaped it. Offer
+                // the credit to both; the counter that rises first consumes it.
+                for credit in credits where !credit.offeredToLaunchd {
+                    credit.offeredToLaunchd = true
+                    launchd?.pending.append(credit)
+                }
+                carried[reaper, default: []] += credits
             } else if let parent = entries[reaper], parent.measured {
-                parent.pending.append((carry, now))
+                parent.pending += parent === launchd ? credits.filter { !$0.offeredToLaunchd } : credits
             }
         }
 
-        // 5. Match pending credit against each live process's reaped-children rise.
+        // 5. Match pending credit against each live process's reaped-children rise. launchd goes
+        // last, so a credit it shares is consumed first by the reaper it most likely belongs to.
+        var reapers: [Entry] = []
+        reapers.reserveCapacity(listed.count)
         for proc in listed {
             let id = ProcID(pid: proc.pid, startUs: proc.startUs)
-            guard !vanishedIDs.contains(id), let entry = entries[id] else { continue }
+            guard !vanishedIDs.contains(id), let entry = entries[id], entry !== launchd else { continue }
+            reapers.append(entry)
+        }
+        if let launchd { reapers.append(launchd) }
+        for entry in reapers {
             var rise = entry.usage.reapedDelta
-            var reaped = rise
-            var index = 0
-            while rise > 0, index < entry.pending.count {
-                let take = min(rise, entry.pending[index].amount)
-                entry.pending[index].amount -= take
-                rise -= take
-                reaped -= take
-                if entry.pending[index].amount == 0 { index += 1 }
+            // Credits only this reaper can match go before those launchd may match instead.
+            for shared in [false, true] {
+                for credit in entry.pending where rise > 0 && credit.offeredToLaunchd == shared {
+                    let take = min(rise, credit.amount)
+                    credit.amount -= take
+                    rise -= take
+                }
             }
-            entry.pending.removeFirst(index)
+            // 6. Unmatched credit expires.
+            entry.pending.removeAll { $0.amount == 0 || now - $0.at > LedgerLimits.pendingSeconds }
             // A supervisor's unmatched reaped CPU could belong to any job.
             // Keep it in the machine's unobserved share instead of charging the supervisor.
-            entry.usage.reapedNs = reaped > 0 && config.orchestratorTag(in: entry.names) != nil ? 0 : reaped
-            // 6. Unmatched credit expires.
-            entry.pending.removeAll { now - $0.at > LedgerLimits.pendingSeconds }
+            entry.usage.reapedNs = rise > 0 && config.orchestratorTag(in: entry.names) != nil ? 0 : rise
         }
 
         for entry in vanished {

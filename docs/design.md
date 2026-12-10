@@ -247,6 +247,11 @@ network listener.
   - `version`: install time.
 - The daemon treats the probe as optional. With it, other users' processes
   gain metrics and disk writes gain `direct` confidence (section 16.5).
+- `kernel_task` (pid 0) is listed only in a tick whose sweep measured it.
+  Only root can read it, and on a busy build host it is 2 to 5 percent of all
+  CPU (memory compressor, I/O, interrupt threads). The sweep request is the
+  same `sweep` with pid 0 among the pids, so the installed probe needs no
+  change. It never becomes anyone's recorded parent (launchd's `ppid` is 0).
 
 ## 6. Process ledger
 
@@ -394,19 +399,25 @@ Each tick, in this order:
    (they were reaped between step 1 and step 2).
 
 4. For each C in V, deepest first (descending start_us):
-       carry(C) = C.last_total
-                + the sum of C's unmatched pending amounts
-                + the sum of carry(D) for D in V whose kparent was C
-   For each C in V whose kparent is a live measured process P (not in V):
-       append (carry(C), now) to P.pending
+       credits(C) = a new credit of C.last_total (if C was measured)
+                  + C's unmatched pending credits
+                  + credits(D) for every D in V whose kparent was C
+   If C's kparent is a live measured process P (not in V):
+       append credits(C) to P.pending
+   If C's kparent is itself in V, also append each of credits(C) to
+   launchd's pending, once: C was reaped either by its dying parent (and
+   reaches that parent's reaper) or, if it outlived the parent, by launchd.
+   A credit is one shared amount, so whichever counter consumes it first
+   takes it from both lists.
    A vanished process whose kparent is unmeasured or unknown contributes
    nothing. Pid 1 is no exception: when launchd is measured (phase 9) it is
    credited like any other reaper, and when it is not, the guard above
    drops the carry.
 
-5. For each live measured process P:
-       known       = min(reaped_delta, sum of P.pending amounts)
-       remove `known` from P.pending, oldest entries first
+5. For each live measured process P, launchd last:
+       known       = min(reaped_delta, sum of P.pending amounts), taken first
+                     from credits only P can match, oldest first, then from
+                     credits shared with launchd
        P.reaped_ns = reaped_delta - known
 
 6. Drop pending entries older than 60 seconds.
@@ -428,11 +439,17 @@ Why each part is there:
   same tick whichever was read first. A credit whose counter rise has not
   happened yet waits in `pending` for the next tick.
 
-Known bounded error: when a group kill makes a parent die before its
-child, launchd reaps the child, but the child's last known `kparent` was
-the dead parent, so its carry reaches a grandparent whose counter never
-receives it. That stale credit can cancel up to its own amount of genuine
-reaped CPU within 60 seconds: an undercount, never an overcount.
+A group kill can make a parent die before its child. launchd then reaps the
+child, but the child's last known `kparent` was the dead parent, so its credit
+travels towards a grandparent whose counter never receives it. Until
+2026-12-10 that double-counted: launchd's rise was unmatched, so the child's
+known CPU was counted again on launchd, and the stale credit later cancelled
+genuine reaped CPU of the grandparent (one tick on this host charged launchd
+112 s it had already counted). The shared credit of step 4 removes the double
+count. What remains is misattribution, never a gain or loss in the total: when
+the grandparent has genuine unmatched reaped CPU in the same window it can
+consume the orphan's credit before launchd does, so that much of its CPU is
+charged to launchd's workload instead.
 
 `reaped_ns` belongs to P's workload and is shown on P's row as "exited
 children". Disk I/O of unobserved children cannot be recovered this way;

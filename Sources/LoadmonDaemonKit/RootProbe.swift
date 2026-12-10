@@ -439,11 +439,17 @@ public final class ProbedProcessSource: ProcessSource, @unchecked Sendable {
     private var factsCache: [Int32: ProcFacts] = [:]
     private var foreignSeen: [ProcID: (kname: String, ticks: Int)] = [:]
     private var connectedState = false
+    static let kernelPid: Int32 = 0
+    /// kernel_task, pid 0. Only root can measure it, so it is listed only in a tick whose sweep
+    /// measured it: its CPU (VM compressor, I/O, interrupts) is several percent of a busy machine.
+    private let kernelTask: () -> KernelProc?
 
-    public init(local: ProcessSource = KernelProbe(), client: RootProbeClient? = nil, myUID: UInt32 = geteuid()) {
+    public init(local: ProcessSource = KernelProbe(), client: RootProbeClient? = nil, myUID: UInt32 = geteuid(),
+                kernelTask: (() -> KernelProc?)? = nil) {
         self.local = local
         self.client = client
         self.myUID = myUID
+        self.kernelTask = kernelTask ?? { KernelProbe.kinfo(ProbedProcessSource.kernelPid) }
     }
 
     public var isConnected: Bool {
@@ -453,7 +459,7 @@ public final class ProbedProcessSource: ProcessSource, @unchecked Sendable {
     }
 
     public func list() -> [KernelProc]? {
-        guard let procs = local.list() else { return nil }
+        guard var procs = local.list() else { return nil }
         var foreignPids: [Int32] = []
         var factTargets: [ProbeFactTarget] = []
         var liveForeign = Set<ProcID>()
@@ -482,6 +488,8 @@ public final class ProbedProcessSource: ProcessSource, @unchecked Sendable {
             return procs
         }
 
+        let kernel = procs.contains { $0.pid == ProbedProcessSource.kernelPid } ? nil : kernelTask()
+        if kernel != nil { foreignPids.append(ProbedProcessSource.kernelPid) }
         if let reply = client.sweep(pids: foreignPids, facts: factTargets) {
             var nextUsage: [Int32: ProcUsage] = [:]
             if let rawUsage = reply.usage {
@@ -511,6 +519,7 @@ public final class ProbedProcessSource: ProcessSource, @unchecked Sendable {
             }
             foreignSeen = updated
             lock.unlock()
+            if let kernel, nextUsage[ProbedProcessSource.kernelPid] != nil { procs.append(kernel) }
         } else {
             lock.lock()
             connectedState = false

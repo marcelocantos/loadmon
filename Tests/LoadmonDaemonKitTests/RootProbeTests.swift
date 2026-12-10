@@ -133,3 +133,47 @@ private func tempSocketPath(_ name: String) -> String {
     #expect(tickAfter.unmeasured == 1)
     #expect(tickAfter.processes.first { $0.id.pid == 50 }?.measured == false)
 }
+
+@Test func kernelTaskIsListedOnlyWhileTheProbeMeasuresIt() throws {
+    let path = tempSocketPath("kernel")
+    defer { try? FileManager.default.removeItem(atPath: (path as NSString).deletingLastPathComponent) }
+
+    let myUID: UInt32 = 501
+    let kernel = KernelProc(pid: 0, ppid: 0, uid: 0, startUs: 100_000, kname: "kernel_task")
+    let local = StubProcessSource()
+    local.procs = [
+        KernelProc(pid: 1, ppid: 0, uid: 0, startUs: 200_000, kname: "launchd"),
+        KernelProc(pid: 100, ppid: 1, uid: myUID, startUs: 1_000_000, kname: "myapp"),
+    ]
+    local.usages[100] = ProcUsage(ownNs: 0, childNs: 0, footprint: 0, readBytes: 0, writtenBytes: 0)
+    let root = StubProcessSource()
+    root.usages[1] = ProcUsage(ownNs: 0, childNs: 0, footprint: 0, readBytes: 0, writtenBytes: 0)
+    root.usages[0] = ProcUsage(ownNs: 4_000_000_000, childNs: 0, footprint: 0, readBytes: 0, writtenBytes: 0)
+
+    let client = RootProbeClient(socketPath: path, retryInterval: 0, timeoutSeconds: 2)
+    let source = ProbedProcessSource(local: local, client: client, myUID: myUID, kernelTask: { kernel })
+    let ledger = Ledger()
+
+    // No probe: nothing is added, so the daemon without the helper is unchanged.
+    let offline = try #require(ledger.tick(now: 100, elapsed: 5, source: source))
+    #expect(!offline.processes.contains { $0.id.pid == 0 })
+    #expect(ProbedProcessSource(local: local, myUID: myUID, kernelTask: { kernel }).list()?.contains { $0.pid == 0 } == false)
+
+    let server = RootProbeServer(socketPath: path, source: root, version: "test")
+    try server.start()
+    defer { server.stop() }
+    _ = try #require(ledger.tick(now: 105, elapsed: 5, source: source))
+    root.usages[0] = ProcUsage(ownNs: 6_500_000_000, childNs: 0, footprint: 0, readBytes: 0, writtenBytes: 0)
+    let online = try #require(ledger.tick(now: 110, elapsed: 5, source: source))
+    let task = try #require(online.processes.first { $0.id.pid == 0 })
+    #expect(task.measured)
+    #expect(task.usage.cpuNs == 2_500_000_000)
+    // launchd's parent stays unset: pid 0 is never anyone's recorded parent.
+    #expect(online.processes.first { $0.id.pid == 1 }?.parent == nil)
+
+    // A probe that cannot read it leaves it out rather than listing it unmeasured.
+    root.usages[0] = nil
+    let unread = try #require(ledger.tick(now: 115, elapsed: 5, source: source))
+    #expect(!unread.processes.contains { $0.id.pid == 0 })
+    #expect(unread.unmeasured == 0)
+}
