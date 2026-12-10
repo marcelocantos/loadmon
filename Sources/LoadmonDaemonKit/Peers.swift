@@ -199,12 +199,11 @@ public final class PeerTunnels: @unchecked Sendable {
                 let ran = now - tunnel.startedAt
                 tunnel.lastError = PeerTunnels.lastLine(tunnel.errors) ?? "ssh exited with status \(process.terminationStatus)"
                 tunnel.errors = Data()
-                tunnel.backoff = ran >= PeerTunnels.steadySeconds
-                    ? PeerTunnels.firstRetrySeconds
-                    : min(PeerTunnels.maxRetrySeconds, tunnel.backoff * 2)
+                if ran >= PeerTunnels.steadySeconds { tunnel.backoff = PeerTunnels.firstRetrySeconds }
                 tunnel.retryAt = now + tunnel.backoff
-                tunnel.process = nil
                 fputs("loadmon: peer \(peer.id): \(tunnel.lastError ?? ""); retrying in \(Int(tunnel.backoff)) s\n", stderr)
+                tunnel.backoff = min(PeerTunnels.maxRetrySeconds, tunnel.backoff * 2)
+                tunnel.process = nil
             }
             if tunnel.process == nil, now >= tunnel.retryAt { launch.append(tunnel) }
         }
