@@ -226,8 +226,13 @@ public enum ProjectSize {
         return walk(path, device: info.st_dev)
     }
 
-    /// Allocated bytes of every file under `root`, not crossing onto another device.
+    /// Allocated bytes of every file under `root`, not crossing onto another device. Its disk
+    /// reads are throttled like the census's, and the thread's policy is restored afterwards,
+    /// since the queues that call this run at utility QoS and their threads are reused.
     static func walk(_ root: String, device: dev_t) -> UInt64? {
+        let policy = getiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD)
+        _ = setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, IOPOL_THROTTLE)
+        defer { if policy >= 0 { _ = setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, policy) } }
         guard let path = strdup(root) else { return nil }
         defer { free(path) }
         var paths: [UnsafeMutablePointer<CChar>?] = [path, nil]

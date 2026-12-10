@@ -135,7 +135,9 @@ public final class LocationMonitor: @unchecked Sendable {
     private let load: (String) -> String?
     private let save: @Sendable (String, String) -> Void
     private let watchRoot: String
-    private let queue = DispatchQueue(label: "com.marcelocantos.loadmon.locations", qos: .background)
+    /// Utility, with throttled disk reads in its walks: at background QoS a host at a load average
+    /// in the hundreds left the spec unresolved for minutes (🎯T2.11).
+    private let queue = DispatchQueue(label: "com.marcelocantos.loadmon.locations", qos: .utility)
     /// Spyder's polls are quick HTTP calls. On `queue` they waited behind walks that can take
     /// half an hour, and leased devices stopped folding into their requesters (🎯T64).
     private let spyderQueue = DispatchQueue(label: "com.marcelocantos.loadmon.spyder", qos: .utility)
