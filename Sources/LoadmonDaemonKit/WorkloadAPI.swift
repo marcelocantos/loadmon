@@ -101,7 +101,9 @@ extension DaemonAPI {
     /// from the rings, with the part before this daemon started filled from stored minute rows;
     /// longer windows come from stored rows alone. `ending` closes the window at a past sample
     /// and skips the stored fill: that path is one ring tick, not a span that crosses a restart.
-    func totals(window requested: Double, now: Double, ending: Double? = nil) -> (rows: [[String: Any]], seconds: Double, storedSeconds: Double) {
+    /// `storedOnly` reads the whole window from minute rows, for a minute the rings no longer hold (🎯T65).
+    func totals(window requested: Double, now: Double, ending: Double? = nil,
+                storedOnly: Bool = false) -> (rows: [[String: Any]], seconds: Double, storedSeconds: Double) {
         let started = daemon.snapshot().started
         let end = ending ?? now
         var openByKey: [String: Int] = [:]
@@ -127,7 +129,11 @@ extension DaemonAPI {
                 acc[row.key] = a
             }
         }
-        if requested <= DaemonAPI.ringWindow {
+        if storedOnly {
+            addStored(from: end - requested, to: end, cached: false)
+            seconds = requested
+            storedSeconds = requested
+        } else if requested <= DaemonAPI.ringWindow {
             let ringFrom = max(end - requested, started)
             for totals in daemon.workloadTotals(since: ringFrom, until: end) {
                 let view = totals.view
@@ -388,29 +394,40 @@ extension DaemonAPI {
 
     /// `/v1/culprits`: what is straining the machine and which workloads do it, ranked
     /// (`Culprits` in LoadmonKit). The windows are the rings': an hour at most.
-    /// `at` is one sample, the nearest tick to that unix time, instead of a window ending now.
+    /// `at` is one sample instead of a window ending now: the nearest five-second tick while the
+    /// rings hold it, and otherwise (up to `TimeScale.distantAge` back) the stored minute that
+    /// contains it (🎯T65). The reply's `resolution` says which. A moment with nothing stored is a 404.
     private func culprits(query: [String: String], now: Double) -> APIReply {
         let instant: GraphInstant?
+        var minute: Int64?
         let requested: Double
         if query.keys.contains("at") {
             guard let value = query["at"].flatMap(Double.init), value.isFinite else { return LoadmonAPI.badRequest("bad at") }
-            guard let sample = daemon.graphSample(nearest: value, now: now, within: DaemonAPI.ringWindow) else {
-                return LoadmonAPI.badRequest("no sample")
+            if let sample = daemon.graphSample(nearest: value, now: now, within: DaemonAPI.ringWindow) {
+                instant = sample
+                requested = sample.elapsed
+            } else {
+                guard value >= now - TimeScale.distantAge, value <= now + daemon.tickSeconds else {
+                    return DaemonAPI.noStoredRows
+                }
+                let fold = Double(daemon.foldSeconds)
+                instant = nil
+                minute = Int64((value / fold).rounded(.down) * fold)
+                requested = fold
             }
-            instant = sample
-            requested = sample.elapsed
         } else {
             guard let window = window(query), window <= DaemonAPI.ringWindow else { return LoadmonAPI.badRequest("bad window") }
             instant = nil
             requested = window
         }
+        let historical = instant != nil || minute != nil
         var limit = DaemonAPI.defaultCulpritLimit
         if let raw = query["limit"] {
             guard let value = Int(raw), value >= 1 else { return LoadmonAPI.badRequest("bad limit") }
             limit = min(value, DaemonAPI.maxCulpritLimit)
         }
-        let end = instant?.ts ?? now
-        let computed = totals(window: requested, now: now, ending: instant == nil ? nil : end)
+        let end = instant?.ts ?? minute.map { Double($0) + requested } ?? now
+        let computed = totals(window: requested, now: now, ending: historical ? end : nil, storedOnly: minute != nil)
         let seconds = computed.seconds
         let hostLoads = computed.rows.map { row -> WorkloadLoad in
             let driver = row["driver"] as? [String: Any]
@@ -427,7 +444,7 @@ extension DaemonAPI {
         let measured = Set(hostLoads.map(\.key))
         let contained = docker.attributeCPU(hostLoads, since: end - seconds, until: end)
         // Leases are read now. A past sample's device was leased to whoever held it then, so it is not folded.
-        let deviceOwners = instant == nil
+        let deviceOwners = !historical
             ? DeviceOwnership.owners(devices: contained.map(\.key).filter(DeviceWorkload.isDevice),
                                      leases: daemon.locations.currentSimulatorLeases(now: now),
                                      resolve: { daemon.resolve(pid: $0) })
@@ -439,7 +456,22 @@ extension DaemonAPI {
         let loads = guests.attribute(split, config: daemon.configFile.config,
                                      dataDirectory: daemon.options.dataDirectory, now: end)
         let machine: MachineLoad
-        if let instant {
+        if let minute {
+            // The minute's own system rows: the levels it averaged, not today's.
+            let stored = daemon.database.sysSamples(from: minute - 1, to: minute + Int64(requested) - 1, limit: 100).rows
+            guard !stored.isEmpty || !computed.rows.isEmpty else { return DaemonAPI.noStoredRows }
+            let rules = daemon.configFile.config.rules
+            let pressure = stored.map(\.memPressure).max() ?? 0
+            let count = Double(max(1, stored.count))
+            let usedCores = stored.reduce(0) { $0 + $1.cpu } / count / 100 * Double(daemon.ncpu)
+            machine = MachineLoad(
+                seconds: seconds, ncpu: daemon.ncpu, ramBytes: Double(ProcessInfo.processInfo.physicalMemory),
+                usedCores: usedCores, unobservedCores: max(0, usedCores - loads.reduce(0) { $0 + $1.cores }),
+                loadAverage: nil, cpuBusy: false, memPercent: stored.reduce(0) { $0 + $1.mem } / count,
+                memState: pressure >= rules.memCriticalLevel ? "critical" : pressure >= rules.memWarnLevel ? "warn" : "ok",
+                swapBytes: Double(stored.map(\.swapBytes).max() ?? 0),
+                diskBusyPercent: stored.reduce(0) { $0 + $1.diskIO } / count)
+        } else if let instant {
             // The sample already recorded the levels. Today's load average and pressure are not that moment.
             let ncpu = Double(daemon.ncpu)
             let usedCores = instant.cpuPercent / 100 * ncpu
@@ -461,9 +493,29 @@ extension DaemonAPI {
                 swapBytes: Double(state.swapBytes), diskBusyPercent: daemon.snapshot().tick?.sample.diskIO ?? 0)
         }
         var report = Culprits.report(machine: machine, loads: loads, limit: limit)
+        report.resolution = minute == nil ? CulpritReport.ringResolution : CulpritReport.minuteResolution
 
         // One pass over the process rings serves every listed workload.
         let shown = Set(report.workloads.map(\.load.key))
+        if let minute {
+            var byKey: [String: [Database.StoredProcessTotals]] = [:]
+            for process in daemon.database.processTotals(from: minute, to: minute + Int64(requested)) where shown.contains(process.workload) {
+                byKey[process.workload, default: []].append(process)
+            }
+            for index in report.workloads.indices {
+                let heaviest = (byKey[report.workloads[index].load.key] ?? []).sorted {
+                    let left = $0.cpuMs &+ $0.reapedMs
+                    let right = $1.cpuMs &+ $1.reapedMs
+                    return left == right ? ($0.memMB, $0.pid) > ($1.memMB, $1.pid) : left > right
+                }
+                report.workloads[index].processes = heaviest.prefix(DaemonAPI.culpritProcesses).map {
+                    ProcessLoad(pid: Int($0.pid), name: $0.name, cwd: $0.cwd, live: false,
+                                cores: Double($0.cpuMs &+ $0.reapedMs) / 1000 / seconds,
+                                memBytes: Double($0.memMB << 20), writtenBytes: Double($0.writtenKB << 10))
+                }
+            }
+            return DaemonAPI.encodeCulprits(report)
+        }
         var byWorkload: [String: [ProcessTotals]] = [:]
         for process in daemon.processTotals(workload: nil, since: end - seconds, until: end) where shown.contains(process.workload) {
             byWorkload[process.workload, default: []].append(process)
@@ -480,12 +532,20 @@ extension DaemonAPI {
                             memBytes: Double($0.memMax), writtenBytes: Double($0.writtenBytes))
             }
         }
+        return DaemonAPI.encodeCulprits(report)
+    }
+
+    private static func encodeCulprits(_ report: CulpritReport) -> APIReply {
         let encoder = JSONEncoder()
         encoder.keyEncodingStrategy = .convertToSnakeCase
         encoder.outputFormatting = [.sortedKeys]
         guard let body = try? encoder.encode(report) else { return LoadmonAPI.badRequest("could not encode") }
         return APIReply(status: 200, contentType: "application/json; charset=utf-8", body: body)
     }
+
+    /// A moment older than the stored minutes, or one with no row in them (🎯T65).
+    static let noStoredRows = APIReply(
+        status: 404, contentType: "application/json; charset=utf-8", body: Data(#"{"error":"no stored rows"}"#.utf8))
 
     /// A workload with no measured process in the window that owns containers or devices (🎯T46,
     /// 🎯T64): the row `DockerCPUHistory` or `DeviceOwnership` made for it carries only a key. Name it as the measured rows are named.

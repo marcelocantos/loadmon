@@ -12,13 +12,20 @@ public struct CulpritReport: Codable, Equatable, Sendable {
     public var workloads: [Culprit]
     /// Workloads measured in the window, including those not listed.
     public var workloadsTotal: Int
+    /// How fine the answer is: `5s` from the daemon's rings, `minute` from stored minute rows (🎯T65).
+    public var resolution: String?
 
-    public init(machine: MachineLoad, findings: [Finding], workloads: [Culprit], workloadsTotal: Int) {
+    public init(machine: MachineLoad, findings: [Finding], workloads: [Culprit], workloadsTotal: Int,
+                resolution: String? = nil) {
         self.machine = machine
         self.findings = findings
         self.workloads = workloads
         self.workloadsTotal = workloadsTotal
+        self.resolution = resolution
     }
+
+    public static let ringResolution = "5s"
+    public static let minuteResolution = "minute"
 }
 
 public enum Resource: String, Codable, Sendable, CaseIterable {
