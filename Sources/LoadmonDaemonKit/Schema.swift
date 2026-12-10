@@ -8,7 +8,27 @@ import Foundation
 enum Schema {
     static let steps: [String] = [stepOne, stepTwo, stepThree, stepFour, stepFive, stepSix, stepSeven, stepEight, stepNine,
                                   "ALTER TABLE sys_5s ADD COLUMN external_disk_io REAL;", stepEleven, stepTwelve, stepThirteen,
-                                  stepFourteen]
+                                  stepFourteen, stepFifteen]
+
+    /// File generations of sampled executables (🎯T50): which version of a file a process was first
+    /// observed running from. A generation is a file identity (device, inode, size, mtime), not a
+    /// path; the path comes from the process row, so one binary replaced in place shows as two
+    /// generations under one `exe_id`. `cdhash` is filled in once and never overwritten.
+    private static let stepFifteen = """
+        CREATE TABLE exe_gen (
+          id         INTEGER PRIMARY KEY,
+          dev        INTEGER NOT NULL,
+          ino        INTEGER NOT NULL,
+          size       INTEGER NOT NULL,
+          mtime_ns   INTEGER NOT NULL,
+          cdhash     TEXT,
+          first_seen INTEGER NOT NULL,
+          last_seen  INTEGER NOT NULL,
+          UNIQUE (dev, ino, size, mtime_ns)
+        );
+        ALTER TABLE proc ADD COLUMN gen_id INTEGER REFERENCES exe_gen (id);
+        CREATE INDEX proc_by_gen ON proc (gen_id);
+        """
 
     /// The disk tree's daily trend (section 16.4). A path is stored as its parent's id and its
     /// name, so a day of new paths costs a name each, not a whole path twice (path and index).

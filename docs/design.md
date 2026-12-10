@@ -1381,6 +1381,107 @@ unchanged. Leases are read at the request, so a request with `at` (a past
 sample) does not roll up: today's lease says nothing about who held the device
 then.
 
+### 13.13 Executable evidence (🎯T50)
+
+`GET /v1/executables/evidence` answers one question for a tool that plans quiet
+upgrades (Den): is this executable in use, was it replaced, and when is it quiet. The
+caller sends up to eight scopes in one request (the 512-character target limit
+applies): `exe.N=PATH` (an exact executable; a symlink resolves to its target),
+`root.N=DIR` (every executable under DIR, for example a keg root
+`/opt/homebrew/Cellar/ruff/0.17.6`) and `keg.N=FORMULA` (every installed version
+of a Homebrew formula: `<prefix>/Cellar/FORMULA` for `/opt/homebrew`, `/usr/local` and
+`/home/linuxbrew/.linuxbrew`, whichever exist; none gives `state:
+formula_not_installed`). Options: `history_seconds` (1–604800), `schedule_minutes`
+(1–1440), `forecast_minutes` (1–1440) with `forecast_slot_minutes` (5–120, default 15,
+at most 288 slots), `services=1`. Version 2 of the reply adds everything below to
+version 1; no earlier field changed.
+
+**Live evidence.** `fresh`/`stale_reason` say whether the sample is current; a stale
+reply says nothing about now. Each scope has `instances`, up to 100 live processes
+(`id`, `pid`, `workload`, `cpu_ns`…), `match_count`, and per instance:
+
+- `keg`: `{kind: homebrew_cellar, prefix, prefix_known, formula, version, keg_root,
+  opt_path}` when the executable lies under `<prefix>/Cellar/<formula>/<version>`,
+  else null. For an exe or root scope the scope's own `keg` also carries
+  `installed_versions`, `active_version` (where `<prefix>/opt/<formula>` points) and
+  `is_active_version`. A keg scope's `keg.installations` lists each prefix's versions.
+- `file_now`: the executable's file now (`device`, `inode`, `size_bytes`, `mtime`,
+  `cdhash` null here) and `modified_after_start`: true when the file changed after the
+  process started, so the running image is not the file on disk. Null when the path
+  cannot be read.
+
+An exe scope also has `file`: `current` (with `cdhash`), `last_observed_running` (the
+latest sampled generation within seven days), `differs_from_last_observed` and
+`differences` (`inode`, `size`, `mtime`, `cdhash`).
+
+`coverage` states what the answer cannot see: `checked_processes`,
+`unresolved_executable_paths` (processes whose path the kernel did not give, of which
+`unresolved_other_user_processes` belong to other users), `sample_age_seconds`, the
+configured `history_roots` with when collection of each began, and `unknown`: processes
+between samples, interpreter scripts, open files, mapped libraries, future starts.
+A scope with no instances is not proof of no use.
+
+**Durable history and file generations.** With `executable_history_roots` set, a
+process under a root is recorded on first observation even when idle, with the
+executable's file identity at that moment (`exe_gen`: device, inode, size, mtime in
+nanoseconds, and the code directory hash when the file is signed and the per-fold
+budget of eight hashes allowed it; a hash left out is filled by a later observation of
+the same file version). A generation is a file identity, not a path. A binary
+replaced in place is two generations under one path. Rows are kept seven days and
+a generation goes when no process row refers to it. `history_seconds=N` returns:
+
+- `observations` (newest 100 first observations, each with `generation_id`),
+  `observed_count_lower_bound`, `exact_invocation_count` null (invocations are not
+  counted);
+- `collection` (`full` when the scope lies inside a configured root, `partial` when
+  only part does, `none`) and `coverage_start`, the Unix time collection of the
+  covering root began (a root removed from the configuration forgets it);
+  history is meaningful only when `collection` is `full`, and only from `coverage_start`;
+- `generations`: exact `observations`, `observations_with_generation`,
+  `observations_without_generation` (rows from before generations existed, or whose file
+  could not be read), `distinct_generations`, `distinct_paths`, and `paths`: for each
+  path its `generations` (identity fields plus `observations`, `first_observed_at`,
+  `last_observed_at`), `changed`, and `changes`, whose `kind` is `replaced_by_new_file`
+  (the inode changed, as a package manager's rename does) or `rewritten_in_place`.
+  A generation is the file when the process was first observed. A process that
+  started earlier may run an older image; `file_now.modified_after_start` checks that
+  for live processes.
+
+**Schedule evidence.** `schedule_minutes=N` lists user LaunchAgent and user crontab
+entries that run the scope directly, with nominal times; see `docs/design.md` §13.2 and
+the README. It is evidence, never proof a job will run.
+
+**Forecast and replay.** `forecast_minutes=N` adds `forecast` to each scope. It is
+`state: unavailable` with `reason` `history_not_collected` unless `collection` is
+`full`. Otherwise (method `same_slot_prior_days_occupancy_v1`):
+
+- `slots`: local-clock-aligned slots over the horizon. For each, the previous seven
+  days' comparable slots that lie inside collected history are `covered_days`;
+  `busy_days` is how many held an observed process of the scope. `class` is `unknown`
+  (fewer than 3 covered days), `quiet` (no busy day), `busy` (busy on at least half) or
+  `mixed`. A process running at the origin makes the first slot `busy`
+  (`running_at_origin`). `nominal_schedule` marks a slot containing a projected
+  LaunchAgent or crontab time; such a slot is never part of a window.
+  `quiet_estimate` is (quiet days + 1) / (covered days + 2).
+- `candidate_windows`: merged runs of quiet, unscheduled slots with `start`, `end`,
+  `minutes`, `min_covered_days` and the weakest `quiet_estimate`.
+- `replay`: the same rule run at origins one to six days back, using only lifetimes
+  seen before each origin, scored on what was observed afterwards. `predicted_quiet`
+  gives `slots`, `actually_quiet`, `hit_rate` and `hit_rate_lower_95` (Wilson);
+  `predicted_busy` the same for busy and mixed slots; `base_rate_quiet` is the share of
+  all evaluated slots that were quiet. `assessment` is `insufficient_evidence` below 10
+  quiet predictions, `supported` when the lower bound is at least 0.8 and the hit rate
+  beats the base rate, else `weak`. The schedule is not replayed
+  (`schedule_replayed: false`) because past schedules are not stored.
+- `uncertainty`: codes with detail: `short_lived_processes_may_be_missed` (always),
+  `schedule_coverage_partial` (always), `short_history`, `end_times_unknown`,
+  `history_truncated`, `dst_transition_in_horizon`,
+  `scheduled_entries_with_unknown_timing`, `replay_insufficient`.
+
+Reading it: a window is a candidate. Use one when `replay.assessment` is `supported`,
+`uncertainty` holds nothing you cannot accept, and a fresh query immediately before
+the change shows no `instances`. Loadmon reports; it does not decide or start anything.
+
 ## 14. `loadmonctl`
 
 A thin client of the API on `127.0.0.1:18746` (`--addr` overrides).

@@ -242,7 +242,7 @@ public struct DaemonAPI {
                 "/v1/health",
                 "/v1/overview?window=",
                 "/v1/paths/in-use?path=",
-                "/v1/executables/evidence?exe.0=|root.0=",
+                "/v1/executables/evidence?exe.0=|root.0=|keg.0=",
                 "/v1/latest",
                 "/v1/samples",
                 "/v1/graph",

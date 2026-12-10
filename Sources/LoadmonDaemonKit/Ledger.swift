@@ -333,6 +333,8 @@ public struct ProcRow: Equatable, Sendable {
     public var exe: String
     public var cwd: String
     public var firstSeen: Int64
+    /// The executable's file when first observed, for processes under an executable history root.
+    public var generation: FileGeneration?
 }
 
 public struct ProcMinuteRow: Equatable, Sendable {
@@ -445,6 +447,9 @@ public final class Ledger {
     private var workloads: [String: WorkloadState] = [:]
     private var ruleMinute: [Int: MinuteAcc] = [:]
     public var config: AttributionConfig
+    /// File generations of executables under the history roots of the fold in progress.
+    private let generations = GenerationReader()
+    private var foldHistoryRoots: [String] = []
     private var previousTick: Double?
     private var openFromDB: [ProcID: Int64]
     private var nextProcID: Int64
@@ -731,6 +736,8 @@ public final class Ledger {
     /// Closes the minute: notable processes get a row, exited ones are written as ended.
     public func fold(minute: Int64, until: Double = .infinity, historyRoots: [String] = []) -> FoldBatch {
         var batch = FoldBatch(minute: minute)
+        foldHistoryRoots = historyRoots
+        generations.resetBudget()
         batch.ended = pendingEnded
         pendingEnded = []
         let all = Array(entries.values) + Array(exited.values)
@@ -925,7 +932,9 @@ public final class Ledger {
             name: entry.displayName,
             exe: entry.facts.exe,
             cwd: entry.facts.cwd,
-            firstSeen: Int64(entry.firstSeen)
+            firstSeen: Int64(entry.firstSeen),
+            generation: foldHistoryRoots.contains(where: { CandidateRoot.covers($0, entry.facts.exe) })
+                ? generations.read(path: entry.facts.exe) : nil
         ))
         return id
     }

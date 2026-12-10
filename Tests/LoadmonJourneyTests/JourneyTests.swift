@@ -925,7 +925,8 @@ func journeySampledExecutableHistorySurvivesDaemonRestart() throws {
     let observations = try #require(history["observations"] as? [[String: Any]])
     #expect(observedPids.isSubset(of: Set(observations.compactMap { $0["pid"] as? Int })))
     #expect(history["exact_invocation_count"] is NSNull)
-    #expect(history["coverage_start"] is NSNull)
+    #expect(history["coverage_start"] is Double || history["coverage_start"] is Int)
+    #expect(history["collection"] as? String == "full")
 }
 
 @Test(.enabled(if: enabled), .timeLimit(.minutes(1)))
@@ -997,4 +998,91 @@ func journeyExecutableEvidenceFindsLiveLaunchAgentCalendar() throws {
     let entry = try #require(entries.first { $0["id"] as? String == label })
     #expect(entry["loaded"] as? Bool == true)
     #expect(entry["next_nominal_at"] as? Double == next.timeIntervalSince1970)
+}
+
+private func json(_ output: String) throws -> [String: Any] {
+    try #require(JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any])
+}
+
+@Test(.enabled(if: enabled), .timeLimit(.minutes(3)))
+func journeyExecutableEvidenceNamesKegRootAndFileGenerationChange() throws {
+    let fm = FileManager.default
+    let prefix = fm.temporaryDirectory.appendingPathComponent("loadmon-keg-journey-\(UUID().uuidString)")
+    let bin = prefix.appendingPathComponent("Cellar/burnfake/1.0/bin")
+    try fm.createDirectory(at: bin, withIntermediateDirectories: true)
+    let resolved = prefix.resolvingSymlinksInPath()
+    defer { try? fm.removeItem(at: prefix) }
+    let tool = resolved.appendingPathComponent("Cellar/burnfake/1.0/bin/burnfake")
+    try fm.copyItem(at: binary("loadmon-burn"), to: tool)
+    let kegRoot = resolved.appendingPathComponent("Cellar/burnfake/1.0").path
+
+    let journey = try Journey(config: ["executable_history_roots": [resolved.path]])
+    defer { journey.stop() }
+    try journey.start()
+
+    func run(_ executable: URL, _ arguments: [String]) throws -> Process {
+        let process = Process()
+        process.executableURL = executable
+        process.arguments = arguments
+        process.standardOutput = FileHandle.nullDevice
+        try process.run()
+        return process
+    }
+    func observed(_ process: Process) -> Bool {
+        let pid = Int(process.processIdentifier)
+        guard let reply = try? journey.ctl(["executable-evidence", "root:\(kegRoot)"]), reply.status == 0,
+              let object = try? json(reply.output), object["fresh"] as? Bool == true,
+              let scope = (object["scopes"] as? [[String: Any]])?.first,
+              let instance = (scope["instances"] as? [[String: Any]])?.first(where: { $0["pid"] as? Int == pid }),
+              let keg = instance["keg"] as? [String: Any] else { return false }
+        return keg["formula"] as? String == "burnfake" && keg["version"] as? String == "1.0"
+            && keg["keg_root"] as? String == kegRoot && instance["file_now"] is [String: Any]
+    }
+
+    let first = try run(tool, ["--hold", "40"])
+    defer { if first.isRunning { first.terminate(); first.waitUntilExit() } }
+    try #require(waitUntil(25) { observed(first) })
+    first.terminate()
+    first.waitUntilExit()
+
+    // Replace the binary the way a package manager does: stage a different file and rename it over.
+    let staged = tool.deletingLastPathComponent().appendingPathComponent(".burnfake.new")
+    try fm.copyItem(at: URL(fileURLWithPath: "/bin/sleep"), to: staged)
+    try #require(rename(staged.path, tool.path) == 0)
+    let second = try run(tool, ["40"])
+    defer { if second.isRunning { second.terminate(); second.waitUntilExit() } }
+    try #require(waitUntil(25) { observed(second) })
+    second.terminate()
+    second.waitUntilExit()
+
+    journey.halt()
+    try journey.start()
+    let reply = try journey.ctl(["executable-evidence", "--history-seconds", "3600", "--forecast-minutes", "120",
+                                 "--forecast-slot-minutes", "30", "exe:\(tool.path)", "root:\(kegRoot)",
+                                 "keg:loadmon-no-such-formula"])
+    try #require(reply.status == 0)
+    let object = try json(reply.output)
+    let scopes = try #require(object["scopes"] as? [[String: Any]])
+    try #require(scopes.count == 3)
+    let history = try #require(scopes[0]["history"] as? [String: Any])
+    let generations = try #require(history["generations"] as? [String: Any])
+    #expect(generations["distinct_generations"] as? Int == 2)
+    #expect((generations["observations"] as? Int ?? 0) >= 2)
+    let path = try #require((generations["paths"] as? [[String: Any]])?.first)
+    #expect(path["changed"] as? Bool == true)
+    let change = try #require((path["changes"] as? [[String: Any]])?.first)
+    #expect(change["kind"] as? String == "replaced_by_new_file")
+    #expect((change["differs"] as? [String])?.contains("inode") == true)
+    let file = try #require(scopes[0]["file"] as? [String: Any])
+    #expect(file["differs_from_last_observed"] as? Bool == false)
+    #expect((scopes[1]["keg"] as? [String: Any])?["formula"] as? String == "burnfake")
+    #expect(scopes[2]["state"] as? String == "formula_not_installed")
+
+    let forecast = try #require(scopes[0]["forecast"] as? [String: Any])
+    #expect(forecast["state"] as? String == "available")
+    #expect((forecast["slots"] as? [[String: Any]])?.count == 4)
+    let replay = try #require(forecast["replay"] as? [String: Any])
+    #expect(replay["assessment"] as? String == "insufficient_evidence")
+    // Not collected: the third scope names no installed root.
+    #expect((scopes[2]["forecast"] as? [String: Any])?["state"] as? String == "unavailable")
 }

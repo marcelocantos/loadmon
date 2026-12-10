@@ -41,7 +41,8 @@ let usage = """
     Commands:
       status                              health line, pressure and open incidents
       containers                          live Docker container resource usage
-      executable-evidence [--history-seconds N] [--schedule-minutes N] [--services] <exe:PATH|root:PATH> ...
+      executable-evidence [--history-seconds N] [--schedule-minutes N] [--forecast-minutes N [--forecast-slot-minutes M]]
+                          [--services] <exe:PATH|root:PATH|keg:FORMULA> ...
       pressure                            machine pressure; exit 0 ok, 1 busy, 2 critical
       me                                  the workload this command runs in; exit 3 when unresolved
       workloads [--window 15m] [--sort cpu|mem|written|net|gpu] [--limit N]
@@ -79,6 +80,15 @@ let agentHelp = """
 
     `loadmonctl incident <id>` shows an incident's evidence and history.
     All commands accept --json for the raw API object. Exit 4: the daemon is not running.
+
+    `loadmonctl executable-evidence [--history-seconds N] [--schedule-minutes N]
+    [--forecast-minutes N] exe:PATH root:DIR keg:FORMULA ...` is the batch
+    query for quiet upgrades (GET /v1/executables/evidence). Check `fresh`, then each
+    scope's `instances` (a process running now), `file.differs_from_last_observed`, and
+    `history.generations` (file generations; a binary replaced in place shows as
+    several). `forecast.candidate_windows` are quiet slots; trust them only when
+    `forecast.replay.assessment` is "supported" and recheck `instances` just before
+    changing anything. `loadmon-api --help-agent` documents every field.
     """
 
 // MARK: Arguments
@@ -305,6 +315,19 @@ case "executable-evidence":
     if services { arguments.removeAll { $0 == "--services" } }
     var history = ""
     var schedules = ""
+    var forecast = ""
+    if let index = arguments.firstIndex(of: "--forecast-minutes") {
+        guard index + 1 < arguments.count, let minutes = Int(arguments[index + 1]),
+              (1...1440).contains(minutes) else { fail("expected --forecast-minutes 1 through 1440") }
+        forecast = "&forecast_minutes=\(minutes)"
+        arguments.removeSubrange(index...index + 1)
+    }
+    if let index = arguments.firstIndex(of: "--forecast-slot-minutes") {
+        guard index + 1 < arguments.count, let minutes = Int(arguments[index + 1]),
+              (5...120).contains(minutes) else { fail("expected --forecast-slot-minutes 5 through 120") }
+        forecast += "&forecast_slot_minutes=\(minutes)"
+        arguments.removeSubrange(index...index + 1)
+    }
     if let index = arguments.firstIndex(of: "--schedule-minutes") {
         guard index + 1 < arguments.count, let minutes = Int(arguments[index + 1]),
               (1...1440).contains(minutes) else { fail("expected --schedule-minutes 1 through 1440") }
@@ -321,13 +344,13 @@ case "executable-evidence":
     guard (1...8).contains(arguments.count) else { fail("expected 1 to 8 scopes") }
     let query = arguments.enumerated().map { index, argument -> String in
         let parts = argument.split(separator: ":", maxSplits: 1)
-        guard parts.count == 2, parts[0] == "exe" || parts[0] == "root",
+        guard parts.count == 2, parts[0] == "exe" || parts[0] == "root" || parts[0] == "keg",
               let path = parts[1].addingPercentEncoding(withAllowedCharacters: allowed) else {
-            fail("expected exe:PATH or root:PATH")
+            fail("expected exe:PATH, root:PATH or keg:FORMULA")
         }
         return "\(parts[0]).\(index)=\(path)"
     }.joined(separator: "&")
-    let target = "/v1/executables/evidence?" + query + history + schedules + (services ? "&services=1" : "")
+    let target = "/v1/executables/evidence?" + query + history + schedules + forecast + (services ? "&services=1" : "")
     guard target.count <= 512 else { fail("scope query exceeds 512 characters") }
     printJSON(getObject(target))
 case "containers":

@@ -315,6 +315,29 @@ A PID match is rechecked against the sampled kernel start time. This finds
 job labels visible to Loadmon's bootstrap domain. A job label alone gives
 no assurance of KeepAlive, restart safety, or future demand.
 
+Scopes are `exe:PATH`, `root:DIR` and `keg:FORMULA` (every installed version of a
+Homebrew formula). Each live process carries `keg` (`formula`, `version`, `keg_root`)
+when it runs from a Cellar, and `file_now.modified_after_start` is true when its file
+was replaced after it started. `coverage` lists what the answer cannot see, and
+`history.collection` and `history.coverage_start` say whether and since when idle
+processes under the scope were recorded.
+
+History rows record the executable's file identity (device, inode, size, mtime and the
+code directory hash when signed) when a process is first observed. With
+`--history-seconds`, `history.generations` lists each path's generations and its
+`changes`: `replaced_by_new_file` (new inode, as a package manager's rename does) or
+`rewritten_in_place`. A process that started before a replacement may still run the
+older image.
+
+Use `--forecast-minutes N` (1–1440, optionally `--forecast-slot-minutes M`) to
+forecast quiet windows from the previous seven days of sampled use of each scope. Slots
+are `quiet`, `mixed`, `busy` or `unknown`, merged into `candidate_windows`, and
+`replay` runs the same rule at earlier origins and scores it against what was observed
+afterwards (`predicted_quiet.hit_rate_lower_95`, `assessment`). Use a window only when
+the assessment is `supported`, and recheck `instances` immediately before the change.
+The forecast is unavailable for a scope outside `executable_history_roots`.
+`docs/design.md` §13.13 defines every field.
+
 Use `--schedule-minutes N` or `schedule_minutes=N` (1–1440) to look for
 direct executable matches in user LaunchAgents and the current user's crontab.
 Each match includes its source, launchd label or crontab line number, and
@@ -325,5 +348,5 @@ unknown. No command arguments or environment values are returned. Launchd
 loaded status is based on label visibility in the caller's bootstrap domain.
 Schedule coverage is partial, and daylight-saving transitions suppress
 nominal times in the requested horizon. `machine_pressure` is the current
-Loadmon pressure observation. These fields are evidence, not a quiet-window
-forecast.
+Loadmon pressure observation. Schedule fields are evidence; the forecast above
+combines them with sampled history.

@@ -72,14 +72,37 @@ struct ExecutableSchedules {
          "ambiguous_mappings": ambiguousMappings, "complete": false]
     }
 
-    func observations(path: String, root: Bool) -> [String: Any] {
-        let matching = entries.filter { entry in
+    var dstTransitionInHorizon: Bool { clockTransition }
+
+    private func matching(paths: [String], root: Bool) -> [Entry] {
+        entries.filter { entry in
             let candidate = entry.canonical ?? entry.executable
-            return root ? CandidateRoot.covers(path, candidate) : path == candidate
+            return paths.contains { root ? CandidateRoot.covers($0, candidate) : $0 == candidate }
         }
+    }
+
+    /// Every nominal calendar minute in the horizon for matching entries, and how many matching entries
+    /// have no calendar to project (intervals, on-demand jobs, unsupported syntax). A daylight-saving
+    /// transition in the horizon suppresses the times, as it does `next_nominal_at`.
+    func nominalTimes(paths: [String], root: Bool) -> (times: [Double], unknownTiming: Int) {
+        let matched = matching(paths: paths, root: root)
+        let unknown = matched.filter { $0.calendars.isEmpty }.count
+        guard !clockTransition else { return ([], unknown) }
+        let times = minutes.filter { minute in
+            matched.contains { $0.loaded != false && $0.calendars.contains { $0.matches(minute.parts) } }
+        }.map(\.time)
+        return (times, unknown)
+    }
+
+    func observations(path: String, root: Bool) -> [String: Any] {
+        observations(paths: [path], root: root)
+    }
+
+    func observations(paths: [String], root: Bool) -> [String: Any] {
+        let found = matching(paths: paths, root: root)
         return [
-            "truncated": matching.count > Self.maxMatches,
-            "entries": matching.prefix(Self.maxMatches).map { entry -> [String: Any] in
+            "truncated": found.count > Self.maxMatches,
+            "entries": found.prefix(Self.maxMatches).map { entry -> [String: Any] in
                 let next = !clockTransition && entry.loaded != false ? minutes.first { minute in
                     entry.calendars.contains { $0.matches(minute.parts) }
                 }?.time : nil
