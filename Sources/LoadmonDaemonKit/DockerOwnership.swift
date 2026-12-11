@@ -241,9 +241,14 @@ final class DockerOwnerStore {
         lock.lock()
         defer { lock.unlock() }
         guard entries[id] == nil, DockerContainers.validID(id), Self.validWorkload(owner.workload) else { return false }
-        entries[id] = Entry(workload: owner.workload, source: owner.source, established: now, seen: now)
-        trim()
-        persist()
+        let entry = Entry(workload: owner.workload, source: owner.source, established: now, seen: now)
+        entries[id] = entry
+        if entries.count > Self.maxEntries {
+            trim()
+            persist()
+        } else {
+            journal(id, entry)
+        }
         return true
     }
 
@@ -274,14 +279,54 @@ final class DockerOwnerStore {
     }
 
     private func load() {
-        guard let path, let data = FileManager.default.contents(atPath: path) else { return }
-        guard let file = try? JSONDecoder().decode(File.self, from: data), file.version == Self.fileVersion else {
-            log("ignored \(path): not a version \(Self.fileVersion) container owner file")
-            return
+        guard let path else { return }
+        if let data = FileManager.default.contents(atPath: path) {
+            if let file = try? JSONDecoder().decode(File.self, from: data), file.version == Self.fileVersion {
+                for (id, entry) in file.owners where DockerContainers.validID(id) && Self.validWorkload(entry.workload) {
+                    entries[id] = entry
+                    written[id] = entry.seen
+                }
+            } else {
+                log("ignored \(path): not a version \(Self.fileVersion) container owner file")
+            }
         }
-        for (id, entry) in file.owners where DockerContainers.validID(id) && Self.validWorkload(entry.workload) {
-            entries[id] = entry
+        // Owners recorded since that snapshot, one JSON line each. A torn last line is skipped.
+        guard let lines = FileManager.default.contents(atPath: path + Self.journalSuffix) else { return }
+        for line in lines.split(separator: UInt8(ascii: "\n")) {
+            guard let record = try? JSONDecoder().decode(JournalLine.self, from: Data(line)),
+                  DockerContainers.validID(record.id), Self.validWorkload(record.entry.workload),
+                  entries[record.id] == nil else { continue }
+            entries[record.id] = record.entry
+            written[record.id] = record.entry.seen
+        }
+    }
+
+    /// The journal beside the snapshot: a new owner is one appended line, not a rewrite of every
+    /// owner (~300 KB with a week of short-lived test containers, 🎯T5).
+    static let journalSuffix = ".journal"
+
+    private struct JournalLine: Codable {
+        var id: String
+        var entry: Entry
+    }
+
+    private func journal(_ id: String, _ entry: Entry) {
+        guard let path else { return }
+        do {
+            var line = try JSONEncoder().encode(JournalLine(id: id, entry: entry))
+            line.append(UInt8(ascii: "\n"))
+            let url = URL(fileURLWithPath: path + Self.journalSuffix)
+            if !FileManager.default.fileExists(atPath: url.path) {
+                FileManager.default.createFile(atPath: url.path, contents: nil)
+            }
+            let handle = try FileHandle(forWritingTo: url)
+            defer { try? handle.close() }
+            try handle.seekToEnd()
+            try handle.write(contentsOf: line)
             written[id] = entry.seen
+        } catch {
+            log("could not append to \(path + Self.journalSuffix): \(error)")
+            persist()
         }
     }
 
@@ -292,6 +337,8 @@ final class DockerOwnerStore {
         encoder.outputFormatting = [.sortedKeys]
         do {
             try encoder.encode(file).write(to: URL(fileURLWithPath: path), options: .atomic)
+            // The snapshot now holds everything the journal did.
+            try? FileManager.default.removeItem(atPath: path + Self.journalSuffix)
             written = entries.mapValues(\.seen)
         } catch {
             log("could not write \(path): \(error)")

@@ -209,6 +209,32 @@ private func temporaryFile(_ name: String = "docker-owners.json") -> String {
 
 // MARK: Persistence
 
+@Test func aNewOwnerIsOneJournalLineAndTheNextFullWriteFoldsItIn() throws {
+    let path = temporaryFile()
+    defer { try? FileManager.default.removeItem(atPath: (path as NSString).deletingLastPathComponent) }
+    let journal = path + DockerOwnerStore.journalSuffix
+    let store = DockerOwnerStore(path: path)
+    #expect(store.record(containerA, owner: ContainerOwner(workload: threadKey, source: .launch), now: 1000))
+    #expect(store.record(containerB, owner: ContainerOwner(workload: otherThreadKey, source: .label), now: 1000))
+    // No snapshot was rewritten for them: two appended lines.
+    #expect(!FileManager.default.fileExists(atPath: path))
+    let lines = (try? String(contentsOfFile: journal, encoding: .utf8))?.split(separator: "\n") ?? []
+    #expect(lines.count == 2)
+    // A torn last line, as after a crash mid-append, is skipped.
+    let handle = try #require(FileHandle(forWritingAtPath: journal))
+    try handle.seekToEnd()
+    try handle.write(contentsOf: Data(#"{"id":"abc"#.utf8))
+    try handle.close()
+    let restarted = DockerOwnerStore(path: path)
+    #expect(restarted.owner(containerA)?.workload == threadKey)
+    #expect(restarted.owner(containerB)?.workload == otherThreadKey)
+    // The hourly last-seen write is a full snapshot, and the journal is folded into it.
+    restarted.seen([containerA, containerB], now: 1000 + DockerOwnerStore.seenWriteSeconds)
+    #expect(FileManager.default.fileExists(atPath: path))
+    #expect(!FileManager.default.fileExists(atPath: journal))
+    #expect(DockerOwnerStore(path: path).owner(containerB)?.workload == otherThreadKey)
+}
+
 @Test func ownersSurviveARestartAndOnlyForgetContainersGoneForAWeek() throws {
     let path = temporaryFile()
     defer { try? FileManager.default.removeItem(atPath: (path as NSString).deletingLastPathComponent) }
