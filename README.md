@@ -71,7 +71,17 @@ Projects that routinely run heavy (several editors, build services and Gradle at
 
 Space a project keeps outside its tree counts too. A spec at `~/.config/loadmon/locations.json` names tool locations (Go's caches, DerivedData, Gradle, Unity and more are built in) and each project's own folders outside its repository. A project's own locations are counted in its size. A shared location that grows 10 GiB past its low point opens a `disk_retained` incident naming the projects that ran meanwhile and how to clean it. Simulators, emulators and runtimes come from spyder's inventory. Loadmon also records where runs write outside their trees (from FSEvents and processes' open files) so a curator can extend the spec; `docs/curator.md` is the brief, and `loadmonctl locations --candidates` shows the evidence.
 
-`loadmonctl` is the command-line client, installed to `~/.local/bin` by `make supervise`: `status`, `pressure` (exit 0 ok, 1 busy, 2 critical), `me`, `workloads`, `workload <key>`, `incidents`, `incident <id>`, `profiles [--project PATH]`, `locations [--candidates]` and `selfcheck`. `loadmonctl --help-agent` explains incidents to an agent.
+`loadmonctl` is the command-line client, installed to `~/.local/bin` by `make supervise`: `status`, `pressure` (exit 0 ok, 1 busy, 2 critical), `me`, `workloads`, `workload <key>`, `culprits`, `incidents`, `incident <id>`, `profiles [--project PATH]`, `locations [--candidates]`, `peers` and `selfcheck`. `--host PEER` asks another Mac's daemon instead (see below). `loadmonctl --help-agent` explains incidents to an agent.
+
+## Another Mac's load
+
+The popover can show another Mac's own load: its graph, history and Culprits, against its own cores and memory. Nothing is pooled with this Mac or copied into this Mac's store. Add the other Mac, which runs its own loadmon, to `peers` in `config.json`:
+
+```json
+"peers": [{"name": "Monkey Man", "ssh": "monkey-man.local"}]
+```
+
+The daemon keeps an `ssh -N -L` forward to that Mac's loopback API (batch mode, so the SSH key must already work), restarting it after 5 s and backing off to 5 minutes. A picker in the popover header then switches between "This Mac" and each peer; the menu-bar meters stay this Mac's. `GET /v1/peers` lists each peer's state and forwarded port, and `loadmonctl --host <peer> <command>` asks that Mac (`selfcheck` and `me` refuse it).
 
 ## Process history
 
@@ -125,6 +135,7 @@ Every request must carry `Host: 127.0.0.1:<port>` or `localhost:<port>`. A POST 
 | GET | `/v1/resolve?pid=` or `?thread=` | The workload a process (or a T3 thread id) belongs to. A pid the daemon has not sampled yet is attributed on the spot. |
 | GET | `/v1/coverage?window=` | For CPU, memory and writes, the share of the machine that belongs to workloads of each attribution rule, the unobserved share, and `agent_share_of_measured`. |
 | GET | `/v1/pressure` | The machine's CPU, memory and disk state (with free space, its fill rate in bytes per hour and hours to full), the overall `level` (`ok`, `busy`, `critical`), one line of advice, and `process_list` as on `/v1/health`. Agents may check it before heavy work. |
+| GET | `/v1/peers` | The other Macs in `peers`: each one's `id`, `name`, `ssh` host, `remote_port`, `local_port` and `state` (`up`, `connecting` or `down`, with ssh's last `error` and `retry_at` when down). Send `Host: 127.0.0.1:<remote_port>` to the local port to reach that Mac's own API. |
 | GET | `/v1/overview?window=` | One bounded reply (under 64 KiB) for a host watcher: health, pressure, top workloads with free-space accounting (the fall, what workloads wrote, the measured change in swap allocation, and what is left unexplained), open incidents, locations, spyder, project alerts, a census excerpt by size, and coverage. Each section carries its own `unavailable` reason. |
 | GET | `/v1/paths/in-use?path=DIR` | Live processes whose working directory (read now) or executable lies under DIR, to check before deleting a tree. Not open files or mapped libraries. |
 | GET | `/v1/health` | The `/health` line as JSON: state and stale reason, `root_probe` connection state, config status, hints sent to and dropped for Sentinel, schema, install time, the census state, and `process_list`: whether the kernel's process list is blocked now, since when, and the blocks that ended. |
