@@ -201,10 +201,16 @@ final class SubtreeSource: ProcessSource {
     defer { burn.finish() }
     let line = try #require(burn.wait(for: "ready"))
     let zombie = try #require(Int32(line.split(separator: " ").last ?? ""))
-    Thread.sleep(forTimeInterval: 0.5)
+    // The child exits on its own schedule: on a loaded host 0.5 s was not always enough.
     let probe = KernelProbe()
-    let row = try #require(probe.list()?.first { $0.pid == zombie })
-    #expect(row.zombie)
+    var row: KernelProc?
+    let deadline = Date().addingTimeInterval(10)
+    repeat {
+        row = probe.list()?.first { $0.pid == zombie }
+        if row?.zombie == true { break }
+        Thread.sleep(forTimeInterval: 0.1)
+    } while Date() < deadline
+    #expect(try #require(row).zombie)
     // Fact R3 of docs/design.md: the final counters stay readable until the reap.
     #expect(probe.usage(zombie) != nil)
 }
