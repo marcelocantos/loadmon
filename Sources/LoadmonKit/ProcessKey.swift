@@ -21,21 +21,18 @@ public struct ProcessKey: Hashable, Sendable {
         return ProcessKey(bytes: raw)
     }
 
+    /// UUID-shaped lower-case hex, written straight from the bytes: `String(format:)` per byte
+    /// took 95% of the CPU of `/v1/workloads`, which names hundreds of processes (🎯T5).
     public var text: String {
-        let hex = bytes.map { String(format: "%02x", $0) }.joined()
-        guard hex.count == 32 else { return hex }
-        let cuts = [8, 12, 16, 20]
-        var out = ""
-        var cursor = hex.startIndex
-        for (index, cut) in cuts.enumerated() {
-            let next = hex.index(hex.startIndex, offsetBy: cut)
-            if index > 0 { out.append("-") }
-            out.append(contentsOf: hex[cursor..<next])
-            cursor = next
+        let digits: [UInt8] = Array("0123456789abcdef".utf8)
+        var out: [UInt8] = []
+        out.reserveCapacity(bytes.count * 2 + 4)
+        for (index, byte) in bytes.enumerated() {
+            if bytes.count == 16, [4, 6, 8, 10].contains(index) { out.append(UInt8(ascii: "-")) }
+            out.append(digits[Int(byte >> 4)])
+            out.append(digits[Int(byte & 0x0f)])
         }
-        out.append("-")
-        out.append(contentsOf: hex[cursor...])
-        return out
+        return String(decoding: out, as: UTF8.self)
     }
 
     /// Accepts the UUID-shaped text or the 32 hex digits without hyphens.
