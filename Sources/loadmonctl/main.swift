@@ -40,6 +40,8 @@ enum Gate {
     static let graphP95Ms = 10.0
     static let latencySamples = 40
     static let walkWaitSeconds = 1800.0
+    /// How many times a window that a census interrupted starts again.
+    static let censusRestarts = 3
 }
 
 let usage = """
@@ -705,28 +707,49 @@ case "selfcheck":
         guard let measured = disk["measured_at"] as? Double else { return false }
         return ((disk["settled_at"] as? Double) ?? 0) < measured
     }
-    var first = status()
-    if walking(first) {
-        fputs("loadmonctl: the disk walk is running; measuring starts when it has finished and settled\n", stderr)
+    func settle(_ current: inout [String: Any], _ why: String) {
+        guard walking(current) else { return }
+        fputs("loadmonctl: \(why); measuring starts when it has finished and settled\n", stderr)
         let deadline = Date().addingTimeInterval(Gate.walkWaitSeconds)
-        while walking(first), Date() < deadline {
+        while walking(current), Date() < deadline {
             Thread.sleep(forTimeInterval: 5)
-            first = status()
+            current = status()
         }
     }
     // The disk tree's work and size, from its own counters, so it is gated against its budget.
     func treeCPUMs(_ tree: [String: Any]) -> Double {
         number(tree["worker_cpu_ms"]) + number(tree["callback_cpu_ms"]) + number(tree["publish_cpu_ms"])
     }
-    let treeFirst = getObject("/v1/directories/tree")
     // The app's own CPU, read from the kernel: its workload is whatever launched it (a T3 thread,
     // a terminal), so no workload key names it.
     let appPid = appProcess()
-    let appStart = appPid.flatMap(cpuNs)
-    let started = Date()
+    var first = status()
+    settle(&first, "the disk walk is running")
+    var treeFirst = getObject("/v1/directories/tree")
+    var appStart = appPid.flatMap(cpuNs)
+    var started = Date()
+    var last = first
+    // A census that starts inside the window is not steady state: at 48% of a core and ~700 MiB/h
+    // it swamped whole windows on 2026-12-12 (🎯T5). The window starts again once it settles.
+    var restarts = 0
     if !json { print("measuring for \(Int(minutes)) minutes…") }
-    Thread.sleep(forTimeInterval: minutes * 60)
-    let last = status()
+    while true {
+        let end = started.addingTimeInterval(minutes * 60)
+        var interrupted = false
+        while Date() < end {
+            Thread.sleep(forTimeInterval: min(15, max(0, end.timeIntervalSinceNow)))
+            last = status()
+            if walking(last) { interrupted = true; break }
+        }
+        guard interrupted, restarts < Gate.censusRestarts else { break }
+        restarts += 1
+        settle(&last, "a census started during the window")
+        first = last
+        treeFirst = getObject("/v1/directories/tree")
+        appStart = appPid.flatMap(cpuNs)
+        started = Date()
+        if !json { print("measuring again for \(Int(minutes)) minutes…") }
+    }
     let treeLast = getObject("/v1/directories/tree")
     let seconds = Date().timeIntervalSince(started)
     let a = first["self"] as? [String: Any] ?? [:]
