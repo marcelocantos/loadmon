@@ -6,7 +6,7 @@ import LoadmonKit
 import ServiceManagement
 import SwiftUI
 
-private let version = "0.12.0"
+private let version = "0.13.0"
 
 enum Palette {
     /// The first four are the menu-bar meters. Memory and disk used are graph-only.
