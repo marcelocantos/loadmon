@@ -380,6 +380,10 @@ public final class Daemon: @unchecked Sendable {
         dbQueue.sync {
             indexCaptured(includeWorkloads: true, captureFailure: failure)
             database.close()
+            // Close the lease's descriptor now, so its flock is gone when stop returns; releasing
+            // the handle left that to deallocation, and a successor started at once could find the
+            // lock still held (EAGAIN).
+            try? writerLease?.close()
             writerLease = nil
         }
     }
