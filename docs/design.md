@@ -1965,9 +1965,11 @@ Each journey names its rule and thresholds in its config.
    `incident.closed <id>`. A POST to the incident is refused (405).
 2. **Only Sentinel is told** (section 11). The stub sees nothing but
    read-only `thread show` polls and `sen event` hints.
-3. **Disk level** (section 11). Two folds at the real level, then
-   `dev.force_disk_state` is changed in the config: exactly one
-   `disk.level` hint follows, and none while the level holds.
+3. **Disk level** (section 11). Two folds with `dev.force_disk_state` pinned
+   at `ok` (the host's own level moves with other work's writes), then it is
+   changed to `low` in the config: exactly one `disk.level` hint follows, and
+   none while the level holds. `force_disk_state` takes `ok`, `low` or
+   `critical`.
 4. (Removed: suspend and resume went with phase 6.)
 5. **Disk** (phase 8). `--disk-root` on a temporary directory. Write 2 GiB
    under it; within 2 minutes `/v1/directories/growth` includes that

@@ -360,16 +360,17 @@ func journeyDetectHintAndResolve() throws {
 /// A change of the disk level is a hint to Sentinel; a level that holds is not.
 @Test(.enabled(if: enabled), .timeLimit(.minutes(6)))
 func journeyADiskLevelChangeHintsSentinel() throws {
-    let journey = try Journey(config: [:])
+    // Pinned at ok, not the host's own level, which moves with other work's write bursts and
+    // would itself be a change (and a hint) during the journey.
+    let journey = try Journey(config: ["dev": ["force_disk_state": "ok"]])
     defer { journey.stop() }
     try journey.start()
-    // Two folds at the real level, then force it low.
+    // Two folds at ok, then force it low.
     try #require(waitUntil(30) { journey.hasFolded }, "no fold was committed: \(journey.daemonLog)")
     Thread.sleep(forTimeInterval: 12)
     let path = journey.root.appendingPathComponent("config.json")
     var object = (try JSONSerialization.jsonObject(with: Data(contentsOf: path))) as? [String: Any] ?? [:]
-    let real = journey.object("/v1/pressure").flatMap { ($0["disk"] as? [String: Any])?["state"] as? String } ?? "ok"
-    let forced = real == "low" ? "critical" : "low"
+    let forced = "low"
     object["dev"] = ["force_disk_state": forced]
     try JSONSerialization.data(withJSONObject: object).write(to: path)
     #expect(waitUntil(20) { journey.hints.contains("disk.level \(forced)") }, "no disk hint: \(journey.stubText)")
@@ -381,7 +382,9 @@ func journeyADiskLevelChangeHintsSentinel() throws {
 /// yesterday's (🎯T11).
 @Test(.enabled(if: enabled), .timeLimit(.minutes(6)))
 func journeyAWorseDiskLevelStartsACensus() throws {
-    let journey = try Journey(config: [:])
+    // The level starts pinned at ok: the host's own level moves with other work's write bursts,
+    // so reading it and forcing the next level up raced it on a loaded host.
+    let journey = try Journey(config: ["dev": ["force_disk_state": "ok"]])
     defer { journey.stop() }
     let tree = journey.root.appendingPathComponent("walked/a")
     try FileManager.default.createDirectory(at: tree, withIntermediateDirectories: true)
@@ -397,8 +400,7 @@ func journeyAWorseDiskLevelStartsACensus() throws {
     Thread.sleep(forTimeInterval: 12)
     let path = journey.root.appendingPathComponent("config.json")
     var object = (try JSONSerialization.jsonObject(with: Data(contentsOf: path))) as? [String: Any] ?? [:]
-    let real = journey.object("/v1/pressure").flatMap { ($0["disk"] as? [String: Any])?["state"] as? String } ?? "ok"
-    let forced = real == "ok" ? "low" : "critical"
+    let forced = "low"
     object["dev"] = ["force_disk_state": forced]
     try JSONSerialization.data(withJSONObject: object).write(to: path)
     #expect(waitUntil(30) { (measuredAt() ?? 0) > first }, "no census after the level rose: \(journey.daemonLog)")

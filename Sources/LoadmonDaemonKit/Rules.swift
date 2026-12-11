@@ -700,6 +700,8 @@ public enum Rules {
             }
         }
         switch input.dev.forceDiskState {
+        // "ok" pins the level, so a journey's starting point does not follow the host's own disk.
+        case "ok": state.disk = .ok
         case "low": state.disk = .low
         case "critical": state.disk = .critical
         default: break

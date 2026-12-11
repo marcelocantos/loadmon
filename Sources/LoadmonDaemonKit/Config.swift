@@ -293,7 +293,7 @@ public struct DaemonConfig: Equatable, Sendable {
                 if let state = config.dev.forceMemoryState, !["warn", "critical"].contains(state) {
                     throw ConfigError.bad("dev.force_memory_state")
                 }
-                if let state = config.dev.forceDiskState, !["low", "critical"].contains(state) {
+                if let state = config.dev.forceDiskState, !["ok", "low", "critical"].contains(state) {
                     throw ConfigError.bad("dev.force_disk_state")
                 }
             }
