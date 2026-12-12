@@ -143,12 +143,20 @@ public struct RuleInput: Sendable {
     public var profileConfig: ProfileConfig
     /// Standing retained-space alerts, one finding each.
     public var alerts: [RetainedAlert]
+    /// The disk level at the last evaluation, and since when the forecast alone has been clear
+    /// (no floor, no projection) if it is. Nil for a first evaluation: a level is held only
+    /// once it has been set (🎯T76).
+    public var previousDisk: SystemState.Disk?
+    public var diskClearSince: Double?
 
     public init(now: Double, samples: [SysPoint], folds: [FoldPoint], kinds: [String: String],
                 drivers: [String: DriverState], ncpu: Int, ramBytes: UInt64, tickSeconds: Double,
                 rules: RuleConfig, scope: ScopeConfig = ScopeConfig(), dev: DevConfig = DevConfig(),
                 levelSince: Double? = nil, profiles: [String: ProfileView] = [:],
-                profileConfig: ProfileConfig = ProfileConfig(), alerts: [RetainedAlert] = []) {
+                profileConfig: ProfileConfig = ProfileConfig(), alerts: [RetainedAlert] = [],
+                previousDisk: SystemState.Disk? = nil, diskClearSince: Double? = nil) {
+        self.previousDisk = previousDisk
+        self.diskClearSince = diskClearSince
         self.now = now
         self.samples = samples
         self.folds = folds
@@ -220,6 +228,12 @@ public struct SystemState: Equatable, Sendable {
     /// How fast free space falls, in bytes an hour, from the line through the projection
     /// window: negative when it rises. Nil only when the samples span less than half the window.
     public var fillBytesPerHour: Double?
+    /// The hour's line as fitted now, without the sustained-evidence rule `fillBytesPerHour`
+    /// answers to (🎯T76). For a reader who wants to see a burst the level ignores.
+    public var rawFillBytesPerHour: Double?
+    /// The level before a held `low` was applied: `ok` while the forecast is clear even if the
+    /// level is still held at `low`.
+    var diskUnheld: Disk = .ok
     public var projectionSeconds: Double = 0
     /// The same over the burst window (🎯T11): minutes, so a burst that would fill the disk
     /// before the hour's line catches up shows. Nil when the samples span less than half of it.
@@ -676,7 +690,8 @@ public enum Rules {
         }
 
         let free = Double(state.freeBytes)
-        let fill = fillRate(input.samples, since: now - r.diskProjectionSeconds, minimumSpan: r.diskProjectionSeconds / 2)
+        let fill = sustainedFillRate(input.samples, now: now, rules: r)
+        state.rawFillBytesPerHour = fillRate(input.samples, since: now - r.diskProjectionSeconds, minimumSpan: r.diskProjectionSeconds / 2)
         state.fillBytesPerHour = fill
         state.projectionSeconds = r.diskProjectionSeconds
         state.hoursToFull = fill.flatMap { rate in rate > 0 ? free / rate : nil }
@@ -699,6 +714,13 @@ public enum Rules {
                 state.disk = .low
             }
         }
+        state.diskUnheld = state.disk
+        // Hysteresis: a `low` the forecast set holds until the forecast has been clear for
+        // `diskClearSeconds`. The floors and `critical` follow the disk at once.
+        if disk != nil, state.disk == .ok, input.previousDisk != nil, input.previousDisk != .ok {
+            let clearFor = now - (input.diskClearSince ?? now)
+            if clearFor < r.diskClearSeconds { state.disk = .low }
+        }
         switch input.dev.forceDiskState {
         // "ok" pins the level, so a journey's starting point does not follow the host's own disk.
         case "ok": state.disk = .ok
@@ -707,6 +729,43 @@ public enum Rules {
         default: break
         }
         return state
+    }
+
+    /// The fill rate the level and Sentinel act on: the hour's line, re-fitted at every step
+    /// back across `diskSustainSeconds`, and the slowest of those fits. It is high only when the
+    /// disk has been filling at that pace for the whole sustain window; a burst that ended, or
+    /// began within it, is outvoted by the fits that predate it. A fill fast enough to reach
+    /// `diskCriticalHoursToFull` is held to `diskFastSustainSeconds` instead, so an emergency is
+    /// not delayed by the rule that quiets the routine (🎯T76). The fall must also be going on in
+    /// the last `diskFastSustainSeconds`. Nil when the current fit is.
+    static func sustainedFillRate(_ samples: [SysPoint], now: Double, rules r: RuleConfig) -> Double? {
+        func slowest(over window: Double) -> Double? {
+            guard let current = fillRate(samples, since: now - r.diskProjectionSeconds,
+                                         minimumSpan: r.diskProjectionSeconds / 2) else { return nil }
+            var slowest = current
+            // A burst that has ended leaves the hour's line sloped for another hour: the fall must
+            // also be going on now.
+            if let recent = fillRate(samples, since: now - r.diskFastSustainSeconds, minimumSpan: r.diskFastSustainSeconds / 2) {
+                slowest = min(slowest, recent)
+            }
+            var back = r.diskSustainStepSeconds
+            while back <= window, r.diskSustainStepSeconds > 0 {
+                let end = now - back
+                if let earlier = fillRate(samples, since: end - r.diskProjectionSeconds, until: end,
+                                          minimumSpan: r.diskProjectionSeconds / 2) {
+                    slowest = min(slowest, earlier)
+                }
+                back += r.diskSustainStepSeconds
+            }
+            return slowest
+        }
+        guard let slow = slowest(over: r.diskSustainSeconds) else { return nil }
+        guard let last = samples.last(where: { $0.diskMeasured }) else { return slow }
+        if let fast = slowest(over: r.diskFastSustainSeconds), fast > 0,
+           Double(last.diskFreeBytes) / fast < r.diskCriticalHoursToFull {
+            return max(slow, fast)
+        }
+        return slow
     }
 
     /// Hours until free space runs out on the least-squares line; nil when it does not fall
@@ -719,8 +778,8 @@ public enum Rules {
 
     /// Bytes an hour by which free space falls on the least-squares line (negative when it
     /// rises); nil when the samples cover less than `minimumSpan`.
-    static func fillRate(_ samples: [SysPoint], since: Double, minimumSpan: Double) -> Double? {
-        let points = samples.filter { $0.ts >= since && $0.diskMeasured }
+    static func fillRate(_ samples: [SysPoint], since: Double, until: Double = .infinity, minimumSpan: Double) -> Double? {
+        let points = samples.filter { $0.ts >= since && $0.ts <= until && $0.diskMeasured }
         guard points.count >= 2, let first = points.first, let last = points.last, last.ts - first.ts >= minimumSpan else { return nil }
         let n = Double(points.count)
         let meanX = points.reduce(0) { $0 + ($1.ts - first.ts) } / n

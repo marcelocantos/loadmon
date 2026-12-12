@@ -17,6 +17,19 @@ public struct RuleConfig: Equatable, Sendable {
     public var diskCriticalGiB: Double = 25
     public var diskProjectionSeconds: Double = 3600
     public var diskLowHoursToFull: Double = 24
+    /// A fill must hold this long before it sets `low` or is published as the fill rate: the
+    /// hour's line is re-fitted at every step back across this window, and the slowest fit
+    /// counts. A release build that writes for an hour projects a fast line for an hour, and
+    /// has never filled a disk; one that is still filling two hours in is a fill (🎯T76).
+    public var diskSustainSeconds: Double = 3600
+    public var diskSustainStepSeconds: Double = 300
+    /// A fill fast enough to reach `diskCriticalHoursToFull` needs only this much evidence: at
+    /// that pace an hour's wait is an hour in which the disk fills.
+    public var diskFastSustainSeconds: Double = 900
+    /// A level that rose to `low` on the forecast stays `low` until the forecast has been clear
+    /// this long, so a fill hovering at the 24 h line does not flap the level, the census request
+    /// and Sentinel's hint with it.
+    public var diskClearSeconds: Double = 1800
     public var diskCriticalHoursToFull: Double = 3
     /// The burst projection's window, and how far free space must fall in it to count (🎯T11).
     public var diskBurstSeconds: Double = 300
@@ -47,7 +60,7 @@ public struct RuleConfig: Equatable, Sendable {
 
     /// The longest window any rule looks back over, so history can be trimmed to it.
     public var longestWindow: Double {
-        [cpuBusySeconds, memWarnSeconds, diskProjectionSeconds, orphanIdleSeconds, runawaySeconds,
+        [cpuBusySeconds, memWarnSeconds, diskProjectionSeconds + diskSustainSeconds, orphanIdleSeconds, runawaySeconds,
          memGrowthSeconds, diskWriterSeconds, unattributedSeconds].max() ?? runawaySeconds
     }
 }

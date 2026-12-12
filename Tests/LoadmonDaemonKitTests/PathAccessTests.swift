@@ -182,3 +182,47 @@ private struct SameVolume: VolumeFS {
     func volumeID(_ path: String) -> VolumeID? { VolumeID(a: 1, b: 1) }
     func readDir(_ path: String) -> [VolumeEntry]? { inner.readDir(path) }
 }
+
+// 🎯T76: the census asks `isProtected` of every entry, so it reads bytes in place. It must still
+// give the answer the plain string form gives, for every shape of path the walker can produce.
+@Test func theByteReaderAgreesWithThePlainForm() {
+    let data = "/System/Volumes/Data"
+    let parts = [
+        "", data, "/Users/me", "/users/ME", "/Users/other", "/home/me", "/Library", "/Volumes/Storage",
+        "/Library/Application Support/com.apple.TCC", "/Library/Application Support/com.apple.tcc/TCC.db",
+    ]
+    let tails = [
+        "", "/Music", "/music/Music", "/MusicBackup", "/Movies/TV", "/Movies/TV/x", "/Movies/TVx", "/Movies",
+        "/Library", "/Library/Containers", "/library/containers/com.x/Data", "/Library/Containers2",
+        "/Library/Application Support/AddressBook/db", "/Library/Application Support/Code",
+        "/Pictures/Photos Library.photoslibrary", "/Pictures/Photos Library.PHOTOSLIBRARY/resources/x",
+        "/Archive/2019.aplibrary/x", "/a.musiclibrary", "/a.musiclibrary/", "/photoslibrary", "/x.photoslibraryy",
+        "/work/Music", "/Desktop", "/Documents/x/y", "/Library/Mail/V10", "/Library/Mailbox", "/é/ü/Music",
+        "/Library/CloudStorage/Dropbox", "/Library/Safari", "/Library/Safari/",
+    ]
+    var checked = 0
+    for first in parts {
+        for tail in tails {
+            for path in [first + tail, (first + tail) + "/"] {
+                for homes in [["/Users/me"], ["/home/me"], []] {
+                    let fast = PrivacyPaths(homes: homes).isProtected(path)
+                    #expect(fast == PrivacyPaths.reference(path, homes: homes), "\(path) with \(homes)")
+                    checked += 1
+                }
+            }
+        }
+    }
+    #expect(checked > 1500)
+    for path in ["", "/", "//", data, data + "/", "/system/volumes/data/users/me/music", "relative/Music"] {
+        #expect(PrivacyPaths(homes: ["/Users/me"]).isProtected(path) == PrivacyPaths.reference(path, homes: ["/Users/me"]), "\(path)")
+    }
+}
+
+@Test func theByteReaderAgreesOnWhatIsAVolume() {
+    for path in ["/Volumes", "/Volumes/", "/Volumes/x", "/VOLUMES/Storage/a", "/System/Volumes/Data/Volumes/S/x",
+                 "/System/Volumes/Data/Volumes", "/System/Volumes/Data", "/Users/me/Volumes/x", "/Volumesx/y", ""] {
+        let p = PrivacyPaths.fold(path) + "/"
+        let plain = ["/volumes/"].contains { p.hasPrefix($0) && p.count > $0.count }
+        #expect(VolumeAccess.isRemovable(path) == plain, "\(path)")
+    }
+}

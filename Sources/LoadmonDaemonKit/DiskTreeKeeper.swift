@@ -673,8 +673,8 @@ public final class DiskTreeKeeper: @unchecked Sendable {
 
     /// How long a worker sleeps after a pass that used `cpu` seconds of thread CPU across
     /// `wall` seconds, so the pass and the sleep take `cpu / workerCoreShare` seconds.
-    static func pause(afterCPU cpu: Double, wall: Double) -> Double {
-        let rest = cpu / workerCoreShare - wall
+    static func pause(afterCPU cpu: Double, wall: Double, share: Double = workerCoreShare) -> Double {
+        let rest = cpu / share - wall
         return rest > 0 ? rest : 0
     }
 

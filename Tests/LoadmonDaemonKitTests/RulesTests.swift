@@ -253,7 +253,9 @@ private func rules(_ evaluation: Evaluation, _ key: String?) -> [RuleName] {
     #expect(state.disk == .critical)
     #expect(abs((state.burstFillBytesPerHour ?? 0) - 1400 * Double(gib)) < 10 * Double(gib))
     #expect((state.burstHoursToFull ?? 99) < 0.25)
-    #expect((state.hoursToFull ?? 0) > state.burstHoursToFull ?? 99)
+    // Five minutes of fall is not sustained evidence of an hour's fill: only the burst speaks.
+    #expect(state.hoursToFull == nil)
+    #expect((state.rawFillBytesPerHour ?? 0) > 0)
     #expect(state.burstSeconds == 300)
     #expect(state.burstFellBytes > 100 * Double(gib))
     #expect(state.levelHoursToFull == state.burstHoursToFull)
@@ -475,4 +477,122 @@ private func memory(_ processes: [MemoryProcess], _ rows: [(pressure: Int, swap:
     var scope = ScopeConfig()
     scope.exempt = [thread]
     #expect(memory([memoryProcess(thread, 1, 200 * gib)], [(2, 0)], scope: scope).finding == nil)
+}
+
+// 🎯T76. Alert levels need sustained evidence. A release build writes for an hour and projects a
+// fast line for that hour; the disk it ran on had 300 GiB free and never filled. The fill rate
+// the level and Sentinel read must stay quiet through that, and must still say so when a fill
+// is real.
+
+/// The disk level and the published fill rate at every `stepSeconds` from `from`, as the
+/// detector would see them: history capped at what it keeps, the previous level and the time the
+/// forecast cleared carried from one evaluation to the next.
+private struct DiskReading {
+    var at: Double
+    var state: SystemState
+}
+
+private func diskReadings(freeAt: (Double) -> Double, from: Double, to: Double, stepSeconds: Double = 300,
+                          rules: RuleConfig = RuleConfig()) -> [DiskReading] {
+    let all = stride(from: from - 7200, through: to, by: 5).map { ts in
+        SysPoint(ts: ts, cpu: 20, mem: 50, memPressure: 1, swapBytes: 0, diskFreeBytes: UInt64(freeAt(ts)))
+    }
+    var readings: [DiskReading] = []
+    var previous: SystemState.Disk?
+    var clearSince: Double?
+    for at in stride(from: from, through: to, by: stepSeconds) {
+        let kept = all.filter { $0.ts <= at && $0.ts >= at - rules.longestWindow }
+        let state = Rules.systemState(RuleInput(now: at, samples: kept, folds: [], kinds: [:], drivers: [:], ncpu: ncpu,
+                                                ramBytes: ram, tickSeconds: 5, rules: rules,
+                                                previousDisk: previous, diskClearSince: clearSince))
+        previous = state.disk
+        clearSince = state.diskUnheld == .ok ? (clearSince ?? at) : nil
+        readings.append(DiskReading(at: at, state: state))
+    }
+    return readings
+}
+
+/// With `LOADMON_T76_DUMP=<dir>`, writes what `/v1/pressure` would have published at each reading,
+/// for a replay through Sentinel's own classifier (see the attestation on 🎯T76).
+private func dump(_ name: String, _ readings: [DiskReading]) {
+    guard let directory = ProcessInfo.processInfo.environment["LOADMON_T76_DUMP"] else { return }
+    let rows: [[String: Any]] = readings.map { reading in
+        ["at": reading.at, "free_bytes": reading.state.freeBytes,
+         "level": reading.state.disk.rawValue,
+         "fill_bytes_per_hour": reading.state.fillBytesPerHour.map { $0 as Any } ?? NSNull(),
+         "raw_fill_bytes_per_hour": reading.state.rawFillBytesPerHour.map { $0 as Any } ?? NSNull()]
+    }
+    if let data = try? JSONSerialization.data(withJSONObject: rows, options: [.sortedKeys]) {
+        try? data.write(to: URL(fileURLWithPath: directory).appendingPathComponent(name + ".json"))
+    }
+}
+
+@Test func aOneHourWriteBurstDoesNotRaiseTheDiskLevelOrTheFillRate() {
+    // 400 GiB free, then an hour at 25 GiB an hour (a release build), then nothing more written.
+    let burstStart = now
+    let readings = diskReadings(freeAt: { ts in
+        let fell = min(max(ts - burstStart, 0), 3600) / 3600 * 25
+        return (400 - fell) * Double(gib)
+    }, from: burstStart - 3600, to: burstStart + 3 * 3600)
+    dump("burst", readings)
+    // Without the rule, the hour's line would have said "full in under 24 h" for most of the hour.
+    let rawAlarm = readings.filter { reading in
+        guard let raw = reading.state.rawFillBytesPerHour, raw > 0 else { return false }
+        return Double(reading.state.freeBytes) / raw < 24
+    }
+    #expect(rawAlarm.count >= 6, "the burst must be one the raw projection would have alarmed on")
+    for reading in readings {
+        #expect(reading.state.disk == .ok, "at +\(Int(reading.at - burstStart)) s")
+        #expect(reading.state.hoursToFull == nil || reading.state.hoursToFull! >= 24, "at +\(Int(reading.at - burstStart)) s")
+        #expect(Double(reading.state.freeBytes) / max(reading.state.fillBytesPerHour ?? 0, 1) >= 24,
+                "published rate \((reading.state.fillBytesPerHour ?? 0) / Double(gib)) GiB/h at +\(Int(reading.at - burstStart)) s")
+    }
+}
+
+@Test func aFillThatHoldsRaisesTheLevelAndTheRateSentinelReads() {
+    // 400 GiB free, falling 22 GiB an hour and not stopping: full in 18 hours.
+    let start = now
+    let readings = diskReadings(freeAt: { ts in (400 - max(ts - start, 0) / 3600 * 22) * Double(gib) },
+                                from: start - 3600, to: start + 6 * 3600)
+    dump("sustained", readings)
+    let raised = try? #require(readings.first { $0.state.disk == .low })
+    let after = (raised?.at ?? .infinity) - start
+    // Evidence: half an hour of fall to fit, and the fit an hour back must show it too.
+    #expect(after >= 3600 && after <= 2 * 3600, "raised \(after) s after the fill began")
+    let rate = raised?.state.fillBytesPerHour ?? 0
+    // The rate is still catching up with the line (its earlier fits include the quiet before the
+    // fill) but is already the fill's, not a burst's: a Sentinel at its 24 h horizon alerts here.
+    #expect(rate > 12 * Double(gib) && rate <= 22.5 * Double(gib), "published rate \(rate / Double(gib)) GiB/h")
+    #expect((raised?.state.hoursToFull ?? 99) < 24)
+    // And it stays raised while the fill goes on.
+    for reading in readings where reading.at >= (raised?.at ?? .infinity) {
+        #expect(reading.state.disk == .low, "at +\(Int(reading.at - start)) s")
+    }
+}
+
+@Test func aFastFillIsNotDelayedByTheSustainRule() {
+    // 400 GiB falling 150 GiB an hour: full in under 3 hours once it has run for a while.
+    let start = now
+    let readings = diskReadings(freeAt: { ts in (400 - max(ts - start, 0) / 3600 * 150) * Double(gib) },
+                                from: start - 3600, to: start + 3600)
+    dump("fast", readings)
+    let critical = readings.first { $0.state.disk == .critical }
+    #expect(critical != nil)
+    #expect((critical?.at ?? .infinity) - start <= 3000, "critical after \((critical?.at ?? .infinity) - start) s")
+    #expect((critical?.state.hoursToFull ?? 99) < 3)
+}
+
+@Test func aLowTheForecastRaisedHoldsUntilTheForecastHasBeenClearForAWhile() {
+    // Fall for three hours at 30 GiB an hour, then stop: the line goes flat. The level holds `low`
+    // for `diskClearSeconds` after the forecast clears, then goes `ok`, and does not flap.
+    let start = now
+    let stop = start + 3 * 3600
+    let readings = diskReadings(freeAt: { ts in (500 - min(max(ts - start, 0), stop - start) / 3600 * 30) * Double(gib) },
+                                from: start - 3600, to: stop + 3 * 3600)
+    let clear = readings.first { $0.at > stop && $0.state.diskUnheld == .ok }
+    let released = readings.first { $0.at > stop && $0.state.disk == .ok }
+    #expect(clear != nil && released != nil)
+    #expect((released?.at ?? 0) - (clear?.at ?? .infinity) >= RuleConfig().diskClearSeconds - 1)
+    let flips = zip(readings, readings.dropFirst()).filter { $0.state.disk != $1.state.disk }.count
+    #expect(flips == 2, "one rise and one fall, not a flap: \(flips)")
 }

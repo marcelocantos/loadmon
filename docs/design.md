@@ -840,9 +840,26 @@ space has already fallen at least 30 GiB within those 5 minutes and it
 projects a sooner full disk: the hour's line lags a burst (19 Nov, 189 GiB in
 8 minutes, about 1,400 GiB an hour, read as 88 GiB an hour), and a single
 step of a few GiB projects a fast line the next minutes do not follow. Both
-are configurable (`rules.disk_burst`: `seconds`, `min_gib`). When the level
-rises from `ok` to `low`, or to `critical`, the daemon starts a fresh volume
-census (section 16), unless one started within the last 30 minutes. Overall level: `critical` if any
+are configurable (`rules.disk_burst`: `seconds`, `min_gib`).
+
+The hour's line is also held to sustained evidence (🎯T76): a release build
+writes for an hour, projects "full in 22 hours" for that hour, and has never
+filled a disk. The rate the level uses, and the rate `/v1/pressure` publishes as
+`fill_bytes_per_hour` (which Sentinel reads), is the slowest of the hour's
+line refitted at every 5 minutes back across the last 60 minutes and of a line
+through the last 15 minutes. It is high only when the disk has been filling at
+that pace throughout, so a burst of an hour or less leaves it near zero, and a
+real fill is published about an hour and a half after it starts. A fill fast
+enough to reach the `critical` horizon needs only 15 minutes of that evidence.
+The raw fit is `raw_fill_bytes_per_hour`. A `low` the forecast set holds for 30
+minutes after the forecast clears, so a fill at the 24-hour line does not flap.
+(`RuleConfig.diskSustainSeconds`, `diskFastSustainSeconds` and `diskClearSeconds`;
+not yet in `config.json`.)
+
+When the level rises from `ok` to `low`, or to `critical`, the daemon asks for
+a fresh volume census (section 16). A request the forecast makes starts one only
+if the last census started more than 6 hours ago; the daily walk and the disk
+tree's own requests are unaffected. Overall level: `critical` if any
 dimension is critical; else `busy` if CPU is busy, memory is warn or disk is
 low; else `ok`.
 
@@ -1641,8 +1658,10 @@ already reports (`/System/Volumes/Data/…`).
   exceeded, raise the fold size until it fits and record the value.
 - `--no-disk-walk` disables the tree; `--disk-walk-root <dir>` builds it for
   one directory instead of the volume, and `--census-request-gap <s>`
-  shortens the 30 minutes between requested walks. All three are for
-  development runs and journeys.
+  shortens the 30 minutes (and the 6 hours for the forecast's requests,
+  🎯T76) between requested walks. All three are for development runs and
+  journeys. A census walk uses at most a quarter of a core (`OccupancyWalker.coreShare`):
+  after each 50 ms of thread CPU it rests until that is a quarter of the wall time.
 - The daemon restores the last completed census at start and resumes any
   checkpointed walk. Without either it starts a fresh walk. A completed walk
   refreshes after a day or when the disk level gets worse (section 9.1).

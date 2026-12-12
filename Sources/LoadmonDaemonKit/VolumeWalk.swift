@@ -215,6 +215,14 @@ public enum VolumeWalk {
 }
 
 public enum VolumeMount {
+    /// The file system holding `path`, without the mount-point string `containing` builds. The
+    /// census asks this of every directory it enters.
+    public static func id(of path: String) -> VolumeID? {
+        var info = statfs()
+        guard statfs(path, &info) == 0 else { return nil }
+        return VolumeID(a: info.f_fsid.val.0, b: info.f_fsid.val.1)
+    }
+
     public static func containing(_ path: String) -> (mount: String, id: VolumeID)? {
         var info = statfs()
         guard statfs(path, &info) == 0 else { return nil }
@@ -239,7 +247,7 @@ struct OSVolumeFS: VolumeFS {
     }
 
     func volumeID(_ path: String) -> VolumeID? {
-        VolumeMount.containing(path)?.id
+        VolumeMount.id(of: path)
     }
 
     func exists(_ path: String) -> Bool {
@@ -567,12 +575,25 @@ public final class OccupancyWalker: @unchecked Sendable {
     struct Freshness {
         var due: Date
         var request: String?
+        /// How soon after the last walk started this request may start another, if not `requestGap`.
+        var gap: TimeInterval?
     }
 
     public static let interval: TimeInterval = 24 * 60 * 60
     static let checkpointSeconds: TimeInterval = 30
     /// A requested walk starts at most this long after the previous one started.
     public nonisolated(unsafe) static var requestGap: TimeInterval = 30 * 60
+    /// The same for a walk the disk forecast asks for. The forecast flaps with every write
+    /// burst and a walk costs minutes of CPU and millions of reads, so it buys at most a few a
+    /// day, and the disk tree's event stream keeps the facts current between them (🎯T76).
+    public nonisolated(unsafe) static var forecastGap: TimeInterval = 6 * 60 * 60
+    /// The share of one core a walk may use, averaged over its slices. A walk that has used
+    /// `cpu` seconds in a slice rests until `cpu / coreShare` seconds have passed, so the
+    /// walker cannot occupy a core however long the volume takes, and a long census is a
+    /// small, steady load rather than a core held for half an hour (🎯T76).
+    public nonisolated(unsafe) static var coreShare = 0.25
+    /// Thread CPU a walk takes between rests.
+    static let sliceCPUSeconds = 0.05
     /// The longest an idle walker sleeps before it looks at the clock again.
     private static let idleSeconds: TimeInterval = 60
 
@@ -583,6 +604,7 @@ public final class OccupancyWalker: @unchecked Sendable {
     private let store: CensusStore?
     private let checkpointSeconds: TimeInterval
     private let requestGap: TimeInterval
+    private let coreShare: Double
     /// Guards `state`, `wanted` and `lastStarted`, and wakes an idle walker.
     private let condition = NSCondition()
     private var state = Phase.idle
@@ -601,7 +623,8 @@ public final class OccupancyWalker: @unchecked Sendable {
 
     init(tree: OccupancyTree, root: String, volumeID: VolumeID, fs: VolumeFS, cacheDirectory: URL?,
          checkpointSeconds: TimeInterval = OccupancyWalker.checkpointSeconds,
-         requestGap: TimeInterval = OccupancyWalker.requestGap) {
+         requestGap: TimeInterval = OccupancyWalker.requestGap,
+         coreShare: Double = OccupancyWalker.coreShare) {
         self.tree = tree
         self.root = root
         self.volumeID = volumeID
@@ -609,6 +632,7 @@ public final class OccupancyWalker: @unchecked Sendable {
         self.store = cacheDirectory.map { CensusStore(directory: $0, identity: .init(root: root, volume: volumeID)) }
         self.checkpointSeconds = checkpointSeconds
         self.requestGap = requestGap
+        self.coreShare = coreShare
     }
 
     public var phase: Phase {
@@ -642,11 +666,13 @@ public final class OccupancyWalker: @unchecked Sendable {
         completion.wait(timeout: .now() + seconds) == .success
     }
 
-    /// Asks for a walk now. Ignored while one runs or within `requestGap` of the last start:
-    /// the census then is fresh enough, and a walk costs minutes of disk.
-    public func request(reason: String) {
+    /// Asks for a walk now. Ignored while one runs or within `gap` (default `requestGap`) of the
+    /// last start: the census then is fresh enough, and a walk costs minutes of disk. A request
+    /// the disk forecast makes passes `forecastGap`, because that signal is noisy (🎯T76).
+    public func request(reason: String, gap: TimeInterval? = nil) {
         condition.lock()
         wanted.request = reason
+        wanted.gap = gap
         condition.broadcast()
         condition.unlock()
     }
@@ -668,9 +694,11 @@ public final class OccupancyWalker: @unchecked Sendable {
     /// Called with `condition` held.
     private func takeRequest() -> String? {
         guard let reason = wanted.request else { return nil }
+        let gap = wanted.gap ?? requestGap
         wanted.request = nil
-        if let last = lastStarted, Date().timeIntervalSince(last) < requestGap {
-            fputs("loadmon: volume census not repeated for \(reason): the last one started \(Int(Date().timeIntervalSince(last))) s ago\n", stderr)
+        wanted.gap = nil
+        if let last = lastStarted, Date().timeIntervalSince(last) < gap {
+            fputs("loadmon: volume census not repeated for \(reason): the last one started \(Int(Date().timeIntervalSince(last))) s ago, and this reason waits \(Int(gap)) s\n", stderr)
             return nil
         }
         return reason
@@ -764,11 +792,13 @@ public final class OccupancyWalker: @unchecked Sendable {
         wanted.request = nil
         condition.unlock()
         var nextCheckpoint = ProcessInfo.processInfo.systemUptime + checkpointSeconds
+        var slice = Slice()
         while !isStopping, walk.progress.advance(volumeID: volumeID, fs: fs) {
             if cache != nil, ProcessInfo.processInfo.systemUptime >= nextCheckpoint {
                 checkpoint(&walk, cache: cache)
                 nextCheckpoint = ProcessInfo.processInfo.systemUptime + checkpointSeconds
             }
+            if let rest = slice.rest(share: coreShare) { sleep(rest) }
         }
         // The final cursor is also useful if shutdown interrupts ranking.
         checkpoint(&walk, cache: cache)
@@ -796,6 +826,34 @@ public final class OccupancyWalker: @unchecked Sendable {
             stderr
         )
         return (walk.id, walk.startedAt)
+    }
+
+    /// Thread CPU and wall time since the last rest, so a walk can be held to `coreShare`.
+    struct Slice {
+        private var cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+        private var wall = ProcessInfo.processInfo.systemUptime
+
+        /// How long to rest now, once a slice has used `sliceCPUSeconds` of CPU; nil while it has not.
+        /// The slice then starts over from the end of the rest.
+        mutating func rest(share: Double) -> TimeInterval? {
+            let used = Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) &- cpu) / 1e9
+            guard share < 1, used >= OccupancyWalker.sliceCPUSeconds else { return nil }
+            let elapsed = ProcessInfo.processInfo.systemUptime - wall
+            let owed = DiskTreeKeeper.pause(afterCPU: used, wall: elapsed, share: share)
+            cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+            wall = ProcessInfo.processInfo.systemUptime + owed
+            return owed > 0 ? owed : nil
+        }
+    }
+
+    /// Rests for `seconds`, or until the walker is told to stop.
+    private func sleep(_ seconds: TimeInterval) {
+        let until = Date().addingTimeInterval(seconds)
+        condition.lock()
+        defer { condition.unlock() }
+        while state != .stopping, Date() < until {
+            _ = condition.wait(until: until)
+        }
     }
 
     private func checkpoint(_ walk: inout CensusStore.Walk, cache: CensusStore?) {

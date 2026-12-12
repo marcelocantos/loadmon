@@ -680,10 +680,14 @@ func memoryAndRateUnitsAgreeAcrossAPIConsumers(elapsed: Double) throws {
     let body = try #require(try JSONSerialization.jsonObject(with: reply.body) as? [String: Any])
     let disk = try #require(body["disk"] as? [String: Any])
     let burst = try #require(disk["burst"] as? [String: Any])
-    let hourEstimate = try #require(disk["hours_to_full"] as? Double)
     let burstEstimate = try #require(burst["hours_to_full"] as? Double)
     #expect(burstEstimate == 0.25)
-    #expect(hourEstimate > burstEstimate)
+    // The hour's line, as fitted now, projects hours; a fall of five minutes is not sustained
+    // evidence of a fill, so the published hour estimate (the one Sentinel reads) says nothing.
+    let rawRate = try #require(disk["raw_fill_bytes_per_hour"] as? Double)
+    #expect(Double(300 * gib) / rawRate > burstEstimate)
+    #expect(disk["hours_to_full"] is NSNull)
+    #expect(disk["fill_bytes_per_hour"] as? Double ?? 0 <= 0)
 
     let pressure = api.reply(method: "GET", target: "/v1/pressure", now: now)
     let pressureBody = try #require(try JSONSerialization.jsonObject(with: pressure.body) as? [String: Any])

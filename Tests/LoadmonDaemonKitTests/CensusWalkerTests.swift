@@ -270,3 +270,102 @@ func aWalkWhoseCheckpointsFailStillPublishesAndSettles() throws {
     #expect(snapshot.identity == .init(root: "/vol", volume: volume))
     #expect(snapshot.view.measuredAt == tree.view().measuredAt)
 }
+
+// 🎯T76. The disk forecast flaps with every write burst, and a census of this Mac is a walk of
+// 2.0 M directories and 15.8 M files. A request the forecast makes is held to a long gap; one
+// the disk tree makes (no tree, wrapped event ids) is not, and neither is the daily walk.
+@Test func aForecastRequestWaitsForTheForecastGapAndATreeRequestDoesNot() throws {
+    let cache = tempCache("forecast-gap")
+    defer { try? FileManager.default.removeItem(at: cache) }
+    let fs = GatedVolume()
+    let walks = Counter()
+    let running = walker(OccupancyTree(), fs, cache: cache, requestGap: 0, walks: walks)
+    defer {
+        running.stop()
+        running.waitForStop(seconds: 30)
+    }
+    running.start()
+    #expect(until { walks.count == 1 && running.phase == .idle })
+
+    // Eight forecast requests over a few seconds, all well inside six hours of the walk above.
+    for level in ["low", "critical", "low", "low", "critical", "low", "low", "low"] {
+        running.request(reason: "disk level \(level)", gap: 6 * 3600)
+        usleep(30_000)
+    }
+    usleep(300_000)
+    #expect(walks.count == 1, "a forecast request started a walk inside the forecast gap")
+    #expect(running.phase == .idle)
+
+    // The disk tree's request, with no gap of its own, is held only to `requestGap` (here 0).
+    running.request(reason: "no disk tree")
+    #expect(until { walks.count == 2 && running.phase == .idle })
+}
+
+private final class Stamp: @unchecked Sendable {
+    private let lock = NSLock()
+    private var at = Date()
+    func set() { lock.withLock { at = Date() } }
+    var elapsed: Double { lock.withLock { Date().timeIntervalSince(at) } }
+}
+
+/// Spends thread CPU in every directory read, so a walk has a cost to be held to.
+private final class SpinVolume: VolumeFS, @unchecked Sendable {
+    let directories: Int
+    let spin: Double
+    init(directories: Int, spin: Double) {
+        self.directories = directories
+        self.spin = spin
+    }
+
+    func volumeID(_ path: String) -> VolumeID? { volume }
+
+    func readDir(_ path: String) -> [VolumeEntry]? {
+        if path == "/vol" { return (0..<directories).map { VolumeEntry(name: "d\($0)", bytes: 0, isDirectory: true) } }
+        let end = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) + UInt64(spin * 1e9)
+        while clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) < end {}
+        return [VolumeEntry(name: "f", bytes: 4096, isDirectory: false)]
+    }
+}
+
+@Test func aWalkIsHeldToItsShareOfACore() throws {
+    // 80 directories at 5 ms of CPU each is 0.4 s of work. At a quarter of a core it takes at
+    // least four times that less one unrested slice; unthrottled it takes about the work itself.
+    func wall(share: Double) throws -> Double {
+        let cache = tempCache("duty")
+        defer { try? FileManager.default.removeItem(at: cache) }
+        let started = Counter()
+        let running = OccupancyWalker(tree: OccupancyTree(), root: "/vol", volumeID: volume,
+                                      fs: SpinVolume(directories: 80, spin: 0.005), cacheDirectory: cache,
+                                      checkpointSeconds: 0, requestGap: 0, coreShare: share)
+        let begin = Stamp()
+        running.onWalkStart = { _ in begin.set(); started.bump() }
+        defer {
+            running.stop()
+            running.waitForStop(seconds: 30)
+        }
+        running.start()
+        #expect(until { started.count == 1 && running.phase == .idle })
+        return begin.elapsed
+    }
+    let free = try wall(share: 1)
+    let held = try wall(share: 0.25)
+    #expect(held >= (0.4 - OccupancyWalker.sliceCPUSeconds) / 0.25 * 0.9, "held walk took \(held) s, free walk \(free) s")
+    #expect(held > 2 * free)
+}
+
+@Test func aRestingWalkStopsAtOnce() throws {
+    let cache = tempCache("duty-stop")
+    defer { try? FileManager.default.removeItem(at: cache) }
+    let running = OccupancyWalker(tree: OccupancyTree(), root: "/vol", volumeID: volume,
+                                  fs: SpinVolume(directories: 400, spin: 0.01), cacheDirectory: cache,
+                                  checkpointSeconds: 0, requestGap: 0, coreShare: 0.05)
+    let started = Counter()
+    running.onWalkStart = { _ in started.bump() }
+    running.start()
+    #expect(until { started.count == 1 })
+    usleep(400_000)
+    let begin = Date()
+    running.stop()
+    #expect(running.waitForStop(seconds: 5))
+    #expect(Date().timeIntervalSince(begin) < 1, "a walk resting for a second or more kept the daemon from stopping")
+}

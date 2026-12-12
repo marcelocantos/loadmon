@@ -60,32 +60,74 @@ public struct PrivacyPaths: Sendable {
 
     public init(homes: [String] = []) {
         self.homes = homes.map { PrivacyPaths.fold($0) }
+        homeBytes = self.homes.map { Array(($0 + "/").utf8) }
     }
 
     /// True for a protected path, and for anything below one.
+    ///
+    /// The census asks this of every directory entry (🎯T76: string splitting and substring
+    /// searches here were a fifth of the walker's time), so it reads the path's UTF-8 bytes in
+    /// place, folding ASCII case as it compares, and allocates nothing. Rules are ASCII;
+    /// `reference(_:)` below is the readable form this must agree with, and the tests hold the two together.
     public func isProtected(_ path: String) -> Bool {
+        var text = path
+        return text.withUTF8 { bytes in
+            guard let range = PathBytes.folded(bytes) else { return false }
+            let view = PathBytes(bytes: bytes, start: range.lowerBound, end: range.upperBound)
+            // The last component names a library bundle.
+            let lastSlash = view.lastSlash
+            let nameStart = lastSlash.map { $0 + 1 } ?? view.start
+            for suffix in Self.suffixBytes where view.hasSuffix(suffix, from: nameStart) { return true }
+            // A library bundle higher up protects what is inside it.
+            var slash = view.firstSlash
+            while let at = slash {
+                for suffix in Self.suffixBytes where at - view.start >= suffix.count && view.matches(suffix, at: at - suffix.count) {
+                    return true
+                }
+                slash = view.nextSlash(after: at)
+            }
+            for rule in Self.absoluteBytes where view.covers(rule, from: view.start) { return true }
+            guard let relative = relativeStart(view) else { return false }
+            return Self.homeRelativeBytes.contains { view.covers($0, from: relative) }
+        }
+    }
+
+    /// Where the path below its home folder begins, or nil outside a home folder.
+    private func relativeStart(_ view: PathBytes) -> Int? {
+        for home in homeBytes where view.hasPrefix(home) && view.end > view.start + home.count {
+            return view.start + home.count
+        }
+        let users = Self.usersBytes
+        guard view.hasPrefix(users), let slash = view.indexOfSlash(from: view.start + users.count) else { return nil }
+        return slash + 1
+    }
+
+    private let homeBytes: [[UInt8]]
+    private static let usersBytes = Array("/users/".utf8)
+    private static let suffixBytes = librarySuffixes.map { Array($0.utf8) }
+    private static let absoluteBytes = absolute.map { Array($0.lowercased().utf8) }
+    private static let homeRelativeBytes = homeRelative.map { Array($0.lowercased().utf8) }
+
+    /// The slow, plain form of `isProtected`, kept so a test can hold the fast one to it.
+    static func reference(_ path: String, homes: [String]) -> Bool {
         let p = PrivacyPaths.fold(path)
         if let name = p.split(separator: "/", omittingEmptySubsequences: true).last,
            PrivacyPaths.librarySuffixes.contains(where: { name.hasSuffix($0) }) {
             return true
         }
-        // A library bundle higher up protects what is inside it.
         if PrivacyPaths.librarySuffixes.contains(where: { p.contains($0 + "/") }) { return true }
         for rule in PrivacyPaths.foldedAbsolute where PrivacyPaths.covers(rule, p) { return true }
-        guard let relative = relativeToHome(p) else { return false }
-        guard let first = relative.split(separator: "/", maxSplits: 1).first,
-              PrivacyPaths.interestingFirst.contains(String(first)) else { return false }
-        return PrivacyPaths.foldedHomeRelative.contains { PrivacyPaths.covers($0, relative) }
-    }
-
-    private func relativeToHome(_ p: String) -> String? {
-        for home in homes where p.hasPrefix(home + "/") {
-            return String(p.dropFirst(home.count + 1))
+        var relative: String?
+        for home in homes.map({ PrivacyPaths.fold($0) }) where p.hasPrefix(home + "/") {
+            relative = String(p.dropFirst(home.count + 1))
+            break
         }
-        guard p.hasPrefix("/users/") else { return nil }
-        let rest = p.dropFirst("/users/".count)
-        guard let slash = rest.firstIndex(of: "/") else { return nil }
-        return String(rest[rest.index(after: slash)...])
+        if relative == nil, p.hasPrefix("/users/") {
+            let rest = p.dropFirst("/users/".count)
+            if let slash = rest.firstIndex(of: "/") { relative = String(rest[rest.index(after: slash)...]) }
+        }
+        guard let relative else { return false }
+        return PrivacyPaths.foldedHomeRelative.contains { PrivacyPaths.covers($0, relative) }
     }
 
     private static func covers(_ rule: String, _ path: String) -> Bool {
@@ -94,7 +136,6 @@ public struct PrivacyPaths: Sendable {
 
     private static let foldedAbsolute = absolute.map { $0.lowercased() }
     private static let foldedHomeRelative = homeRelative.map { $0.lowercased() }
-    private static let interestingFirst = Set(foldedHomeRelative.compactMap { $0.split(separator: "/").first.map(String.init) })
 
     /// Lower case, with the Data volume's firmlink prefix removed and no trailing slash.
     static func fold(_ path: String) -> String {
@@ -107,6 +148,76 @@ public struct PrivacyPaths: Sendable {
     }
 }
 
+/// A path as UTF-8 bytes in place, read case-insensitively (ASCII) between `start` and `end`.
+/// `start` is the leading slash after the Data volume's firmlink prefix, if there was one, and
+/// `end` leaves out trailing slashes: what `PrivacyPaths.fold` returns, without building it.
+struct PathBytes {
+    let bytes: UnsafeBufferPointer<UInt8>
+    let start: Int
+    let end: Int
+
+    private static let slash = UInt8(ascii: "/")
+    private static let dataBytes = Array(OccupancyTree.dataVolume.lowercased().utf8)
+
+    @inline(__always) private static func lower(_ c: UInt8) -> UInt8 {
+        c >= UInt8(ascii: "A") && c <= UInt8(ascii: "Z") ? c + 32 : c
+    }
+
+    /// The folded range of `bytes`, or nil for the Data volume's own root, which is `/`.
+    static func folded(_ bytes: UnsafeBufferPointer<UInt8>) -> Range<Int>? {
+        var start = 0
+        let data = dataBytes
+        if bytes.count >= data.count, PathBytes(bytes: bytes, start: 0, end: bytes.count).matches(data, at: 0) {
+            if bytes.count == data.count { return nil }
+            if bytes[data.count] == slash { start = data.count }
+        }
+        var end = bytes.count
+        while end - start > 1, bytes[end - 1] == slash { end -= 1 }
+        return start..<end
+    }
+
+    /// `literal` (already lower case) is at `at`, and fits before `end`.
+    func matches(_ literal: [UInt8], at: Int) -> Bool {
+        guard at >= start, at + literal.count <= end else { return false }
+        for index in literal.indices where PathBytes.lower(bytes[at + index]) != literal[index] { return false }
+        return true
+    }
+
+    func hasPrefix(_ literal: [UInt8]) -> Bool { matches(literal, at: start) }
+
+    func hasSuffix(_ literal: [UInt8], from lowest: Int) -> Bool {
+        end - lowest >= literal.count && matches(literal, at: end - literal.count)
+    }
+
+    /// The path from `from` on is `rule` or is below it.
+    func covers(_ rule: [UInt8], from: Int) -> Bool {
+        guard matches(rule, at: from) else { return false }
+        let after = from + rule.count
+        return after == end || bytes[after] == PathBytes.slash
+    }
+
+    var firstSlash: Int? { indexOfSlash(from: start) }
+    var lastSlash: Int? {
+        var index = end - 1
+        while index >= start {
+            if bytes[index] == PathBytes.slash { return index }
+            index -= 1
+        }
+        return nil
+    }
+
+    func nextSlash(after index: Int) -> Int? { indexOfSlash(from: index + 1) }
+
+    func indexOfSlash(from: Int) -> Int? {
+        var index = max(from, start)
+        while index < end {
+            if bytes[index] == PathBytes.slash { return index }
+            index += 1
+        }
+        return nil
+    }
+}
+
 /// Whether loadmon may touch a path on a removable or network volume. A first open of such a
 /// path makes macOS ask for a grant, and while the question waits every other process that
 /// reads the volume stalls behind it (🎯T27: `ls /Volumes/Storage` hung). Loadmon asks nothing:
@@ -115,11 +226,11 @@ public struct PrivacyPaths: Sendable {
 public struct VolumeAccess: Sendable {
     private let fullDiskAccess: @Sendable () -> Bool
     /// Folded path prefixes that name a mounted volume's contents. Only a test sets others.
-    private let prefixes: [String]
+    private let prefixes: [[UInt8]]
 
     public init(removablePrefixes: [String] = VolumeAccess.volumePrefixes,
                 fullDiskAccess: @escaping @Sendable () -> Bool) {
-        self.prefixes = removablePrefixes.map { PrivacyPaths.fold($0) + "/" }
+        self.prefixes = removablePrefixes.map { Array((PrivacyPaths.fold($0) + "/").utf8) }
         self.fullDiskAccess = fullDiskAccess
     }
 
@@ -139,8 +250,14 @@ public struct VolumeAccess: Sendable {
     }
 
     public func isRemovable(_ path: String) -> Bool {
-        let p = PrivacyPaths.fold(path) + "/"
-        return prefixes.contains { p.hasPrefix($0) && p.count > $0.count }
+        var text = path
+        return text.withUTF8 { bytes in
+            guard let range = PathBytes.folded(bytes) else { return false }
+            let view = PathBytes(bytes: bytes, start: range.lowerBound, end: range.upperBound)
+            // The folded path plus a slash starts with the prefix and is longer than it: the
+            // path is inside the volume, not the folder that holds the volumes.
+            return prefixes.contains { view.end - view.start >= $0.count && view.hasPrefix($0) }
+        }
     }
 
     public func permits(_ path: String) -> Bool {

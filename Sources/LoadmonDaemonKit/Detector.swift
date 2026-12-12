@@ -40,6 +40,9 @@ public final class Detector: @unchecked Sendable {
     public var readOffenderArguments: @Sendable (Int32) -> ProcessArguments? = { KernelProbe.argumentList(pid: $0) }
     /// The disk level at the last evaluation; a change is a hint to Sentinel.
     private var diskLevel: SystemState.Disk?
+    /// Since when the forecast alone (floors and projections) has read `ok`, if it does. A level
+    /// the forecast raised is held until this is `diskClearSeconds` old (🎯T76).
+    private var diskClearSince: Double?
     /// Called, outside the lock, when the disk level rises to `low` or `critical`: the daemon
     /// starts a fresh census then, so the facts behind the alert are current (🎯T11).
     private var diskWorse: (@Sendable (SystemState.Disk) -> Void)?
@@ -286,7 +289,8 @@ public final class Detector: @unchecked Sendable {
         let input = RuleInput(now: now, samples: samples, folds: folds, kinds: batch.liveKinds, drivers: drivers,
                               ncpu: ncpu, ramBytes: ramBytes, tickSeconds: tickSeconds, rules: config.rules,
                               scope: config.scope, dev: config.dev, levelSince: levelSince,
-                              profiles: views, profileConfig: pc, alerts: alerts)
+                              profiles: views, profileConfig: pc, alerts: alerts,
+                              previousDisk: diskLevel, diskClearSince: diskClearSince)
         var evaluation = Rules.evaluate(input)
         let memory = memoryRule(rules: config.rules, scope: config.scope)
         mergeMemory(memory, into: &evaluation)
@@ -309,6 +313,11 @@ public final class Detector: @unchecked Sendable {
             }
         }
         diskLevel = evaluation.system.disk
+        if evaluation.system.diskUnheld == .ok {
+            diskClearSince = diskClearSince ?? now
+        } else {
+            diskClearSince = nil
+        }
         system = evaluation.system
         if evaluation.system.level == .ok {
             levelSince = nil

@@ -141,13 +141,19 @@ let walkRoot = argumentValue("--disk-walk-root")
 if !CommandLine.arguments.contains("--no-disk-walk") {
     // `--disk-walk-root` and `--census-request-gap` are for the journeys: a small tree, and a
     // requested census that is not held back by the one at start.
-    if let gap = argumentValue("--census-request-gap").flatMap(Double.init), gap >= 0 { OccupancyWalker.requestGap = gap }
+    if let gap = argumentValue("--census-request-gap").flatMap(Double.init), gap >= 0 {
+        OccupancyWalker.requestGap = gap
+        OccupancyWalker.forecastGap = gap
+    }
     if let volume = VolumeMount.containing(walkRoot ?? home) {
         let cache = URL(fileURLWithPath: dataDirectory, isDirectory: true).appendingPathComponent("census", isDirectory: true)
         let root = walkRoot ?? volume.mount
         let started = OccupancyWalker(tree: occupancy, root: root, volumeID: volume.id, cacheDirectory: cache)
         walker = started
-        daemon.detector.onDiskWorse { level in started.request(reason: "disk level \(level.rawValue)") }
+        // The forecast is noisy and a walk is dear: it may ask for one only every `forecastGap` (🎯T76).
+        daemon.detector.onDiskWorse { level in
+            started.request(reason: "disk level \(level.rawValue)", gap: OccupancyWalker.forecastGap)
+        }
         // Section 16: the census builds a tree that FSEvents keeps current between walks.
         let tree = DiskTreeKeeper(root: root, mount: volume.mount, volumeID: volume.id, occupancy: occupancy,
                                   storeDirectory: cache)
