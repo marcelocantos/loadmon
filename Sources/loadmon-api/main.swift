@@ -6,7 +6,7 @@ import Foundation
 import LoadmonDaemonKit
 import LoadmonKit
 
-let version = "0.13.0"
+let version = "0.14.0"
 
 if CommandLine.arguments.contains("--version") {
     print(version)
