@@ -98,6 +98,8 @@ public struct DaemonAPI {
     // MARK: Health and status
 
     /// Why the daemon is not fresh, or nil when it is. Shared by `/health` and `/v1/health`.
+    /// A write failure keeps the prefix `the last write failed:`; the suffix names the step
+    /// (`capture append:`, `system history:`, `workload history:`, `hourly history:`).
     static func staleReason(_ snap: DaemonSnapshot, now: Double) -> String? {
         guard let at = snap.tickAt else { return "no samples yet" }
         let foldLimit = Double(Defaults.staleFolds * snap.foldSeconds * Int64(Defaults.foldsPerWrite)) + snap.tickSeconds

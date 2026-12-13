@@ -11,9 +11,9 @@ Every count is **by reading**.
 ## Baseline
 
 The lens's numbers are structural. The gate they would lock is `make test`,
-which runs `swift test` ([Makefile](Makefile) lines 6–7). Nothing in that
-suite enumerates `(state, event)` pairs. Journeys that drive a live daemon
-were not run.
+which runs unit tests and then the daemon journeys ([Makefile](Makefile)
+lines 8–17). Nothing in the unit suite enumerates `(state, event)` pairs.
+Journeys that drive a live daemon were not run in this pass.
 
 | Lifecycle | Where state lives | State-bearing fields | Decision / mutation sites | Representable vs legal | History (git) | Transitions covered by tests, by reading |
 |---|---|---|---|---|---|---|

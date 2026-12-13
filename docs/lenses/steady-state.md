@@ -97,7 +97,7 @@ Intake files these through bullseye. The ids are under Filed targets.
 
 Desired state: `swift test` locks the two constants that do not move with host load. A pass that used `c` seconds of CPU sleeps so the pass and the sleep take `c / workerCoreShare` seconds (`workerCoreShare` is 0.05), and a re-list pass stops at `passCPUSeconds` (0.25). The test is exact against those constants. It does not start a 10-minute `loadmon-api`.
 
-The quiet window is not a process-wide ceiling. From 18:35:11 to 18:42:11 the daemon used 21.65 CPU seconds in 420 seconds (186 CPU-seconds per hour, 5.2% of one core) and dirty footprint stayed between 189 MB and 221 MB. That is one window on a host at load 36–152. Minute rates inside it spread from 2.7% to 9.3% of one core. Ten runs, some under load, were not taken, so this pass does not lock 186 CPU-seconds per hour or 221 MB. `make test` is `swift test`. The repo has no `make gate`. The four-hour footprint slope stays unmeasured and is not a target.
+The quiet window is not a process-wide ceiling. From 18:35:11 to 18:42:11 the daemon used 21.65 CPU seconds in 420 seconds (186 CPU-seconds per hour, 5.2% of one core) and dirty footprint stayed between 189 MB and 221 MB. That is one window on a host at load 36–152. Minute rates inside it spread from 2.7% to 9.3% of one core. Ten runs, some under load, were not taken, so this pass does not lock 186 CPU-seconds per hour or 221 MB. `make test` runs unit tests and journeys. The repo has no `make gate`. The four-hour footprint slope stays unmeasured and is not a target.
 
 ### Re-walk thread — mechanical
 

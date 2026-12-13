@@ -71,7 +71,7 @@ Projects that routinely run heavy (several editors, build services and Gradle at
 
 Space a project keeps outside its tree counts too. A spec at `~/.config/loadmon/locations.json` names tool locations (Go's caches, DerivedData, Gradle, Unity and more are built in) and each project's own folders outside its repository. A project's own locations are counted in its size. A shared location that grows 10 GiB past its low point opens a `disk_retained` incident naming the projects that ran meanwhile and how to clean it. Simulators, emulators and runtimes come from spyder's inventory. Loadmon also records where runs write outside their trees (from FSEvents and processes' open files) so a curator can extend the spec; `docs/curator.md` is the brief, and `loadmonctl locations --candidates` shows the evidence.
 
-`loadmonctl` is the command-line client, installed to `~/.local/bin` by `make supervise`: `status`, `pressure` (exit 0 ok, 1 busy, 2 critical), `me`, `workloads`, `workload <key>`, `culprits`, `incidents`, `incident <id>`, `profiles [--project PATH]`, `locations [--candidates]`, `peers` and `selfcheck`. `--host PEER` asks another Mac's daemon instead (see below). `loadmonctl --help-agent` explains incidents to an agent.
+`loadmonctl` is the command-line client, installed to `~/.local/bin` by `make supervise`: `status`, `pressure` (exit 0 ok, 1 busy, 2 critical), `me`, `workloads`, `workload <key>`, `culprits`, `incidents`, `incident <id>`, `profiles [--project PATH]`, `locations [--candidates]`, `peers`, `selfcheck`, `containers` and `executable-evidence` (see "Executable evidence" below). `--host PEER` asks another Mac's daemon instead (see below). `loadmonctl --help-agent` explains incidents to an agent.
 
 ## Another Mac's load
 
@@ -115,7 +115,7 @@ Every request must carry `Host: 127.0.0.1:<port>` or `localhost:<port>`. A POST 
 
 | Method | Path | Body |
 | --- | --- | --- |
-| GET | `/health` | One plain-text line: `ok`, `stale` or `empty`, then the latest CPU, GPU, network and disk percentages, the age of the sample, `writer=user`, memory used, the schema version, when the running binary was installed, the rows written by the last write, the pressure level and the number of open incidents. `config=bad` is appended while `config.json` is invalid. `stale` means a capture or indexing failure, no sample for fifteen seconds, or no database write for ten minutes. |
+| GET | `/health` | One plain-text line: `ok`, `stale` or `empty`, then the latest CPU, GPU, network and disk percentages, the age of the sample, `writer=user`, memory used, the schema version, when the running binary was installed, the rows written by the last write, the pressure level and the number of open incidents. `config=bad` is appended while `config.json` is invalid. `stale` means no sample for fifteen seconds, nothing committed for two write batches plus one tick (605 seconds at the defaults), or a capture, index or hourly write failed. On `/v1/health`, `stale_reason` is `the last sample is N s old`, `nothing was written for N s`, or `the last write failed:` followed by `capture append:`, `system history:`, `workload history:` or `hourly history:`. |
 | GET | `/v1` | The route list. |
 | GET | `/v1/latest` | Latest system sample, process ranking, and directory ranking. |
 | GET | `/v1/samples?from=&to=&limit=` | System samples with `from < ts <= to`, in Unix seconds. The default window is the last hour. `limit` defaults to 720 and stops at 4096. Rows are oldest first. `next_from` is set when more rows remain; pass it back as `from`. |
@@ -138,6 +138,7 @@ Every request must carry `Host: 127.0.0.1:<port>` or `localhost:<port>`. A POST 
 | GET | `/v1/peers` | The other Macs in `peers`: each one's `id`, `name`, `ssh` host, `remote_port`, `local_port` and `state` (`up`, `connecting` or `down`, with ssh's last `error` and `retry_at` when down). Send `Host: 127.0.0.1:<remote_port>` to the local port to reach that Mac's own API. |
 | GET | `/v1/overview?window=` | One bounded reply (under 64 KiB) for a host watcher: health, pressure, top workloads with free-space accounting (the fall, what workloads wrote, the measured change in swap allocation, and what is left unexplained), open incidents, locations, spyder, project alerts, a census excerpt by size, and coverage. Each section carries its own `unavailable` reason. |
 | GET | `/v1/paths/in-use?path=DIR` | Live processes whose working directory (read now) or executable lies under DIR, to check before deleting a tree. Not open files or mapped libraries. |
+| GET | `/v1/executables/evidence?exe.N=&root.N=&keg.N=` | Live and historical executable use, schedules and forecast (section 13.14 of docs/design.md). Up to eight scopes. |
 | GET | `/v1/health` | The `/health` line as JSON: state and stale reason, `root_probe` connection state, config status, hints sent to and dropped for Sentinel, schema, install time, the census state, and `process_list`: whether the kernel's process list is blocked now, since when, and the blocks that ended. |
 | GET | `/v1/incidents?state=open\|all&workload=&limit=` | Incidents, newest first: rule, severity, state (`open` or `resolved`), timestamps and evidence. |
 | GET | `/v1/incidents/{id}` | One incident with its evidence (the finding, its numbers and the five heaviest processes) and its events. A `memory` incident also includes the offending process's arguments (`argv`). |
@@ -347,7 +348,7 @@ are `quiet`, `mixed`, `busy` or `unknown`, merged into `candidate_windows`, and
 afterwards (`predicted_quiet.hit_rate_lower_95`, `assessment`). Use a window only when
 the assessment is `supported`, and recheck `instances` immediately before the change.
 The forecast is unavailable for a scope outside `executable_history_roots`.
-`docs/design.md` §13.13 defines every field.
+`docs/design.md` §13.14 defines every field.
 
 Use `--schedule-minutes N` or `schedule_minutes=N` (1–1440) to look for
 direct executable matches in user LaunchAgents and the current user's crontab.

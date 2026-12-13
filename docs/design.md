@@ -1,8 +1,11 @@
 # Loadmon design: load accounting for agent workloads
 
-Status: approved direction, not yet built. Written 2026-11-14 for an agent to
-execute phase by phase. Targets: 🎯T2 and its children 🎯T2.1 to 🎯T2.9.
-Revised the same day after an independent executor review (section 21).
+Status: living specification. Schema 18 and the daemon, API and menu-bar
+client in this tree implement much of sections 5–18. Written 2026-11-14 for an
+agent to execute phase by phase. Targets: 🎯T2 and its children 🎯T2.1 to
+🎯T2.9.
+Revised the same day after an independent executor review (section 21). Later
+departures are logged there.
 
 ## 1. Purpose and non-goals
 
@@ -21,8 +24,9 @@ that agents answer to.
   and what is done. The owner is the second line. (Decided 2026-11-15; until
   then Loadmon had its own notifier and planned throttling, removed in
   schema 6.)
-- The menu bar and graph remain as a curiosity. Nothing new is built on them;
-  the API serves Sentinel.
+- The menu-bar app is a client of the API: the graph, Culprits, incidents and
+  another Mac's load. New accounting is published on the API, which serves
+  Sentinel.
 
 Non-goals:
 
@@ -305,7 +309,7 @@ At first sight:
 
 | Field | Source | Available for |
 |---|---|---|
-| `pid`, `start_us`, `uid`, `kname`, `parent`, `kparent`, terminal fields | the tick's `KERN_PROC_ALL` | all |
+| `pid`, `start_us`, `uid`, `kname`, `parent`, `kparent`, terminal fields | the tick's `proc_listallpids` listing and per-pid BSD info (section 6.1) | all |
 | `exe` | `proc_pidpath` | all |
 | `invoked`, `script`, `stamps` | one `KERN_PROCARGS2` read (section 7.2) | own user |
 | `cwd` | `proc_pidinfo(PROC_PIDVNODEPATHINFO)` | own user |
@@ -567,7 +571,7 @@ Notes:
 - A direct child of a configured `attribution.orchestrators` executable
   starts a separate branch in the process tree. Its submission stamp, when
   present, determines its accounting workload using rules 1–3. A job with
-  no recognised stamp gets rule 9, with key `job:<tag>:<pid>-<start-us>`.
+  no recognised stamp gets rule 9, with key `job:<tag>:<pid>-<start_us>`.
   Descendants inherit that workload and execution tag. Unmatched reaped CPU
   at the orchestrator remains in the system's unobserved share.
 - Rules 1 and 2 beat inheritance, so a T3 thread started from another thread
@@ -1030,8 +1034,12 @@ most recent capture indexing pass that committed, including attempted inserts
 that made no change, and it is 0 until that pass commits in this process.
 System samples are indexed every fold, and workload folds are normally indexed
 every five. `stale` means the latest sample is over fifteen
-seconds old, the last capture index failed, or nothing has committed for two
-write batches plus one tick (605 seconds at the defaults). `config=bad` is appended while true.
+seconds old, nothing has committed for two write batches plus one tick (605
+seconds at the defaults), or a capture, index or hourly write failed.
+`/v1/health`'s `stale_reason` is then `the last sample is N s old`,
+`nothing was written for N s`, or `the last write failed:` followed by
+`capture append:`, `system history:`, `workload history:` or
+`hourly history:`. `config=bad` is appended while true.
 
 ### 13.3 Graph and status (for the app)
 
