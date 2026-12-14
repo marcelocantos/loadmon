@@ -174,11 +174,12 @@ public final class Detector: @unchecked Sendable {
         diskClear = state.diskClear
     }
 
-    /// The history is what 0.14.0 kept, by the clock: nothing more than the longest window and
-    /// two folds older than the newest sample, the last disk reading included. What is
-    /// published is judged on these samples, so keeping more (a reading from before a sleep,
-    /// the last one a dead probe gave) is a level or a covered window the release did not have
-    /// (🎯T76, the seventh review).
+    /// The history is what 0.14.0 kept, by the clock: every sample older than the longest
+    /// window and two folds behind the newest is dropped. The last disk reading gets no
+    /// exemption and goes at that horizon like any other sample. What is published is judged
+    /// on these samples, so keeping more (a reading from before a sleep, the last one a dead
+    /// probe gave) is a level or a covered window the release did not have (🎯T76, the seventh
+    /// review).
     public func record(_ sample: SysSample) {
         let point = SysPoint(ts: Double(sample.ts), cpu: sample.cpu, mem: sample.mem, memPressure: sample.memPressure,
                              swapBytes: sample.swapBytes, diskFreeBytes: sample.diskFreeBytes,

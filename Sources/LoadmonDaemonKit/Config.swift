@@ -27,12 +27,14 @@ public struct RuleConfig: Equatable, Sendable {
     /// that pace an hour's wait is an hour in which the disk fills.
     public var diskFastSustainSeconds: Double = 900
     /// A disk reading older than this is stale, and reported so beside the forecast. It is
-    /// also the longest time between two readings that the hold counts as readings arriving,
-    /// and between two samples that the history's trim counts as sampling.
+    /// also the longest time between two samples that the folds' hold counts as sampling, and
+    /// how far from any sample a fold must be to count as unwatched. It has no part in what
+    /// history is kept: `Detector.record` trims by the clock alone, as 0.14.0 did, and must,
+    /// because trimming by time sampled keeps a dead probe's last reading as a floor for ever.
     public var diskGapSeconds: Double = 120
-    /// A level that clears stays `low` until the forecast has been clear this long, counted in
-    /// the seconds between readings, so a fill hovering at the 24 h line does not flap the level,
-    /// the census request and Sentinel's hint with it.
+    /// The folds' level, once cleared, stays `low` until the forecast has been clear this long,
+    /// counted in the seconds the sampler was running, so a fill hovering at the 24 h line does
+    /// not flap the census request and Sentinel's hint. It is never a published level.
     public var diskClearSeconds: Double = 1800
     public var diskCriticalHoursToFull: Double = 3
     /// The burst projection's window, and how far free space must fall in it to count (🎯T11).
