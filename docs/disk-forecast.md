@@ -36,9 +36,10 @@ shared causes the conditions did not remove:
    watched minutes is the burst rule's, as before.)
 2. **A fast fall is never silent.** A critical-pace fall that has been watched
    for 20 minutes is `critical`, whatever sleeps, restarts, sampler stalls or
-   short probe outages interrupt the watching. When there is less evidence than
-   that, the free-space floors (60 and 25 GiB) act on the last reading, at
-   once, including while the probe is stale.
+   short probe outages interrupt the watching (time awake without a reading
+   can add its own length to the 20). When there is less evidence than that,
+   the free-space floors (60 and 25 GiB) act on the last reading, at once,
+   including while the probe is stale.
 3. **Unwatched is not failing.** "Nobody was watching" (asleep, daemon down) and
    "watching, but the probe failed" are different states, stored differently,
    and a restart does not turn one into the other.
@@ -57,19 +58,24 @@ shared causes the conditions did not remove:
 A **sample** is one sampler tick. A **reading** is a sample whose volume probe
 answered. Consecutive samples at most `diskGapSeconds` (2 minutes) apart are
 continuous **watching**. A longer interval is watched only if the sampler can
-prove the Mac was awake throughout: the daemon was running and the awake clock
-(`CLOCK_UPTIME_RAW`) advanced as far as the continuous one. That is a starved
-sampler, not a sleep (the live daemon skipped up to 209 s under load 500).
-Anything else is **unwatched**: asleep, or the daemon down. Unwatched is the
-default, so a mistake errs toward claiming less.
+prove the Mac was awake throughout, by two witnesses: the awake clock
+(`CLOCK_UPTIME_RAW`) advanced as far as the continuous one
+(`CLOCK_MONOTONIC_RAW`), and the kernel's record of the last wake
+(`kern.waketime`) is older than the sample before. That is a starved sampler,
+not a sleep (the live daemon skipped up to 209 s under load 500). Anything else
+is **unwatched**: asleep, or the daemon down. Unwatched is the default, so a
+mistake errs toward claiming less.
 
 A run of samples joined by watching is an **awake span**. Inside a span the
 probe may fail for a while (**blind**): the time is real and the readings on
 either side are real, so the mean pace between them is a fact.
 
-Failed probes are stored (`sys_5s.disk_measured = 0`, carrying the last free
-space forward for graphs), so after a restart a blind stretch is still samples
-without readings, not a hole in the samples.
+A sample whose probe failed is stored, marked in the row's format
+(`sys_5s.storage_writable_space = 2`) with the last reading carried forward
+for the graphs, so after a restart a blind stretch is still samples without
+readings, not a hole in the samples. It is a value in an existing column, not
+a schema step, so a 0.14 build still opens the database if this one has to be
+rolled back.
 
 ### The watched curve
 
@@ -99,8 +105,8 @@ is exact whatever happened between them: a blind interval inside a stretch
 costs nothing, and one too long to bridge leaves a hole.
 
 **Sustained** evidence at grain *L* that a fall has lasted *X* is the slowest
-pace over every stretch, back from the latest reading with no hole, until one
-ends at least *X* before it. If the fall began less than *X* of watching ago,
+pace over every stretch, back with no hole from where the finer scale already
+reaches, until one ends at least *X* before the latest reading. If the fall began less than *X* of watching ago,
 that last stretch lies wholly before it and its pace is zero. So a positive
 sustained pace proves the fall is at least *X* old, exactly, with no partial
 window to accept.
@@ -135,9 +141,10 @@ What follows from the table, each a tested bound:
 - A fall shorter than an hour never publishes a positive routine rate, so an
   hour's build cannot raise `low`. A steady fill raises `low` 62 to 122 minutes
   after it starts.
-- An interruption of the watching (sleep, restart, a stall or outage of up to 7
-  minutes) delays a verdict by at most the two minutes the present needs. A
-  probe outage longer than 7 minutes makes the fast evidence start again; the
+- A sleep or a restart delays a verdict by at most the two minutes the present
+  needs. Time awake without a reading (a stall, or a probe outage of up to 7
+  minutes) is bridged by the stretches around it and can delay a verdict by its
+  own length. A longer probe outage makes the fast evidence start again; the
   floors and the burst rule cover those 20 minutes.
 
 The burst rule (🎯T11) is unchanged in meaning: 30 GiB gone within five
