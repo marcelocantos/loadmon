@@ -26,8 +26,38 @@ public struct SystemReading: Sendable {
     public var wifi: Bool
     var cpuMeasured = true
     var externalDiskServiceTime: [UInt64: UInt64]? = nil
-    /// `CLOCK_UPTIME_RAW`, which stops while the Mac sleeps; `mono` does not. Nil when not read.
-    var uptime: UInt64? = nil
+    /// What tells a late tick from a sleep. Nil when not read.
+    var wakefulness: Wakefulness? = nil
+}
+
+/// Two clocks read together, and when the Mac last woke. Between two samples the continuous
+/// clock runs through a sleep and the awake one stops, so their difference is the time slept;
+/// the kernel's own record of the last wake is a second witness.
+struct Wakefulness: Sendable {
+    /// `CLOCK_MONOTONIC_RAW`, nanoseconds.
+    var continuous: UInt64
+    /// `CLOCK_UPTIME_RAW`, nanoseconds.
+    var awake: UInt64
+    /// `kern.waketime` as Unix seconds; 0 when the Mac has not slept since boot.
+    var wokeAt: Double
+
+    static func read() -> Wakefulness? {
+        var woke = timeval()
+        var size = MemoryLayout<timeval>.size
+        guard sysctlbyname("kern.waketime", &woke, &size, nil, 0) == 0 else { return nil }
+        return Wakefulness(continuous: clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW), awake: clock_gettime_nsec_np(CLOCK_UPTIME_RAW),
+                           wokeAt: Double(woke.tv_sec) + Double(woke.tv_usec) / 1e6)
+    }
+
+    /// True when the Mac did not sleep between `earlier`, read at the Unix time `at`, and
+    /// this: the awake clock kept up with the continuous one to within `slack` nanoseconds,
+    /// and the last wake was before `at`.
+    func provesAwake(since earlier: Wakefulness, at: Double, slack: UInt64) -> Bool {
+        guard continuous >= earlier.continuous, awake >= earlier.awake, wokeAt <= at else { return false }
+        let elapsed = continuous - earlier.continuous
+        let up = awake - earlier.awake
+        return elapsed <= up || elapsed - up < slack
+    }
 }
 
 public final class SystemProbe {
@@ -62,7 +92,7 @@ public final class SystemProbe {
             wifi: net.wifi,
             cpuMeasured: cpu != nil,
             externalDiskServiceTime: readExternalDiskServiceTime(),
-            uptime: clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+            wakefulness: Wakefulness.read()
         )
     }
 

@@ -507,6 +507,40 @@ private let freeFarFromFloors = 20000.0
     #expect(hungry.state().disk == .critical)
 }
 
+/// The same, through the sampler's own proof.
+@Test func aLateTickIsWatchedOnlyWhenTheClocksProveTheMacAwake() throws {
+    // The live daemon's sampler skipped up to 209 s under load 500. A tick that late, with the
+    // awake clock having kept up and no wake since, is watching: a critical fill stays critical
+    // through it. The same gap with the awake clock stopped, or a wake on record, is a sleep:
+    // the forecast waits for two watched minutes.
+    for (name, sleptSeconds, woke) in [("starved", UInt64(0), false), ("asleep by the clocks", UInt64(209), false),
+                                       ("woke on the kernel's record", UInt64(0), true)] {
+        let fixture = try SamplerFixture()
+        defer { fixture.close() }
+        func tick(_ offset: UInt64, awake: UInt64, wokeAt: Double = 0) {
+            var reading = SystemReading(mono: offset * 1_000_000_000, cpuBusy: 0, cpuTotal: 0, gpuDevice: 0, gpuTimeByPid: [:],
+                                        diskReadTime: 0, diskWriteTime: 0, diskReadBytes: 0, diskWriteBytes: 0, diskDevice: "",
+                                        netRx: 0, netTx: 0, netIface: "", linkMbps: 0, wifi: false)
+            reading.wakefulness = Wakefulness(continuous: offset * 1_000_000_000, awake: awake * 1_000_000_000, wokeAt: wokeAt)
+            fixture.daemon.tick(reading: reading, now: fixture.start + Double(offset), source: fixture.kernel,
+                                readVolume: { _ in VolumeSpace(freeBytes: UInt64((400 - Double(offset) / 3600 * 200) * gib), totalBytes: 1000 << 30, usedPercent: 0) })
+        }
+        for offset in stride(from: UInt64(0), through: 1500, by: 5) { tick(offset, awake: offset) }
+        #expect(fixture.daemon.detector.pressure(at: fixture.start + 1500).disk == .critical, "\(name)")
+        tick(1709, awake: 1709 - sleptSeconds, wokeAt: woke ? fixture.start + 1700 : 0)
+        let late = fixture.daemon.detector.pressure(at: fixture.start + 1709)
+        if sleptSeconds == 0, !woke {
+            #expect(late.disk == .critical && abs((late.fillBytesPerHour ?? 0) - 200 * gib) < gib, "\(name)")
+        } else {
+            #expect(late.fillBytesPerHour == nil, "\(name): the present has not been watched")
+            for offset in stride(from: UInt64(1714), through: 1709 + 125, by: 5) {
+                tick(offset, awake: offset - sleptSeconds, wokeAt: woke ? fixture.start + 1700 : 0)
+            }
+            #expect(fixture.daemon.detector.pressure(at: fixture.start + 1709 + 125).disk == .critical, "\(name)")
+        }
+    }
+}
+
 // MARK: Property 5: sleep does not expire a hold
 
 /// The detector's part of an evaluation, as `Detector.fold` does it: the level and the clear

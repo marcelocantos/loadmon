@@ -19,9 +19,8 @@ public enum Defaults {
     /// No committed capture index for this many write batches means the writer is broken.
     public static let staleFolds: Int64 = 2
     /// The continuous clock may lead the awake clock by this much between two samples before
-    /// the interval counts as slept: the two are read a moment apart and tick at slightly
-    /// different rates.
-    public static let awakeSlackNanoseconds: UInt64 = 2_000_000_000
+    /// the interval counts as slept: the two are read a moment apart.
+    public static let awakeSlackNanoseconds: UInt64 = 1_000_000_000
 }
 
 /// The system figures of the latest tick, and what they were measured on.
@@ -156,9 +155,9 @@ public final class Daemon: @unchecked Sendable {
     /// The reading's clock at the last tick the ledger took; it differs from `previous` after
     /// ticks the process list was blocked for.
     private var ledgerMono: UInt64?
-    /// The clocks at the last sample the detector was given, to prove the next one's interval
-    /// awake. Nil until this process has recorded one.
-    private var sampledClocks: (mono: UInt64, uptime: UInt64)?
+    /// The clocks at the last sample the detector was given, and its time, to prove the next
+    /// one's interval awake. Nil until this process has recorded one.
+    private var sampledAwake: (clocks: Wakefulness, at: Double)?
     /// The last free-space reading and usage, carried into samples whose probe failed.
     private var lastVolumeReading: VolumeSpace?
     /// Bounds the process reads (🎯T31). The sampler thread alone uses it.
@@ -886,18 +885,13 @@ public final class Daemon: @unchecked Sendable {
         // forward: after a restart it is still "watching, no reading", not a hole that reads as
         // sleep (🎯T76). With no reading yet to carry there is nothing true to store.
         if volume != nil || carried != nil { appendCapture(sample.capturePayload(), to: systemCapture) }
-        // Awake for the whole interval since the last sample: the awake clock kept up with the
-        // continuous one. A starved sampler is late, not asleep.
+        // A starved sampler is late, not asleep: the interval since the last sample was watched
+        // if the clocks prove the Mac awake for all of it. Unproven, it is unwatched.
         var awake = false
-        if let uptime = reading.uptime {
-            if let last = sampledClocks, reading.mono >= last.mono, uptime >= last.uptime {
-                let slept = (reading.mono - last.mono) - min(reading.mono - last.mono, uptime - last.uptime)
-                awake = slept < Defaults.awakeSlackNanoseconds
-            }
-            sampledClocks = (reading.mono, uptime)
-        } else {
-            sampledClocks = nil
+        if let clocks = reading.wakefulness, let last = sampledAwake {
+            awake = clocks.provesAwake(since: last.clocks, at: last.at, slack: Defaults.awakeSlackNanoseconds)
         }
+        sampledAwake = reading.wakefulness.map { ($0, now) }
         detector.record(sample, awake: awake)
         // Before the fold: a runaway opens on this sample, not at the next minute. While the
         // process list is blocked there is no process to name, so the rule waits for the next list.
