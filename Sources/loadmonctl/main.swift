@@ -713,11 +713,13 @@ case "selfcheck":
         guard walking(current) else { return true }
         fputs("loadmonctl: \(why); measuring starts when it has finished and settled\n", stderr)
         let deadline = Date().addingTimeInterval(Gate.walkWaitSeconds)
-        while walking(current), Date() < deadline {
-            Thread.sleep(forTimeInterval: 5)
-            current = status()
-        }
-        return !walking(current)
+        return SelfcheckWait.finished(
+            walking: { walking(current) },
+            refresh: { current = status() },
+            now: { Date() },
+            sleep: { Thread.sleep(forTimeInterval: $0) },
+            deadline: deadline
+        )
     }
     // The disk tree's work and size, from its own counters, so it is gated against its budget.
     func treeCPUMs(_ tree: [String: Any]) -> Double {
@@ -728,7 +730,8 @@ case "selfcheck":
     let appPid = appProcess()
     var first = status()
     if !settle(&first, "the disk walk is running") {
-        fail("the disk walk was still running after \(Int(Gate.walkWaitSeconds)) s; not measuring", Exit.fail)
+        fail("the disk walk was still running after \(Int(Gate.walkWaitSeconds)) s; not measuring",
+             SelfcheckWait.exitCode(when: .walkBeforeMeasuring))
     }
     var treeFirst = getObject("/v1/directories/tree")
     var appStart = appPid.flatMap(cpuNs)
@@ -749,7 +752,8 @@ case "selfcheck":
         guard interrupted, restarts < Gate.censusRestarts else { break }
         restarts += 1
         if !settle(&last, "a census started during the window") {
-            fail("a census was still running after \(Int(Gate.walkWaitSeconds)) s; not measuring", Exit.fail)
+            fail("a census was still running after \(Int(Gate.walkWaitSeconds)) s; not measuring",
+                 SelfcheckWait.exitCode(when: .censusDuringWindow))
         }
         first = last
         treeFirst = getObject("/v1/directories/tree")
