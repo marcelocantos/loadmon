@@ -760,11 +760,18 @@ public enum Rules {
             return slowest
         }
         guard let slow = slowest(over: r.diskSustainSeconds) else { return nil }
-        guard let last = samples.last(where: { $0.diskMeasured }) else { return slow }
+        guard let first = samples.first(where: { $0.diskMeasured }),
+              let last = samples.last(where: { $0.diskMeasured }) else { return slow }
+        let span = last.ts - first.ts
+        // A cold start has no quiet period before the samples. Every fit then agrees with the
+        // burst, so a positive rate needs the sustain window (or the short one, for a fill
+        // that would hit the critical horizon) actually present in the history.
         if let fast = slowest(over: r.diskFastSustainSeconds), fast > 0,
+           span >= r.diskFastSustainSeconds,
            Double(last.diskFreeBytes) / fast < r.diskCriticalHoursToFull {
             return max(slow, fast)
         }
+        if slow > 0, span < r.diskSustainSeconds { return nil }
         return slow
     }
 

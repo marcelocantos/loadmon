@@ -218,6 +218,20 @@ private struct SameVolume: VolumeFS {
     }
 }
 
+@Test func aNonAsciiCustomHomeMatchesThePlainForm() {
+    let homes = ["/Users/Éric", "/Users/José", "/home/İzmir", "/Volumes/Home/Σοφία"]
+    let tails = ["/Library/Mail", "/Library/Mail/V10", "/Desktop", "/Music", "/work/Music", ""]
+    for home in homes {
+        for tail in tails {
+            for path in [home + tail, home.lowercased() + tail, PrivacyPaths.fold(home) + tail] {
+                let fast = PrivacyPaths(homes: [home]).isProtected(path)
+                #expect(fast == PrivacyPaths.reference(path, homes: [home]), "\(path) with \(home)")
+            }
+        }
+        #expect(PrivacyPaths(homes: [home]).isProtected(home + "/Library/Mail"))
+    }
+}
+
 @Test func theByteReaderAgreesOnWhatIsAVolume() {
     for path in ["/Volumes", "/Volumes/", "/Volumes/x", "/VOLUMES/Storage/a", "/System/Volumes/Data/Volumes/S/x",
                  "/System/Volumes/Data/Volumes", "/System/Volumes/Data", "/Users/me/Volumes/x", "/Volumesx/y", ""] {

@@ -527,6 +527,20 @@ private func dump(_ name: String, _ readings: [DiskReading]) {
     }
 }
 
+@Test func aColdStartShorterThanTheSustainWindowDoesNotTreatABurstAsAFill() {
+    // Forty minutes of a 25 GiB/h fall and nothing before it. Without a sustain window of
+    // history, every fit agrees with the burst, and the level must stay quiet. The raw line
+    // is still published.
+    let points = samples(2400) { ts in
+        UInt64(400 * Double(gib) - (ts - (now - 2400)) / 3600 * 25 * Double(gib))
+    }
+    let state = Rules.systemState(input(samples: points, folds: [], kinds: [:]))
+    #expect(state.disk == .ok)
+    #expect(state.hoursToFull == nil)
+    #expect(state.fillBytesPerHour == nil)
+    #expect((state.rawFillBytesPerHour ?? 0) > 0)
+}
+
 @Test func aOneHourWriteBurstDoesNotRaiseTheDiskLevelOrTheFillRate() {
     // 400 GiB free, then an hour at 25 GiB an hour (a release build), then nothing more written.
     let burstStart = now

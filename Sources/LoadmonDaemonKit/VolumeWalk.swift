@@ -671,6 +671,14 @@ public final class OccupancyWalker: @unchecked Sendable {
     /// the disk forecast makes passes `forecastGap`, because that signal is noisy (🎯T76).
     public func request(reason: String, gap: TimeInterval? = nil) {
         condition.lock()
+        // One slot. A forecast (a long gap) must not replace a disk-tree request already
+        // waiting (a short gap): the tree would then inherit the forecast's wait. A more
+        // urgent request, or another with the same gap, replaces what is waiting.
+        let incoming = gap ?? requestGap
+        if wanted.request != nil, incoming > (wanted.gap ?? requestGap) {
+            condition.unlock()
+            return
+        }
         wanted.request = reason
         wanted.gap = gap
         condition.broadcast()

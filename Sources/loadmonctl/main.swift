@@ -707,14 +707,17 @@ case "selfcheck":
         guard let measured = disk["measured_at"] as? Double else { return false }
         return ((disk["settled_at"] as? Double) ?? 0) < measured
     }
-    func settle(_ current: inout [String: Any], _ why: String) {
-        guard walking(current) else { return }
+    /// True when the walk has finished. A duty-cycled census can run longer than
+    /// `walkWaitSeconds`; measuring anyway would score the walk as steady state.
+    func settle(_ current: inout [String: Any], _ why: String) -> Bool {
+        guard walking(current) else { return true }
         fputs("loadmonctl: \(why); measuring starts when it has finished and settled\n", stderr)
         let deadline = Date().addingTimeInterval(Gate.walkWaitSeconds)
         while walking(current), Date() < deadline {
             Thread.sleep(forTimeInterval: 5)
             current = status()
         }
+        return !walking(current)
     }
     // The disk tree's work and size, from its own counters, so it is gated against its budget.
     func treeCPUMs(_ tree: [String: Any]) -> Double {
@@ -724,7 +727,9 @@ case "selfcheck":
     // a terminal), so no workload key names it.
     let appPid = appProcess()
     var first = status()
-    settle(&first, "the disk walk is running")
+    if !settle(&first, "the disk walk is running") {
+        fail("the disk walk was still running after \(Int(Gate.walkWaitSeconds)) s; not measuring", Exit.fail)
+    }
     var treeFirst = getObject("/v1/directories/tree")
     var appStart = appPid.flatMap(cpuNs)
     var started = Date()
@@ -743,7 +748,9 @@ case "selfcheck":
         }
         guard interrupted, restarts < Gate.censusRestarts else { break }
         restarts += 1
-        settle(&last, "a census started during the window")
+        if !settle(&last, "a census started during the window") {
+            fail("a census was still running after \(Int(Gate.walkWaitSeconds)) s; not measuring", Exit.fail)
+        }
         first = last
         treeFirst = getObject("/v1/directories/tree")
         appStart = appPid.flatMap(cpuNs)

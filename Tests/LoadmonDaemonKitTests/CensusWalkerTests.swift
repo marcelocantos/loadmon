@@ -301,6 +301,57 @@ func aWalkWhoseCheckpointsFailStillPublishesAndSettles() throws {
     #expect(until { walks.count == 2 && running.phase == .idle })
 }
 
+/// One pending slot. A forecast queued while a disk-tree request is waiting must not
+/// impose the forecast gap on it, and a tree request must still replace a waiting forecast.
+@Test func aForecastRequestDoesNotEraseAPendingTreeRequest() throws {
+    func pending(treeFirst: Bool) throws -> Int {
+        let cache = tempCache(treeFirst ? "coalesce-tree" : "coalesce-forecast")
+        defer { try? FileManager.default.removeItem(at: cache) }
+        let fs = GatedVolume()
+        let walks = Counter()
+        let running = walker(OccupancyTree(), fs, cache: cache, requestGap: 0, walks: walks)
+        defer {
+            running.stop()
+            running.waitForStop(seconds: 30)
+        }
+        fs.shutGate()
+        running.start()
+        #expect(fs.awaitHeld())
+        if treeFirst {
+            running.request(reason: "no disk tree")
+            running.request(reason: "disk level low", gap: 6 * 3600)
+        } else {
+            running.request(reason: "disk level low", gap: 6 * 3600)
+            running.request(reason: "no disk tree")
+        }
+        fs.openGate()
+        #expect(until { walks.count >= 1 && running.phase == .idle })
+        usleep(300_000)
+        return walks.count
+    }
+    #expect(try pending(treeFirst: true) == 2, "a forecast replaced a waiting disk-tree request")
+    #expect(try pending(treeFirst: false) == 2, "a disk-tree request did not replace a waiting forecast")
+}
+
+@Test func aZeroShareWalkStillStops() throws {
+    #expect(DiskTreeKeeper.pause(afterCPU: 0.05, wall: 0, share: 0).isInfinite)
+    #expect(DiskTreeKeeper.pause(afterCPU: 0.05, wall: 0, share: -1) == 0)
+    let cache = tempCache("zero-share")
+    defer { try? FileManager.default.removeItem(at: cache) }
+    let started = Counter()
+    let running = OccupancyWalker(tree: OccupancyTree(), root: "/vol", volumeID: volume,
+                                  fs: SpinVolume(directories: 40, spin: 0.01), cacheDirectory: cache,
+                                  checkpointSeconds: 0, requestGap: 0, coreShare: 0)
+    running.onWalkStart = { _ in started.bump() }
+    running.start()
+    #expect(until { started.count == 1 })
+    usleep(200_000)
+    let begin = Date()
+    running.stop()
+    #expect(running.waitForStop(seconds: 2))
+    #expect(Date().timeIntervalSince(begin) < 1, "a zero share rested forever and ignored stop")
+}
+
 private final class Stamp: @unchecked Sendable {
     private let lock = NSLock()
     private var at = Date()

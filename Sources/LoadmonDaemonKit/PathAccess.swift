@@ -58,9 +58,14 @@ public struct PrivacyPaths: Sendable {
     /// Home folders other than `/Users/<name>`.
     public let homes: [String]
 
+    /// True when a home's Unicode casefold is not ASCII casefold, so the byte compare would
+    /// miss it. Those homes use `reference`, which folds with `String.lowercased`.
+    private let unicodeHomes: Bool
+
     public init(homes: [String] = []) {
         self.homes = homes.map { PrivacyPaths.fold($0) }
         homeBytes = self.homes.map { Array(($0 + "/").utf8) }
+        unicodeHomes = homes.contains { PrivacyPaths.asciiFold($0) != PrivacyPaths.fold($0) }
     }
 
     /// True for a protected path, and for anything below one.
@@ -70,6 +75,7 @@ public struct PrivacyPaths: Sendable {
     /// place, folding ASCII case as it compares, and allocates nothing. Rules are ASCII;
     /// `reference(_:)` below is the readable form this must agree with, and the tests hold the two together.
     public func isProtected(_ path: String) -> Bool {
+        if unicodeHomes { return Self.reference(path, homes: homes) }
         var text = path
         return text.withUTF8 { bytes in
             guard let range = PathBytes.folded(bytes) else { return false }
@@ -136,6 +142,21 @@ public struct PrivacyPaths: Sendable {
 
     private static let foldedAbsolute = absolute.map { $0.lowercased() }
     private static let foldedHomeRelative = homeRelative.map { $0.lowercased() }
+
+    /// `fold`, but only ASCII letters change case. Differs from `fold` when a home contains
+    /// a non-ASCII letter whose lowercase is a different byte (É, not é).
+    static func asciiFold(_ path: String) -> String {
+        var bytes = Array(path.utf8)
+        for index in bytes.indices where bytes[index] >= 65 && bytes[index] <= 90 {
+            bytes[index] &+= 32
+        }
+        var p = String(decoding: bytes, as: UTF8.self)
+        let data = OccupancyTree.dataVolume.lowercased()
+        if p == data { return "/" }
+        if p.hasPrefix(data + "/") { p = String(p.dropFirst(data.count)) }
+        while p.count > 1, p.hasSuffix("/") { p.removeLast() }
+        return p
+    }
 
     /// Lower case, with the Data volume's firmlink prefix removed and no trailing slash.
     static func fold(_ path: String) -> String {
