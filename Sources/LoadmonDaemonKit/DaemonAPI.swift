@@ -39,12 +39,23 @@ public struct DaemonAPI {
     }
 
     public func reply(_ request: HTTPRequest, now: Double = Date().timeIntervalSince1970) -> APIReply {
-        return reply(method: request.method, target: request.target, now: now)
+        return reply(method: request.method, target: request.target, body: request.body, now: now)
     }
 
-    public func reply(method: String, target: String, now: Double = Date().timeIntervalSince1970) -> APIReply {
+    public func reply(method: String, target: String, body: Data = Data(), now: Double = Date().timeIntervalSince1970) -> APIReply {
+        guard let parsed = LoadmonAPI.parseTarget(target) else {
+            // A malformed target used to be 405 for every non-GET, before the path was read.
+            guard method == "GET" else { return LoadmonAPI.notAllowed() }
+            return LoadmonAPI.badRequest("bad request")
+        }
+        if parsed.path == "/v1/test-alert" {
+            guard method == "POST" else {
+                return LoadmonAPI.methodNotAllowed(allow: "POST", message: "POST /v1/test-alert with an empty JSON object")
+            }
+            guard parsed.query.isEmpty else { return LoadmonAPI.badRequest("test alert takes no query") }
+            return testAlert(body: body)
+        }
         guard method == "GET" else { return LoadmonAPI.notAllowed() }
-        guard let parsed = LoadmonAPI.parseTarget(target) else { return LoadmonAPI.badRequest("bad request") }
         let path = parsed.path
         let query = parsed.query
         let snap = daemon.snapshot()
@@ -268,6 +279,7 @@ public struct DaemonAPI {
                 "/v1/peers",
                 "/v1/incidents?state=open|all&workload=&limit=",
                 "/v1/incidents/{id}",
+                "POST /v1/test-alert",
                 "/v1/profiles?project=",
                 "/v1/profiles/seed",
                 "/v1/locations",

@@ -49,8 +49,8 @@ let usage = """
     usage: loadmonctl [--addr 127.0.0.1:\(LoadmonAPI.defaultPort)] [--host PEER] [--json] <command> [args]
 
     --host PEER asks another Mac's own daemon through the SSH forward the local daemon keeps
-    for it (config.json `peers`). PEER is its id, name or SSH host. `selfcheck` and `me`
-    measure this Mac and refuse --host.
+    for it (config.json `peers`). PEER is its id, name or SSH host. `selfcheck`, `me` and
+    `test-alert` measure this Mac and refuse --host.
 
     Commands:
       status                              health line, pressure and open incidents
@@ -65,6 +65,7 @@ let usage = """
       workload <key> [--window 15m]       one workload and its heaviest processes; exit 3 unknown
       incidents [--all]                   open incidents (or all)
       incident <id>                       one incident with evidence and events; exit 3 unknown
+      test-alert                          labeled quiet test of the configured sen; exit 3 when receipt is unknown
       selfcheck [--minutes 10]            measure Loadmon's own cost against its gates; exit 1 on a failure
       profiles [--project PATH]           each project's usual runs, and what its profile keeps quiet
       locations [--candidates [--all] [--project PATH]]
@@ -105,6 +106,18 @@ let agentHelp = """
     several). `forecast.candidate_windows` are quiet slots; trust them only when
     `forecast.replay.assessment` is "supported" and recheck `instances` just before
     changing anything. `loadmon-api --help-agent` documents every field.
+
+    `loadmonctl test-alert` checks alert handoff on this Mac. The daemon runs
+    `sen event --source loadmon --kind test.alert --id <id> --ack` on the sen_path
+    in config.json and waits. It opens no incident and changes no threshold.
+    Exit 0: sen printed one JSON receipt for that id with paging false. That is
+    handoff and sen's receipt. Exit 3: sen exited 0 but did not print that
+    receipt, so delivery is unknown. Exit 1: sen was missing, refused the call,
+    timed out, or said paging is true; the failure line says which and what to
+    do next. Blurter and any owner notification are not checked. sen exiting 0
+    is not their receipt. The sen installed today rejects --ack and exits 2
+    before it contacts Sentinel, which means nothing was sent. The command
+    refuses --host. The report's ok field is true only on exit 0.
     """
 
 // MARK: Arguments
@@ -234,6 +247,29 @@ func get(_ path: String) -> Response {
 }
 
 /// POST a JSON body with the headers the daemon requires (section 13.1).
+func postJSON(_ path: String, _ body: Data) -> Response {
+    guard let url = URL(string: endpoint.base + path) else { fail("bad path \(path)") }
+    var request = URLRequest(url: url, timeoutInterval: requestSeconds)
+    request.httpMethod = "POST"
+    request.httpBody = body
+    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    request.setValue("1", forHTTPHeaderField: "X-Loadmon")
+    let done = DispatchSemaphore(value: 0)
+    var result: Response?
+    session.dataTask(with: request) { data, response, _ in
+        if let response = response as? HTTPURLResponse {
+            result = Response(status: response.statusCode, data: data ?? Data(),
+                              cpuMs: (response.value(forHTTPHeaderField: "X-Loadmon-CPU-Ms")).flatMap(Double.init))
+        }
+        done.signal()
+    }.resume()
+    _ = done.wait(timeout: .now() + requestSeconds)
+    guard let result else {
+        fail("the daemon at \(endpoint.base) does not answer", Exit.unreachable)
+    }
+    return result
+}
+
 func getObject(_ path: String) -> [String: Any] {
     let response = get(path)
     guard response.status == 200, let object = response.object else {
@@ -328,7 +364,9 @@ guard !arguments.isEmpty else { fail("no command") }
 let command = arguments.removeFirst()
 
 if let hostArgument {
-    guard command != "selfcheck", command != "me", command != "peers" else { fail("\(command) does not take --host") }
+    guard command != "selfcheck", command != "me", command != "peers", command != "test-alert" else {
+        fail("\(command) does not take --host")
+    }
     let peers = PeerInfo.decode(getObject("/v1/peers"))
     guard let found = peers.first(where: { $0.matches(hostArgument) }) else {
         fail("no peer \(hostArgument); the local daemon forwards to: "
@@ -822,6 +860,34 @@ case "selfcheck":
                      workloadsLatency.wall, graphLatency.wall, loadAverage()))
     }
     exit(passed ? Exit.ok : Exit.fail)
+
+case "test-alert":
+    guard arguments.isEmpty else { fail("test-alert takes no arguments") }
+    let response = postJSON("/v1/test-alert", Data("{}".utf8))
+    guard response.status == 200, let object = response.object else {
+        fail("POST /v1/test-alert: \(response.status) \(response.text.prefix(400))", Exit.fail)
+    }
+    if json {
+        print(response.text)
+    } else {
+        print("outcome: \(object["outcome"] as? String ?? "?")")
+        print("handoff: \(object["handoff"] as? String ?? "?")")
+        print("receipt: \(object["receipt"] as? String ?? "?")")
+        print("paging: \((object["paging"] as? Bool) == true ? "true" : "false")")
+        print("incident_opened: \((object["incident_opened"] as? Bool) == true ? "true" : "false")")
+        print("id: \(object["id"] as? String ?? "?")")
+        if let failure = object["failure"] as? String, !failure.isEmpty {
+            print("failure: \(failure)")
+        }
+        if let note = object["note"] as? String {
+            print(note)
+        }
+    }
+    switch object["outcome"] as? String {
+    case "handed_off": exit(Exit.ok)
+    case "unknown": exit(Exit.unknown)
+    default: exit(Exit.fail)
+    }
 
 default:
     fail("unknown command \(command); see --help")

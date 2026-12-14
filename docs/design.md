@@ -981,6 +981,32 @@ sen event --source loadmon --kind <kind> --id <id>
 - `sen_path` (default `~/.local/bin/sen`; empty disables) names the binary.
   A development run sends nothing unless its config names one.
 - `/v1/health` counts hints `sent` and `dropped` under `sentinel_hints`.
+  A test alert is not one of those hints and does not change the counts.
+
+### 11.1 Quiet test alert
+
+A setup check of the configured `sen_path`. It is not an incident.
+`POST /v1/test-alert` with an empty JSON object runs, and waits:
+
+```
+sen event --source loadmon --kind test.alert --id <id> --ack
+```
+
+`--ack` is what makes the call quiet. The sen installed today treats that
+trailing flag as usage and exits 2 before it opens the event socket, so the
+probe does not wake a check. A sen that supports the check accepts `--ack`,
+does not page, investigate or notify, and prints one line:
+
+```
+{"receipt":"acknowledged","kind":"test.alert","id":"<id>","paging":false}
+```
+
+`handoff` is that process's exit status. `receipt` is `acknowledged` only
+when the line names this id and `paging` is false. Any other exit 0 is
+`receipt: unknown`. `ok` is true only for the matching quiet receipt.
+Blurter is outside this reply. The call writes nothing to the incident book
+and changes no threshold. `loadmonctl test-alert` is the setup command;
+`--help-agent` explains the exit codes. It refuses `--host`.
 
 ## 12. Actions
 

@@ -10,6 +10,8 @@ public struct APIReply: Equatable, Sendable {
     public var body: Data
     /// CPU time the handling thread spent on this reply, sent as `X-Loadmon-CPU-Ms` (🎯T5).
     public var cpuMs: Double?
+    /// `Allow` on a 405. Nil means GET, which is what every route but the test alert accepts.
+    public var allow: String?
 
     public init(status: Int, contentType: String, body: Data) {
         self.status = status
@@ -77,6 +79,13 @@ public enum LoadmonAPI {
     public static func notAllowed() -> APIReply {
         APIReply(status: 405, contentType: jsonType, body: json(["error": "method not allowed"]))
     }
+
+    /// A 405 that names the method the route does accept.
+    public static func methodNotAllowed(allow: String, message: String) -> APIReply {
+        var reply = APIReply(status: 405, contentType: jsonType, body: json(["error": message]))
+        reply.allow = allow
+        return reply
+    }
     public static func text(_ line: String) -> APIReply {
         APIReply(status: 200, contentType: textType, body: Data(line.utf8))
     }
@@ -87,7 +96,7 @@ public enum LoadmonAPI {
         head += "Content-Length: \(reply.body.count)\r\n"
         head += "Connection: close\r\n"
         head += "Cache-Control: no-store\r\n"
-        if reply.status == 405 { head += "Allow: GET\r\n" }
+        if reply.status == 405 { head += "Allow: \(reply.allow ?? "GET")\r\n" }
         if let cpu = reply.cpuMs { head += String(format: "X-Loadmon-CPU-Ms: %.3f\r\n", cpu) }
         head += "\r\n"
         var data = Data(head.utf8)

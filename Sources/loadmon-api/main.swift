@@ -78,6 +78,13 @@ if CommandLine.arguments.contains("--help") || CommandLine.arguments.contains("-
         insufficient_evidence|weak|supported). A window is a candidate, not a promise:
         use it only when assessment is supported, and recheck `instances` immediately
         before upgrading. `loadmonctl executable-evidence --help` shows the flags.
+        POST /v1/test-alert with body {} hands sen_path a labeled quiet test
+        (sen event --source loadmon --kind test.alert --id <id> --ack). It opens
+        no incident and changes no threshold. ok is true only when sen prints a
+        receipt for that id with paging false. sen exiting 0 without that receipt
+        is unknown, not delivery, and blurter is not checked. The sen installed
+        today rejects --ack before it contacts Sentinel, so nothing is sent.
+        `loadmonctl test-alert` prints the report. `loadmonctl --help-agent` explains it.
         GET /v1 lists the rest.
         Run development builds with --data-dir and another --addr port. Never
         point a second daemon at the live data directory.
