@@ -178,7 +178,7 @@ public final class Detector: @unchecked Sendable {
             lock.unlock()
             return
         }
-        let outcome = memoryRule(rules: config.rules, scope: config.scope)
+        let outcome = memoryRule(rules: config.rules, scope: config.scope, dev: config.dev)
         var evaluation = Evaluation(system: system, findings: [], clears: [], loaded: [])
         mergeMemory(outcome, into: &evaluation)
         var only: Set<RuleName> = [.memory]
@@ -306,7 +306,7 @@ public final class Detector: @unchecked Sendable {
                               profiles: views, profileConfig: pc, alerts: alerts,
                               previousDisk: diskLevel, diskClearSince: diskClearSince)
         var evaluation = Rules.evaluate(input)
-        let memory = memoryRule(rules: config.rules, scope: config.scope)
+        let memory = memoryRule(rules: config.rules, scope: config.scope, dev: config.dev)
         mergeMemory(memory, into: &evaluation)
         linkDirectories(&evaluation, batch: batch, now: now, window: config.rules.diskWriterSeconds)
         // A project incident stands while its alert does, and clears when the alert is gone.
@@ -366,9 +366,9 @@ public final class Detector: @unchecked Sendable {
     }
 
     /// Called under `lock`.
-    private func memoryRule(rules: RuleConfig, scope: ScopeConfig) -> MemoryOutcome {
+    private func memoryRule(rules: RuleConfig, scope: ScopeConfig, dev: DevConfig) -> MemoryOutcome {
         Rules.memoryOutcome(samples: samples, processes: memoryProcesses, ramBytes: ramBytes,
-                            rules: rules, scope: scope, tickSeconds: tickSeconds)
+                            rules: rules, scope: scope, tickSeconds: tickSeconds, dev: dev)
     }
 
     /// Puts the memory finding into a full evaluation, and clears `unattributed` while it fires

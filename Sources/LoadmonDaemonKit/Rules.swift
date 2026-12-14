@@ -700,6 +700,8 @@ public enum Rules {
             state.memory = .warn
         }
         switch input.dev.forceMemoryState {
+        // "ok" pins the level, so a journey does not follow the host's own memory pressure.
+        case "ok": state.memory = .ok
         case "warn": state.memory = .warn
         case "critical": state.memory = .critical
         default: break
@@ -933,7 +935,11 @@ public enum Rules {
     /// runaway has to open an incident on the sample that crosses. Any one trigger is enough.
     /// With no process to name, it does not fire.
     public static func memoryOutcome(samples: [SysPoint], processes: [MemoryProcess], ramBytes: UInt64,
-                                     rules: RuleConfig, scope: ScopeConfig, tickSeconds: Double) -> MemoryOutcome {
+                                     rules: RuleConfig, scope: ScopeConfig, tickSeconds: Double,
+                                     dev: DevConfig = DevConfig()) -> MemoryOutcome {
+        // A pinned `ok` memory state also pins the host-wide triggers (pressure, swap growth):
+        // only a footprint names a process then.
+        let hostSignals = dev.forceMemoryState != "ok"
         let eligible = processes.filter { scope.includes($0.workload) }
         guard let latest = samples.last, !eligible.isEmpty else { return MemoryOutcome() }
         let share = rules.memoryRAMShare * Double(ramBytes)
@@ -960,10 +966,10 @@ public enum Rules {
             if better { workloadHit = (sum, top) }
         }
 
-        let pressureOver = latest.memPressure >= rules.memWarnLevel
+        let pressureOver = hostSignals && latest.memPressure >= rules.memWarnLevel
         let previous = samples.count >= 2 ? samples[samples.count - 2].swapBytes : nil
         let growth: UInt64 = previous.map { latest.swapBytes > $0 ? latest.swapBytes &- $0 : 0 } ?? 0
-        let swapOver = rules.memorySwapGrowthGiB > 0 && Double(growth) >= rules.memorySwapGrowthGiB * gib
+        let swapOver = hostSignals && rules.memorySwapGrowthGiB > 0 && Double(growth) >= rules.memorySwapGrowthGiB * gib
 
         let named: MemoryProcess
         if let processHit {
@@ -979,7 +985,7 @@ public enum Rules {
         }
         let workloadSum = byWorkload[named.workload]?.reduce(UInt64(0)) { $0 &+ $1.memBytes } ?? named.memBytes
         let footprintOver = over(named.memBytes) || over(workloadSum)
-        let critical = latest.memPressure >= rules.memCriticalLevel || (ramBytes > 0 && named.memBytes >= ramBytes)
+        let critical = (hostSignals && latest.memPressure >= rules.memCriticalLevel) || (ramBytes > 0 && named.memBytes >= ramBytes)
         var parts: [String] = []
         let ofRAM = ramBytes > 0 ? Double(named.memBytes) / Double(ramBytes) : 0
         if over(named.memBytes) {

@@ -132,6 +132,12 @@ private final class Journey {
         var timing: [String: Any] = ["tick_seconds": 1, "fold_seconds": 5]
         for (key, value) in config["timing"] as? [String: Any] ?? [:] { timing[key] = value }
         full["timing"] = timing
+        // The host's own memory pressure is not the journey's: pinned `ok`, the memory rule names
+        // a process only by its footprint, so a loaded host cannot open incidents a journey does
+        // not expect against its burner. A journey may pin something else.
+        var dev: [String: Any] = ["force_memory_state": "ok"]
+        dev.merge(config["dev"] as? [String: Any] ?? [:]) { _, configured in configured }
+        full["dev"] = dev
         let real = realpath(root.path, nil).map { pointer -> String in
             defer { free(pointer) }
             return String(cString: pointer)
@@ -408,7 +414,7 @@ func journeyADiskLevelChangeHintsSentinel() throws {
     let path = journey.root.appendingPathComponent("config.json")
     var object = (try JSONSerialization.jsonObject(with: Data(contentsOf: path))) as? [String: Any] ?? [:]
     let forced = "low"
-    object["dev"] = ["force_disk_state": forced]
+    object["dev"] = ["force_disk_state": forced, "force_memory_state": "ok"]
     try JSONSerialization.data(withJSONObject: object).write(to: path)
     #expect(waitUntil(20) { journey.hints.contains("disk.level \(forced)") }, "no disk hint: \(journey.stubText)")
     Thread.sleep(forTimeInterval: 12)
@@ -438,7 +444,7 @@ func journeyAWorseDiskLevelStartsACensus() throws {
     let path = journey.root.appendingPathComponent("config.json")
     var object = (try JSONSerialization.jsonObject(with: Data(contentsOf: path))) as? [String: Any] ?? [:]
     let forced = "low"
-    object["dev"] = ["force_disk_state": forced]
+    object["dev"] = ["force_disk_state": forced, "force_memory_state": "ok"]
     try JSONSerialization.data(withJSONObject: object).write(to: path)
     #expect(waitUntil(30) { (measuredAt() ?? 0) > first }, "no census after the level rose: \(journey.daemonLog)")
     #expect(journey.daemonLog.contains("volume census started (disk level \(forced))"), "\(journey.daemonLog)")
@@ -554,7 +560,7 @@ func journeyAProjectsUsualBurstStaysQuietUnlessTheDiskIsLow() throws {
         [
             "rules": ["disk_writer": ["seconds": window, "min_gib": 0.05, "written_gib": 1000],
                       "clear_after_seconds": 3, "cooldown_seconds": 0],
-            "dev": ["force_disk_state": disk],
+            "dev": ["force_disk_state": disk, "force_memory_state": "ok"],
             // One run trains the profile; a burst within twice its peak is usual. The floor is
             // far above this host's free space only when the test asks for it.
             // `floor_gib` 0: the host's own free space must not set the profile aside (the default
@@ -606,7 +612,7 @@ func journeyAProjectsUsualBurstStaysQuietUnlessTheDiskIsLow() throws {
     }, "the usual burst was not recorded as quiet: \(journey.get("/v1/profiles") ?? "")")
     second.waitUntilExit()
     #expect(waitUntil(60) { runs(journey, repo.path).count == 2 }, "the second run was not recorded: \(journey.get("/v1/profiles") ?? "")")
-    #expect(incidents(journey, key, "disk_writer").count == firstIncidents, "the usual burst opened an incident")
+    #expect(incidents(journey, key, "disk_writer").count == firstIncidents, "the usual burst opened an incident: \(incidents(journey, key, "disk_writer").map { incident -> String in let id = (incident["id"] as? NSNumber)?.intValue ?? 0; return "\(id) \((journey.object("/v1/incidents/\(id)")?["evidence"] as? [String: Any])?["finding"] ?? "?")" }); runs \(runs(journey, repo.path).map { "\($0["peak_written_window_bytes"] ?? "?") \($0["started"] ?? "?")-\($0["ended"] ?? "?")" })")
     #expect(opened() == openedByFirst, "the usual burst sent a hint: hints \(journey.hints); incidents \(journey.incidents(all: true).map { "\($0["id"] ?? "?") \($0["rule"] ?? "?") \($0["workload"] ?? "?") \($0["severity"] ?? "?")" })")
     #expect(journey.daemonLog.contains("loadmon: quiet disk_writer on \(key)"))
     let shown = try journey.ctl(["profiles"])

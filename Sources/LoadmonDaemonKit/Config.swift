@@ -307,7 +307,7 @@ public struct DaemonConfig: Equatable, Sendable {
             if let dev = try reader.object("dev") {
                 config.dev.forceMemoryState = try dev.string("force_memory_state")
                 config.dev.forceDiskState = try dev.string("force_disk_state")
-                if let state = config.dev.forceMemoryState, !["warn", "critical"].contains(state) {
+                if let state = config.dev.forceMemoryState, !["ok", "warn", "critical"].contains(state) {
                     throw ConfigError.bad("dev.force_memory_state")
                 }
                 if let state = config.dev.forceDiskState, !["ok", "low", "critical"].contains(state) {

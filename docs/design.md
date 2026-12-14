@@ -1937,6 +1937,12 @@ good configuration and is reported on `/health` as `config=bad`.
 }
 ```
 
+`dev` is honoured only in a development run. `force_memory_state` takes `ok`,
+`warn` or `critical`; `ok` also stops the host's memory pressure and swap growth
+from triggering the memory rule, so only a footprint names a process. The
+journeys pin it, since the host's own pressure is not theirs to test.
+`force_disk_state` takes `ok`, `low` or `critical`.
+
 `peers` (default none, at most 8) names other Macs the app can show
 (section 13.13). `ssh` is a destination as `ssh` takes it (a host, an alias
 from `~/.ssh/config`, or `user@host`; letters, digits and `.-_@` only) and

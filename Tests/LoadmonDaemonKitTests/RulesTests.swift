@@ -892,3 +892,19 @@ private func state(_ points: [SysPoint], at: Double = now, rules: RuleConfig = R
     let ongoing = stretches([-5400...0]) { ts in 400 - (ts - (now - 5400)) / 3600 * 25 }
     #expect(state(ongoing).disk == .low)
 }
+
+@Test func aPinnedOkMemoryStateIgnoresHostPressureButNotFootprints() {
+    // Host pressure at warn, a small process: the memory rule names it unless the state is pinned.
+    let points = memoryPoints([(pressure: 2, swap: 0), (pressure: 2, swap: 0)])
+    let small = [memoryProcess("t3:a", 10, 1 * gib)]
+    var dev = DevConfig()
+    #expect(Rules.memoryOutcome(samples: points, processes: small, ramBytes: ram, rules: RuleConfig(),
+                                scope: ScopeConfig(), tickSeconds: 5).finding != nil)
+    dev.forceMemoryState = "ok"
+    #expect(Rules.memoryOutcome(samples: points, processes: small, ramBytes: ram, rules: RuleConfig(),
+                                scope: ScopeConfig(), tickSeconds: 5, dev: dev).finding == nil)
+    // A footprint over the RAM share still fires.
+    let big = [memoryProcess("t3:a", 10, ram / 2 + gib)]
+    #expect(Rules.memoryOutcome(samples: points, processes: big, ramBytes: ram, rules: RuleConfig(),
+                                scope: ScopeConfig(), tickSeconds: 5, dev: dev).finding != nil)
+}
