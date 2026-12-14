@@ -18,7 +18,7 @@ public enum TestAlert {
     public static let kind = "test.alert"
     public static let timeoutSeconds = 2.0
     /// Present on every report. HTTP 200 means the report exists; `ok` is the result.
-    public static let note = "Handoff is this sen process's exit status. Receipt is acknowledged only when sen prints one JSON object for this id with receipt acknowledged, kind test.alert and paging false. Exit 0 without that object is unknown, not a receipt. Blurter, owner notifications and Sentinel actions are not checked. This call does not open an incident or change a threshold. sen is run as configured and must not drop --ack. HTTP 200 means this report was produced."
+    public static let note = "Handoff is not_sent, accepted, rejected or timed_out: what happened to this sen process, not its raw exit status. Receipt is acknowledged when sen prints one JSON object for this id with receipt acknowledged and kind test.alert, including when paging is true. ok is true only when that receipt has paging false (outcome handed_off). Exit 0 without that object is unknown, not a receipt, and paging is null. Blurter, owner notifications and Sentinel actions are not checked. This call does not open an incident or change a threshold. sen is run as configured and must not drop --ack. HTTP 200 means this report was produced."
 
     public static func makeID() -> String {
         "test-" + UUID().uuidString.lowercased()
@@ -26,11 +26,13 @@ public enum TestAlert {
 
     /// `body` must be an empty JSON object. Anything else is refused before sen runs.
     public static func reply(body: Data, senPath: String, home: String, id: String = makeID(),
-                              timeout: Double = timeoutSeconds, uid: uid_t = getuid()) -> APIReply {
+                              timeout: Double = timeoutSeconds, uid: uid_t = getuid(),
+                              configError: String? = nil) -> APIReply {
         if let refusal = refusedBody(body) {
             return LoadmonAPI.badRequest(refusal)
         }
-        return LoadmonAPI.jsonOK(run(senPath: senPath, home: home, id: id, timeout: timeout, uid: uid))
+        return LoadmonAPI.jsonOK(run(senPath: senPath, home: home, id: id, timeout: timeout, uid: uid,
+                                      configError: configError))
     }
 
     static func refusedBody(_ body: Data) -> String? {
@@ -43,10 +45,11 @@ public enum TestAlert {
         return nil
     }
 
-    private static func run(senPath: String, home: String, id: String, timeout: Double, uid: uid_t) -> [String: Any] {
+    private static func run(senPath: String, home: String, id: String, timeout: Double, uid: uid_t,
+                             configError: String?) -> [String: Any] {
         var handoff = "not_sent"
         var receipt = "not_applicable"
-        var paging = false
+        var paging: Bool? = nil
         var outcome = "failed"
         var failure: String? = nil
         var stdout = ""
@@ -54,14 +57,21 @@ public enum TestAlert {
         var argv: [String] = []
 
         let blocked = !validID(id) ? "the test id \(id) is not safe to pass to sen" : nil
-        if let blocked {
+        if let configError {
+            failure = "config.json could not be read, so nothing was sent. \(configError) Fix the running daemon's config.json and run loadmonctl test-alert again."
+        } else if let blocked {
             failure = blocked
         } else if senPath.isEmpty {
-            failure = "sen_path is empty, so nothing was sent. Set sen_path in the data directory's config.json to the sen binary, then run loadmonctl test-alert again."
+            failure = "sen_path is empty, so nothing was sent. Set sen_path in the running daemon's config.json (for the installed service, ~/Library/Application Support/Loadmon/config.json) to the sen binary, then run loadmonctl test-alert again."
         } else if uid == 0 {
             failure = "refusing to run sen as root. Start the daemon as the user who owns sen."
-        } else if !FileManager.default.isExecutableFile(atPath: senPath) {
-            failure = "sen_path \(senPath) is missing or not executable. Point config.json sen_path at sen and run loadmonctl test-alert again."
+        } else if !CommandRunner.canRun(senPath) {
+            var directory = ObjCBool(false)
+            if FileManager.default.fileExists(atPath: senPath, isDirectory: &directory), directory.boolValue {
+                failure = "sen_path \(senPath) is a directory, so nothing was sent. Point sen_path at the sen binary and run loadmonctl test-alert again."
+            } else {
+                failure = "sen_path \(senPath) is missing or not executable. Point sen_path in the running daemon's config.json at the sen binary and run loadmonctl test-alert again."
+            }
         } else {
             argv = [senPath, "event", "--source", "loadmon", "--kind", kind, "--id", id, "--ack"]
             let result = CommandRunner.run(argv, stdin: nil, timeout: timeout, home: home)
@@ -69,7 +79,11 @@ public enum TestAlert {
             stderr = clip(result.stderr)
             if result.timedOut {
                 handoff = "timed_out"
-                failure = "sen did not finish within \(timeout) seconds and was stopped. There is no receipt. Blurter was not checked."
+                failure = "sen did not finish within \(timeout) seconds and was stopped. There is no receipt, and paging is unknown. Blurter was not checked. Run loadmonctl test-alert again once sen finishes within \(timeout) seconds."
+            } else if result.status < 0 {
+                handoff = "not_sent"
+                argv = []
+                failure = "sen could not be started, so nothing was sent. \(shown(stderr)) Check that sen_path is the sen binary and run loadmonctl test-alert again."
             } else if result.status == 0 {
                 handoff = "accepted"
                 switch classify(result.stdout, id: id) {
@@ -77,7 +91,7 @@ public enum TestAlert {
                     paging = didPage
                     receipt = "acknowledged"
                     if didPage {
-                        failure = "sen's receipt says paging is true. This was not a quiet test. Do not treat it as a setup success. Blurter was not checked."
+                        failure = "sen's receipt says paging is true. This was not a quiet test. Do not treat it as a setup success. Blurter was not checked. Point sen_path at a sen that prints paging false, then run loadmonctl test-alert again."
                     } else {
                         outcome = "handed_off"
                     }
@@ -89,9 +103,9 @@ public enum TestAlert {
             } else {
                 handoff = "rejected"
                 if result.status == 2 {
-                    failure = "sen exited 2, so the hint was not accepted. The sen installed today prints its usage and exits 2 when it sees --ack, and it does that before opening Sentinel's socket, so nothing was sent and no check was woken. stderr: \(stderr)"
+                    failure = "sen exited 2, so the hint was not accepted. The sen installed today prints its usage and exits 2 when it sees --ack, and it does that before opening Sentinel's socket, so nothing was sent and no check was woken. stderr: \(shown(stderr))"
                 } else {
-                    failure = "sen exited \(result.status). stderr: \(stderr.isEmpty ? "(empty)" : stderr)"
+                    failure = "sen exited \(result.status). stderr: \(shown(stderr)) Read stderr, fix sen or sen_path, and run loadmonctl test-alert again."
                 }
             }
         }
@@ -105,7 +119,7 @@ public enum TestAlert {
             "argv": argv,
             "handoff": handoff,
             "receipt": receipt,
-            "paging": paging,
+            "paging": paging.map { $0 as Any } ?? NSNull(),
             "incident_opened": false,
             "outcome": outcome,
             "failure": failure.map { $0 as Any } ?? NSNull(),
@@ -113,6 +127,10 @@ public enum TestAlert {
             "stderr": stderr,
             "note": note,
         ]
+    }
+
+    private static func shown(_ stderr: String) -> String {
+        stderr.isEmpty ? "(empty)" : stderr
     }
 
     private enum Receipt {
@@ -124,7 +142,7 @@ public enum TestAlert {
     private static func classify(_ stdout: String, id: String) -> Receipt {
         let trimmed = stdout.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
-            return .unknown("sen exited 0 without a receipt for this test alert. That is handoff only. Downstream delivery, including blurter, is not verified.")
+            return .unknown("sen exited 0 without a receipt for this test alert. That is handoff only. Downstream delivery, including blurter, is not verified. Run loadmonctl test-alert again once sen prints the receipt line.")
         }
         guard let data = trimmed.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -133,7 +151,7 @@ public enum TestAlert {
               object["kind"] as? String == kind,
               object["id"] as? String == id
         else {
-            return .unknown("sen exited 0 but its stdout is not a receipt for this test alert. A receipt is one JSON object with receipt acknowledged, kind test.alert, this id, and paging true or false. Downstream delivery is not verified.")
+            return .unknown("sen exited 0 but its stdout is not a receipt for this test alert. A receipt is one JSON object with receipt acknowledged, kind test.alert, this id, and paging true or false. Downstream delivery is not verified. Run loadmonctl test-alert again once sen prints that line.")
         }
         return .acknowledged(paging)
     }
@@ -165,6 +183,8 @@ public enum TestAlert {
 
 extension DaemonAPI {
     func testAlert(body: Data) -> APIReply {
-        TestAlert.reply(body: body, senPath: daemon.configFile.config.senPath, home: daemon.options.home)
+        daemon.configFile.reload()
+        return TestAlert.reply(body: body, senPath: daemon.configFile.config.senPath, home: daemon.options.home,
+                                configError: daemon.configFile.error)
     }
 }

@@ -67,7 +67,7 @@ Each minute the daemon checks every workload against six rules: an orphan (its a
 
 Loadmon only publishes incidents. It messages no one, and never kills a process or deletes a file. Sentinel is the first-line responder: it decides who is told and what is done. When an incident opens, changes severity or closes, or the disk level changes, Loadmon runs `sen event --source loadmon --kind <kind> --id <id>` as a hint, with a 2-second timeout and no retry; Sentinel then reads the facts from `/v1/overview`. `sen_path` in `config.json` in the data directory names the binary (default `~/.local/bin/sen`); the file also holds the thresholds (docs/design.md section 18 lists them).
 
-`loadmonctl test-alert` checks that path without opening an incident or changing a threshold. The daemon runs `sen event --source loadmon --kind test.alert --id <id> --ack` on the configured `sen_path` and waits. Exit 0 means sen printed a receipt for that id with `paging` false: handoff, and sen's own receipt. Exit 3 means sen exited 0 without that receipt, so delivery is unknown. Exit 1 means sen was missing, refused the call, timed out, or reported paging; the failure line says which. Blurter and any owner notification are not checked. The sen installed today rejects `--ack` and exits 2 before it contacts Sentinel, so that refusal sends nothing. `loadmonctl --help-agent` is the same instruction.
+`loadmonctl test-alert` checks that path without opening an incident or changing a threshold. The daemon runs `sen event --source loadmon --kind test.alert --id <id> --ack` on the configured `sen_path` and waits. Exit 0 means sen printed a receipt for that id with `paging` false: handoff, and sen's own receipt. Exit 3 means sen exited 0 without that receipt, so delivery is unknown and paging is unknown. Exit 1 means sen was missing, refused the call, timed out, or reported paging; a receipt that says paging is true is this exit, and the failure line says which. Blurter and any owner notification are not checked. The sen installed today rejects `--ack` and exits 2 before it contacts Sentinel, so that refusal sends nothing. `loadmonctl --help` says blurter is not verified. `loadmonctl --help-agent` is the same instruction.
 
 Projects that routinely run heavy (several editors, build services and Gradle at once) get a profile. A workload's project is the git repository its processes work in; every thread and worktree of one repository shares it. Loadmon learns each project's runs: peak writes, cores and memory, run length, and the size its tree keeps afterwards. Once a project has three runs, a burst within 1.25 times its usual peak opens no incident. A run that leaves more on disk than the project usually keeps, or a project that grows after run after run, opens a `disk_retained` incident for the owner. Below 60 GiB free, profiles quiet nothing. The first profiles are rebuilt from stored history; `loadmonctl profiles` shows them.
 
@@ -160,6 +160,8 @@ make supervise
 
 builds the release binary, installs it to `~/.local/bin`, renders the LaunchAgent `com.marcelocantos.loadmon` into `~/Library/LaunchAgents`, and (re)loads it. `launchctl kickstart -k gui/$(id -u)/com.marcelocantos.loadmon` restarts it, `launchctl print gui/$(id -u)/com.marcelocantos.loadmon` shows its state, and it logs to `~/.local/var/log/loadmon.log`. Quit the menu bar app from the popover, or control-click the meters. The API keeps running.
 
+Once the daemon is up, `loadmonctl test-alert` checks the configured sen. Exit 0 is a quiet receipt. Exit 3 means sen exited 0 without one, so delivery is unknown. Exit 1 names the failure. Blurter is not checked. `loadmonctl --help` states that, and `loadmonctl --help-agent` explains the exits.
+
 Sentinel probes `GET /health` for ports listed in `~/.local/share/sen/health-ports.txt`, one port per line, and keeps 512 bytes of the body. `18746` is that line.
 
 ## Install with Homebrew
@@ -176,6 +178,7 @@ If you already run the Loadmon LaunchAgent installed by `make supervise`,
 keep using that agent or stop it before starting the Homebrew service.
 Both listen on the same loopback port and use the same data directory.
 The formula also installs the optional `loadmond` binary.
+After `brew services start loadmon`, the same `loadmonctl test-alert` check applies.
 
 ## Docker containers
 

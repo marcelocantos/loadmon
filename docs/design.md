@@ -1001,12 +1001,18 @@ does not page, investigate or notify, and prints one line:
 {"receipt":"acknowledged","kind":"test.alert","id":"<id>","paging":false}
 ```
 
-`handoff` is that process's exit status. `receipt` is `acknowledged` only
-when the line names this id and `paging` is false. Any other exit 0 is
-`receipt: unknown`. `ok` is true only for the matching quiet receipt.
-Blurter is outside this reply. The call writes nothing to the incident book
-and changes no threshold. `loadmonctl test-alert` is the setup command;
-`--help-agent` explains the exit codes. It refuses `--host`.
+`handoff` is `not_sent`, `accepted`, `rejected` or `timed_out`: what happened
+to this sen process, not its raw exit status. `receipt` is `acknowledged`
+when sen prints one JSON object for this id with `receipt` acknowledged and
+`kind` `test.alert`, including when `paging` is true. `ok` is true only when
+that receipt has `paging` false (`outcome` `handed_off`). Any other exit 0 is
+`receipt: unknown`, and `paging` is null because whether sen paged is not
+known. `paging` true is a failed test. Blurter is outside this reply. The
+call writes nothing to the incident book and changes no threshold. The next
+call rereads `config.json`; a file that does not parse is named in `failure`
+and sen is not run. `loadmonctl test-alert` is the setup command.
+`loadmonctl --help` says blurter is not verified, and `--help-agent` explains
+the exit codes. It refuses `--host`.
 
 ## 12. Actions
 
@@ -1588,8 +1594,9 @@ the change shows no `instances`. Loadmon reports; it does not decide or start an
 ## 14. `loadmonctl`
 
 A thin client of the API on `127.0.0.1:18746` (`--addr` overrides).
-`--host <peer>` asks a peer (section 13.13) through its forward instead;
-`selfcheck` and `me` measure this Mac and refuse it.
+`--host <peer>` asks a peer (section 13.13) through its forward instead.
+`selfcheck`, `me`, `peers` and `test-alert` refuse it. `test-alert` checks
+alert handoff on this Mac.
 Installed to `~/.local/bin` by `make supervise` from phase 4. Supports
 `--version`, `--help`, `--help-agent`, and `--json` on every command.
 Durations accept `s`, `m`, `h`.
@@ -1605,6 +1612,7 @@ Durations accept `s`, `m`, `h`.
 | `loadmonctl workload <key> [--window 15m]` | one workload with its heaviest processes | 0, 3 unknown | 4 |
 | `loadmonctl incidents [--all]` | table | 0 | 4 |
 | `loadmonctl incident <id>` | one incident with evidence and events | 0, 3 unknown | 4 |
+| `loadmonctl test-alert` | labeled quiet test of the configured sen. Exit 0 is a receipt with paging false. Blurter is not checked. | 0 handed off, 3 unknown, 1 failure | 🎯T78 |
 | `loadmonctl selfcheck [--minutes 10]` | measures the gates of section 19.4 from the API and prints pass or fail per gate | 0 pass, 1 fail | 4 (a first version in phase 1 lives in the test target) |
 
 Exit 4 when the daemon is unreachable. `--help-agent` explains, in under 40

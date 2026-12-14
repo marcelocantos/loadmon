@@ -71,7 +71,7 @@ let package = Package(
         ),
         .testTarget(
             name: "LoadmonDaemonKitTests",
-            dependencies: ["LoadmonDaemonKit", "LoadmonKit", "loadmon-burn"],
+            dependencies: ["LoadmonDaemonKit", "LoadmonKit", "loadmon-burn", "loadmonctl"],
             exclude: ["Fixtures"],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),

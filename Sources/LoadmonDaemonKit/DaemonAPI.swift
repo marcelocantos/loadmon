@@ -52,7 +52,9 @@ public struct DaemonAPI {
             guard method == "POST" else {
                 return LoadmonAPI.methodNotAllowed(allow: "POST", message: "POST /v1/test-alert with an empty JSON object")
             }
-            guard parsed.query.isEmpty else { return LoadmonAPI.badRequest("test alert takes no query") }
+            guard !target.contains("?"), parsed.query.isEmpty else {
+                return LoadmonAPI.badRequest("test alert takes no query")
+            }
             return testAlert(body: body)
         }
         guard method == "GET" else { return LoadmonAPI.notAllowed() }

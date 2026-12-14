@@ -17,6 +17,15 @@ public struct CommandResult: Sendable {
 public enum CommandRunner {
     public static let outputLimit = 2048
 
+    /// A file the daemon can exec. A directory is executable on macOS and is not a program.
+    public static func canRun(_ path: String) -> Bool {
+        var directory = ObjCBool(false)
+        guard FileManager.default.fileExists(atPath: path, isDirectory: &directory), !directory.boolValue else {
+            return false
+        }
+        return FileManager.default.isExecutableFile(atPath: path)
+    }
+
     /// Runs an argv (never a shell string) with a reduced environment, the message on stdin,
     /// and a timeout. Output defaults to 2 KiB.
     /// `extraPath`: directories searched after the standard ones.

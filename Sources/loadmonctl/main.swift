@@ -49,8 +49,8 @@ let usage = """
     usage: loadmonctl [--addr 127.0.0.1:\(LoadmonAPI.defaultPort)] [--host PEER] [--json] <command> [args]
 
     --host PEER asks another Mac's own daemon through the SSH forward the local daemon keeps
-    for it (config.json `peers`). PEER is its id, name or SSH host. `selfcheck`, `me` and
-    `test-alert` measure this Mac and refuse --host.
+    for it (config.json `peers`). PEER is its id, name or SSH host. `selfcheck`, `me`,
+    `peers` and `test-alert` refuse --host. `test-alert` checks alert handoff on this Mac.
 
     Commands:
       status                              health line, pressure and open incidents
@@ -65,14 +65,14 @@ let usage = """
       workload <key> [--window 15m]       one workload and its heaviest processes; exit 3 unknown
       incidents [--all]                   open incidents (or all)
       incident <id>                       one incident with evidence and events; exit 3 unknown
-      test-alert                          labeled quiet test of the configured sen; exit 3 when receipt is unknown
+      test-alert                          labeled quiet test of the configured sen; exit 0 quiet receipt, 3 unknown, 1 failure. Blurter is not verified
       selfcheck [--minutes 10]            measure Loadmon's own cost against its gates; exit 1 on a failure
       profiles [--project PATH]           each project's usual runs, and what its profile keeps quiet
       locations [--candidates [--all] [--project PATH]]
                                           space kept outside project trees; --candidates: where runs write
 
     Durations take s, m or h. Exit 4 when the daemon does not answer.
-    --help-agent explains incidents and what to do about one.
+    --help-agent explains incidents, and how to read a test alert.
     """
 
 let agentHelp = """
@@ -112,12 +112,14 @@ let agentHelp = """
     in config.json and waits. It opens no incident and changes no threshold.
     Exit 0: sen printed one JSON receipt for that id with paging false. That is
     handoff and sen's receipt. Exit 3: sen exited 0 but did not print that
-    receipt, so delivery is unknown. Exit 1: sen was missing, refused the call,
-    timed out, or said paging is true; the failure line says which and what to
-    do next. Blurter and any owner notification are not checked. sen exiting 0
-    is not their receipt. The sen installed today rejects --ack and exits 2
-    before it contacts Sentinel, which means nothing was sent. The command
-    refuses --host. The report's ok field is true only on exit 0.
+    receipt, so delivery is unknown and paging is unknown. Exit 1: sen was
+    missing, refused the call, timed out, or said paging is true; the failure
+    line says which and what to do next. A receipt with paging true is a
+    failure, not a quiet test. Blurter and any owner notification are not
+    checked. sen exiting 0 is not their receipt. The sen installed today
+    rejects --ack and exits 2 before it contacts Sentinel, which means nothing
+    was sent. The command refuses --host. The report's ok field is true only
+    on exit 0.
     """
 
 // MARK: Arguments
@@ -157,6 +159,12 @@ func flag(_ name: String) -> Bool {
 func fail(_ message: String, _ code: Int32 = Exit.usage) -> Never {
     fputs("loadmonctl: \(message)\n", stderr)
     exit(code)
+}
+
+/// `true` or `false` only when sen's receipt named paging. Otherwise it is unknown.
+func pagingText(_ value: Any?) -> String {
+    guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else { return "unknown" }
+    return number.boolValue ? "true" : "false"
 }
 
 /// `90`, `90s`, `15m`, `2h` in seconds.
@@ -868,12 +876,12 @@ case "test-alert":
         fail("POST /v1/test-alert: \(response.status) \(response.text.prefix(400))", Exit.fail)
     }
     if json {
-        print(response.text)
+        print(response.text, terminator: response.text.hasSuffix("\n") ? "" : "\n")
     } else {
         print("outcome: \(object["outcome"] as? String ?? "?")")
         print("handoff: \(object["handoff"] as? String ?? "?")")
         print("receipt: \(object["receipt"] as? String ?? "?")")
-        print("paging: \((object["paging"] as? Bool) == true ? "true" : "false")")
+        print("paging: \(pagingText(object["paging"]))")
         print("incident_opened: \((object["incident_opened"] as? Bool) == true ? "true" : "false")")
         print("id: \(object["id"] as? String ?? "?")")
         if let failure = object["failure"] as? String, !failure.isEmpty {

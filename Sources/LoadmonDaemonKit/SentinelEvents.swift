@@ -70,7 +70,7 @@ public final class SentinelEvents: @unchecked Sendable {
     public func send(_ hints: [SentinelHint], senPath: String) {
         guard !hints.isEmpty else { return }
         // Root never runs another user's tool, and a missing `sen` costs no fork.
-        guard !senPath.isEmpty, getuid() != 0, FileManager.default.isExecutableFile(atPath: senPath) else {
+        guard !senPath.isEmpty, getuid() != 0, CommandRunner.canRun(senPath) else {
             note(dropped: hints.count)
             return
         }

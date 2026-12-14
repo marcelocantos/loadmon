@@ -82,7 +82,7 @@ if CommandLine.arguments.contains("--help") || CommandLine.arguments.contains("-
         (sen event --source loadmon --kind test.alert --id <id> --ack). It opens
         no incident and changes no threshold. ok is true only when sen prints a
         receipt for that id with paging false. sen exiting 0 without that receipt
-        is unknown, not delivery, and blurter is not checked. The sen installed
+        is unknown, not delivery, paging is null, and blurter is not checked. The sen installed
         today rejects --ack before it contacts Sentinel, so nothing is sent.
         `loadmonctl test-alert` prints the report. `loadmonctl --help-agent` explains it.
         GET /v1 lists the rest.
