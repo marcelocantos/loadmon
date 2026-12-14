@@ -11,8 +11,24 @@ public enum SelfcheckWait {
         case censusDuringWindow
     }
 
+    /// What one measurement window decides. A window a census interrupted is not scored:
+    /// it restarts until `restartLimit`, and the next interruption fails the check.
+    public enum Outcome: Equatable {
+        case score
+        case restart
+        case fail(Moment)
+    }
+
     /// Exit 1. A usage exit (64) would look like a bad command rather than a walk that never settled.
     public static let unsettledExit: Int32 = 1
+
+    /// `restarts` is how many interrupted windows have already been started again.
+    /// The next one, still interrupted, is the window past the limit.
+    public static func afterWindow(interrupted: Bool, restarts: Int, restartLimit: Int) -> Outcome {
+        if !interrupted { return .score }
+        if restarts < restartLimit { return .restart }
+        return .fail(.censusDuringWindow)
+    }
 
     public static func exitCode(when moment: Moment) -> Int32 {
         switch moment {

@@ -301,6 +301,35 @@ func aWalkWhoseCheckpointsFailStillPublishesAndSettles() throws {
     #expect(until { walks.count == 2 && running.phase == .idle })
 }
 
+/// A walk that starts for another reason drops the request and the gap it carried.
+/// Leaving the gap would make the next tree request wait out a forecast.
+@Test func aWalkStartClearsAForecastGap() {
+    var wanted = OccupancyWalker.Freshness(due: .distantPast)
+    let treeGap: TimeInterval = 30 * 60
+    let queued = wanted.offer(reason: "no disk tree", gap: nil, defaultGap: treeGap)
+    #expect(queued)
+    let forecast = wanted.offer(reason: "disk level low", gap: 6 * 3600, defaultGap: treeGap)
+    #expect(!forecast, "a forecast replaced a waiting disk-tree request")
+    #expect(wanted.gap == nil)
+    wanted.clearRequest()
+
+    let critical = wanted.offer(reason: "disk level low", gap: 6 * 3600, defaultGap: treeGap)
+    #expect(critical)
+    #expect(wanted.gap == TimeInterval(6 * 3600))
+    wanted.clearRequest()
+    #expect(wanted.request == nil)
+    #expect(wanted.gap == nil)
+    let again = wanted.offer(reason: "no disk tree", gap: nil, defaultGap: treeGap)
+    #expect(again)
+    #expect(wanted.request == "no disk tree")
+    #expect(wanted.gap == nil)
+    let started = Date(timeIntervalSince1970: 1_000)
+    let taken = wanted.take(lastStarted: started, now: started.addingTimeInterval(1), defaultGap: treeGap)
+    #expect(taken == nil, "a tree request inside its gap still started")
+    #expect(wanted.request == nil)
+    #expect(wanted.gap == nil)
+}
+
 /// One pending slot. A forecast queued while a disk-tree request is waiting must not
 /// impose the forecast gap on it, and a tree request must still replace a waiting forecast.
 @Test func aForecastRequestDoesNotEraseAPendingTreeRequest() throws {

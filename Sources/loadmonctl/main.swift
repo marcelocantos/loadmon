@@ -741,7 +741,7 @@ case "selfcheck":
     // it swamped whole windows on 2026-12-12 (🎯T5). The window starts again once it settles.
     var restarts = 0
     if !json { print("measuring for \(Int(minutes)) minutes…") }
-    while true {
+    measure: while true {
         let end = started.addingTimeInterval(minutes * 60)
         var interrupted = false
         while Date() < end {
@@ -749,17 +749,25 @@ case "selfcheck":
             last = status()
             if walking(last) { interrupted = true; break }
         }
-        guard interrupted, restarts < Gate.censusRestarts else { break }
-        restarts += 1
-        if !settle(&last, "a census started during the window") {
-            fail("a census was still running after \(Int(Gate.walkWaitSeconds)) s; not measuring",
+        switch SelfcheckWait.afterWindow(interrupted: interrupted, restarts: restarts,
+                                          restartLimit: Gate.censusRestarts) {
+        case .score:
+            break measure
+        case .fail:
+            fail("a census interrupted the window \(Gate.censusRestarts) times; not measuring",
                  SelfcheckWait.exitCode(when: .censusDuringWindow))
+        case .restart:
+            restarts += 1
+            if !settle(&last, "a census started during the window") {
+                fail("a census was still running after \(Int(Gate.walkWaitSeconds)) s; not measuring",
+                     SelfcheckWait.exitCode(when: .censusDuringWindow))
+            }
+            first = last
+            treeFirst = getObject("/v1/directories/tree")
+            appStart = appPid.flatMap(cpuNs)
+            started = Date()
+            if !json { print("measuring again for \(Int(minutes)) minutes…") }
         }
-        first = last
-        treeFirst = getObject("/v1/directories/tree")
-        appStart = appPid.flatMap(cpuNs)
-        started = Date()
-        if !json { print("measuring again for \(Int(minutes)) minutes…") }
     }
     let treeLast = getObject("/v1/directories/tree")
     let seconds = Date().timeIntervalSince(started)

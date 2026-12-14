@@ -218,6 +218,35 @@ private struct SameVolume: VolumeFS {
     }
 }
 
+/// A home already stored in lowercase (`josé`) still has a non-ASCII byte. Mixed and
+/// uppercase queries have to take the Unicode path; the ASCII fold never sees `É`.
+@Test func aLowercaseNonAsciiHomeMatchesMixedAndUppercaseForms() {
+    let jose = "/users/josé"
+    let mail = "/Library/Mail"
+    for path in [jose + mail, "/users/José" + mail, "/users/JOSÉ" + mail, "/Users/José" + mail] {
+        let fast = PrivacyPaths(homes: [jose])
+        #expect(fast.isProtected(path), "\(path)")
+        #expect(fast.isProtected(path) == PrivacyPaths.reference(path, homes: [jose]), "\(path)")
+    }
+    let work = jose + "/work/code"
+    #expect(!PrivacyPaths(homes: [jose]).isProtected(work))
+    #expect(PrivacyPaths(homes: [jose]).isProtected(work) == PrivacyPaths.reference(work, homes: [jose]))
+
+    let izmir = "/home/" + "İzmir".lowercased()
+    for query in ["İzmir", "İzmir".uppercased(), "İzmir".lowercased()] {
+        let path = "/home/" + query + mail
+        let fast = PrivacyPaths(homes: [izmir])
+        #expect(fast.isProtected(path) == PrivacyPaths.reference(path, homes: [izmir]), "\(path)")
+        #expect(fast.isProtected(path), "\(path)")
+    }
+
+    let ascii = "/Users/me"
+    for path in ["/Users/me/Library/Mail", "/users/ME/Library/Mail", "/users/me/work"] {
+        #expect(PrivacyPaths(homes: [ascii]).isProtected(path)
+            == PrivacyPaths.reference(path, homes: [ascii]), "\(path)")
+    }
+}
+
 @Test func aNonAsciiCustomHomeMatchesThePlainForm() {
     let homes = ["/Users/Éric", "/Users/José", "/home/İzmir", "/Volumes/Home/Σοφία"]
     let tails = ["/Library/Mail", "/Library/Mail/V10", "/Desktop", "/Music", "/work/Music", ""]

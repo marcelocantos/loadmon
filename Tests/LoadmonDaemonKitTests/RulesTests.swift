@@ -541,6 +541,36 @@ private func dump(_ name: String, _ readings: [DiskReading]) {
     #expect((state.rawFillBytesPerHour ?? 0) > 0)
 }
 
+@Test func aCriticalColdStartOnTheFastWindowIsCritical() {
+    // Fifteen minutes from 200 GiB at 200 GiB/h, and nothing before it. Full in 45 minutes
+    // at the end, still above the free-space floor. The five-minute burst is under 30 GiB,
+    // so the level comes from the fast window, not from the burst rule or the 25 GiB floor.
+    // The hour's projection needs half an hour of points and must not be what gates this.
+    let seconds = 900.0
+    let points = samples(seconds) { ts in
+        let fell = (ts - (now - seconds)) / 3600 * 200
+        return UInt64((200 - fell) * Double(gib))
+    }
+    let state = Rules.systemState(input(samples: points, folds: [], kinds: [:]))
+    #expect((state.fillBytesPerHour ?? 0) > 100 * Double(gib))
+    #expect(state.disk == .critical)
+    #expect((state.hoursToFull ?? 99) < 3)
+    #expect(Double(state.freeBytes) > 60 * Double(gib))
+}
+
+@Test func aCriticalPaceShorterThanTheFastWindowStaysQuiet() {
+    // The same pace for ten minutes. The fast window is fifteen, and there is no hour behind it.
+    let seconds = 600.0
+    let points = samples(seconds) { ts in
+        let fell = (ts - (now - seconds)) / 3600 * 200
+        return UInt64((200 - fell) * Double(gib))
+    }
+    let state = Rules.systemState(input(samples: points, folds: [], kinds: [:]))
+    #expect(state.fillBytesPerHour == nil)
+    #expect(state.hoursToFull == nil)
+    #expect(state.disk == .ok)
+}
+
 @Test func aOneHourWriteBurstDoesNotRaiseTheDiskLevelOrTheFillRate() {
     // 400 GiB free, then an hour at 25 GiB an hour (a release build), then nothing more written.
     let burstStart = now

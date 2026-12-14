@@ -58,14 +58,14 @@ public struct PrivacyPaths: Sendable {
     /// Home folders other than `/Users/<name>`.
     public let homes: [String]
 
-    /// True when a home's Unicode casefold is not ASCII casefold, so the byte compare would
-    /// miss it. Those homes use `reference`, which folds with `String.lowercased`.
+    /// True when a configured home contains a non-ASCII byte. The byte compare folds only
+    /// A–Z, so it misses `JOSÉ` against a home stored as `josé`. Those homes use `reference`.
     private let unicodeHomes: Bool
 
     public init(homes: [String] = []) {
         self.homes = homes.map { PrivacyPaths.fold($0) }
         homeBytes = self.homes.map { Array(($0 + "/").utf8) }
-        unicodeHomes = homes.contains { PrivacyPaths.asciiFold($0) != PrivacyPaths.fold($0) }
+        unicodeHomes = homes.contains { $0.utf8.contains { $0 >= 128 } }
     }
 
     /// True for a protected path, and for anything below one.
@@ -142,21 +142,6 @@ public struct PrivacyPaths: Sendable {
 
     private static let foldedAbsolute = absolute.map { $0.lowercased() }
     private static let foldedHomeRelative = homeRelative.map { $0.lowercased() }
-
-    /// `fold`, but only ASCII letters change case. Differs from `fold` when a home contains
-    /// a non-ASCII letter whose lowercase is a different byte (É, not é).
-    static func asciiFold(_ path: String) -> String {
-        var bytes = Array(path.utf8)
-        for index in bytes.indices where bytes[index] >= 65 && bytes[index] <= 90 {
-            bytes[index] &+= 32
-        }
-        var p = String(decoding: bytes, as: UTF8.self)
-        let data = OccupancyTree.dataVolume.lowercased()
-        if p == data { return "/" }
-        if p.hasPrefix(data + "/") { p = String(p.dropFirst(data.count)) }
-        while p.count > 1, p.hasSuffix("/") { p.removeLast() }
-        return p
-    }
 
     /// Lower case, with the Data volume's firmlink prefix removed and no trailing slash.
     static func fold(_ path: String) -> String {

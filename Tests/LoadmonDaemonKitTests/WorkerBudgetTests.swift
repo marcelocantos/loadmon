@@ -26,7 +26,14 @@ private final class ChargedVolume: VolumeFS, @unchecked Sendable {
         while Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) &- start) / 1e9 < burn {
             spin &+= 1
         }
-        return inner.readDir(path)
+        guard var entries = inner.readDir(path) else { return nil }
+        // The census counts allocated size. A sparse file preallocated to `foldBytes` can
+        // still report far less, and the branch then folds into one leaf. One re-list of
+        // that leaf reads every child, so the 0.25 s cut never gets a second directory.
+        for index in entries.indices where entries[index].name == "big" && entries[index].bytes < DiskTree.foldBytes {
+            entries[index].bytes = DiskTree.foldBytes
+        }
+        return entries
     }
 }
 
@@ -90,9 +97,11 @@ private func budgetTree(children: Int) throws -> BudgetTree {
     let tree = try budgetTree(children: children)
     defer { tree.remove() }
     let mounted = try #require(VolumeMount.containing(tree.path))
-    let census = VolumeWalk.list(root: tree.path, volumeID: mounted.id, fs: OSVolumeFS())
     // Above the 0.25 s cut, so a pass that still has the cut reads one directory.
+    // The census uses the same reader: it is what keeps each child at `foldBytes`.
     let fs = ChargedVolume(burn: 0.30)
+    let census = VolumeWalk.list(root: tree.path, volumeID: mounted.id, fs: fs)
+    fs.reads = 0
     let keeper = DiskTreeKeeper(root: tree.path, mount: mounted.mount, volumeID: mounted.id, fs: fs,
                                 occupancy: OccupancyTree(), storeDirectory: nil)
     keeper.censusFinished(census, startedAt: Date(), at: 1_000)
@@ -119,7 +128,7 @@ private func budgetTree(children: Int) throws -> BudgetTree {
     #expect(try #require(keeper.size).bytes > before, "subtree-published-once")
     #expect(fs.reads == tree.directories, "subtree-slice-entries")
     // Yielding must not change what is reported: the sliced walk and one uncapped walk agree.
-    let uncapped = VolumeWalk.list(root: tree.path, volumeID: mounted.id, fs: OSVolumeFS())
+    let uncapped = VolumeWalk.list(root: tree.path, volumeID: mounted.id, fs: fs)
     let expected = uncapped.observations.reduce(UInt64(0)) { $0 &+ $1.bytes }
     #expect(try #require(keeper.size).bytes == expected, "subtree-sizes-unchanged")
 
@@ -137,8 +146,8 @@ private func budgetTree(children: Int) throws -> BudgetTree {
     let tree = try budgetTree(children: children)
     defer { tree.remove() }
     let mounted = try #require(VolumeMount.containing(tree.path))
-    let census = VolumeWalk.list(root: tree.path, volumeID: mounted.id, fs: OSVolumeFS())
     let fs = ChargedVolume(burn: 0.30)
+    let census = VolumeWalk.list(root: tree.path, volumeID: mounted.id, fs: fs)
     let keeper = DiskTreeKeeper(root: tree.path, mount: mounted.mount, volumeID: mounted.id, fs: fs,
                                 occupancy: OccupancyTree(), storeDirectory: nil)
     keeper.censusFinished(census, startedAt: Date(), at: 1_000)

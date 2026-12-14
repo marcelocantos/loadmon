@@ -577,6 +577,37 @@ public final class OccupancyWalker: @unchecked Sendable {
         var request: String?
         /// How soon after the last walk started this request may start another, if not `requestGap`.
         var gap: TimeInterval?
+
+        /// One slot. A longer gap does not replace a shorter one already waiting: a forecast
+        /// must not impose its wait on a disk-tree request. Returns whether this offer is now pending.
+        mutating func offer(reason: String, gap: TimeInterval?, defaultGap: TimeInterval) -> Bool {
+            let incoming = gap ?? defaultGap
+            if request != nil, incoming > (self.gap ?? defaultGap) { return false }
+            request = reason
+            self.gap = gap
+            return true
+        }
+
+        /// Drops the pending request and the gap it carried. A walk that starts for another
+        /// reason (the daily one, a resume) must not leave the forecast's gap behind.
+        mutating func clearRequest() {
+            request = nil
+            gap = nil
+        }
+
+        /// Takes the pending request and always clears its gap. Nil when nothing is waiting,
+        /// or the gap since `lastStarted` has not elapsed.
+        mutating func take(lastStarted: Date?, now: Date, defaultGap: TimeInterval) -> String? {
+            guard let reason = request else {
+                gap = nil
+                return nil
+            }
+            let wait = gap ?? defaultGap
+            request = nil
+            gap = nil
+            if let last = lastStarted, now.timeIntervalSince(last) < wait { return nil }
+            return reason
+        }
     }
 
     public static let interval: TimeInterval = 24 * 60 * 60
@@ -671,17 +702,9 @@ public final class OccupancyWalker: @unchecked Sendable {
     /// the disk forecast makes passes `forecastGap`, because that signal is noisy (🎯T76).
     public func request(reason: String, gap: TimeInterval? = nil) {
         condition.lock()
-        // One slot. A forecast (a long gap) must not replace a disk-tree request already
-        // waiting (a short gap): the tree would then inherit the forecast's wait. A more
-        // urgent request, or another with the same gap, replaces what is waiting.
-        let incoming = gap ?? requestGap
-        if wanted.request != nil, incoming > (wanted.gap ?? requestGap) {
-            condition.unlock()
-            return
+        if wanted.offer(reason: reason, gap: gap, defaultGap: requestGap) {
+            condition.broadcast()
         }
-        wanted.request = reason
-        wanted.gap = gap
-        condition.broadcast()
         condition.unlock()
     }
 
@@ -701,12 +724,14 @@ public final class OccupancyWalker: @unchecked Sendable {
 
     /// Called with `condition` held.
     private func takeRequest() -> String? {
-        guard let reason = wanted.request else { return nil }
+        let pending = wanted.request
         let gap = wanted.gap ?? requestGap
-        wanted.request = nil
-        wanted.gap = nil
-        if let last = lastStarted, Date().timeIntervalSince(last) < gap {
-            fputs("loadmon: volume census not repeated for \(reason): the last one started \(Int(Date().timeIntervalSince(last))) s ago, and this reason waits \(Int(gap)) s\n", stderr)
+        let now = Date()
+        let age = lastStarted.map { now.timeIntervalSince($0) }
+        guard let reason = wanted.take(lastStarted: lastStarted, now: now, defaultGap: requestGap) else {
+            if pending != nil, let age, age < gap {
+                fputs("loadmon: volume census not repeated for \(pending!): the last one started \(Int(age)) s ago, and this reason waits \(Int(gap)) s\n", stderr)
+            }
             return nil
         }
         return reason
@@ -797,7 +822,7 @@ public final class OccupancyWalker: @unchecked Sendable {
         onWalkStart?(walk.startedAt)
         condition.lock()
         lastStarted = walk.startedAt
-        wanted.request = nil
+        wanted.clearRequest()
         condition.unlock()
         var nextCheckpoint = ProcessInfo.processInfo.systemUptime + checkpointSeconds
         var slice = Slice()
