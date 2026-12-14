@@ -1018,8 +1018,8 @@ func memoryAndRateUnitsAgreeAcrossAPIConsumers(elapsed: Double) throws {
     #expect(late.status == 404)
 }
 
-/// A disk probe that stops answering is reported as `stale`, not `ok`, wherever disk pressure is
-/// reported, never pages as a critical disk, and clears when readings return (🎯T76).
+/// A disk probe that stops answering is reported as `stale` wherever disk pressure is reported,
+/// beside the forecast from the readings there are, and clears when readings return (🎯T76).
 @Test func aStaleDiskProbeIsReportedAndClearsWhenReadingsReturn() throws {
     let fixture = try SamplerFixture()
     defer { fixture.close() }
@@ -1055,21 +1055,21 @@ func memoryAndRateUnitsAgreeAcrossAPIConsumers(elapsed: Double) throws {
     #expect(disk["probe"] as? String == "fresh")
     #expect(disk["state"] as? String == "critical")
 
-    // Past it: no forecast, so no critical; the fold's critical is held as `low` (the same
-    // `low` the fold reports), and the stale probe is said beside it, in the advice and the
-    // overview.
+    // Past it the probe is stale, and said so beside the verdict, in the advice and the
+    // overview. The verdict is still the forecast's, from the readings there are, as 0.14.0's
+    // was: a failed probe does not take a critical away.
     for offset in stride(from: filled + 125, through: filled + 600, by: 5) { fixture.tick(offset) { _ in nil } }
     body = try pressure(filled + 600)
     disk = try #require(body["disk"] as? [String: Any])
-    #expect(disk["state"] as? String == "low")
+    #expect(disk["state"] as? String == "critical")
     #expect(disk["probe"] as? String == "stale")
     #expect((disk["reading_age_seconds"] as? Double ?? 0) >= 600)
-    #expect(disk["fill_bytes_per_hour"] is NSNull)
-    #expect(body["level"] as? String != "critical")
+    #expect(abs((disk["fill_bytes_per_hour"] as? Double ?? 0) / Double(1 << 30) - 200) < 1)
+    #expect(body["level"] as? String == "critical")
     #expect((body["advice"] as? String ?? "").contains("disk probe has not answered"))
-    #expect(fixture.pressure.disk != .critical)
+    #expect(fixture.pressure.disk == .critical)
     let overview = try overviewDisk(filled + 600)
-    #expect(overview["state"] as? String == "low")
+    #expect(overview["state"] as? String == "critical")
     #expect(overview["probe"] as? String == "stale")
 
     // Readings return, flat: the probe is fresh again and the note goes; the hold runs its course.

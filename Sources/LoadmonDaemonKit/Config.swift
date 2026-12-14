@@ -26,9 +26,9 @@ public struct RuleConfig: Equatable, Sendable {
     /// A fill fast enough to reach `diskCriticalHoursToFull` needs only this much evidence: at
     /// that pace an hour's wait is an hour in which the disk fills.
     public var diskFastSustainSeconds: Double = 900
-    /// A disk reading older than this is stale: nothing is forecast from it. It is also the
-    /// longest time between two readings that the hold counts as readings arriving, and
-    /// between two samples that the history's trim counts as sampling.
+    /// A disk reading older than this is stale, and reported so beside the forecast. It is
+    /// also the longest time between two readings that the hold counts as readings arriving,
+    /// and between two samples that the history's trim counts as sampling.
     public var diskGapSeconds: Double = 120
     /// A level that clears stays `low` until the forecast has been clear this long, counted in
     /// the seconds between readings, so a fill hovering at the 24 h line does not flap the level,

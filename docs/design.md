@@ -865,15 +865,17 @@ room to change the forecast itself, lists what is built around it, and
 describes the test that holds the build to a frozen copy of 0.14.0. Around
 the forecast:
 
-- **A stale probe forecasts nothing.** Freshness is real time: with no reading
-  within 2 minutes of the evaluation (the probe failing, or the sampler
-  stopped) no fill rate, raw rate or burst is published. The free-space floors
-  still use the last reading, and a disk that would read `ok` is reported
-  `stale` (section 13.4). `/v1/pressure` and `/v1/overview` are evaluated at
-  the time of the request, so a stalled sampler goes stale, and with the
-  fold's hold, so a `low` the fold holds is the `low` they report. A failed
-  probe is always stored, marked (`storage_writable_space`, section 8), and
-  the daemon keeps the newest disk reading whatever its age.
+- **A stale probe is reported beside the forecast.** Freshness is real time:
+  with no reading within 2 minutes of the evaluation (the probe failing, or
+  the sampler stopped) `probe` is `stale` and `reading_age_seconds` gives the
+  age. `/v1/pressure` and `/v1/overview` take the time of the request for
+  that, so a stalled sampler goes stale, and are evaluated with the fold's
+  hold, so a `low` the fold holds is the `low` they report. The level and the
+  rate are still the forecast's from the readings there are, as in 0.14.0, so
+  a failed probe does not withdraw a level; a disk that reads `ok` on old
+  readings is reported `stale` (section 13.4). A failed probe is always
+  stored, marked (`storage_writable_space`, section 8), and the daemon keeps
+  the newest disk reading whatever its age.
 - **The hold counts readings.** A level that clears holds as `low` until the
   forecast has been clear for 30 minutes, counted in the seconds between
   readings at most 2 minutes apart: time asleep or without a reading does not
@@ -1148,13 +1150,14 @@ A caller projecting for itself should take the sooner of the two.
 
 `probe` says whether the volume probe is answering: `fresh`, `stale` once it
 has not answered for 2 minutes of real time (`reading_age_seconds` says
-how long), or `none` before the first reading. While it is stale no fill rate
-is published, and a disk `state` that would read `ok` reads `stale` instead,
-so "nothing could be forecast" is not mistaken for "not filling"; the advice
-says so too. `stale` does not raise the overall `level`, sends no
-`disk.level` hint and clears with the next reading. A held `low` or a floor
-keeps its state while the probe is stale. `GET /v1/overview` carries the same
-`state`, `probe` and `reading_age_seconds` in its `disk` section.
+how long), or `none` before the first reading. While it is stale the fill
+rate and the level are still published, from the readings there are, as
+0.14.0 published them (section 9.1): a failed probe does not withdraw a
+level. A disk `state` that would read `ok` reads `stale` instead, so "ok on
+old readings" is not mistaken for "not filling"; the advice says so too.
+`stale` does not raise the overall `level`, sends no `disk.level` hint and
+clears with the next reading. `GET /v1/overview` carries the same `state`,
+`probe` and `reading_age_seconds` in its `disk` section.
 
 Both `/v1/pressure` and `/v1/health` carry `process_list` (🎯T31):
 `{"blocked": false, "blocked_since": null, "blocked_seconds": null,

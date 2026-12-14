@@ -8,7 +8,7 @@ import Testing
 // Every case the six reviews of the 0.14 fast-follow raised (🎯T76). The forecast's verdicts
 // are held to what 0.14.0 says of the same history, minute by minute (`DiskComparison`,
 // `ReviewSampler.difference`): the bar is "never worse than the release", and several of these
-// cases are ones 0.14.0 gets wrong too. What the build adds around the forecast (a stale probe,
+// cases are ones 0.14.0 gets wrong too. What the build adds around the forecast (the probe's age,
 // the hold, what survives a restart) is held to what it should be.
 
 // MARK: The histories of reviews one to five, against the release
@@ -156,7 +156,9 @@ private func untilClear(_ sampler: ReviewSampler, free: Double) {
 
 @Test func aStalledSamplerIsStaleAndTheHoldIsWhatReadersSee() throws {
     // Review 3, findings 2 and 5: ten minutes after sampling stopped the API said `fresh`, age 0
-    // and a rate; and a `low` the detector held was missing from both APIs.
+    // and a rate; and a `low` the detector held was missing from both APIs. The probe is stale
+    // by its real age; the verdict beside it is the one 0.14.0 went on giving, so that a
+    // stopped sampler does not take a critical away.
     let sampler = try ReviewSampler()
     defer { sampler.close() }
     let free = criticalFill(sampler)
@@ -164,8 +166,8 @@ private func untilClear(_ sampler: ReviewSampler, free: Double) {
     let later = sampler.disk(later: 600)
     #expect(later["probe"] as? String == "stale")
     #expect((later["reading_age_seconds"] as? Double ?? 0) >= 599)
-    #expect(later["fill_bytes_per_hour"] is NSNull)
-    #expect(later["state"] as? String != "critical")
+    #expect(later["state"] as? String == "critical")
+    #expect(sampler.difference(later: 600) == nil, "\(sampler.difference(later: 600) ?? "")")
     // The fill stops and the forecast clears: the detector holds `low`, and both APIs say `low`.
     untilClear(sampler, free: free)
     sampler.run(120) { _ in free }
@@ -179,8 +181,8 @@ private func untilClear(_ sampler: ReviewSampler, free: Double) {
 
 @Test func aRestartDuringAProbeOutageIsStillAnOutage() throws {
     // Review 4: a restart in the middle of a probe outage. The outage is still one to the
-    // restarted daemon, stale by its real age, whether the restart took seconds or minutes; and
-    // when readings return its forecast is 0.14.0's.
+    // restarted daemon, stale by its real age, whether the restart took seconds or minutes; in
+    // it and when readings return, its forecast is 0.14.0's.
     for down: UInt64 in [20, 300] {
         let sampler = try ReviewSampler()
         defer { sampler.close() }
@@ -190,7 +192,7 @@ private func untilClear(_ sampler: ReviewSampler, free: Double) {
         sampler.run(10) { _ in nil }
         #expect(sampler.disk()["probe"] as? String == "stale", "down \(down) s")
         #expect((sampler.disk()["reading_age_seconds"] as? Double ?? 0) >= 600, "down \(down) s")
-        #expect(sampler.state() != "critical", "down \(down) s")
+        #expect(sampler.difference() == nil, "down \(down) s, in the outage: \(sampler.difference() ?? "")")
         for _ in 0..<60 {
             sampler.tick(free)
             #expect(sampler.difference() == nil, "down \(down) s: \(sampler.difference() ?? "")")

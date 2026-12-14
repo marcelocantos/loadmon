@@ -51,22 +51,21 @@ round, and it is the owner's.
 
 ## What is built around it
 
-These are not forecasts. Each is either about whether there is anything to
-forecast from, or about what the daemon remembers.
+These are not forecasts. Each is about what the daemon says beside the
+forecast, or what it remembers.
 
-1. **A stale probe forecasts nothing.** With no disk reading within 2 minutes
-   of the evaluation, in real time, no rate, raw rate or burst is published;
-   the floors (60 and 25 GiB) act on the last reading; a disk that would read
-   `ok` is reported `stale`. `/v1/pressure` and `/v1/overview` are evaluated
-   at the time of the request, so a sampler that has stopped goes stale too.
-   0.14.0 went on fitting lines through old readings. On the first reading
-   after the gap the verdict is 0.14.0's again, at once.
-
-   This is the one place the build says less than 0.14.0: through a probe
-   outage longer than 2 minutes in the middle of a real fill, 0.14.0 keeps
-   publishing its last rate and the build publishes none. The reviews asked
-   for it and the floors cover it. A reader that treats "no rate" as healthy
-   (Sentinel does today) will drop its incident for the length of the outage.
+1. **A stale probe is reported, beside the forecast.** With no disk reading
+   within 2 minutes of the evaluation, in real time, `probe` is `stale` and
+   `reading_age_seconds` says how old the last reading is. `/v1/pressure` and
+   `/v1/overview` take the time of the request for that, so a sampler that has
+   stopped goes stale too. The forecast itself is unchanged by it: through a
+   probe outage, and with the sampler stopped, the level and the rate are what
+   0.14.0 published from the readings it had, so a reader that drops its
+   incident when the rate goes (Sentinel does) does not lose it because the
+   probe failed. Like 0.14.0's, that forecast runs out by itself: about half an
+   hour into an outage the hour's line has too few readings and no rate is
+   published. The floors (60 and 25 GiB) act on the last reading throughout. A
+   level of `ok` that rests on old readings is reported as `stale`.
 
 2. **The hold counts readings.** A level that clears holds as `low` until the
    forecast has been clear for 30 minutes. That time is the seconds between
@@ -106,8 +105,10 @@ histories:
   900 GiB free and on down through both floors. The generator knows which are
   real fills. The test fails if the build is later than 0.14.0 to a level on a
   real fill, if it gives a level 0.14.0 never gave on one that is not, and if
-  at any minute with a fresh reading the level or the published rate differs.
-  With a stale probe it checks that nothing is forecast.
+  at any minute the level or the published rate differs. That includes every
+  minute of a probe outage and requests made while no samples arrive: there is
+  no exception for a stale probe. One kind of history is a fill 0.14.0 has
+  already called, through an outage of minutes to most of an hour.
 - **Named**: the eight cases of the sixth review, and every case of the five
   before it (`DiskReviewTests`), as histories and again through the daemon's
   own sampler, database and API.
@@ -115,7 +116,8 @@ histories:
   the same comparison at every minute of real history.
 
 On the forecast this replaced (`ab3b58f`), the generated test and the named
-cases fail. The oracle is the standing check for any future change to the
+cases fail. On the first cut of this design (`597d3e3`), which published no
+rate with a stale probe, the generated test fails too. The oracle is the standing check for any future change to the
 forecast: a change that is meant to differ from 0.14.0 has to say where, and
 change the oracle's rule to allow exactly that.
 
@@ -164,5 +166,5 @@ be better if it:
 1. took `disk.state` as the verdict and kept only its own floors, so that the
    burst rule and the hold reach the owner and a rate that comes and goes does
    not flap its incident;
-2. treated `disk.probe != "fresh"` as "no forecast", said so, and neither
-   called that healthy nor resolved an open incident on it.
+2. said so when `disk.probe` is not `fresh`: the verdict then rests on readings
+   `reading_age_seconds` old.

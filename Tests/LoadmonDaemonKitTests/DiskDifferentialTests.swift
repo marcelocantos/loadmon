@@ -13,14 +13,12 @@ import Testing
 // 0.14.0 to `low` or `critical` on a true fill, or says either on a history that is not a fill
 // where 0.14.0 does not.
 //
-// One difference is allowed, and checked as its own rule: with no reading in the last two
-// minutes the probe is stale, and the build forecasts nothing where 0.14.0 went on fitting
-// lines through old readings.
+// No difference is allowed: through a probe outage and with the sampler stopped the build
+// says what 0.14.0 says, and reports the probe stale beside it.
 
 private let gib = Double(1 << 30)
 private let start = 1_800_000_000.0
 private let tick = 5.0
-private let staleAfter = 120.0
 
 /// SplitMix64: deterministic, replayable from the seed a failure prints.
 private struct Random {
@@ -90,20 +88,34 @@ struct DiskStory {
 
 /// One comparison of the build with 0.14.0 over a story, a verdict a minute.
 struct DiskComparison {
-    /// Seconds from the story's start to the first `low` or worse, and to the first `critical`,
-    /// counted where a reading is fresh. Nil when never.
+    /// Seconds from the story's start to the first `low` or worse, and to the first `critical`.
+    /// Nil when never.
     var release: (low: Double?, critical: Double?) = (nil, nil)
     var build: (low: Double?, critical: Double?) = (nil, nil)
-    /// The first moments the two disagreed with a fresh reading, or the build forecast anything
-    /// with a stale one.
+    /// The first moments the two disagreed.
     var differences: [String] = []
     var disagreements = 0
+    /// Verdicts compared, and how many of them had no reading within the stale gap.
+    var compared = 0
+    var stale = 0
+    /// Of the stale ones, those at which 0.14.0 forecast a level from its old readings.
+    var staleAlarms = 0
 
     init(_ story: DiskStory, rules: RuleConfig = RuleConfig()) {
         var points: [SysPoint] = []
         var reference: [Reference014.Point] = []
         var lastRead: Double?
         for (index, sample) in story.samples.enumerated() {
+            // A request while no samples arrive (the sampler stopped, or starved): 0.14.0
+            // answered as of its last sample, for as long as it took. One each minute of the
+            // silence, up to five.
+            if let last = points.last, let lastRead, sample.ts - last.ts > 60 {
+                var asked = last.ts + 60
+                while asked < sample.ts, asked <= last.ts + 300 {
+                    compare(points, reference, now: asked, judged: last.ts, lastRead: lastRead, rules: rules, count: false)
+                    asked += 60
+                }
+            }
             let bytes = UInt64(sample.freeGiB * gib)
             // A failed probe carries the last reading, as the sampler does.
             let carried = sample.measured ? bytes : (points.last?.diskFreeBytes ?? 0)
@@ -112,38 +124,44 @@ struct DiskComparison {
             reference.append(Reference014.Point(ts: sample.ts, freeBytes: carried, measured: sample.measured))
             if sample.measured { lastRead = sample.ts }
             guard index % 12 == 0 || index == story.samples.count - 1, let lastRead else { continue }
-            // Both see what a detector would hold: a little more than either looks back over,
-            // and always the last reading.
-            let horizon = min(sample.ts - 2 * 3600 - 600, lastRead)
-            let held = Array(points.drop { $0.ts < horizon })
-            let state = Rules.systemState(RuleInput(now: sample.ts, samples: held, folds: [], kinds: [:], drivers: [:], ncpu: 16,
-                                                    ramBytes: 128 << 30, tickSeconds: tick, rules: rules))
-            let was = Reference014.verdict(Array(reference.drop { $0.ts < horizon }), now: sample.ts)
-            let level = state.diskUnheld == .critical ? 2 : state.diskUnheld == .low ? 1 : 0
-            let at = sample.ts - start
-            let when = "+\(Int(at) / 60) min \(Int(at) % 60) s, \(String(format: "%.1f", Double(state.freeBytes) / gib)) GiB free"
-            func note(_ text: String) {
-                disagreements += 1
-                if differences.count < 3 { differences.append("\(when): \(text)") }
-            }
-            guard sample.ts - lastRead <= staleAfter else {
-                // Stale: nothing is forecast, and the level is the floors' alone.
-                let free = Double(state.freeBytes) / gib
-                let floor = free < rules.diskCriticalGiB ? 2 : free < rules.diskLowGiB ? 1 : 0
-                if state.fillBytesPerHour != nil || level != floor {
-                    note("stale probe, yet level \(level) and rate \(state.fillBytesPerHour.map { String($0 / gib) } ?? "none")")
-                }
-                continue
-            }
+            compare(points, reference, now: sample.ts, judged: sample.ts, lastRead: lastRead, rules: rules, count: true)
+        }
+    }
+
+    /// One verdict from each: the build asked at `now`, 0.14.0 judging at `judged` (its last
+    /// sample). `count` is false for a request between samples, which sets no first time: the
+    /// level then is the one already counted at the sample before.
+    private mutating func compare(_ points: [SysPoint], _ reference: [Reference014.Point], now: Double, judged: Double,
+                                  lastRead: Double, rules: RuleConfig, count: Bool) {
+        // Both see what a detector would hold: a little more than either looks back over,
+        // and always the last reading.
+        let horizon = min(judged - 2 * 3600 - 600, lastRead)
+        let held = Array(points.drop { $0.ts < horizon })
+        let state = Rules.systemState(RuleInput(now: now, samples: held, folds: [], kinds: [:], drivers: [:], ncpu: 16,
+                                                ramBytes: 128 << 30, tickSeconds: tick, rules: rules))
+        let was = Reference014.verdict(Array(reference.drop { $0.ts < horizon }), now: judged)
+        let level = state.diskUnheld == .critical ? 2 : state.diskUnheld == .low ? 1 : 0
+        let at = now - start
+        let when = "+\(Int(at) / 60) min \(Int(at) % 60) s, \(String(format: "%.1f", Double(state.freeBytes) / gib)) GiB free"
+        func note(_ text: String) {
+            disagreements += 1
+            if differences.count < 3 { differences.append("\(when): \(text)") }
+        }
+        compared += 1
+        let old = now - lastRead > rules.diskGapSeconds
+        if old { stale += 1 }
+        if old, was.level >= 1, (was.fillBytesPerHour ?? 0) > 0 { staleAlarms += 1 }
+        if (state.diskProbe == .stale) != old { note("probe \(state.diskProbe.rawValue), \(Int(now - lastRead)) s after the last reading") }
+        if count {
             if level >= 1, build.low == nil { build.low = at }
             if level >= 2, build.critical == nil { build.critical = at }
             if was.level >= 1, release.low == nil { release.low = at }
             if was.level >= 2, release.critical == nil { release.critical = at }
-            if level != was.level {
-                note("level \(level), 0.14.0 said \(was.level)")
-            } else if !DiskComparison.same(state.fillBytesPerHour, was.fillBytesPerHour) {
-                note("rate \(state.fillBytesPerHour.map { String($0 / gib) } ?? "none"), 0.14.0 published \(was.fillBytesPerHour.map { String($0 / gib) } ?? "none")")
-            }
+        }
+        if level != was.level {
+            note("level \(level), 0.14.0 said \(was.level)")
+        } else if !DiskComparison.same(state.fillBytesPerHour, was.fillBytesPerHour) {
+            note("rate \(state.fillBytesPerHour.map { String($0 / gib) } ?? "none"), 0.14.0 published \(was.fillBytesPerHour.map { String($0 / gib) } ?? "none")")
         }
     }
 
@@ -304,24 +322,50 @@ private func stories(seed: UInt64) -> [DiskStory] {
         story.fill = story.full ? true : nil
         out.append(story)
     }
+    // A fill 0.14.0 has called, then the probe fails or the sampler stops, for minutes or the
+    // best part of an hour, and the fill goes on to the floor.
+    do {
+        var story = DiskStory("outage in a called fill", free: random.between(200, 900))
+        prelude(&story, &random)
+        let pace = random.between(120, 400)
+        story.watch(random.ticks(2400, 4800), pace: pace)
+        if random.chance(0.6) {
+            story.watch(random.ticks(130, 3000), pace: pace, probe: false)
+        } else {
+            let stopped = random.seconds(130, 900)
+            story.write(pace * stopped / 3600)
+            story.silent(stopped)
+        }
+        var spent = 0.0
+        while spent < 4 * 3600, !story.full {
+            story.watch(600, pace: pace)
+            spent += 600
+        }
+        story.fill = story.full ? true : nil
+        out.append(story)
+    }
     return out
 }
 
 // MARK: The oracle
 
 /// Over generated histories of every kind: never later than 0.14.0 to a level on a true fill,
-/// never a level on a history that is not a fill where 0.14.0 gave none, and, wherever a
-/// reading is fresh, the same level and the same published rate at every minute.
+/// never a level on a history that is not a fill where 0.14.0 gave none, and the same level
+/// and the same published rate at every minute, a stale probe and a stopped sampler included.
 @Test func theForecastIsNeverWorseThanTheRelease() {
     var kinds: [String: Int] = [:]
     var fills = 0
     var called = 0
+    var stale = 0
+    var staleAlarms = 0
     for seed in 0..<UInt64(24) {
         for story in stories(seed: seed) {
             let comparison = DiskComparison(story)
             let label = "seed \(seed), \(story.name)"
             if story.fill == true { fills += 1 }
             if comparison.release.critical != nil { called += 1 }
+            stale += comparison.stale
+            staleAlarms += comparison.staleAlarms
             kinds[story.name.split(separator: " ").first.map(String.init) ?? "", default: 0] += 1
             #expect(comparison.later(story) == nil, "\(label): later than 0.14.0 on a true fill: \(comparison.later(story) ?? "")")
             #expect(comparison.falser(story) == nil, "\(label): a level 0.14.0 never gave, on what was not a fill: \(comparison.falser(story) ?? "")")
@@ -331,6 +375,9 @@ private func stories(seed: UInt64) -> [DiskStory] {
     }
     // The generator must reach what the oracle is about: true fills, and histories 0.14.0 calls.
     #expect(fills >= 40 && called >= 40, "\(fills) true fills, \(called) histories 0.14.0 called critical")
+    // And a stale probe, with 0.14.0 forecasting a level through it.
+    #expect(stale >= 500 && staleAlarms >= 100, "\(stale) verdicts with a stale probe, \(staleAlarms) of them at a level 0.14.0 forecast")
+    print("differential: \(fills) true fills, \(called) called critical, \(stale) stale verdicts, \(staleAlarms) stale at a forecast level")
 }
 
 // MARK: The sixth review's table, by name

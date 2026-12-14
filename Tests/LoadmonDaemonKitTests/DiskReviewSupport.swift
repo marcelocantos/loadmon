@@ -105,12 +105,12 @@ final class ReviewSampler {
         return Reference014.verdict(given.filter { $0.ts >= now - 2 * 3600 - 600 }, now: now)
     }
 
-    /// How what the daemon publishes now differs from 0.14.0, with a fresh reading: its rate,
-    /// and whether it forecasts a level 0.14.0 would not, or misses one it would. Nil when they
-    /// agree. The daemon's `state` may be `low` where 0.14.0's verdict is `ok`: that is the hold.
-    func difference() -> String? {
-        let disk = disk()
-        guard disk["probe"] as? String == "fresh" else { return nil }
+    /// How what the daemon publishes now differs from 0.14.0, a stale probe included: its
+    /// rate, and whether it forecasts a level 0.14.0 would not, or misses one it would. Nil when
+    /// they agree. The daemon's `state` may be `low` where 0.14.0's verdict is `ok`: that is the
+    /// hold.
+    func difference(later: UInt64 = 0) -> String? {
+        let disk = disk(later: later)
         let was = release()
         let rate = disk["fill_bytes_per_hour"] as? Double
         if !DiskComparison.same(rate, was.fillBytesPerHour) {

@@ -6,10 +6,11 @@ import Foundation
 /// The disk forecast as loadmon 0.14.0 released it (🎯T76, docs/disk-forecast.md).
 ///
 /// The rate and the level's forecast part are this, unchanged, on the samples 0.14.0 would
-/// have held. Whatever the build adds is around it (a stale probe forecasts nothing; the hold
-/// counts readings), never inside it, so no history can make the build later than the release
-/// to a level, or give a level the release would not. A change here is a change to what every
-/// reader of the forecast was promised; `DiskDifferentialTests` holds it to a frozen copy.
+/// have held, a stale probe included. Whatever the build adds is around it (the probe's age
+/// is reported; the hold counts readings), never inside it, so no history can make the build
+/// later than the release to a level, or give a level the release would not. A change here
+/// is a change to what every reader of the forecast was promised; `DiskDifferentialTests`
+/// holds it to a frozen copy.
 enum ReleasedForecast {
     /// The samples the 0.14.0 detector held when it judged the moment `now`: everything up to
     /// the tick that closed that fold, which is the first sample at or after it. A request is

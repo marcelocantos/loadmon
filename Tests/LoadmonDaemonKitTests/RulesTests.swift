@@ -613,41 +613,45 @@ private func state(_ points: [SysPoint], at: Double = now, previous: SystemState
                                 ramBytes: ram, tickSeconds: 5, rules: RuleConfig(), previousDisk: previous, diskClear: clear))
 }
 
-@Test func aStaleDiskReadingPublishesNoFillRate() {
+@Test func aStaleDiskProbeIsReportedBesideTheForecast() {
     // Forty minutes at 200 GiB an hour, then the disk probe fails for ten minutes while the
-    // sampler runs on. What the disk did since is unknown: no rate, no burst, no forecast level.
+    // sampler runs on. 0.14.0 went on forecasting from the readings it had, and so does this:
+    // a reader that drops its incident when the rate goes must not lose it to a failed probe.
+    // The probe is reported stale beside the verdict.
     let fill = { (ts: Double) -> Double in 400 - max(ts - (now - 3000), 0) / 3600 * 200 }
     let probeFailed = state(history(-3000...0, freeAt: fill, measured: { $0 <= now - 600 }))
-    #expect(probeFailed.fillBytesPerHour == nil)
-    #expect(probeFailed.rawFillBytesPerHour == nil)
-    #expect(probeFailed.burstFillBytesPerHour == nil)
-    #expect(probeFailed.disk == .ok)
-    #expect(probeFailed.diskProbe == .stale && probeFailed.diskReport == "stale")
-    // The same samples read when they were current are critical.
-    #expect(state(history(-3000...(-600), freeAt: fill), at: now - 600).disk == .critical)
-    // Read ten minutes after the last sample of any kind: also stale.
+    let rate = try? #require(probeFailed.fillBytesPerHour)
+    #expect(abs((rate ?? 0) / Double(gib) - 200) < 1)
+    #expect(probeFailed.disk == .critical)
+    #expect(probeFailed.diskProbe == .stale && probeFailed.diskReport == "critical")
+    #expect(probeFailed.diskReadingAgeSeconds == 600)
+    // Read ten minutes after the last sample of any kind: the verdict of that last sample.
+    let last = state(history(-3000...(-600), freeAt: fill), at: now - 600)
     let silent = state(history(-3000...(-600), freeAt: fill))
-    #expect(silent.fillBytesPerHour == nil && silent.disk == .ok && silent.diskProbe == .stale)
-    // The last reading exactly two minutes old still counts; one tick older does not.
+    #expect(last.disk == .critical && last.diskProbe == .fresh)
+    #expect(silent.disk == .critical && silent.diskProbe == .stale)
+    #expect(silent.fillBytesPerHour == last.fillBytesPerHour)
+    // The last reading exactly two minutes old is still fresh; one tick older is stale.
     let gap = RuleConfig().diskGapSeconds
-    #expect(state(history(-3000...0, freeAt: fill, measured: { $0 <= now - gap })).disk == .critical)
-    #expect(state(history(-3000...0, freeAt: fill, measured: { $0 <= now - gap - 5 })).fillBytesPerHour == nil)
+    #expect(state(history(-3000...0, freeAt: fill, measured: { $0 <= now - gap })).diskProbe == .fresh)
+    #expect(state(history(-3000...0, freeAt: fill, measured: { $0 <= now - gap - 5 })).diskProbe == .stale)
     // A floor is the last reading's, stale or not.
     let low = state(history(-3000...0, freeAt: { _ in 20 }, measured: { $0 <= now - 600 }))
     #expect(low.disk == .critical && low.diskProbe == .stale && low.diskReport == "critical")
 }
 
 @Test func aHeldLowStaysLowWhileTheProbeIsStaleAndSaysSo() {
-    // A forecast raised a level; then the probe stops answering. The hold keeps `low` (not `ok`,
-    // not `stale` in its place), and the probe is reported stale beside it.
-    let fill = { (ts: Double) -> Double in 400 - max(ts - (now - 7200), 0) / 3600 * 22 }
-    let points = history(-7200...0, freeAt: fill, measured: { $0 <= now - 600 })
+    // A level was raised and has cleared; then the probe stops answering, the forecast from the
+    // old readings still clear. The hold keeps `low` (not `ok`, not `stale` in its place), and
+    // the probe is reported stale beside it.
+    let points = history(-3600...0, freeAt: { _ in 70 }, measured: { $0 <= now - 600 })
     let held = state(points, previous: .low, clear: DiskClear(seconds: 300, at: now - 600))
+    #expect(held.diskUnheld == .ok)
     #expect(held.disk == .low)
     #expect(held.diskProbe == .stale)
     #expect(held.diskReport == "low")
-    #expect(held.fillBytesPerHour == nil)
-    // Past the hold, the level would read `ok`: it is reported `stale` instead.
+    #expect(held.diskClear == DiskClear(seconds: 300, at: now - 600), "a stale probe adds nothing to the hold")
+    // Past the hold, the level reads `ok` on old readings: it is reported `stale` instead.
     let released = state(points, previous: .low, clear: DiskClear(seconds: 3600, at: now - 600))
     #expect(released.disk == .ok)
     #expect(released.diskReport == "stale")
