@@ -18,7 +18,6 @@ final class ReviewSampler {
     private(set) var offset: UInt64 = 0
     /// CPU percent the next ticks read.
     var cpu = 10.0
-    private var successors: [Daemon] = []
     private var given: [Reference014.Point] = []
     private var kept: [Reference014.Point] = []
     /// Checks made against 0.14.0, how many differed, and the first of those.
@@ -46,7 +45,9 @@ final class ReviewSampler {
     }
 
     func close() {
-        for daemon in successors { daemon.stop() }
+        // Each daemon is stopped once: the fixture's by the fixture, a successor here or at the
+        // restart that replaced it.
+        if daemon !== fixture.daemon { daemon.stop() }
         fixture.close()
     }
 
@@ -82,11 +83,13 @@ final class ReviewSampler {
         for _ in 0..<(seconds / ReviewSampler.tick) { tick(free(offset + ReviewSampler.tick)) }
     }
 
-    /// `run`, held to 0.14.0 after every tick: what differs goes to `differences`.
-    func watch(_ seconds: UInt64, free: (UInt64) -> Double?) {
-        for _ in 0..<(seconds / ReviewSampler.tick) {
+    /// `run`, held to 0.14.0 after every tick: what differs goes to `differences`. `sparse`
+    /// checks every tick of the first two minutes, where a change of course shows, and one a
+    /// minute after that: a verdict costs ten times a tick.
+    func watch(_ seconds: UInt64, sparse: Bool = false, free: (UInt64) -> Double?) {
+        for index in 0..<(seconds / ReviewSampler.tick) {
             tick(free(offset + ReviewSampler.tick))
-            check()
+            if !sparse || index < 24 || index % 12 == 0 { check() }
         }
     }
 
@@ -118,7 +121,6 @@ final class ReviewSampler {
                 usleep(50_000)
             }
         }
-        successors.append(daemon)
         kept = Reference014.seed(given, now: now)
         sample(nil, baseline: true)
     }

@@ -865,25 +865,30 @@ room to change the forecast itself, lists what is built around it, and
 describes the test that holds the build to a frozen copy of 0.14.0. Around
 the forecast:
 
+- **What is published is 0.14.0's.** `/v1/pressure` and `/v1/overview` are
+  judged at the last sample, whenever the request comes, on the samples
+  0.14.0 kept (two hours and two minutes behind the newest, by the clock) and,
+  after a restart, the rows it seeded (the last two hours' rows that have a
+  disk reading). The level is not held. One difference is kept: a reading of
+  zero bytes free is still a reading after a restart.
 - **A stale probe is reported beside the forecast.** Freshness is real time:
-  with no reading within 2 minutes of the evaluation (the probe failing, or
-  the sampler stopped) `probe` is `stale` and `reading_age_seconds` gives the
-  age. `/v1/pressure` and `/v1/overview` take the time of the request for
-  that, so a stalled sampler goes stale, and are evaluated with the fold's
-  hold, so a `low` the fold holds is the `low` they report. The level and the
-  rate are still the forecast's from the readings there are, as in 0.14.0, so
-  a failed probe does not withdraw a level; a disk that reads `ok` on old
-  readings is reported `stale` (section 13.4). A failed probe is always
-  stored, marked (`storage_writable_space`, section 8), and the daemon keeps
-  the newest disk reading whatever its age.
-- **The hold counts readings.** A level that clears holds as `low` until the
-  forecast has been clear for 30 minutes, counted in the seconds between
-  readings at most 2 minutes apart: time asleep or without a reading does not
-  count. The level and its hold are worked out again from the stored history
-  at start, so a restart changes neither.
+  with no reading within 2 minutes of the request (the probe failing, or the
+  sampler stopped) `probe` is `stale` and `reading_age_seconds` gives the age.
+  The level and the rate are still the forecast's from the readings there
+  are, as in 0.14.0, so a failed probe does not withdraw a level, and when
+  the last reading leaves the history the level goes with it, as in 0.14.0; a
+  disk that reads `ok` on old readings or none is reported `stale` (section
+  13.4). A failed probe is always stored, marked (`storage_writable_space`,
+  section 8).
+- **The folds keep a hold, for hints and incidents only.** A fold's level
+  that clears holds as `low` until the forecast has been clear for 30
+  minutes of sampling: time asleep does not count. It is worked out again
+  from the seeded rows at start. It decides when a `disk.level` hint is sent,
+  when a census is asked for and how long a disk-writer incident stands; it is
+  never a published level.
 - **A fold nobody watched changes nothing.** A fold closed for a moment in the
-  middle of a sleep, when the sampler next ticks, changes no level and sends
-  no hint.
+  middle of a sleep, when the sampler next ticks, changes no fold level and
+  sends no hint.
 
 (`RuleConfig.diskSustainSeconds`, `diskFastSustainSeconds`,
 `diskSustainStepSeconds`, `diskGapSeconds` and `diskClearSeconds`; not yet in
@@ -998,7 +1003,7 @@ sen event --source loadmon --kind <kind> --id <id>
 | `incident.opened` | the incident id | an incident opens or reopens |
 | `incident.changed` | the incident id | its severity changes |
 | `incident.closed` | the incident id | it resolves |
-| `disk.level` | `ok`, `low` or `critical` | the disk state of section 9.1 changes; the level at start is not a change |
+| `disk.level` | `ok`, `low` or `critical` | the folds' disk level changes (section 9.1: the level with its 30-minute hold); the level at start is not a change |
 
 - A hint, not a message. It carries no incident content; Sentinel reads
   `/v1/overview` or `/v1/incidents/{id}` for the facts. A refresh of evidence
@@ -1153,8 +1158,11 @@ has not answered for 2 minutes of real time (`reading_age_seconds` says
 how long), or `none` before the first reading. While it is stale the fill
 rate and the level are still published, from the readings there are, as
 0.14.0 published them (section 9.1): a failed probe does not withdraw a
-level. A disk `state` that would read `ok` reads `stale` instead, so "ok on
-old readings" is not mistaken for "not filling"; the advice says so too.
+level, and the level is never held past what the forecast says. After two
+hours and two minutes without a reading there is none left to judge, and
+`free_bytes` is 0. A disk `state` that would read `ok` reads `stale` instead,
+so "ok on old readings" is not mistaken for "not filling"; the advice says so
+too.
 `stale` does not raise the overall `level`, sends no `disk.level` hint and
 clears with the next reading. `GET /v1/overview` carries the same `state`,
 `probe` and `reading_age_seconds` in its `disk` section.

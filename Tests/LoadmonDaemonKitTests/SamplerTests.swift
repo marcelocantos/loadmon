@@ -1072,7 +1072,8 @@ func memoryAndRateUnitsAgreeAcrossAPIConsumers(elapsed: Double) throws {
     #expect(overview["state"] as? String == "critical")
     #expect(overview["probe"] as? String == "stale")
 
-    // Readings return, flat: the probe is fresh again and the note goes; the hold runs its course.
+    // Readings return, flat: the probe is fresh again and the note goes. The forecast, 0.14.0's,
+    // still says `low` from the old line.
     let back = filled + 605
     for offset in stride(from: back, through: back + 60, by: 5) { fixture.tick(offset, readVolume: volume(290)) }
     body = try pressure(back + 60)
@@ -1080,8 +1081,7 @@ func memoryAndRateUnitsAgreeAcrossAPIConsumers(elapsed: Double) throws {
     #expect(disk["probe"] as? String == "fresh")
     #expect(disk["state"] as? String == "low")
     #expect(!(body["advice"] as? String ?? "").contains("disk probe"))
-    // The line through the old readings flattens, and thirty minutes of flat readings after
-    // that the hold is released: `ok` means ok.
+    // The line through the old readings flattens: `ok` means ok.
     for offset in stride(from: back + 65, through: back + 3600, by: 5) { fixture.tick(offset, readVolume: volume(290)) }
     disk = try #require(try pressure(back + 3600)["disk"] as? [String: Any])
     #expect(disk["probe"] as? String == "fresh")

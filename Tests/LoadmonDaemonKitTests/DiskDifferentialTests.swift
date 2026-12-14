@@ -137,8 +137,10 @@ struct DiskComparison {
         // folds older than its last sample. A reading older than that is gone.
         let horizon = judged - Reference014.longestWindow - 2 * Reference014.foldSeconds
         let held = Array(points.drop { $0.ts < horizon })
-        let state = Rules.systemState(RuleInput(now: now, samples: held, folds: [], kinds: [:], drivers: [:], ncpu: 16,
-                                                ramBytes: 128 << 30, tickSeconds: tick, rules: rules))
+        // As the detector asks for a reader: judged at its last sample, the reader's time beside it.
+        let state = Rules.systemState(RuleInput(now: judged, samples: held, folds: [], kinds: [:], drivers: [:], ncpu: 16,
+                                                ramBytes: 128 << 30, tickSeconds: tick, rules: rules, asked: now,
+                                                diskReadAt: lastRead))
         let was = Reference014.verdict(Array(reference.drop { $0.ts < horizon }), now: judged)
         let level = state.diskUnheld == .critical ? 2 : state.diskUnheld == .low ? 1 : 0
         let at = now - start

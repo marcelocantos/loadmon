@@ -150,15 +150,23 @@ public struct RuleInput: Sendable {
     /// only once it has been set (🎯T76).
     public var previousDisk: SystemState.Disk?
     public var diskClear: DiskClear?
+    /// When a reader asked, if later than `now`. Everything is judged at `now`, as 0.14.0
+    /// judged it; this is only how old the disk probe's last answer is to that reader.
+    public var asked: Double?
+    /// When the disk probe last answered, for its age once that reading has left the samples.
+    public var diskReadAt: Double?
 
     public init(now: Double, samples: [SysPoint], folds: [FoldPoint], kinds: [String: String],
                 drivers: [String: DriverState], ncpu: Int, ramBytes: UInt64, tickSeconds: Double,
                 rules: RuleConfig, scope: ScopeConfig = ScopeConfig(), dev: DevConfig = DevConfig(),
                 levelSince: Double? = nil, profiles: [String: ProfileView] = [:],
                 profileConfig: ProfileConfig = ProfileConfig(), alerts: [RetainedAlert] = [],
-                previousDisk: SystemState.Disk? = nil, diskClear: DiskClear? = nil) {
+                previousDisk: SystemState.Disk? = nil, diskClear: DiskClear? = nil, asked: Double? = nil,
+                diskReadAt: Double? = nil) {
         self.previousDisk = previousDisk
         self.diskClear = diskClear
+        self.asked = asked
+        self.diskReadAt = diskReadAt
         self.now = now
         self.samples = samples
         self.folds = folds
@@ -720,12 +728,15 @@ public enum Rules {
         state.freeBytes = disk?.diskFreeBytes ?? 0
         state.diskMeasured = disk != nil
         let free = Double(state.freeBytes)
-        // Whether the probe is answering is real time: a reading within the gap of this
-        // evaluation. A stale probe is reported beside the forecast, never in place of it:
+        // Whether the probe is answering is real time: a reading within the gap of the moment
+        // the reader asks. A stale probe is reported beside the forecast, never in place of it:
         // 0.14.0 went on forecasting from the readings it had, and a reader that drops its
         // incident when the rate goes must not lose it because the probe failed.
-        let age = disk.map { now - $0.ts } ?? held.first.map { now - $0.ts }
-        let fresh = disk.map { now - $0.ts <= r.diskGapSeconds } ?? false
+        let asked = max(input.asked ?? now, now)
+        // A reading the history has dropped still dates the probe's silence; with none ever,
+        // the silence is as long as the history.
+        let age = (disk?.ts ?? input.diskReadAt).map { asked - $0 } ?? held.first.map { asked - $0.ts }
+        let fresh = disk.map { asked - $0.ts <= r.diskGapSeconds } ?? false
         state.diskReadingAgeSeconds = age.map { max(0, $0) }
         if let age { state.diskProbe = fresh ? .fresh : (age > r.diskGapSeconds ? .stale : .none) }
         let at = min(now, held.last?.ts ?? now)
@@ -755,17 +766,20 @@ public enum Rules {
             }
         }
         state.diskUnheld = state.disk
-        // Clear time is added up, never read off a clock: the seconds since the last clear
-        // evaluation in which readings were arriving. Sleep, a stale probe and a late
-        // evaluation add nothing, so none of them releases a hold.
+        // The hold is the folds' own: it keeps a level from flapping in hints and incidents, and
+        // is never published (`Detector.pressure`). Clear time is the seconds since the last
+        // clear evaluation in which samples were arriving, whether or not the probe answered:
+        // 0.14.0's thirty minutes by the clock, less the time nobody was watching, so a sleep
+        // or a late evaluation does not release a hold.
+        let before = input.samples.last { $0.ts <= now }
         if state.diskUnheld != .ok {
             state.diskClear = nil
-        } else if fresh, let disk {
+        } else if let before, now - before.ts <= r.diskGapSeconds {
             if let clear = input.diskClear {
-                let read = DiskHold.read(input.samples, from: clear.at, to: now, gap: r.diskGapSeconds)
-                state.diskClear = DiskClear(seconds: clear.seconds + read.seconds, at: read.through)
+                let watched = DiskHold.watched(input.samples, from: clear.at, to: now, gap: r.diskGapSeconds)
+                state.diskClear = DiskClear(seconds: clear.seconds + watched.seconds, at: watched.through)
             } else {
-                state.diskClear = DiskClear(seconds: 0, at: min(disk.ts, now))
+                state.diskClear = DiskClear(seconds: 0, at: before.ts)
             }
         } else {
             state.diskClear = input.diskClear
@@ -778,7 +792,6 @@ public enum Rules {
         }
         // A fold being closed for a moment in the middle of a sleep or a late tick, a gap or
         // more from any sample: nobody was watching, and the level stays as it was.
-        let before = input.samples.last { $0.ts <= now }
         let after = input.samples.first { $0.ts > now }
         if let after, after.ts - now > r.diskGapSeconds, before.map({ now - $0.ts > r.diskGapSeconds }) ?? true {
             state.diskWatched = false

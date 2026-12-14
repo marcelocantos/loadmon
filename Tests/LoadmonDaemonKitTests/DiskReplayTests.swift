@@ -27,8 +27,8 @@ import Testing
     }
     let first = try #require(samples.first)
     let last = try #require(samples.last)
-    // History for one verdict: comfortably more than the rules keep.
-    let kept = 2 * rules.longestWindow
+    // History for one verdict: what 0.14.0's detector kept behind its newest sample.
+    let kept = Reference014.longestWindow + 2 * Reference014.foldSeconds
     var low = 0
     var index = 0
     var minutes = 0
@@ -39,8 +39,10 @@ import Testing
     for minute in stride(from: (first.ts / 60).rounded(.up) * 60, through: last.ts, by: 60) {
         while index < samples.count, samples[index].ts < minute { index += 1 }
         guard index > 0, minute - samples[index - 1].ts <= rules.diskGapSeconds else { continue }
-        while samples[low].ts < minute - kept { low += 1 }
-        // What a fold at this minute holds: the samples up to the tick that crossed it.
+        // What a fold at this minute holds: the samples up to the tick that crossed it, trimmed
+        // behind that tick.
+        let newest = samples[min(index, samples.count - 1)].ts
+        while samples[low].ts < newest - kept { low += 1 }
         let held = Array(samples[low..<min(index + 1, samples.count)])
         let state = Rules.systemState(RuleInput(now: minute, samples: held, folds: [], kinds: [:], drivers: [:],
                                                 ncpu: 16, ramBytes: 128 << 30, tickSeconds: 5, rules: rules))

@@ -7,8 +7,9 @@ import Foundation
 ///
 /// The rate and the level's forecast part are this, unchanged, on the samples 0.14.0 would
 /// have held, a stale probe included. Whatever the build adds is around it (the probe's age
-/// is reported; the hold counts readings), never inside it, so no history can make the build
-/// later than the release to a level, or give a level the release would not. A change here
+/// is reported; the folds keep a hold for their hints), never inside it, so no history can
+/// make the build later than the release to a level, or give a level the release would not.
+/// A change here
 /// is a change to what every reader of the forecast was promised; `DiskDifferentialTests`
 /// holds it to a frozen copy.
 enum ReleasedForecast {
@@ -84,43 +85,26 @@ enum ReleasedForecast {
     }
 }
 
-/// The hold's count (🎯T76), and the history's trim.
+/// The hold's count (🎯T76).
 enum DiskHold {
-    /// Seconds between two real times in which readings were arriving: between consecutive
-    /// readings at most `gap` apart. `through` is the last reading counted up to, or `from`
-    /// with none. The hold counts these, so time asleep, time without a reading and a late
-    /// evaluation add nothing, and nothing after the last reading is counted until another
-    /// confirms it.
-    static func read(_ samples: [SysPoint], from: Double, to: Double, gap: Double) -> (seconds: Double, through: Double) {
+    /// Seconds between two real times in which the sampler was running: between consecutive
+    /// samples at most `gap` apart. `through` is the last sample counted up to, or `from` with
+    /// none. The hold counts these, so time asleep and a late evaluation add nothing.
+    static func watched(_ samples: [SysPoint], from: Double, to: Double, gap: Double) -> (seconds: Double, through: Double) {
         var total = 0.0
         var through = from
-        var reading: Double?
-        for sample in samples where sample.ts <= to && sample.diskMeasured {
-            if let reading, sample.ts - reading <= gap, sample.ts > from { total += sample.ts - max(reading, from) }
-            reading = sample.ts
+        var previous: Double?
+        for sample in samples where sample.ts <= to {
+            if let previous, sample.ts - previous <= gap, sample.ts > from { total += sample.ts - max(previous, from) }
+            previous = sample.ts
             through = max(through, sample.ts)
         }
         return (total, through)
     }
-
-    /// Seconds of sampling up to each sample, a gap or less at a time, for trimming history: a
-    /// sleep does not age it out.
-    static func watchedTimes(_ samples: [SysPoint], gap: Double) -> [Double] {
-        var total = 0.0
-        var previous: Double?
-        return samples.map { sample in
-            if let previous {
-                let step = max(0, sample.ts - previous)
-                if step <= gap { total += step }
-            }
-            previous = sample.ts
-            return total
-        }
-    }
 }
 
-/// How long the disk forecast has been clear, for the hold (🎯T76): `seconds` in which readings
-/// were arriving and the forecast set no level, counted up to the reading at `at`.
+/// How long the disk forecast has been clear, for the hold (🎯T76): `seconds` in which samples
+/// were arriving and the forecast set no level, counted up to the sample at `at`.
 public struct DiskClear: Equatable, Sendable {
     public var seconds: Double
     public var at: Double

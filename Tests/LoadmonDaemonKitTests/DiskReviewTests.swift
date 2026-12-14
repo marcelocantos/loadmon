@@ -5,11 +5,12 @@ import Foundation
 @testable import LoadmonDaemonKit
 import Testing
 
-// Every case the six reviews of the 0.14 fast-follow raised (🎯T76). The forecast's verdicts
-// are held to what 0.14.0 says of the same history, minute by minute (`DiskComparison`,
-// `ReviewSampler.difference`): the bar is "never worse than the release", and several of these
-// cases are ones 0.14.0 gets wrong too. What the build adds around the forecast (the probe's age,
-// the hold, what survives a restart) is held to what it should be.
+// Every case the first six reviews of the 0.14 fast-follow raised (🎯T76); the seventh's are in
+// DiskPublishedTests. What is published is held to what 0.14.0 says of the same history
+// (`DiskComparison`, `ReviewSampler.difference`): the bar is "never worse than the release", and
+// several of these cases are ones 0.14.0 gets wrong too. What the build adds without publishing
+// a level (the probe's age, the hold its folds keep for hints, what that hold survives) is held
+// to what it should be.
 
 // MARK: The histories of reviews one to five, against the release
 
@@ -154,11 +155,10 @@ private func untilClear(_ sampler: ReviewSampler, free: Double) {
     for _ in 0..<360 where sampler.release().level != 0 { sampler.tick(free) }
 }
 
-@Test func aStalledSamplerIsStaleAndTheHoldIsWhatReadersSee() throws {
-    // Review 3, findings 2 and 5: ten minutes after sampling stopped the API said `fresh`, age 0
-    // and a rate; and a `low` the detector held was missing from both APIs. The probe is stale
-    // by its real age; the verdict beside it is the one 0.14.0 went on giving, so that a
-    // stopped sampler does not take a critical away.
+@Test func aStalledSamplerIsStaleAndTheHoldIsNotWhatReadersSee() throws {
+    // Review 3, finding 2: ten minutes after sampling stopped the API said `fresh`, age 0 and a
+    // rate. The probe is stale by its real age; the verdict beside it is the one 0.14.0 went
+    // on giving, so that a stopped sampler does not take a critical away.
     let sampler = try ReviewSampler()
     defer { sampler.close() }
     let free = criticalFill(sampler)
@@ -168,15 +168,17 @@ private func untilClear(_ sampler: ReviewSampler, free: Double) {
     #expect((later["reading_age_seconds"] as? Double ?? 0) >= 599)
     #expect(later["state"] as? String == "critical")
     #expect(sampler.difference(later: 600) == nil, "\(sampler.difference(later: 600) ?? "")")
-    // The fill stops and the forecast clears: the detector holds `low`, and both APIs say `low`.
+    // The fill stops and the forecast clears. The folds hold `low` for their hints; both APIs
+    // say what 0.14.0's did, `ok` (review 7, finding 1: the hold was published for half an hour).
     untilClear(sampler, free: free)
     sampler.run(120) { _ in free }
     #expect(sampler.release().level == 0)
-    #expect(sampler.state() == "low")
+    #expect(sampler.held() == "low")
+    #expect(sampler.state() == "ok")
     let reply = DaemonAPI(daemon: sampler.daemon, disk: { nil }).reply(method: "GET", target: "/v1/overview",
                                                                         now: sampler.fixture.start + Double(sampler.offset))
     let overview = try #require(try JSONSerialization.jsonObject(with: reply.body) as? [String: Any])
-    #expect((overview["disk"] as? [String: Any])?["state"] as? String == "low")
+    #expect((overview["disk"] as? [String: Any])?["state"] as? String == "ok")
 }
 
 @Test func aRestartDuringAProbeOutageIsStillAnOutage() throws {
@@ -213,50 +215,49 @@ private func untilClear(_ sampler: ReviewSampler, free: Double) {
     #expect(sampler.freeGiB() == 0)
 }
 
-@Test func aStaleProbeDoesNotRunDownTheHold() throws {
-    // Review 5, finding 5: the hold stood through a thirty-minute outage and the first good
-    // reading released it. It is released by thirty minutes of readings with a clear forecast.
-    // The level here is raised by the floor and cleared by space coming back, so that 0.14.0's
-    // forecast is clear throughout: after an outage that follows a fill it publishes the old
-    // rate again, and the level with it.
+@Test func aStaleProbeRunsTheHoldDownAsTheReleasesClockDid() throws {
+    // Review 5, finding 5, as review 7 ruled on it: the folds' hold is thirty minutes of
+    // sampling with a clear forecast, whether or not the probe answers in them, so a dead
+    // probe cannot keep a hold for ever. The level here is raised by the floor and cleared by
+    // space coming back, so that 0.14.0's forecast is clear throughout.
     let sampler = try ReviewSampler()
     defer { sampler.close() }
-    sampler.run(300) { _ in 55 }
-    #expect(sampler.state() == "low")
-    sampler.run(600) { _ in 70 }
-    #expect(sampler.state() == "low", "ten clear minutes of the thirty")
-    sampler.run(1800) { _ in nil }
-    #expect(sampler.state() == "low")
-    #expect(sampler.disk()["probe"] as? String == "stale")
-    sampler.run(60) { _ in 70 }
-    #expect(sampler.state() == "low", "the first readings after the outage")
-    sampler.run(840) { _ in 70 }
-    #expect(sampler.state() == "low", "twenty-five minutes of readings of the thirty")
-    sampler.run(600) { _ in 70 }
+    sampler.watch(300) { _ in 55 }
+    #expect(sampler.state() == "low" && sampler.held() == "low")
+    // Clear from the fold at +360 s: the hold runs to +2160 s.
+    sampler.watch(600) { _ in 70 }
     #expect(sampler.state() == "ok")
-    #expect(sampler.difference() == nil)
+    #expect(sampler.held() == "low", "nine clear minutes of the thirty")
+    sampler.watch(1200) { _ in nil }
+    #expect(sampler.held() == "low", "twenty-nine minutes, twenty of them without a reading")
+    #expect(sampler.disk()["probe"] as? String == "stale")
+    sampler.watch(120) { _ in nil }
+    #expect(sampler.held() == "ok")
+    #expect(sampler.differs == 0, "\(sampler.differing)")
 }
 
 @Test func aRestartDoesNotReleaseTheHold() throws {
     // Review 5, finding 5, and review 6's note on 0.14.0: after a critical fill, or an
-    // established `low` at 22 GiB an hour, a restart ten flat minutes later turned the held
-    // `low` straight to `ok`. The level and its hold are worked out again from the stored history.
+    // established `low` at 22 GiB an hour, a restart ten flat minutes later dropped the hold, so
+    // the next rise sent its hint and asked for its census again. The folds' level and its hold
+    // are worked out again from the stored history. What is published is 0.14.0's throughout.
     for (pace, seconds): (Double, UInt64) in [(200, 1810), (22, 2400)] {
         let sampler = try ReviewSampler()
         defer { sampler.close() }
-        sampler.run(seconds) { 400 - Double($0) / 3600 * pace }
+        sampler.watch(seconds) { 400 - Double($0) / 3600 * pace }
         let free = 400 - Double(seconds) / 3600 * pace
         #expect(sampler.state() == (pace > 100 ? "critical" : "low"), "\(pace) GiB/h")
         untilClear(sampler, free: free)
-        sampler.run(600) { _ in free }
-        #expect(sampler.state() == "low", "\(pace) GiB/h")
+        sampler.watch(600) { _ in free }
+        #expect(sampler.held() == "low", "\(pace) GiB/h")
         try sampler.restart(down: 10)
-        sampler.run(60) { _ in free }
-        #expect(sampler.state() == "low", "\(pace) GiB/h: a minute after the restart")
-        sampler.run(780) { _ in free }
-        #expect(sampler.state() == "low", "\(pace) GiB/h: twenty-five minutes of the thirty")
-        sampler.run(600) { _ in free }
-        #expect(sampler.state() == "ok", "\(pace) GiB/h")
+        sampler.watch(60) { _ in free }
+        #expect(sampler.held() == "low", "\(pace) GiB/h: a minute after the restart")
+        sampler.watch(780) { _ in free }
+        #expect(sampler.held() == "low", "\(pace) GiB/h: twenty-five minutes of the thirty")
+        sampler.watch(600) { _ in free }
+        #expect(sampler.held() == "ok", "\(pace) GiB/h")
+        #expect(sampler.differs == 0, "\(pace) GiB/h: \(sampler.differing)")
     }
 }
 
@@ -291,39 +292,30 @@ private final class Worse: @unchecked Sendable {
     #expect(sampler.state() == "low")
     #expect(asked.count == 1)
     // Asleep three hours, then ten more minutes of the fill. 0.14.0's line has only those ten
-    // minutes and says nothing; the level is held, with no rise and no census.
+    // minutes and says nothing, and that is what is published; the folds hold their level,
+    // with no rise and no census.
     sampler.silent(3 * 3600)
     sampler.run(600) { _ in fallen += 5; return 400 - fallen / 3600 * 22 }
-    #expect(sampler.state() == "low")
+    #expect(sampler.state() == "ok")
+    #expect(sampler.held() == "low")
     #expect(asked.count == 1, "waking sent the level round again")
     // The fill stops: ten flat minutes, twenty clear in all. Asleep three hours more.
     let free = 400 - fallen / 3600 * 22
     sampler.run(600) { _ in free }
     sampler.silent(3 * 3600)
     sampler.run(60) { _ in free }
-    #expect(sampler.state() == "low", "a sleep must not expire the hold")
+    #expect(sampler.held() == "low", "a sleep must not expire the hold")
     sampler.run(360) { _ in free }
-    #expect(sampler.state() == "low", "twenty-seven minutes of the thirty")
+    #expect(sampler.held() == "low", "twenty-seven minutes of the thirty")
     sampler.run(420) { _ in free }
-    #expect(sampler.state() == "ok")
+    #expect(sampler.held() == "ok")
     #expect(asked.count == 1)
-}
-
-@Test func aStaleFloorOutlivesTheHistory() throws {
-    // Review 3, finding 6: 20 GiB free, then the probe fails for longer than history is kept
-    // while sampling goes on. The reading was dropped and the disk called ok.
-    let sampler = try ReviewSampler()
-    defer { sampler.close() }
-    sampler.run(300) { _ in 20 }
-    sampler.run(UInt64(RuleConfig().longestWindow) + 900) { _ in nil }
-    #expect(sampler.state() == "critical")
-    #expect(sampler.disk()["probe"] as? String == "stale")
 }
 
 /// A history played through the daemon's sampler and database, with the daemon stopped and
 /// started again on that database at random moments, for seconds or minutes, in the middle of
-/// a fill, an outage or a hold. A daemon that ran through the same history without stopping
-/// says the same at every check: level, held or not, rate, free space, probe.
+/// a fill or an outage. A daemon that ran through the same history without stopping publishes
+/// the same at every check: level, rate, free space, probe.
 @Test func aRestartChangesNothingTheForecastSays() throws {
     for seed in 0..<UInt64(8) {
         var state = seed &* 0x9E37_79B9_7F4A_7C15 &+ 12345

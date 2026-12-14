@@ -315,17 +315,22 @@ public final class Daemon: @unchecked Sendable {
         history = recent.map { sample in
             GraphPoint(ts: Double(sample.ts), values: Daemon.graphValues(sample, total: volumeTotal))
         }
-        // The detector trims by watched time, so a sleep inside the window keeps the history
-        // before it (🎯T76). Rows from before 🎯T76 used zero for both a failed probe and a full
-        // disk; later ones mark a failed probe, and a zero that was read.
-        let seeded = recent.map { sample in
+        // The detector is seeded with what 0.14.0 seeded (🎯T76, the seventh review): the rows
+        // of the last `longestWindow` by the clock, and of those only the ones with a disk
+        // reading, because 0.14.0 stored no row for a sample whose probe failed. Seeding more is
+        // a level, or a covered CPU window, the release would not have had after a restart.
+        // One difference is kept: a zero that was read is a reading. 0.14.0 stored zero for it
+        // and read it back as none.
+        let ruleHorizon = now - config.rules.longestWindow
+        let read = recent.last { $0.diskMeasured && ($0.diskFreeBytes > 0 || $0.zeroIsReading) }
+        detector.seed(recent.filter { Double($0.ts) >= ruleHorizon && $0.diskMeasured }.map { sample in
             SysPoint(ts: Double(sample.ts), cpu: sample.cpu, mem: sample.mem, memPressure: sample.memPressure,
                      swapBytes: sample.swapBytes, diskFreeBytes: sample.diskFreeBytes,
-                     diskMeasured: sample.diskMeasured && (sample.diskFreeBytes > 0 || sample.zeroIsReading))
-        }
-        detector.seed(seeded)
-        // The reading a failed probe is stored with carries over from the last run.
-        if let read = seeded.last(where: { $0.diskMeasured }) {
+                     diskMeasured: sample.diskFreeBytes > 0 || sample.zeroIsReading)
+        }, lastRead: read.map { Double($0.ts) })
+        // The reading a failed probe's row is stored with carries over from the last run, for
+        // the graphs.
+        if let read {
             let used = volumeTotal > read.diskFreeBytes ? 100 * Double(volumeTotal - read.diskFreeBytes) / Double(volumeTotal) : 0
             lastVolumeReading = VolumeSpace(freeBytes: read.diskFreeBytes, totalBytes: volumeTotal, usedPercent: used)
         }

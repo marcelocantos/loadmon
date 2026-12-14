@@ -43,6 +43,9 @@ public final class Detector: @unchecked Sendable {
     /// How long the forecast alone (floors and projections) has read `ok`, in watched time, if
     /// it does. A level that clears is held until this reaches `diskClearSeconds` (🎯T76).
     private var diskClear: DiskClear?
+    /// When the disk probe last answered. The samples forget a reading after two hours; the
+    /// probe's age must not.
+    private var diskReadAt: Double?
     /// Called, outside the lock, when the disk level rises to `low` or `critical`: the daemon
     /// starts a fresh census then, so the facts behind the alert are current (🎯T11).
     private var diskWorse: (@Sendable (SystemState.Disk) -> Void)?
@@ -134,18 +137,18 @@ public final class Detector: @unchecked Sendable {
         profiles = ProfileBook(runs: runs, historyRuns: configFile.config.profiles.historyRuns)
     }
 
-    /// Seeds the system history after a restart, and works the disk level and its hold out
-    /// again from it: a verdict at each fold the history covers, as the folds gave them. The
-    /// level is a function of what was observed, so a restart neither forgets a hold nor
-    /// repeats a hint (🎯T76).
-    public func seed(_ points: [SysPoint]) {
+    /// Seeds the system history after a restart: the samples 0.14.0 seeded, which the daemon
+    /// chooses. The level the folds hold, and its hold, are worked out again from them, a
+    /// verdict at each fold they cover, so a restart does not repeat a hint or ask for another
+    /// census (🎯T76). That level is the folds' own; readers get `pressure(at:)`.
+    public func seed(_ points: [SysPoint], lastRead: Double? = nil) {
         let config = configFile.config
         lock.lock()
         defer { lock.unlock() }
         samples = points
-        evict(keep: config.rules.longestWindow + 2 * Double(config.foldSeconds), rules: config.rules)
+        diskReadAt = lastRead ?? points.last { $0.diskMeasured }?.ts
         // Only folds that fell while the sampler was running: one closed for a moment nobody
-        // was watching changes nothing, and a history can span days of sleep.
+        // was watching changes nothing.
         let fold = Double(config.foldSeconds)
         let gap = config.rules.diskGapSeconds
         var previous: Double?
@@ -165,27 +168,17 @@ public final class Detector: @unchecked Sendable {
         let state = Rules.systemState(RuleInput(now: minute, samples: samples, folds: [], kinds: [:], drivers: [:],
                                                 ncpu: ncpu, ramBytes: ramBytes, tickSeconds: tickSeconds,
                                                 rules: rules, dev: dev,
-                                                previousDisk: diskLevel, diskClear: diskClear))
+                                                previousDisk: diskLevel, diskClear: diskClear, diskReadAt: diskReadAt))
         guard state.diskWatched else { return }
         diskLevel = state.disk
         diskClear = state.diskClear
     }
 
-    /// Drops samples more than `keep` of watching old, so a sleep does not age history out, and
-    /// keeps the newest disk reading whatever its age, so a floor it shows survives a probe
-    /// that stopped answering (🎯T76). Call with `lock` held.
-    private func evict(keep: Double, rules: RuleConfig) {
-        guard let first = samples.first, let last = samples.last, last.ts - first.ts > keep else { return }
-        let times = DiskHold.watchedTimes(samples, gap: rules.diskGapSeconds)
-        guard let newest = times.last, let oldest = times.first, newest - oldest > keep else { return }
-        let lastDisk = samples.lastIndex { $0.diskMeasured }
-        let drop = times.prefix { newest - $0 > keep }.count
-        guard drop > 0 else { return }
-        var kept = Array(samples[drop...])
-        if let lastDisk, lastDisk < drop { kept.insert(samples[lastDisk], at: 0) }
-        samples = kept
-    }
-
+    /// The history is what 0.14.0 kept, by the clock: nothing more than the longest window and
+    /// two folds older than the newest sample, the last disk reading included. What is
+    /// published is judged on these samples, so keeping more (a reading from before a sleep,
+    /// the last one a dead probe gave) is a level or a covered window the release did not have
+    /// (🎯T76, the seventh review).
     public func record(_ sample: SysSample) {
         let point = SysPoint(ts: Double(sample.ts), cpu: sample.cpu, mem: sample.mem, memPressure: sample.memPressure,
                              swapBytes: sample.swapBytes, diskFreeBytes: sample.diskFreeBytes,
@@ -193,7 +186,11 @@ public final class Detector: @unchecked Sendable {
         let keep = configFile.config.rules.longestWindow + 2 * Double(configFile.config.foldSeconds)
         lock.lock()
         samples.append(point)
-        evict(keep: keep, rules: configFile.config.rules)
+        if point.diskMeasured { diskReadAt = point.ts }
+        let horizon = point.ts - keep
+        if let first = samples.first, first.ts < horizon {
+            samples.removeFirst(samples.prefix { $0.ts < horizon }.count)
+        }
         lock.unlock()
     }
 
@@ -333,7 +330,7 @@ public final class Detector: @unchecked Sendable {
                               ncpu: ncpu, ramBytes: ramBytes, tickSeconds: tickSeconds, rules: config.rules,
                               scope: config.scope, dev: config.dev, levelSince: levelSince,
                               profiles: views, profileConfig: pc, alerts: alerts,
-                              previousDisk: diskLevel, diskClear: diskClear)
+                              previousDisk: diskLevel, diskClear: diskClear, diskReadAt: diskReadAt)
         var evaluation = Rules.evaluate(input)
         let memory = memoryRule(rules: config.rules, scope: config.scope, dev: config.dev)
         mergeMemory(memory, into: &evaluation)
@@ -610,18 +607,19 @@ public final class Detector: @unchecked Sendable {
 
     // MARK: Reads
 
-    /// Section 9.1 at `now`, from the samples so far, so it answers before the first fold. It is
-    /// judged at the reader's time, not the last sample's: a sampler that stopped leaves its
-    /// last disk reading stale (🎯T76). The fold's level and hold carry over, so a `low` the
-    /// fold holds is the `low` every reader sees.
+    /// Section 9.1 from the samples so far, so it answers before the first fold. It is what
+    /// 0.14.0 published: judged at the last sample, whenever the reader asks, and not held. The
+    /// folds' hold de-duplicates hints and incidents and is never a published level (🎯T76, the
+    /// seventh review). The reader's time `now` is used for one thing, how old the disk probe's
+    /// last answer is, so a sampler that stopped is seen to have.
     public func pressure(at now: Double) -> SystemState {
         let config = configFile.config
         lock.lock()
         defer { lock.unlock() }
         guard let last = samples.last else { return system }
-        let input = RuleInput(now: max(now, last.ts), samples: samples, folds: [], kinds: [:], drivers: [:], ncpu: ncpu,
+        let input = RuleInput(now: last.ts, samples: samples, folds: [], kinds: [:], drivers: [:], ncpu: ncpu,
                               ramBytes: ramBytes, tickSeconds: tickSeconds, rules: config.rules, dev: config.dev,
-                              previousDisk: diskLevel, diskClear: diskClear)
+                              asked: now, diskReadAt: diskReadAt)
         return Rules.systemState(input)
     }
 

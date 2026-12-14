@@ -640,39 +640,63 @@ private func state(_ points: [SysPoint], at: Double = now, previous: SystemState
     #expect(low.disk == .critical && low.diskProbe == .stale && low.diskReport == "critical")
 }
 
-@Test func aHeldLowStaysLowWhileTheProbeIsStaleAndSaysSo() {
+@Test func theFoldsHoldCountsOnThroughAStaleProbe() {
     // A level was raised and has cleared; then the probe stops answering, the forecast from the
-    // old readings still clear. The hold keeps `low` (not `ok`, not `stale` in its place), and
-    // the probe is reported stale beside it.
+    // old readings still clear. The fold's hold keeps `low` and goes on counting, as 0.14.0's
+    // clock did: a dead probe must not keep a hold for ever. The probe is reported stale.
     let points = history(-3600...0, freeAt: { _ in 70 }, measured: { $0 <= now - 600 })
     let held = state(points, previous: .low, clear: DiskClear(seconds: 300, at: now - 600))
     #expect(held.diskUnheld == .ok)
     #expect(held.disk == .low)
     #expect(held.diskProbe == .stale)
-    #expect(held.diskReport == "low")
-    #expect(held.diskClear == DiskClear(seconds: 300, at: now - 600), "a stale probe adds nothing to the hold")
+    #expect(held.diskClear == DiskClear(seconds: 900, at: now), "the ten minutes of the outage count")
     // Past the hold, the level reads `ok` on old readings: it is reported `stale` instead.
-    let released = state(points, previous: .low, clear: DiskClear(seconds: 3600, at: now - 600))
+    let released = state(points, previous: .low, clear: DiskClear(seconds: 1200, at: now - 600))
     #expect(released.disk == .ok)
     #expect(released.diskReport == "stale")
     #expect(released.level == .ok)
+    // What a reader is told is not held at all.
+    let read = state(points)
+    #expect(read.disk == .ok && read.diskReport == "stale")
 }
 
-@Test func theHoldCountsOnlySecondsBetweenReadings() {
-    // Clear time is the seconds between readings at most two minutes apart: a sleep, an outage
-    // and the time since the last reading add nothing.
-    let flat = history(-3600...0, freeAt: { _ in 300 }, measured: { $0 <= now - 3000 || $0 >= now - 600 })
+@Test func theFoldsHoldCountsOnlySecondsTheSamplerRan() {
+    // Clear time is the seconds between samples at most two minutes apart: a sleep and the
+    // time since the last sample add nothing. An outage of the probe, sampled through, counts.
     let since = DiskClear(seconds: 0, at: now - 3600)
-    let counted = state(flat, previous: .low, clear: since)
-    // Ten minutes read before the outage and ten after it.
-    let read = 1200.0
-    #expect(counted.diskClear?.seconds == read, "counted \(counted.diskClear?.seconds ?? -1) s")
-    #expect(counted.diskClear?.at == now)
-    #expect(counted.disk == .low)
     var asleep = history(-3600...(-3000), freeAt: { _ in 300 })
     asleep += history(-600...0, freeAt: { _ in 300 })
-    #expect(state(asleep, previous: .low, clear: since).diskClear?.seconds == read)
+    let counted = state(asleep, previous: .low, clear: since)
+    // Ten minutes sampled before the sleep and ten after it.
+    let ran = 1200.0
+    #expect(counted.diskClear?.seconds == ran, "counted \(counted.diskClear?.seconds ?? -1) s")
+    #expect(counted.diskClear?.at == now)
+    #expect(counted.disk == .low)
+    let outage = history(-3600...0, freeAt: { _ in 300 }, measured: { $0 <= now - 3000 || $0 >= now - 600 })
+    #expect(state(outage, previous: .low, clear: since).disk == .ok)
     #expect(state(history(-3600...0, freeAt: { _ in 300 }), previous: .low, clear: since).disk == .ok)
+}
+
+@Test func aReaderAsksLaterThanTheLastSample() {
+    // A reader's time is only the probe's age: the verdict is the last sample's, as 0.14.0's
+    // was, however long ago that was.
+    let fill = { (ts: Double) -> Double in 400 - max(ts - (now - 3000), 0) / 3600 * 200 }
+    let points = history(-3000...(-600), freeAt: fill)
+    func asked(_ at: Double, readAt: Double? = nil, _ samples: [SysPoint]) -> SystemState {
+        Rules.systemState(RuleInput(now: samples.last?.ts ?? at, samples: samples, folds: [], kinds: [:], drivers: [:], ncpu: ncpu,
+                                    ramBytes: ram, tickSeconds: 5, rules: RuleConfig(), asked: at, diskReadAt: readAt))
+    }
+    let then = asked(now - 600, points)
+    let later = asked(now, points)
+    #expect(then.disk == .critical && then.diskProbe == .fresh)
+    #expect(later.disk == .critical && later.diskProbe == .stale)
+    #expect(later.fillBytesPerHour == then.fillBytesPerHour)
+    #expect(later.diskReadingAgeSeconds == 600)
+    // A reading the history has dropped still dates the silence.
+    let dead = history(-60...0, freeAt: { _ in 0 }, measured: { _ in false })
+    #expect(asked(now, dead).diskProbe == .none)
+    let dropped = asked(now, readAt: now - 9000, dead)
+    #expect(dropped.diskProbe == .stale && dropped.diskReadingAgeSeconds == 9000 && dropped.disk == .ok)
 }
 
 @Test func aPinnedOkMemoryStateIgnoresHostPressureButNotFootprints() {
