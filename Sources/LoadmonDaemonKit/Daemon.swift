@@ -353,7 +353,11 @@ public final class Daemon: @unchecked Sendable {
         }
         let thread = Thread { [weak self] in self?.loop() }
         thread.name = "loadmon-sample"
-        thread.qualityOfService = .utility
+        // The tick is cheap (milliseconds) and is the measurement itself, so it must keep its
+        // period when the host is saturated, which is when it matters most. At utility QoS it
+        // lost to the default-QoS emulators and builds it measures and missed minutes of ticks
+        // at a load average of 500 (2026-12-14). Walks and the census stay at utility.
+        thread.qualityOfService = .userInitiated
         thread.start()
         self.thread = thread
     }

@@ -24,6 +24,12 @@
 	<true/>
 	<key>KeepAlive</key>
 	<true/>
+	<!-- Without a ProcessType launchd clamps every thread to utility priority (20), whatever QoS
+	     the code asks for, so on a saturated host the monitor lost to the load it measures:
+	     samples went stale and a 15 ms /v1/overview took over 3 s (2026-12-14). Interactive
+	     lifts the clamp; the walks still ask for utility QoS themselves. -->
+	<key>ProcessType</key>
+	<string>Interactive</string>
 	<key>ExitTimeOut</key>
 	<integer>10</integer>
 	<key>SoftResourceLimits</key>

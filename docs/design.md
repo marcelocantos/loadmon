@@ -219,8 +219,12 @@ return values, with no clock, file or process access.
 | `DiskTree` | mostly | Incremental occupancy tree (section 16). |
 | `API` | handlers pure given a snapshot | Routes (section 13). |
 
-Threads: one sampling queue (the tick), one database queue, one disk queue
-at utility QoS with `IOPOL_THROTTLE`, the existing accept loop. Readers get
+Threads: one sampling queue (the tick, at user-initiated QoS), one database
+queue, one disk queue at utility QoS with `IOPOL_THROTTLE`, the existing
+accept loop. The LaunchAgent sets `ProcessType` to `Interactive`: without it
+launchd clamps every thread to utility priority, and on 2026-12-14, at a load
+average of 500, samples went stale for minutes and a `/v1/overview` costing
+15 ms of CPU took over 3 s, so Sentinel paged that loadmon was not answering. Readers get
 an immutable snapshot swapped under a lock each tick; a request never waits
 for the sampler or the database writer.
 
