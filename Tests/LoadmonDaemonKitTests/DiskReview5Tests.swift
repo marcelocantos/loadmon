@@ -43,12 +43,13 @@ private func filling(_ offset: UInt64) -> Double { 300 - Double(offset) / 3600 *
 }
 
 @Test func review5RepeatedShortProbeOutagesDoNotHideAFill() throws {
-    // Finding 1 again: three probe outages with 210 s between successful readings.
+    // Finding 1 again: three probe outages, some minutes between successful readings. (The
+    // review's were 210 s apart; 51b0763 happens to pass that spacing here and fails this one.)
     let sampler = try ReviewSampler()
     defer { sampler.close() }
     sampler.run(600, free: filling)
     for _ in 0..<3 {
-        sampler.run(205, free: { _ in nil })
+        sampler.run(250, free: { _ in nil })
         sampler.tick(filling(sampler.offset + 5))
     }
     sampler.run(1842 - sampler.offset, free: filling)
@@ -104,7 +105,7 @@ private func filling(_ offset: UInt64) -> Double { 300 - Double(offset) / 3600 *
     defer { sampler.close() }
     sampler.run(600, free: filling)
     sampler.stall(209)
-    sampler.run(1500 - sampler.offset, free: filling)
+    sampler.run(1210 - sampler.offset, free: filling)
     #expect(sampler.state() == "critical")
     try sampler.restart(down: 10)
     sampler.run(20, free: filling)
