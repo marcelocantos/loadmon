@@ -116,7 +116,9 @@ extension DaemonAPI {
     private func overviewDisk(accounting: FreeAccounting?, censusBase: String) -> [String: Any] {
         var out: [String: Any] = [:]
         let state = daemon.detector.pressure
-        out["state"] = state.disk.rawValue
+        out["state"] = state.diskReport
+        out["probe"] = state.diskProbe.rawValue
+        out["reading_age_seconds"] = state.diskReadingAgeSeconds.map { $0 as Any } ?? NSNull()
         out["free_bytes"] = NSNumber(value: state.freeBytes)
         out["fill_bytes_per_hour"] = state.fillBytesPerHour.map { $0 as Any } ?? NSNull()
         out["raw_fill_bytes_per_hour"] = state.rawFillBytesPerHour.map { $0 as Any } ?? NSNull()

@@ -800,3 +800,24 @@ private func state(_ points: [SysPoint], at: Double = now, rules: RuleConfig = R
     #expect(after >= fast - 120 && after <= fast + 60, "critical after \(after) s")
     #expect(readings.filter { $0.at - start < fast - 120 }.allSatisfy { $0.state.disk != .critical })
 }
+
+@Test func aHeldLowStaysLowWhileTheProbeIsStaleAndSaysSo() {
+    // A forecast raised `low`; then the probe stops answering. The hold keeps `low` (not `ok`,
+    // not `stale` in its place), and the probe is reported stale beside it.
+    let fill = { (ts: Double) -> Double in 400 - max(ts - (now - 7200), 0) / 3600 * 22 }
+    let points = stretches([-7200...0], freeAt: fill, measured: { $0 <= now - 600 })
+    let held = Rules.systemState(RuleInput(now: now, samples: points, folds: [], kinds: [:], drivers: [:], ncpu: ncpu,
+                                           ramBytes: ram, tickSeconds: 5, rules: RuleConfig(),
+                                           previousDisk: .low, diskClearSince: now - 300))
+    #expect(held.disk == .low)
+    #expect(held.diskProbe == .stale)
+    #expect(held.diskReport == "low")
+    #expect(held.fillBytesPerHour == nil)
+    // Past the hold, the level would read `ok`: it is reported `stale` instead.
+    let released = Rules.systemState(RuleInput(now: now, samples: points, folds: [], kinds: [:], drivers: [:], ncpu: ncpu,
+                                               ramBytes: ram, tickSeconds: 5, rules: RuleConfig(),
+                                               previousDisk: .low, diskClearSince: now - 3600))
+    #expect(released.disk == .ok)
+    #expect(released.diskReport == "stale")
+    #expect(released.level == .ok)
+}

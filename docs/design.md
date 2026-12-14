@@ -863,7 +863,8 @@ one tick, so a fill that runs before and after a sleep keeps its forecast, and
 the 15 minutes after waking are judged like a cold start. A disk reading more
 than 2 minutes older than the evaluation (the volume probe failing while the
 sampler runs on) is stale: no fill rate, raw rate or burst is published from it,
-while the free-space floors still use the last reading.
+while the free-space floors still use the last reading, and the disk is
+reported `stale` rather than `ok` (section 13.4).
 
 The raw fit is `raw_fill_bytes_per_hour`. A `low` the forecast set holds for 30
 minutes after the forecast clears, so a fill at the 24-hour line does not flap.
@@ -1107,7 +1108,8 @@ updates them each tick.
 ```json
 {"level": "busy", "cpu": {"state": "busy", "percent": 91.0},
  "memory": {"state": "ok", "percent": 64.2, "pressure": 1, "swap_bytes": 35548000000},
- "disk": {"state": "ok", "free_bytes": 312000000000, "hours_to_full": null,
+ "disk": {"state": "ok", "probe": "fresh", "reading_age_seconds": 4.0,
+          "free_bytes": 312000000000, "hours_to_full": null,
           "fill_bytes_per_hour": -2100000000, "projection_seconds": 3600,
           "burst": {"fill_bytes_per_hour": 0, "hours_to_full": null, "fell_bytes": 0,
                     "projection_seconds": 300},
@@ -1124,6 +1126,16 @@ from `sys_5s` at start, so a restart does not blank them. `burst` is the same
 over the burst window, with `fell_bytes`, how far free space fell in it;
 `projection` names the line the level used (`hour` or `burst`, section 9.1).
 A caller projecting for itself should take the sooner of the two.
+
+`probe` says whether the volume probe is answering: `fresh`, `stale` once it
+has not answered for 2 minutes of observed time (`reading_age_seconds` says
+how long), or `none` before the first reading. While it is stale no fill rate
+is published, and a disk `state` that would read `ok` reads `stale` instead,
+so "nothing could be forecast" is not mistaken for "not filling"; the advice
+says so too. `stale` does not raise the overall `level`, sends no
+`disk.level` hint and clears with the next reading. A held `low` or a floor
+keeps its state while the probe is stale. `GET /v1/overview` carries the same
+`state`, `probe` and `reading_age_seconds` in its `disk` section.
 
 Both `/v1/pressure` and `/v1/health` carry `process_list` (🎯T31):
 `{"blocked": false, "blocked_since": null, "blocked_seconds": null,

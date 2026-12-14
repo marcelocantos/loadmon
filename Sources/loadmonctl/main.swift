@@ -481,6 +481,9 @@ case "pressure":
                      Int(number(mem["pressure"])), bytes(mem["swap_bytes"])))
         var line = "disk: \(disk["state"] as? String ?? "?") \(bytes(disk["free_bytes"])) free"
         if let hours = disk["hours_to_full"] as? NSNumber { line += String(format: ", full in %.1f h", hours.doubleValue) }
+        if disk["probe"] as? String == "stale" {
+            line += String(format: ", probe stale for %.0f s", number(disk["reading_age_seconds"]))
+        }
         print(line)
         print(pressure["advice"] as? String ?? "")
     }

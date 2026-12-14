@@ -1042,3 +1042,76 @@ func memoryAndRateUnitsAgreeAcrossAPIConsumers(elapsed: Double) throws {
         #expect(fixture.daemon.detector.pressure.disk != .critical, "at +\(offset) s")
     }
 }
+
+/// A disk probe that stops answering is reported as `stale`, not `ok`, wherever disk pressure is
+/// reported, never pages as a critical disk, and clears when readings return (🎯T76).
+@Test func aStaleDiskProbeIsReportedAndClearsWhenReadingsReturn() throws {
+    let fixture = try SamplerFixture()
+    defer { fixture.close() }
+    let api = DaemonAPI(daemon: fixture.daemon, disk: { nil })
+    let total: UInt64 = 1000 << 30
+    func volume(_ gib: Double) -> (String) -> VolumeSpace? {
+        { _ in VolumeSpace(freeBytes: UInt64(gib * Double(1 << 30)), totalBytes: total, usedPercent: 0) }
+    }
+    func pressure(_ offset: UInt64) throws -> [String: Any] {
+        let reply = api.reply(method: "GET", target: "/v1/pressure", now: fixture.start + Double(offset))
+        return try #require(try JSONSerialization.jsonObject(with: reply.body) as? [String: Any])
+    }
+    func overviewDisk(_ offset: UInt64) throws -> [String: Any] {
+        let reply = api.reply(method: "GET", target: "/v1/overview", now: fixture.start + Double(offset))
+        let body = try #require(try JSONSerialization.jsonObject(with: reply.body) as? [String: Any])
+        return try #require(body["disk"] as? [String: Any])
+    }
+
+    // Fifteen minutes from 300 GiB at 200 GiB an hour: a forecast-only critical.
+    for offset in stride(from: UInt64(0), through: 900, by: 5) {
+        fixture.tick(offset, readVolume: volume(300 - Double(offset) / 3600 * 200))
+    }
+    var body = try pressure(900)
+    var disk = try #require(body["disk"] as? [String: Any])
+    #expect(disk["state"] as? String == "critical")
+    #expect(disk["probe"] as? String == "fresh")
+    #expect(body["level"] as? String == "critical")
+
+    // The probe stops answering. Within `diskGapSeconds` nothing changes.
+    for offset in stride(from: UInt64(905), through: 1020, by: 5) { fixture.tick(offset) { _ in nil } }
+    disk = try #require(try pressure(1020)["disk"] as? [String: Any])
+    #expect(disk["probe"] as? String == "fresh")
+    #expect(disk["state"] as? String == "critical")
+
+    // Past it: stale, distinct from ok, not critical, and said in the advice and the overview.
+    for offset in stride(from: UInt64(1025), through: 1500, by: 5) { fixture.tick(offset) { _ in nil } }
+    body = try pressure(1500)
+    disk = try #require(body["disk"] as? [String: Any])
+    #expect(disk["state"] as? String == "stale")
+    #expect(disk["probe"] as? String == "stale")
+    #expect((disk["reading_age_seconds"] as? Double ?? 0) >= 600)
+    #expect(disk["fill_bytes_per_hour"] is NSNull)
+    #expect(body["level"] as? String != "critical")
+    #expect((body["advice"] as? String ?? "").contains("disk probe has not answered"))
+    #expect(fixture.daemon.detector.pressure.disk != .critical)
+    let overview = try overviewDisk(1500)
+    #expect(overview["state"] as? String == "stale")
+    #expect(overview["probe"] as? String == "stale")
+
+    // Readings return, flat: fresh again, and `ok` means ok.
+    for offset in stride(from: UInt64(1505), through: 1560, by: 5) { fixture.tick(offset, readVolume: volume(250)) }
+    body = try pressure(1560)
+    disk = try #require(body["disk"] as? [String: Any])
+    #expect(disk["probe"] as? String == "fresh")
+    #expect(disk["state"] as? String == "ok")
+    #expect(!(body["advice"] as? String ?? "").contains("disk probe"))
+}
+
+/// A probe that never answered goes stale too, once that has lasted `diskGapSeconds`.
+@Test func aDiskProbeThatNeverAnsweredGoesStale() throws {
+    let fixture = try SamplerFixture()
+    defer { fixture.close() }
+    for offset in stride(from: UInt64(0), through: 60, by: 5) { fixture.tick(offset) { _ in nil } }
+    #expect(fixture.daemon.detector.pressure.diskProbe == .none)
+    #expect(fixture.daemon.detector.pressure.diskReport == "ok")
+    for offset in stride(from: UInt64(65), through: 300, by: 5) { fixture.tick(offset) { _ in nil } }
+    #expect(fixture.daemon.detector.pressure.diskProbe == .stale)
+    #expect(fixture.daemon.detector.pressure.diskReport == "stale")
+    #expect(fixture.daemon.detector.pressure.level == .ok)
+}

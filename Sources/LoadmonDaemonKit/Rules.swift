@@ -224,6 +224,19 @@ public struct SystemState: Equatable, Sendable {
     public var disk: Disk = .ok
     public var freeBytes: UInt64 = 0
     var diskMeasured = false
+    /// Whether the volume probe is answering (🎯T76). `stale` once it has not answered for
+    /// `diskGapSeconds` of observed time: nothing is forecast from old readings, so a level that
+    /// reads `ok` then means "unknown", and the report says so instead of `ok`.
+    public var diskProbe: DiskProbe = .none
+    /// Observed seconds since the last disk reading (or since the first sample, when there has
+    /// been none). Nil with no samples.
+    public var diskReadingAgeSeconds: Double?
+
+    public enum DiskProbe: String, Sendable { case fresh, stale, none }
+
+    /// The disk state as reported: `stale` in place of an `ok` that only means nothing could be
+    /// forecast. A held `low` or a floor stays as it is; `stale` never pages.
+    public var diskReport: String { disk == .ok && diskProbe == .stale ? "stale" : disk.rawValue }
     public var hoursToFull: Double?
     /// How fast free space falls, in bytes an hour, from the line through the projection
     /// window: negative when it rises. Nil only when the samples span less than half the window.
@@ -264,8 +277,11 @@ public struct SystemState: Equatable, Sendable {
         if disk != .ok {
             reasons.append(String(format: "the disk has %@ free", Format.bytes(freeBytes)))
         }
-        guard !reasons.isEmpty else { return "No pressure: heavy work is fine." }
-        return "Defer heavy work if you can: " + reasons.joined(separator: "; ") + "."
+        let probe = diskProbe == .stale
+            ? " The disk probe has not answered for \(Format.duration(diskReadingAgeSeconds ?? 0)), so whether the disk is filling is unknown."
+            : ""
+        guard !reasons.isEmpty else { return "No pressure: heavy work is fine." + probe }
+        return "Defer heavy work if you can: " + reasons.joined(separator: "; ") + "." + probe
     }
 }
 
@@ -694,6 +710,11 @@ public enum Rules {
         let observed = diskTimeline(input.samples, now: now, tickSeconds: input.tickSeconds, rules: r)
         let points = observed.points
         let at = observed.now
+        state.diskReadingAgeSeconds = observed.age
+        if let age = observed.age {
+            state.diskProbe = observed.measured && age <= r.diskGapSeconds ? .fresh
+                : (age > r.diskGapSeconds ? .stale : .none)
+        }
         let fill = sustainedFillRate(points, now: at, rules: r)
         state.rawFillBytesPerHour = fillRate(points, since: at - r.diskProjectionSeconds, minimumSpan: r.diskProjectionSeconds / 2)
         state.fillBytesPerHour = fill
@@ -742,8 +763,10 @@ public enum Rules {
     /// within `diskGapSeconds` of the evaluation. A probe that stopped answering while the
     /// sampler ran on is time that passed unwatched: that evidence is stale, and no window
     /// sees it. The returned `now` is the evaluation on the closed-up clock.
+    /// `age` is how long, in observed seconds, since the last disk reading, or since the first
+    /// sample when there has been none (`measured` false); nil with no samples.
     static func diskTimeline(_ samples: [SysPoint], now: Double, tickSeconds: Double,
-                             rules r: RuleConfig) -> (points: [SysPoint], now: Double) {
+                             rules r: RuleConfig) -> (points: [SysPoint], now: Double, age: Double?, measured: Bool) {
         let gap = r.diskGapSeconds
         var shift = 0.0
         var previous: Double?
@@ -757,8 +780,12 @@ public enum Rules {
             points.append(point)
         }
         let at = now - shift
-        guard let last = points.last, at - last.ts <= gap else { return ([], at) }
-        return (points, at)
+        guard let last = points.last else {
+            return ([], at, samples.first.map { at - $0.ts }, false)
+        }
+        let age = at - last.ts
+        guard age <= gap else { return ([], at, age, true) }
+        return (points, at, age, true)
     }
 
     /// The fill rate the level and Sentinel act on, from `diskTimeline`'s points. Evidence is

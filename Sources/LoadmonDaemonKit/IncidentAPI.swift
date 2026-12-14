@@ -20,7 +20,9 @@ extension DaemonAPI {
                        "swap_bytes": NSNumber(value: state.swapBytes),
                        "swap_allocated_bytes": daemon.snapshot().tick?.sample.swapAllocatedBytes
                            .map { NSNumber(value: $0) as Any } ?? NSNull()] as [String: Any],
-            "disk": ["state": state.disk.rawValue, "free_bytes": NSNumber(value: state.freeBytes),
+            "disk": ["state": state.diskReport, "free_bytes": NSNumber(value: state.freeBytes),
+                     "probe": state.diskProbe.rawValue,
+                     "reading_age_seconds": state.diskReadingAgeSeconds.map { $0 as Any } ?? NSNull(),
                      "hours_to_full": state.hoursToFull.map { $0 as Any } ?? NSNull(),
                      "fill_bytes_per_hour": state.fillBytesPerHour.map { $0 as Any } ?? NSNull(),
                      "raw_fill_bytes_per_hour": state.rawFillBytesPerHour.map { $0 as Any } ?? NSNull(),
