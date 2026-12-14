@@ -187,6 +187,25 @@ probe add nothing, which is property 5.
 - **Daemon down while awake** is unwatched, like sleep. What the disk did then
   is not on the curve; the floors see it.
 
+## Measured on stored rows
+
+`DiskReplayTests` replays stored `sys_5s` rows through the rules, a verdict
+each minute with no hold. Over this Mac's rows for 6 to 14 December 2026
+(133,547 rows, 11,465 minutes judged), with the floors unchanged at about
+4,400 minutes below 60 GiB:
+
+| Minutes at a level set by the forecast | `f7137b2` | this model |
+|---|---|---|
+| `critical` | 34, in 27 spells | 3, in 3 spells |
+| `low` | 439 | 24 |
+
+The three `critical` minutes are one minute each, at the three-hour line: 62
+and 61 GiB free falling 20 GiB an hour, and 27 GiB free falling 10, each after
+twenty minutes of unbroken fall. The drop in `low` is the cost named above. On
+10 December free space fell from 167 to 60 GiB over fourteen hours, unevenly;
+`f7137b2` called it `low` on and off from the start, and this model said nothing
+until the 60 GiB floor.
+
 ## Sentinel
 
 Sentinel classifies `fill_bytes_per_hour` itself, with the same horizons and
