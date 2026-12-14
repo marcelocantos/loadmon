@@ -844,30 +844,48 @@ are configurable (`rules.disk_burst`: `seconds`, `min_gib`).
 
 The hour's line is also held to sustained evidence (🎯T76): a release build
 writes for an hour, projects "full in 22 hours" for that hour, and has never
-filled a disk. The rate the level uses, and the rate `/v1/pressure` publishes as
-`fill_bytes_per_hour` (which Sentinel reads), is the slowest of the hour's
-line refitted at every 5 minutes back across the last 60 minutes and of a line
-through the last 15 minutes. It is high only when the disk has been filling at
-that pace throughout, so a burst of an hour or less leaves it near zero, and a
-real fill is published about an hour and a half after it starts; before an
-hour of history exists, a positive rate is not published at all. A fill fast
-enough to reach the `critical` horizon needs only 15 minutes, but every
-5-minute slice of those 15 must itself fall at that pace, and the slowest slice
-is the rate: a fall that stopped, or a cliff in one slice, is not a critical
-fill (a cliff of 30 GiB or more is the burst projection's to judge). This holds
-whether or not quiet history lies before the 15 minutes.
+filled a disk. One rule governs every disk verdict. Each evaluation, at its own
+real time, builds one view of the history on the observed clock (below), and
+the freshness check, every window, the slices, the floors, the hold and the
+published rate all read that view.
+
+The rate the level uses, and the rate `/v1/pressure` publishes as
+`fill_bytes_per_hour` (which Sentinel reads), exists only while the latest disk
+reading is fresh and the last 15 minutes were watched end to end: measured from
+their start, with no two readings more than 2 minutes apart. One reading after
+an outage is not enough. Within that:
+
+- **Critical.** Free space fell at a pace that fills the disk within 3 hours in
+  every 5-minute slice of the 15 minutes, in their first 2 minutes and in the 2
+  minutes up to the latest reading. The slowest of these is the rate. A fall
+  that stopped, a cliff in one slice (30 GiB or more is the burst projection's
+  to judge), or a fill younger than 15 minutes is not critical, whether or not
+  quiet history lies before it.
+- **Routine.** The slowest of the hour's line refitted at every 5 minutes back
+  across the last 60 minutes and of a line through the last 15 minutes. A
+  positive routine rate needs every one of those fits, so about an hour and a
+  half of history: a burst of an hour or less, from a cold start or not, leaves
+  it near zero, and a real fill is published an hour to an hour and a half
+  after it starts.
+- **Never above what the critical rule accepts.** A routine rate at the
+  critical pace that the slices did not confirm is cut to the slowest of them,
+  and withheld if it would still be critical.
 
 Every disk window is measured on observed time. A stretch of more than 2
 minutes with no sample at all (the Mac asleep, the daemon down) is closed up to
 one tick, so a fill that runs before and after a sleep keeps its forecast, and
-the 15 minutes after waking are judged like a cold start. A disk reading more
-than 2 minutes older than the evaluation (the volume probe failing while the
-sampler runs on) is stale: no fill rate, raw rate or burst is published from it,
-while the free-space floors still use the last reading, and the disk is
-reported `stale` rather than `ok` (section 13.4).
+the 15 minutes after waking are judged as a cold start would be. The daemon also trims its
+history on that clock, so a sleep does not age it out, and keeps the newest
+disk reading whatever its age. The time after the last sample is never closed
+up: a reading more than 2 minutes older than the evaluation (the probe failing,
+or the sampler stopped) is stale. No fill rate, raw rate or burst is published
+from it. The free-space floors still use the last reading, and a disk that
+would read `ok` is reported `stale` (section 13.4). `/v1/pressure` and
+`/v1/overview` are evaluated at the time of the request with the fold's hold,
+so a `low` the fold holds is the `low` they report.
 
 The raw fit is `raw_fill_bytes_per_hour`. A `low` the forecast set holds for 30
-minutes after the forecast clears, so a fill at the 24-hour line does not flap.
+minutes of observed time after the forecast clears, so a fill at the 24-hour line does not flap.
 (`RuleConfig.diskSustainSeconds`, `diskFastSustainSeconds`,
 `diskSustainStepSeconds`, `diskGapSeconds` and `diskClearSeconds`; not yet in
 `config.json`.)

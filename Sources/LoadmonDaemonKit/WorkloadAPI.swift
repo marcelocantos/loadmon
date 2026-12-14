@@ -487,7 +487,7 @@ extension DaemonAPI {
         } else {
             let system = daemon.systemTotals(since: now - seconds)
             let usedCores = system.coreSeconds / seconds
-            let state = daemon.detector.pressure
+            let state = daemon.detector.pressure(at: now)
             var averages = [Double](repeating: 0, count: 3)
             machine = MachineLoad(
                 seconds: seconds, ncpu: daemon.ncpu, ramBytes: Double(ProcessInfo.processInfo.physicalMemory),

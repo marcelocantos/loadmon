@@ -78,7 +78,7 @@ public struct DaemonAPI {
         case "/v1/ui/status":
             return status(query: query, snap: snap, now: now)
         case "/v1/pressure":
-            return pressure()
+            return pressure(now: now)
         case "/v1/peers":
             return LoadmonAPI.jsonOK(["peers": (peers?.states() ?? []).map { $0.json() }])
         case "/v1/directories", "/v1/directories/growth", "/v1/directories/problems":

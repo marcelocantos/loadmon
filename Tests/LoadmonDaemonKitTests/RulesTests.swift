@@ -223,8 +223,8 @@ private func rules(_ evaluation: Evaluation, _ key: String?) -> [RuleName] {
 }
 
 @Test func diskStateProjectsAFullDisk() {
-    // 100 GiB free, falling 10 GiB an hour: full in 10 hours, under the 24-hour line.
-    let points = samples(3600) { ts in UInt64(110 * Double(gib) - (ts - (now - 3600)) / 3600 * 10 * Double(gib)) }
+    // 100 GiB free, falling 10 GiB an hour for two hours: full in 10 hours, under the 24-hour line.
+    let points = samples(7200) { ts in UInt64((100 + (now - ts) / 3600 * 10) * Double(gib)) }
     let state = Rules.systemState(input(samples: points, folds: [], kinds: [:]))
     #expect(state.disk == .low)
     #expect(abs((state.hoursToFull ?? 0) - 10) < 0.2)
@@ -820,4 +820,75 @@ private func state(_ points: [SysPoint], at: Double = now, rules: RuleConfig = R
     #expect(released.disk == .ok)
     #expect(released.diskReport == "stale")
     #expect(released.level == .ok)
+}
+
+// MARK: Review of 39721ae (🎯T76): one reproduction per finding.
+
+@Test func reviewARoutineRateNeverExceedsWhatTheCriticalRuleAccepts() {
+    // Two hours at 130 GiB an hour from 500 GiB, then five flat minutes. 39721ae published about
+    // 111 GiB/h here (critical); the last slice says the fill has stopped.
+    func fill(lastSlice: Double) -> (Double) -> Double {
+        { ts in
+            let start = now - 7500
+            let fillEnd = now - 300
+            let filled = min(max(ts - start, 0), fillEnd - start) / 3600 * 130
+            return 500 - filled - max(ts - fillEnd, 0) / 3600 * lastSlice
+        }
+    }
+    let flat = state(stretches([-9000...0], freeAt: fill(lastSlice: 0)))
+    #expect(flat.disk != .critical)
+    #expect((flat.fillBytesPerHour ?? 0) < 5 * Double(gib), "published \((flat.fillBytesPerHour ?? 0) / Double(gib)) GiB/h")
+    // The last slice at 60 GiB an hour: 39721ae published about 127 GiB/h.
+    let slower = state(stretches([-9000...0], freeAt: fill(lastSlice: 60)))
+    #expect((slower.fillBytesPerHour ?? 0) <= 61 * Double(gib), "published \((slower.fillBytesPerHour ?? 0) / Double(gib)) GiB/h")
+    #expect(slower.disk != .critical)
+    // A fill that holds through every slice is still critical, at its own pace.
+    let held = state(stretches([-9000...0], freeAt: fill(lastSlice: 130)))
+    #expect(held.disk == .critical)
+    #expect(abs((held.fillBytesPerHour ?? 0) - 130 * Double(gib)) < 5 * Double(gib))
+}
+
+@Test func reviewCriticalNeedsTheWholeFastWindow() {
+    // 200 GiB an hour from 300 GiB. 39721ae was critical from 755 s after a cold start.
+    let pace = { (from: Double) in { (ts: Double) -> Double in 300 - max(ts - from, 0) / 3600 * 200 } }
+    for history in [755.0, 800, 890] {
+        #expect(state(stretches([-history...0], freeAt: pace(now - history))).disk != .critical, "cold \(Int(history)) s")
+    }
+    #expect(state(stretches([-900...0], freeAt: pace(now - 900))).disk == .critical)
+    // 750 s after waking from an hour's sleep, with quiet history before it.
+    let wake = -750.0
+    let woke = stretches([(wake - 3600 - 7200)...(wake - 3600), wake...0]) { ts in
+        ts < now + wake ? 300 : 300 - (ts - (now + wake)) / 3600 * 200
+    }
+    #expect(state(woke).disk != .critical, "750 s after waking")
+    // A fill that stopped at 755 s is not critical at 900 s.
+    let stopped = stretches([-900...0]) { ts in 300 - min(max(ts - (now - 900), 0), 755) / 3600 * 200 }
+    #expect(state(stopped).disk != .critical)
+}
+
+@Test func reviewOneFreshReadingAfterAnOutageDoesNotResurrectAForecast() {
+    // Twenty minutes at 200 GiB an hour, ten minutes of failed probes while sampling went on,
+    // then one reading, unchanged. 39721ae published about 83 GiB/h, critical.
+    let fill = { (ts: Double) -> Double in 300 - min(max(ts - (now - 1800 - 600), 0), 1200) / 3600 * 200 }
+    let points = stretches([-2400...0], freeAt: fill, measured: { $0 <= now - 600 || $0 == now })
+    let reading = state(points)
+    #expect(reading.diskProbe == .fresh)
+    #expect(reading.disk != .critical)
+    #expect(reading.fillBytesPerHour == nil)
+}
+
+@Test func reviewAColdOneHourBuildDoesNotRaiseLow() {
+    // History starts with the build: an hour at 25 GiB an hour from 400 GiB, then nothing. 39721ae
+    // published 25 GiB/h (full in 15 h) as the build stopped.
+    for after in [0.0, 300, 900, 1800, 3600] {
+        let points = stretches([(-3600 - after)...0]) { ts in
+            400 - min(max(ts - (now - 3600 - after), 0), 3600) / 3600 * 25
+        }
+        let reading = state(points)
+        #expect(reading.disk == .ok, "\(Int(after)) s after the build")
+        #expect(reading.hoursToFull.map { $0 >= 24 } ?? true, "\(Int(after)) s after the build")
+    }
+    // A cold fill that goes on is raised once the whole sustain evidence exists.
+    let ongoing = stretches([-5400...0]) { ts in 400 - (ts - (now - 5400)) / 3600 * 25 }
+    #expect(state(ongoing).disk == .low)
 }

@@ -311,8 +311,9 @@ public final class Daemon: @unchecked Sendable {
         history = recent.map { sample in
             GraphPoint(ts: Double(sample.ts), values: Daemon.graphValues(sample, total: volumeTotal))
         }
-        let ruleHorizon = now - config.rules.longestWindow
-        detector.seed(recent.filter { Double($0.ts) >= ruleHorizon }.map { sample in
+        // The detector trims on the observed clock, so a sleep inside the window keeps the
+        // history before it (🎯T76).
+        detector.seed(recent.map { sample in
             // Older rows used zero for both a failed probe and a full disk.
             SysPoint(ts: Double(sample.ts), cpu: sample.cpu, mem: sample.mem, memPressure: sample.memPressure,
                      swapBytes: sample.swapBytes, diskFreeBytes: sample.diskFreeBytes, diskMeasured: sample.diskFreeBytes > 0)
@@ -1064,7 +1065,7 @@ public final class Daemon: @unchecked Sendable {
         if ledger.config != config.attribution { ledger.config = config.attribution }
         ledgerLock.unlock()
         stateLock.lock()
-        published.level = detector.pressure.level
+        published.level = detector.pressure(at: now).level
         published.incidentsOpen = detector.openCount
         published.configError = configFile.error
         let hints = detector.hintCounts

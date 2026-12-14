@@ -36,10 +36,10 @@ extension DaemonAPI {
             "generated_at": now,
             "window": window,
             "health": healthJSON(snap, now: now),
-            "pressure": pressureJSON(),
+            "pressure": pressureJSON(now: now),
             "workloads": overviewWorkloads(computed, window: window, now: now, accounting: accounting),
             "incidents": overviewIncidents(),
-            "disk": overviewDisk(accounting: accounting, censusBase: censusBase),
+            "disk": overviewDisk(accounting: accounting, censusBase: censusBase, now: now),
             "coverage": overviewCoverage(window: window, now: now),
         ])
     }
@@ -113,9 +113,9 @@ extension DaemonAPI {
         ]
     }
 
-    private func overviewDisk(accounting: FreeAccounting?, censusBase: String) -> [String: Any] {
+    private func overviewDisk(accounting: FreeAccounting?, censusBase: String, now: Double) -> [String: Any] {
         var out: [String: Any] = [:]
-        let state = daemon.detector.pressure
+        let state = daemon.detector.pressure(at: now)
         out["state"] = state.diskReport
         out["probe"] = state.diskProbe.rawValue
         out["reading_age_seconds"] = state.diskReadingAgeSeconds.map { $0 as Any } ?? NSNull()

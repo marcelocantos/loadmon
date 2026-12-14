@@ -156,7 +156,7 @@ extension DaemonAPI {
             "fresh": stale == nil, "stale_reason": stale.map { $0 as Any } ?? NSNull(),
             "launchd_state": launchd != nil ? "caller_bootstrap_domain" : (query["services"] == nil ? "not_requested" : "unavailable"),
             "schedule_coverage": schedules.map { $0.coverage as Any } ?? NSNull(),
-            "machine_pressure": pressureJSON(),
+            "machine_pressure": pressureJSON(now: now),
             "checked_processes": snap.processes.count, "unresolved_executable_paths": withoutPath,
             "coverage": [
                 "checked_processes": snap.processes.count,

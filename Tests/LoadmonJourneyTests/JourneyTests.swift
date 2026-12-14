@@ -14,13 +14,40 @@ private let enabled = ProcessInfo.processInfo.environment["LOADMON_JOURNEY"] == 
 /// journeys running at once must not share a workload.
 private func threadID(_ n: Int) -> String { String(format: "00000000-0000-4000-8000-%012d", n) }
 
-private func binary(_ name: String) -> URL {
+private func builtBinary(_ name: String) -> URL {
     for bundle in Bundle.allBundles where bundle.bundlePath.hasSuffix(".xctest") {
         let candidate = bundle.bundleURL.deletingLastPathComponent().appendingPathComponent(name)
         if FileManager.default.isExecutableFile(atPath: candidate.path) { return candidate }
     }
     let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
     return repo.appendingPathComponent(".build/debug/\(name)")
+}
+
+/// Where the journeys' helper binaries run from, and their working directory: a directory on
+/// the internal disk (`$TMPDIR`), whatever volume the checkout is on. A freshly built binary
+/// run from, or working in, a removable volume (an external worktree) raises a macOS privacy
+/// prompt that nobody answers, and the journey stalls until it times out.
+private let stagedBinaries: URL = {
+    let directory = FileManager.default.temporaryDirectory
+        .appendingPathComponent("loadmon-journey-bin-\(getpid())", isDirectory: true)
+    try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    return directory
+}()
+private let stagingLock = NSLock()
+
+private func binary(_ name: String) -> URL {
+    stagingLock.lock()
+    defer { stagingLock.unlock() }
+    let staged = stagedBinaries.appendingPathComponent(name)
+    if !FileManager.default.fileExists(atPath: staged.path) {
+        do {
+            try FileManager.default.copyItem(at: builtBinary(name), to: staged)
+        } catch {
+            Issue.record("could not stage \(name) on the internal disk: \(error)")
+            return builtBinary(name)
+        }
+    }
+    return staged
 }
 
 private func freePort() -> UInt16 {
@@ -121,6 +148,7 @@ private final class Journey {
     func start(walk: URL? = nil) throws {
         let process = Process()
         process.executableURL = binary("loadmon-api")
+        process.currentDirectoryURL = root
         process.arguments = ["--addr", "127.0.0.1:\(port)", "--data-dir", root.path]
             + (walk.map { ["--disk-walk-root", $0.path, "--census-request-gap", "0"] } ?? ["--no-disk-walk"])
         process.standardOutput = FileHandle.nullDevice
@@ -171,6 +199,7 @@ private final class Journey {
     func ctl(_ arguments: [String], environment: [String: String] = [:]) throws -> (status: Int32, output: String) {
         let process = Process()
         process.executableURL = binary("loadmonctl")
+        process.currentDirectoryURL = stagedBinaries
         process.arguments = ["--addr", "127.0.0.1:\(port)"] + arguments
         process.environment = ProcessInfo.processInfo.environment.merging(environment) { $1 }
         let pipe = Pipe()
@@ -246,7 +275,7 @@ private func burn(_ arguments: [String], environment: [String: String], in direc
     let process = Process()
     process.executableURL = binary("loadmon-burn")
     process.arguments = arguments
-    if let directory { process.currentDirectoryURL = directory }
+    process.currentDirectoryURL = directory ?? stagedBinaries
     process.environment = ProcessInfo.processInfo.environment.merging(environment) { $1 }
     process.standardOutput = FileHandle.nullDevice
     try process.run()
@@ -1052,6 +1081,7 @@ func journeyExecutableEvidenceNamesKegRootAndFileGenerationChange() throws {
         let process = Process()
         process.executableURL = executable
         process.arguments = arguments
+        process.currentDirectoryURL = stagedBinaries
         process.standardOutput = FileHandle.nullDevice
         try process.run()
         return process
