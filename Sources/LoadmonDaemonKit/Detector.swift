@@ -625,6 +625,14 @@ public final class Detector: @unchecked Sendable {
         return Rules.systemState(input)
     }
 
+    /// The disk level the folds hold: what de-duplicates hints and census requests (🎯T76). It
+    /// is not published; readers get `pressure(at:)`.
+    var heldDisk: SystemState.Disk? {
+        lock.lock()
+        defer { lock.unlock() }
+        return diskLevel
+    }
+
     /// Hints to Sentinel that went through, and those dropped.
     public var hintCounts: (sent: Int, dropped: Int) { hints.counts }
 

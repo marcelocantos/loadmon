@@ -165,7 +165,9 @@ public final class Daemon: @unchecked Sendable {
     private let resolver: ProjectResolver
     static let seededKey = "profiles_seeded_until"
 
-    public init(options: DaemonOptions) throws {
+    /// `startedAt` is the wall clock at start, which decides how much stored history is seeded;
+    /// tests that restart a daemon at a made-up time pass it.
+    public init(options: DaemonOptions, startedAt: Double? = nil) throws {
         self.options = options
         try FileManager.default.createDirectory(atPath: options.dataDirectory, withIntermediateDirectories: true)
         let leasePath = options.databasePath + ".writer.lock"
@@ -225,7 +227,7 @@ public final class Daemon: @unchecked Sendable {
         let client = options.probeSocket.map { RootProbeClient(socketPath: $0) }
         probeClient = client
         probe = ProbedProcessSource(local: kernelProbe, client: client)
-        let now = Date().timeIntervalSince1970
+        let now = startedAt ?? Date().timeIntervalSince1970
         let database = self.database
         let dbQueue = DispatchQueue(label: "com.marcelocantos.loadmon.db")
         self.dbQueue = dbQueue

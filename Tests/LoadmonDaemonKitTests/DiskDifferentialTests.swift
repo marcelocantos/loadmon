@@ -21,7 +21,7 @@ private let start = 1_800_000_000.0
 private let tick = 5.0
 
 /// SplitMix64: deterministic, replayable from the seed a failure prints.
-private struct Random {
+struct Random {
     var state: UInt64
 
     mutating func next() -> UInt64 {
@@ -133,9 +133,9 @@ struct DiskComparison {
     /// level then is the one already counted at the sample before.
     private mutating func compare(_ points: [SysPoint], _ reference: [Reference014.Point], now: Double, judged: Double,
                                   lastRead: Double, rules: RuleConfig, count: Bool) {
-        // Both see what a detector would hold: a little more than either looks back over,
-        // and always the last reading.
-        let horizon = min(judged - 2 * 3600 - 600, lastRead)
+        // Both see what 0.14.0's detector held: nothing more than its longest window and two
+        // folds older than its last sample. A reading older than that is gone.
+        let horizon = judged - Reference014.longestWindow - 2 * Reference014.foldSeconds
         let held = Array(points.drop { $0.ts < horizon })
         let state = Rules.systemState(RuleInput(now: now, samples: held, folds: [], kinds: [:], drivers: [:], ncpu: 16,
                                                 ramBytes: 128 << 30, tickSeconds: tick, rules: rules))
