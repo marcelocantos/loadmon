@@ -40,9 +40,9 @@ public final class Detector: @unchecked Sendable {
     public var readOffenderArguments: @Sendable (Int32) -> ProcessArguments? = { KernelProbe.argumentList(pid: $0) }
     /// The disk level at the last evaluation; a change is a hint to Sentinel.
     private var diskLevel: SystemState.Disk?
-    /// Since when the forecast alone (floors and projections) has read `ok`, if it does. A level
-    /// the forecast raised is held until this is `diskClearSeconds` old (🎯T76).
-    private var diskClearSince: Double?
+    /// How long the forecast alone (floors and projections) has read `ok`, in watched time, if
+    /// it does. A level that clears is held until this reaches `diskClearSeconds` (🎯T76).
+    private var diskClear: DiskClear?
     /// Called, outside the lock, when the disk level rises to `low` or `critical`: the daemon
     /// starts a fresh census then, so the facts behind the alert are current (🎯T11).
     private var diskWorse: (@Sendable (SystemState.Disk) -> Void)?
@@ -143,12 +143,12 @@ public final class Detector: @unchecked Sendable {
         lock.unlock()
     }
 
-    /// Drops samples older than `keep` on the observed clock, so a sleep does not age history
-    /// out, and keeps the newest disk reading whatever its age, so a floor it shows survives a
-    /// probe that stopped answering (🎯T76). Call with `lock` held.
+    /// Drops samples more than `keep` of watching old, so a sleep does not age history out, and
+    /// keeps the newest disk reading whatever its age, so a floor it shows survives a probe
+    /// that stopped answering (🎯T76). Call with `lock` held.
     private func evict(keep: Double, rules: RuleConfig) {
         guard let first = samples.first, let last = samples.last, last.ts - first.ts > keep else { return }
-        let times = Rules.observedTimes(samples, gap: rules.diskGapSeconds, tickSeconds: tickSeconds)
+        let times = DiskForecast.watchedTimes(samples, gap: rules.diskGapSeconds)
         guard let newest = times.last, let oldest = times.first, newest - oldest > keep else { return }
         let lastDisk = samples.lastIndex { $0.diskMeasured }
         let drop = times.prefix { newest - $0 > keep }.count
@@ -158,9 +158,11 @@ public final class Detector: @unchecked Sendable {
         samples = kept
     }
 
-    public func record(_ sample: SysSample, diskMeasured: Bool = true) {
+    /// `awake`: the sampler proved the Mac awake since the sample before (see `SysPoint.awake`).
+    public func record(_ sample: SysSample, awake: Bool = false) {
         let point = SysPoint(ts: Double(sample.ts), cpu: sample.cpu, mem: sample.mem, memPressure: sample.memPressure,
-                             swapBytes: sample.swapBytes, diskFreeBytes: sample.diskFreeBytes, diskMeasured: diskMeasured)
+                             swapBytes: sample.swapBytes, diskFreeBytes: sample.diskFreeBytes,
+                             diskMeasured: sample.diskMeasured, awake: awake)
         let keep = configFile.config.rules.longestWindow + 2 * Double(configFile.config.foldSeconds)
         lock.lock()
         samples.append(point)
@@ -304,7 +306,7 @@ public final class Detector: @unchecked Sendable {
                               ncpu: ncpu, ramBytes: ramBytes, tickSeconds: tickSeconds, rules: config.rules,
                               scope: config.scope, dev: config.dev, levelSince: levelSince,
                               profiles: views, profileConfig: pc, alerts: alerts,
-                              previousDisk: diskLevel, diskClearSince: diskClearSince)
+                              previousDisk: diskLevel, diskClear: diskClear)
         var evaluation = Rules.evaluate(input)
         let memory = memoryRule(rules: config.rules, scope: config.scope, dev: config.dev)
         mergeMemory(memory, into: &evaluation)
@@ -320,17 +322,17 @@ public final class Detector: @unchecked Sendable {
         noteQuiet(evaluation.quiet, now: now)
         var toSentinel: [SentinelHint] = []
         var worse: SystemState.Disk?
-        if let previous = diskLevel, previous != evaluation.system.disk {
-            toSentinel.append(SentinelHint(kind: .diskLevel, id: evaluation.system.disk.rawValue))
-            if evaluation.system.disk == .critical || (evaluation.system.disk == .low && previous == .ok) {
-                worse = evaluation.system.disk
+        // A fold for a moment nobody was watching (closed after a sleep) carries the level
+        // through: no change, no hint, and the hold does not move.
+        if evaluation.system.diskWatched {
+            if let previous = diskLevel, previous != evaluation.system.disk {
+                toSentinel.append(SentinelHint(kind: .diskLevel, id: evaluation.system.disk.rawValue))
+                if evaluation.system.disk == .critical || (evaluation.system.disk == .low && previous == .ok) {
+                    worse = evaluation.system.disk
+                }
             }
-        }
-        diskLevel = evaluation.system.disk
-        if evaluation.system.diskUnheld == .ok {
-            diskClearSince = diskClearSince ?? now
-        } else {
-            diskClearSince = nil
+            diskLevel = evaluation.system.disk
+            diskClear = evaluation.system.diskClear
         }
         system = evaluation.system
         if evaluation.system.level == .ok {
@@ -592,7 +594,7 @@ public final class Detector: @unchecked Sendable {
         guard let last = samples.last else { return system }
         let input = RuleInput(now: max(now, last.ts), samples: samples, folds: [], kinds: [:], drivers: [:], ncpu: ncpu,
                               ramBytes: ramBytes, tickSeconds: tickSeconds, rules: config.rules, dev: config.dev,
-                              previousDisk: diskLevel, diskClearSince: diskClearSince)
+                              previousDisk: diskLevel, diskClear: diskClear)
         return Rules.systemState(input)
     }
 

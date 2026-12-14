@@ -18,6 +18,10 @@ public enum Defaults {
     public static let detailNetPercent = 50.0
     /// No committed capture index for this many write batches means the writer is broken.
     public static let staleFolds: Int64 = 2
+    /// The continuous clock may lead the awake clock by this much between two samples before
+    /// the interval counts as slept: the two are read a moment apart and tick at slightly
+    /// different rates.
+    public static let awakeSlackNanoseconds: UInt64 = 2_000_000_000
 }
 
 /// The system figures of the latest tick, and what they were measured on.
@@ -152,6 +156,11 @@ public final class Daemon: @unchecked Sendable {
     /// The reading's clock at the last tick the ledger took; it differs from `previous` after
     /// ticks the process list was blocked for.
     private var ledgerMono: UInt64?
+    /// The clocks at the last sample the detector was given, to prove the next one's interval
+    /// awake. Nil until this process has recorded one.
+    private var sampledClocks: (mono: UInt64, uptime: UInt64)?
+    /// The last free-space reading and usage, carried into samples whose probe failed.
+    private var lastVolumeReading: VolumeSpace?
     /// Bounds the process reads (🎯T31). The sampler thread alone uses it.
     let processWatch = ProcessListWatch()
     private var previousCPU: (busy: UInt32, total: UInt32)?
@@ -314,9 +323,11 @@ public final class Daemon: @unchecked Sendable {
         // The detector trims on the observed clock, so a sleep inside the window keeps the
         // history before it (🎯T76).
         detector.seed(recent.map { sample in
-            // Older rows used zero for both a failed probe and a full disk.
+            // Rows from before 🎯T76 used zero for both a failed probe and a full disk; later
+            // ones mark a failed probe.
             SysPoint(ts: Double(sample.ts), cpu: sample.cpu, mem: sample.mem, memPressure: sample.memPressure,
-                     swapBytes: sample.swapBytes, diskFreeBytes: sample.diskFreeBytes, diskMeasured: sample.diskFreeBytes > 0)
+                     swapBytes: sample.swapBytes, diskFreeBytes: sample.diskFreeBytes,
+                     diskMeasured: sample.diskMeasured && sample.diskFreeBytes > 0)
         })
     }
 
@@ -774,6 +785,8 @@ public final class Daemon: @unchecked Sendable {
         let memory = HostProbe.memory()
         let volume = readVolume(options.home)
         if let volume { volumeTotal = volume.totalBytes }
+        let carried = lastVolumeReading
+        if let volume { lastVolumeReading = volume }
 
         let detail = updateDetail(now: now, netPercent: netPercent)
         var netByPid: [Int32: UInt64]?
@@ -804,7 +817,6 @@ public final class Daemon: @unchecked Sendable {
         previous = reading
         if reading.cpuMeasured { previousCPU = (reading.cpuBusy, reading.cpuTotal) }
 
-        let lastVolume = volume == nil ? snapshot().tick?.sample : nil
         stateLock.lock()
         let occupancy = driveOccupancy
         stateLock.unlock()
@@ -818,14 +830,15 @@ public final class Daemon: @unchecked Sendable {
             memPressure: memory.pressure,
             swapBytes: memory.swapUsed,
             swapAllocatedBytes: memory.swapAllocated,
-            diskFreeBytes: volume?.freeBytes ?? lastVolume?.diskFreeBytes ?? 0,
-            diskUsed: volume?.usedPercent ?? lastVolume?.diskUsed ?? 0,
+            diskFreeBytes: volume?.freeBytes ?? carried?.freeBytes ?? 0,
+            diskUsed: volume?.usedPercent ?? carried?.usedPercent ?? 0,
             netBytes: UInt64(netBytes),
             diskBytes: diskBytes,
             externalDiskIO: Self.externalDiskIO(current: reading.externalDiskServiceTime,
                                                 previous: prior.externalDiskServiceTime, wall: wall),
             internalDiskUsed: occupancy.internalPercent,
-            externalDiskUsed: occupancy.externalPercent
+            externalDiskUsed: occupancy.externalPercent,
+            diskMeasured: volume != nil
         )
         let systemTick = SystemTick(
             sample: sample,
@@ -869,10 +882,23 @@ public final class Daemon: @unchecked Sendable {
         }
         stateLock.unlock()
 
-        // The stored system row requires a disk reading. Keep live counters and process
-        // history, but don't write a system row whose free space was not measured.
-        if volume != nil { appendCapture(sample.capturePayload(), to: systemCapture) }
-        detector.record(sample, diskMeasured: volume != nil)
+        // A sample whose probe failed is stored too, marked, with the last reading carried
+        // forward: after a restart it is still "watching, no reading", not a hole that reads as
+        // sleep (🎯T76). With no reading yet to carry there is nothing true to store.
+        if volume != nil || carried != nil { appendCapture(sample.capturePayload(), to: systemCapture) }
+        // Awake for the whole interval since the last sample: the awake clock kept up with the
+        // continuous one. A starved sampler is late, not asleep.
+        var awake = false
+        if let uptime = reading.uptime {
+            if let last = sampledClocks, reading.mono >= last.mono, uptime >= last.uptime {
+                let slept = (reading.mono - last.mono) - min(reading.mono - last.mono, uptime - last.uptime)
+                awake = slept < Defaults.awakeSlackNanoseconds
+            }
+            sampledClocks = (reading.mono, uptime)
+        } else {
+            sampledClocks = nil
+        }
+        detector.record(sample, awake: awake)
         // Before the fold: a runaway opens on this sample, not at the next minute. While the
         // process list is blocked there is no process to name, so the rule waits for the next list.
         if let result {

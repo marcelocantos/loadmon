@@ -17,21 +17,26 @@ public struct RuleConfig: Equatable, Sendable {
     public var diskCriticalGiB: Double = 25
     public var diskProjectionSeconds: Double = 3600
     public var diskLowHoursToFull: Double = 24
-    /// A fill must hold this long before it sets `low` or is published as the fill rate: the
-    /// hour's line is re-fitted at every step back across this window, and the slowest fit
-    /// counts. A release build that writes for an hour projects a fast line for an hour, and
-    /// has never filled a disk; one that is still filling two hours in is a fill (🎯T76).
+    /// The disk forecast's three scales (🎯T76, docs/disk-forecast.md). Every rate is the slowest
+    /// pace over stretches of a grain, back until one ends at least as long ago as the fall must
+    /// have lasted.
+    ///
+    /// Long: stretches of `diskProjectionSeconds`, lasting `diskSustainSeconds` (and a gap, so
+    /// a fall of exactly that long never counts). A release build that writes for an hour has
+    /// never filled a disk; one still filling two hours in is a fill.
     public var diskSustainSeconds: Double = 3600
+    /// Fast: stretches of `diskSustainStepSeconds`, lasting `diskFastSustainSeconds`. A fill
+    /// fast enough to reach `diskCriticalHoursToFull` needs only this much evidence: at that
+    /// pace an hour's wait is an hour in which the disk fills.
     public var diskSustainStepSeconds: Double = 300
-    /// A fill fast enough to reach `diskCriticalHoursToFull` needs only this much evidence: at
-    /// that pace an hour's wait is an hour in which the disk fills.
     public var diskFastSustainSeconds: Double = 900
-    /// A stretch longer than this with no sample at all (the Mac asleep, loadmon down) is closed
-    /// up when disk windows are measured, and a disk reading this much older than the evaluation
-    /// is stale: the disk is forecast only from evidence that reaches the present.
+    /// Samples further apart than this are not continuous watching: the time between is
+    /// unwatched (asleep, loadmon down) unless the sampler proved the Mac awake. A disk reading
+    /// older than this is stale. It is also the grain of the present, the forecast's finest
+    /// scale, and how far short of its grain a stretch may start.
     public var diskGapSeconds: Double = 120
-    /// A level that rose to `low` on the forecast stays `low` until the forecast has been clear
-    /// this long, so a fill hovering at the 24 h line does not flap the level, the census request
+    /// A level that clears stays `low` until the forecast has been clear this long, in watched
+    /// time, so a fill hovering at the 24 h line does not flap the level, the census request
     /// and Sentinel's hint with it.
     public var diskClearSeconds: Double = 1800
     public var diskCriticalHoursToFull: Double = 3
@@ -64,7 +69,7 @@ public struct RuleConfig: Equatable, Sendable {
 
     /// The longest window any rule looks back over, so history can be trimmed to it.
     public var longestWindow: Double {
-        [cpuBusySeconds, memWarnSeconds, diskProjectionSeconds + diskSustainSeconds, orphanIdleSeconds, runawaySeconds,
+        [cpuBusySeconds, memWarnSeconds, diskProjectionSeconds + diskSustainSeconds + diskGapSeconds, orphanIdleSeconds, runawaySeconds,
          memGrowthSeconds, diskWriterSeconds, unattributedSeconds].max() ?? runawaySeconds
     }
 }

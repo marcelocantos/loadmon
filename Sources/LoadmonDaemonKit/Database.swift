@@ -19,6 +19,9 @@ public struct SysSample: Equatable, Sendable {
     /// The swap files' size (`vm.swapusage` total). Nil in rows from before schema 7.
     public var swapAllocatedBytes: UInt64?
     public var diskFreeBytes: UInt64
+    /// False when the volume probe did not answer on this sample: `diskFreeBytes` and `diskUsed`
+    /// are then the last reading carried forward, not a reading (🎯T76).
+    public var diskMeasured: Bool
     public var diskUsed: Double
     public var netBytes: UInt64
     public var diskBytes: UInt64
@@ -26,7 +29,8 @@ public struct SysSample: Equatable, Sendable {
     public init(ts: Int64, cpu: Double, gpu: Double, net: Double, diskIO: Double, mem: Double, memPressure: Int,
                 swapBytes: UInt64, swapAllocatedBytes: UInt64? = nil, diskFreeBytes: UInt64, diskUsed: Double,
                 netBytes: UInt64, diskBytes: UInt64, externalDiskIO: Double? = nil,
-                internalDiskUsed: Double? = nil, externalDiskUsed: Double? = nil) {
+                internalDiskUsed: Double? = nil, externalDiskUsed: Double? = nil, diskMeasured: Bool = true) {
+        self.diskMeasured = diskMeasured
         self.ts = ts
         self.cpu = cpu
         self.gpu = gpu
@@ -44,6 +48,18 @@ public struct SysSample: Equatable, Sendable {
         self.netBytes = netBytes
         self.diskBytes = diskBytes
     }
+}
+
+/// `sys_5s.storage_writable_space`: what a stored system row means. The column began as a flag
+/// for the storage figures (schema 12) and is the row's format. A failed volume probe is a
+/// value here, not a new column, so a build from before 🎯T76 still opens the database: it reads
+/// such a row as one without storage figures.
+enum SysRowFormat {
+    /// Storage figures from before schema 12, which counted APFS reservations as occupied.
+    static let legacy: Int64 = 0
+    static let current: Int64 = 1
+    /// Current figures, and the volume probe did not answer: free space is carried forward.
+    static let diskUnmeasured: Int64 = 2
 }
 
 public struct StoredProc: Equatable, Sendable {
@@ -213,7 +229,7 @@ public final class Database: @unchecked Sendable {
                 INSERT INTO sys_5s (ts, cpu, gpu, net, disk_io, mem, mem_pressure, swap_bytes, disk_free_bytes, net_bytes, disk_bytes,
                                     swap_allocated_bytes, external_disk_io, internal_disk_used, external_disk_used,
                                     storage_writable_space)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (ts) DO UPDATE SET
                     cpu = excluded.cpu, gpu = excluded.gpu, net = excluded.net, disk_io = excluded.disk_io,
                     mem = excluded.mem, mem_pressure = excluded.mem_pressure, swap_bytes = excluded.swap_bytes,
@@ -227,7 +243,8 @@ public final class Database: @unchecked Sendable {
                  .double(sample.mem), .int(sample.memPressure), .int(sample.swapBytes), .int(sample.diskFreeBytes),
                  .int(sample.netBytes), .int(sample.diskBytes), sample.swapAllocatedBytes.map { .int($0) } ?? .null,
                  sample.externalDiskIO.map { .double($0) } ?? .null,
-                 sample.internalDiskUsed.map { .double($0) } ?? .null, sample.externalDiskUsed.map { .double($0) } ?? .null]
+                 sample.internalDiskUsed.map { .double($0) } ?? .null, sample.externalDiskUsed.map { .double($0) } ?? .null,
+                 .int(sample.diskMeasured ? SysRowFormat.current : SysRowFormat.diskUnmeasured)]
             )
             rows += 1
         }
@@ -803,9 +820,9 @@ public final class Database: @unchecked Sendable {
             try db.run(
                 """
                 SELECT ts, disk_free_bytes, swap_bytes, swap_allocated_bytes FROM sys_5s
-                WHERE ts >= ? AND disk_free_bytes > 0 ORDER BY ts LIMIT 1
+                WHERE ts >= ? AND disk_free_bytes > 0 AND storage_writable_space != ? ORDER BY ts LIMIT 1
                 """,
-                [.int(ts)]
+                [.int(ts), .int(SysRowFormat.diskUnmeasured)]
             ) { row in
                 out = WindowStart(ts: row.int(0), freeBytes: UInt64(max(0, row.int(1))), swapUsedBytes: UInt64(max(0, row.int(2))),
                                   swapAllocatedBytes: row.isNull(3) ? nil : UInt64(max(0, row.int(3))))
@@ -1202,8 +1219,9 @@ public final class Database: @unchecked Sendable {
             diskFreeBytes: UInt64(max(0, row.int(8))), diskUsed: 0, netBytes: UInt64(max(0, row.int(9))),
             diskBytes: UInt64(max(0, row.int(10))),
             externalDiskIO: row.isNull(12) ? nil : row.double(12),
-            internalDiskUsed: row.int(15) == 1 && !row.isNull(13) ? row.double(13) : nil,
-            externalDiskUsed: row.int(15) == 1 && !row.isNull(14) ? row.double(14) : nil
+            internalDiskUsed: row.int(15) != SysRowFormat.legacy && !row.isNull(13) ? row.double(13) : nil,
+            externalDiskUsed: row.int(15) != SysRowFormat.legacy && !row.isNull(14) ? row.double(14) : nil,
+            diskMeasured: row.int(15) != SysRowFormat.diskUnmeasured
         )
     }
 }

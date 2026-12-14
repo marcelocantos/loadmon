@@ -143,6 +143,7 @@ extension SysSample {
         var payload = Data(capacity: 17 * MemoryLayout<UInt64>.size)
         var mask: UInt64 = 0
         for (index, value) in optional.enumerated() where value != nil { mask |= 1 << index }
+        if !diskMeasured { mask |= SysSample.diskUnmeasuredBit }
         for value in [UInt64(bitPattern: ts), cpu.bitPattern, gpu.bitPattern, net.bitPattern, diskIO.bitPattern,
                       mem.bitPattern, UInt64(bitPattern: Int64(memPressure)), swapBytes, diskFreeBytes,
                       diskUsed.bitPattern, netBytes, diskBytes, mask] {
@@ -166,8 +167,13 @@ extension SysSample {
                   diskFreeBytes: word(8), diskUsed: Double(bitPattern: word(9)), netBytes: word(10), diskBytes: word(11),
                   externalDiskIO: optional(1).map(Double.init(bitPattern:)),
                   internalDiskUsed: optional(2).map(Double.init(bitPattern:)),
-                  externalDiskUsed: optional(3).map(Double.init(bitPattern:)))
+                  externalDiskUsed: optional(3).map(Double.init(bitPattern:)),
+                  diskMeasured: mask & SysSample.diskUnmeasuredBit == 0)
     }
+
+    /// Set in the frame's mask when the volume probe did not answer. The bits below it mark the
+    /// optional words. Frames from before 🎯T76 never set it: every stored sample was a reading.
+    static let diskUnmeasuredBit: UInt64 = 1 << 4
 }
 
 private struct FoldCaptureReader {

@@ -26,6 +26,8 @@ public struct SystemReading: Sendable {
     public var wifi: Bool
     var cpuMeasured = true
     var externalDiskServiceTime: [UInt64: UInt64]? = nil
+    /// `CLOCK_UPTIME_RAW`, which stops while the Mac sleeps; `mono` does not. Nil when not read.
+    var uptime: UInt64? = nil
 }
 
 public final class SystemProbe {
@@ -59,7 +61,8 @@ public final class SystemProbe {
             linkMbps: net.linkMbps,
             wifi: net.wifi,
             cpuMeasured: cpu != nil,
-            externalDiskServiceTime: readExternalDiskServiceTime()
+            externalDiskServiceTime: readExternalDiskServiceTime(),
+            uptime: clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
         )
     }
 

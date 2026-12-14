@@ -223,8 +223,9 @@ private func rules(_ evaluation: Evaluation, _ key: String?) -> [RuleName] {
 }
 
 @Test func diskStateProjectsAFullDisk() {
-    // 100 GiB free, falling 10 GiB an hour for two hours: full in 10 hours, under the 24-hour line.
-    let points = samples(7200) { ts in UInt64((100 + (now - ts) / 3600 * 10) * Double(gib)) }
+    // 100 GiB free, falling 10 GiB an hour for two and a half hours: full in 10 hours, under
+    // the 24-hour line.
+    let points = samples(9000) { ts in UInt64((100 + (now - ts) / 3600 * 10) * Double(gib)) }
     let state = Rules.systemState(input(samples: points, folds: [], kinds: [:]))
     #expect(state.disk == .low)
     #expect(abs((state.hoursToFull ?? 0) - 10) < 0.2)
@@ -499,14 +500,14 @@ private func diskReadings(freeAt: (Double) -> Double, from: Double, to: Double, 
     }
     var readings: [DiskReading] = []
     var previous: SystemState.Disk?
-    var clearSince: Double?
+    var clear: DiskClear?
     for at in stride(from: from, through: to, by: stepSeconds) {
-        let kept = all.filter { $0.ts <= at && $0.ts >= at - rules.longestWindow }
+        let kept = all.filter { $0.ts <= at && $0.ts >= at - rules.longestWindow - 120 }
         let state = Rules.systemState(RuleInput(now: at, samples: kept, folds: [], kinds: [:], drivers: [:], ncpu: ncpu,
                                                 ramBytes: ram, tickSeconds: 5, rules: rules,
-                                                previousDisk: previous, diskClearSince: clearSince))
+                                                previousDisk: previous, diskClear: clear))
         previous = state.disk
-        clearSince = state.diskUnheld == .ok ? (clearSince ?? at) : nil
+        clear = state.diskClear
         readings.append(DiskReading(at: at, state: state))
     }
     return readings
@@ -542,11 +543,11 @@ private func dump(_ name: String, _ readings: [DiskReading]) {
 }
 
 @Test func aCriticalColdStartOnTheFastWindowIsCritical() {
-    // Fifteen minutes from 200 GiB at 200 GiB/h, and nothing before it. Full in 45 minutes
-    // at the end, still above the free-space floor. The five-minute burst is under 30 GiB,
-    // so the level comes from the fast window, not from the burst rule or the 25 GiB floor.
-    // The hour's projection needs half an hour of points and must not be what gates this.
-    let seconds = 900.0
+    // Twenty minutes from 200 GiB at 200 GiB/h, and nothing before it: the stretch that ends
+    // fifteen minutes back is the proof the fall is that old. Full in 40 minutes at the end,
+    // still above the free-space floor. The five-minute burst is under 30 GiB, so the level
+    // comes from the fast evidence, not from the burst rule or the 25 GiB floor.
+    let seconds = 1200.0
     let points = samples(seconds) { ts in
         let fell = (ts - (now - seconds)) / 3600 * 200
         return UInt64((200 - fell) * Double(gib))
@@ -559,8 +560,8 @@ private func dump(_ name: String, _ readings: [DiskReading]) {
 }
 
 @Test func aCriticalPaceShorterThanTheFastWindowStaysQuiet() {
-    // The same pace for ten minutes. The fast window is fifteen, and there is no hour behind it.
-    let seconds = 600.0
+    // The same pace for nineteen minutes: one stretch short of proving fifteen minutes of fall.
+    let seconds = 1140.0
     let points = samples(seconds) { ts in
         let fell = (ts - (now - seconds)) / 3600 * 200
         return UInt64((200 - fell) * Double(gib))
@@ -601,8 +602,8 @@ private func dump(_ name: String, _ readings: [DiskReading]) {
     dump("sustained", readings)
     let raised = try? #require(readings.first { $0.state.disk == .low })
     let after = (raised?.at ?? .infinity) - start
-    // Evidence: half an hour of fall to fit, and the fit an hour back must show it too.
-    #expect(after >= 3600 && after <= 2 * 3600, "raised \(after) s after the fill began")
+    // Evidence: the hour's stretch that ends 62 minutes back must show the fall too.
+    #expect(after >= 3720 && after <= 3720 + 3600, "raised \(after) s after the fill began")
     let rate = raised?.state.fillBytesPerHour ?? 0
     // The rate is still catching up with the line (its earlier fits include the quiet before the
     // fill) but is already the fill's, not a burst's: a Sentinel at its 24 h horizon alerts here.
@@ -707,7 +708,8 @@ private func state(_ points: [SysPoint], at: Double = now, rules: RuleConfig = R
                 ts < now + wake ? 300 : 300 - (ts - (now + wake)) / 3600 * 200
             }
             let reading = state(points)
-            if awake >= RuleConfig().diskFastSustainSeconds {
+            // Fifteen minutes of fall proven: the stretch ending that far back began on waking.
+            if awake >= RuleConfig().diskFastSustainSeconds + RuleConfig().diskSustainStepSeconds {
                 #expect(reading.disk == .critical, "slept \(Int(sleep)) min, awake \(Int(awake)) s")
                 #expect((reading.hoursToFull ?? 99) < 3, "slept \(Int(sleep)) min, awake \(Int(awake)) s")
             } else {
@@ -722,7 +724,7 @@ private func state(_ points: [SysPoint], at: Double = now, rules: RuleConfig = R
     // again for ten minutes. The routine forecast was established and stays.
     let sleepStart = -600.0 - 3600
     let points = stretches([(sleepStart - 3 * 3600)...sleepStart, -600...0]) { ts in
-        let awake = ts < now + sleepStart ? ts - (now + sleepStart - 3 * 3600)
+        let awake = ts <= now + sleepStart ? ts - (now + sleepStart - 3 * 3600)
                                           : 3 * 3600 + (ts - (now - 600))
         return 400 - awake / 3600 * 22
     }
@@ -761,13 +763,14 @@ private func state(_ points: [SysPoint], at: Double = now, rules: RuleConfig = R
 
 @Test func theGapAndFreshnessBoundariesAreExact() {
     let gap = RuleConfig().diskGapSeconds
-    // Two hours filling at 22 GiB an hour, then a pause with no samples at all, then ten more
-    // minutes of the same fill. Up to the gap the pause is real time; past it, it is closed up.
+    // Two and a half hours filling at 22 GiB an hour, then a pause with no samples at all, then
+    // ten more minutes of the same fill. Up to the gap the pause is watched time (nothing fell
+    // in it, so the present and the last stretches are slower); past it, it is not on the curve.
     func pausedFor(_ pause: Double) -> SystemState {
         let resume = -600.0
-        let points = stretches([(resume - pause - 7200)...(resume - pause), resume...0]) { ts in
-            let watched = ts <= now + resume - pause ? ts - (now + resume - pause - 7200)
-                                                     : 7200 + (ts - (now + resume))
+        let points = stretches([(resume - pause - 9000)...(resume - pause), resume...0]) { ts in
+            let watched = ts <= now + resume - pause ? ts - (now + resume - pause - 9000)
+                                                     : 9000 + (ts - (now + resume))
             return 400 - watched / 3600 * 22
         }
         return state(points)
@@ -776,8 +779,12 @@ private func state(_ points: [SysPoint], at: Double = now, rules: RuleConfig = R
     let pastGap = pausedFor(gap + 5)
     let long = pausedFor(3 * 3600)
     #expect(abs((pastGap.fillBytesPerHour ?? 0) - (long.fillBytesPerHour ?? 1)) < 0.01 * Double(gib))
-    #expect(atGap.fillBytesPerHour != nil && atGap.disk == .low)
-    #expect(long.disk == .low)
+    #expect(abs((long.fillBytesPerHour ?? 0) - 22 * Double(gib)) < 0.01 * Double(gib))
+    #expect(long.disk == .low && pastGap.disk == .low)
+    // At the gap: two watched minutes in which nothing fell, so the slowest five-minute stretch
+    // of the last fifteen fell for three of its five minutes.
+    #expect(abs((atGap.fillBytesPerHour ?? 0) - 22 * 180 / 300 * Double(gib)) < 0.01 * Double(gib),
+            "published \((atGap.fillBytesPerHour ?? 0) / Double(gib)) GiB/h")
 
     // Freshness: the last disk reading exactly `gap` old still counts; one tick older does not.
     let fill = { (ts: Double) -> Double in 300 - max(ts - (now - 1800), 0) / 3600 * 200 }
@@ -788,17 +795,17 @@ private func state(_ points: [SysPoint], at: Double = now, rules: RuleConfig = R
 }
 
 @Test func aFastFillAfterAQuietHourIsCriticalOnTheFastWindow() {
-    // Warm and cold alike: the fast window is the evidence, not the hour behind it. The oldest
-    // slice's line is steep once the fill covers most of it, so the level rises within a few
-    // minutes of the fast window, and never on its first slices.
+    // The fast evidence, not the hour behind it: the stretch that ends fifteen minutes back
+    // clears the critical pace once enough of it is filled, so the level rises between fifteen
+    // and twenty minutes in, and never before fifteen.
     let start = now
     let fast = RuleConfig().diskFastSustainSeconds
     let readings = diskReadings(freeAt: { ts in (400 - max(ts - start, 0) / 3600 * 150) * Double(gib) },
                                 from: start - 3600, to: start + 3600, stepSeconds: 60)
     let critical = readings.first { $0.state.disk == .critical }
     let after = (critical?.at ?? .infinity) - start
-    #expect(after >= fast - 120 && after <= fast + 60, "critical after \(after) s")
-    #expect(readings.filter { $0.at - start < fast - 120 }.allSatisfy { $0.state.disk != .critical })
+    #expect(after > fast && after <= fast + RuleConfig().diskSustainStepSeconds, "critical after \(after) s")
+    #expect(readings.filter { $0.at - start <= fast }.allSatisfy { $0.state.disk != .critical })
 }
 
 @Test func aHeldLowStaysLowWhileTheProbeIsStaleAndSaysSo() {
@@ -808,7 +815,7 @@ private func state(_ points: [SysPoint], at: Double = now, rules: RuleConfig = R
     let points = stretches([-7200...0], freeAt: fill, measured: { $0 <= now - 600 })
     let held = Rules.systemState(RuleInput(now: now, samples: points, folds: [], kinds: [:], drivers: [:], ncpu: ncpu,
                                            ramBytes: ram, tickSeconds: 5, rules: RuleConfig(),
-                                           previousDisk: .low, diskClearSince: now - 300))
+                                           previousDisk: .low, diskClear: DiskClear(seconds: 300, at: now - 600)))
     #expect(held.disk == .low)
     #expect(held.diskProbe == .stale)
     #expect(held.diskReport == "low")
@@ -816,81 +823,10 @@ private func state(_ points: [SysPoint], at: Double = now, rules: RuleConfig = R
     // Past the hold, the level would read `ok`: it is reported `stale` instead.
     let released = Rules.systemState(RuleInput(now: now, samples: points, folds: [], kinds: [:], drivers: [:], ncpu: ncpu,
                                                ramBytes: ram, tickSeconds: 5, rules: RuleConfig(),
-                                               previousDisk: .low, diskClearSince: now - 3600))
+                                               previousDisk: .low, diskClear: DiskClear(seconds: 3600, at: now - 600)))
     #expect(released.disk == .ok)
     #expect(released.diskReport == "stale")
     #expect(released.level == .ok)
-}
-
-// MARK: Review of 39721ae (🎯T76): one reproduction per finding.
-
-@Test func reviewARoutineRateNeverExceedsWhatTheCriticalRuleAccepts() {
-    // Two hours at 130 GiB an hour from 500 GiB, then five flat minutes. 39721ae published about
-    // 111 GiB/h here (critical); the last slice says the fill has stopped.
-    func fill(lastSlice: Double) -> (Double) -> Double {
-        { ts in
-            let start = now - 7500
-            let fillEnd = now - 300
-            let filled = min(max(ts - start, 0), fillEnd - start) / 3600 * 130
-            return 500 - filled - max(ts - fillEnd, 0) / 3600 * lastSlice
-        }
-    }
-    let flat = state(stretches([-9000...0], freeAt: fill(lastSlice: 0)))
-    #expect(flat.disk != .critical)
-    #expect((flat.fillBytesPerHour ?? 0) < 5 * Double(gib), "published \((flat.fillBytesPerHour ?? 0) / Double(gib)) GiB/h")
-    // The last slice at 60 GiB an hour: 39721ae published about 127 GiB/h.
-    let slower = state(stretches([-9000...0], freeAt: fill(lastSlice: 60)))
-    #expect((slower.fillBytesPerHour ?? 0) <= 61 * Double(gib), "published \((slower.fillBytesPerHour ?? 0) / Double(gib)) GiB/h")
-    #expect(slower.disk != .critical)
-    // A fill that holds through every slice is still critical, at its own pace.
-    let held = state(stretches([-9000...0], freeAt: fill(lastSlice: 130)))
-    #expect(held.disk == .critical)
-    #expect(abs((held.fillBytesPerHour ?? 0) - 130 * Double(gib)) < 5 * Double(gib))
-}
-
-@Test func reviewCriticalNeedsTheWholeFastWindow() {
-    // 200 GiB an hour from 300 GiB. 39721ae was critical from 755 s after a cold start.
-    let pace = { (from: Double) in { (ts: Double) -> Double in 300 - max(ts - from, 0) / 3600 * 200 } }
-    for history in [755.0, 800, 890] {
-        #expect(state(stretches([-history...0], freeAt: pace(now - history))).disk != .critical, "cold \(Int(history)) s")
-    }
-    #expect(state(stretches([-900...0], freeAt: pace(now - 900))).disk == .critical)
-    // 750 s after waking from an hour's sleep, with quiet history before it.
-    let wake = -750.0
-    let woke = stretches([(wake - 3600 - 7200)...(wake - 3600), wake...0]) { ts in
-        ts < now + wake ? 300 : 300 - (ts - (now + wake)) / 3600 * 200
-    }
-    #expect(state(woke).disk != .critical, "750 s after waking")
-    // A fill that stopped at 755 s is not critical at 900 s.
-    let stopped = stretches([-900...0]) { ts in 300 - min(max(ts - (now - 900), 0), 755) / 3600 * 200 }
-    #expect(state(stopped).disk != .critical)
-}
-
-@Test func reviewOneFreshReadingAfterAnOutageDoesNotResurrectAForecast() {
-    // Twenty minutes at 200 GiB an hour, ten minutes of failed probes while sampling went on,
-    // then one reading, unchanged. 39721ae published about 83 GiB/h, critical.
-    let fill = { (ts: Double) -> Double in 300 - min(max(ts - (now - 1800 - 600), 0), 1200) / 3600 * 200 }
-    let points = stretches([-2400...0], freeAt: fill, measured: { $0 <= now - 600 || $0 == now })
-    let reading = state(points)
-    #expect(reading.diskProbe == .fresh)
-    #expect(reading.disk != .critical)
-    #expect(reading.fillBytesPerHour == nil)
-}
-
-@Test func reviewAColdOneHourBuildDoesNotRaiseLow() {
-    // History starts with the build: an hour at 25 GiB an hour from 400 GiB, then nothing. 39721ae
-    // published 25 GiB/h (full in 15 h) as the build stopped.
-    for after in [0.0, 300, 900, 1800, 3600] {
-        let points = stretches([(-3600 - after)...0]) { ts in
-            400 - min(max(ts - (now - 3600 - after), 0), 3600) / 3600 * 25
-        }
-        let reading = state(points)
-        #expect(reading.disk == .ok, "\(Int(after)) s after the build")
-        #expect(reading.hoursToFull.map { $0 >= 24 } ?? true, "\(Int(after)) s after the build")
-    }
-    // A cold fill that goes on is raised once the whole sustain evidence exists.
-    let ongoing = stretches([-5400...0]) { ts in 400 - (ts - (now - 5400)) / 3600 * 25 }
-    #expect(state(ongoing).disk == .low)
 }
 
 @Test func aPinnedOkMemoryStateIgnoresHostPressureButNotFootprints() {

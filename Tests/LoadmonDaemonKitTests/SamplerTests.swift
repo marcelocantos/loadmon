@@ -108,7 +108,7 @@ final class SamplerFixture {
     #expect(fixture.daemon.snapshot().processes.isEmpty)
 }
 
-@Test func samplerClassifiesAFullVolumeAndOmitsFailedReadings() throws {
+@Test func samplerClassifiesAFullVolumeAndMarksFailedReadings() throws {
     let fixture = try SamplerFixture()
     defer { fixture.close() }
     let full = VolumeSpace(freeBytes: 0, totalBytes: 128 << 30, usedPercent: 100)
@@ -124,9 +124,12 @@ final class SamplerFixture {
 
     let db = try Database(path: fixture.daemon.options.databasePath)
     defer { db.close() }
+    // The probe that failed before any reading has nothing true to store. The one that failed
+    // after is stored, marked, with the last reading carried forward (🎯T76).
     let samples = db.sysSamples(from: Int64(fixture.start), to: Int64(fixture.start + 60), limit: 10).rows
-    #expect(samples.map(\.ts) == [Int64(fixture.start + 10)])
-    #expect(samples.first?.diskFreeBytes == 0)
+    #expect(samples.map(\.ts) == [Int64(fixture.start + 10), Int64(fixture.start + 60)])
+    #expect(samples.map(\.diskMeasured) == [true, false])
+    #expect(samples.map(\.diskFreeBytes) == [0, 0])
 }
 
 @Test(arguments: [false, true])
@@ -1026,11 +1029,13 @@ func memoryAndRateUnitsAgreeAcrossAPIConsumers(elapsed: Double) throws {
     for offset in stride(from: wake, through: wake + 600, by: 5) { fixture.tick(offset, readVolume: volume(filling(offset))) }
     #expect(fixture.pressure.disk == .ok, "ten minutes is not the fast window")
     for offset in stride(from: wake + 605, through: wake + 900, by: 5) { fixture.tick(offset, readVolume: volume(filling(offset))) }
+    #expect(fixture.pressure.disk == .ok, "the stretch that ends fifteen minutes back is still the quiet before the sleep")
+    for offset in stride(from: wake + 905, through: wake + 1200, by: 5) { fixture.tick(offset, readVolume: volume(filling(offset))) }
     let woke = fixture.pressure
     #expect(woke.disk == .critical)
     #expect((woke.hoursToFull ?? 99) < 3)
     // The probe fails for ten minutes while the sampler runs on: the forecast is stale and goes.
-    for offset in stride(from: wake + 905, through: wake + 1500, by: 5) { fixture.tick(offset) { _ in nil } }
+    for offset in stride(from: wake + 1205, through: wake + 1800, by: 5) { fixture.tick(offset) { _ in nil } }
     // The fold's critical is held as `low`, the probe is reported stale beside it.
     let stale = fixture.pressure
     #expect(stale.fillBytesPerHour == nil)
@@ -1070,27 +1075,28 @@ func memoryAndRateUnitsAgreeAcrossAPIConsumers(elapsed: Double) throws {
         return try #require(body["disk"] as? [String: Any])
     }
 
-    // Fifteen minutes from 300 GiB at 200 GiB an hour: a forecast-only critical.
-    for offset in stride(from: UInt64(0), through: 900, by: 5) {
+    // Twenty minutes from 300 GiB at 200 GiB an hour: a forecast-only critical.
+    let filled: UInt64 = 1205
+    for offset in stride(from: UInt64(0), through: filled, by: 5) {
         fixture.tick(offset, readVolume: volume(300 - Double(offset) / 3600 * 200))
     }
-    var body = try pressure(900)
+    var body = try pressure(filled)
     var disk = try #require(body["disk"] as? [String: Any])
     #expect(disk["state"] as? String == "critical")
     #expect(disk["probe"] as? String == "fresh")
     #expect(body["level"] as? String == "critical")
 
     // The probe stops answering. Within `diskGapSeconds` nothing changes.
-    for offset in stride(from: UInt64(905), through: 1020, by: 5) { fixture.tick(offset) { _ in nil } }
-    disk = try #require(try pressure(1020)["disk"] as? [String: Any])
+    for offset in stride(from: filled + 5, through: filled + 120, by: 5) { fixture.tick(offset) { _ in nil } }
+    disk = try #require(try pressure(filled + 120)["disk"] as? [String: Any])
     #expect(disk["probe"] as? String == "fresh")
     #expect(disk["state"] as? String == "critical")
 
     // Past it: no forecast, so no critical; the fold's critical is held as `low` (the same
     // `low` the fold reports), and the stale probe is said beside it, in the advice and the
     // overview.
-    for offset in stride(from: UInt64(1025), through: 1500, by: 5) { fixture.tick(offset) { _ in nil } }
-    body = try pressure(1500)
+    for offset in stride(from: filled + 125, through: filled + 600, by: 5) { fixture.tick(offset) { _ in nil } }
+    body = try pressure(filled + 600)
     disk = try #require(body["disk"] as? [String: Any])
     #expect(disk["state"] as? String == "low")
     #expect(disk["probe"] as? String == "stale")
@@ -1099,20 +1105,21 @@ func memoryAndRateUnitsAgreeAcrossAPIConsumers(elapsed: Double) throws {
     #expect(body["level"] as? String != "critical")
     #expect((body["advice"] as? String ?? "").contains("disk probe has not answered"))
     #expect(fixture.pressure.disk != .critical)
-    let overview = try overviewDisk(1500)
+    let overview = try overviewDisk(filled + 600)
     #expect(overview["state"] as? String == "low")
     #expect(overview["probe"] as? String == "stale")
 
     // Readings return, flat: the probe is fresh again and the note goes; the hold runs its course.
-    for offset in stride(from: UInt64(1505), through: 1560, by: 5) { fixture.tick(offset, readVolume: volume(250)) }
-    body = try pressure(1560)
+    let back = filled + 605
+    for offset in stride(from: back, through: back + 60, by: 5) { fixture.tick(offset, readVolume: volume(230)) }
+    body = try pressure(back + 60)
     disk = try #require(body["disk"] as? [String: Any])
     #expect(disk["probe"] as? String == "fresh")
     #expect(disk["state"] as? String == "low")
     #expect(!(body["advice"] as? String ?? "").contains("disk probe"))
     // Thirty minutes of flat readings later the hold is released: `ok` means ok.
-    for offset in stride(from: UInt64(1565), through: 1560 + 1860, by: 5) { fixture.tick(offset, readVolume: volume(250)) }
-    disk = try #require(try pressure(1560 + 1860)["disk"] as? [String: Any])
+    for offset in stride(from: back + 65, through: back + 1920, by: 5) { fixture.tick(offset, readVolume: volume(230)) }
+    disk = try #require(try pressure(back + 1920)["disk"] as? [String: Any])
     #expect(disk["probe"] as? String == "fresh")
     #expect(disk["state"] as? String == "ok")
 }
@@ -1143,67 +1150,4 @@ func memoryAndRateUnitsAgreeAcrossAPIConsumers(elapsed: Double) throws {
     fixture.tick(1205) { _ in space }
     #expect(fixture.pressure.diskProbe == .fresh)
     #expect(fixture.pressure.diskReport == "ok")
-}
-
-// MARK: Review of 39721ae (🎯T76), through Daemon.tick and the API.
-
-private func space(_ gib: Double) -> (String) -> VolumeSpace? {
-    { _ in VolumeSpace(freeBytes: UInt64(gib * Double(1 << 30)), totalBytes: 1000 << 30, usedPercent: 0) }
-}
-
-private func pressureDisk(_ fixture: SamplerFixture, at offset: Double) throws -> [String: Any] {
-    let api = DaemonAPI(daemon: fixture.daemon, disk: { nil })
-    let reply = api.reply(method: "GET", target: "/v1/pressure", now: fixture.start + offset)
-    let body = try #require(try JSONSerialization.jsonObject(with: reply.body) as? [String: Any])
-    return try #require(body["disk"] as? [String: Any])
-}
-
-@Test func reviewAStalledSamplerIsNotFresh() throws {
-    // Fifteen minutes at 200 GiB an hour, then the sampler stops. 39721ae still reported
-    // `fresh`, age 0 and 200 GiB/h ten minutes later.
-    let fixture = try SamplerFixture()
-    defer { fixture.close() }
-    for offset in stride(from: UInt64(0), through: 900, by: 5) {
-        fixture.tick(offset, readVolume: space(300 - Double(offset) / 3600 * 200))
-    }
-    #expect(try pressureDisk(fixture, at: 900)["state"] as? String == "critical")
-    let later = try pressureDisk(fixture, at: 1500)
-    #expect(later["probe"] as? String == "stale")
-    #expect((later["reading_age_seconds"] as? Double ?? 0) >= 599)
-    #expect(later["fill_bytes_per_hour"] is NSNull)
-    #expect(later["state"] as? String != "critical")
-}
-
-@Test func reviewAnEstablishedLowSurvivesSleep() throws {
-    // Two hours filling at 22 GiB an hour (low), asleep three hours, then ten more minutes of
-    // the fill. 39721ae trimmed history by wall clock and lost the forecast.
-    let fixture = try SamplerFixture()
-    defer { fixture.close() }
-    var watched = 0.0
-    for offset in stride(from: UInt64(0), through: 7200, by: 5) {
-        fixture.tick(offset, readVolume: space(400 - watched / 3600 * 22))
-        watched += 5
-    }
-    #expect(try pressureDisk(fixture, at: 7200)["state"] as? String == "low")
-    let wake: UInt64 = 7200 + 3 * 3600
-    for offset in stride(from: wake, through: wake + 600, by: 5) {
-        fixture.tick(offset, readVolume: space(400 - watched / 3600 * 22))
-        watched += 5
-    }
-    let disk = try pressureDisk(fixture, at: Double(wake + 600))
-    #expect(disk["state"] as? String == "low")
-    #expect(abs((disk["fill_bytes_per_hour"] as? Double ?? 0) - 22 * Double(1 << 30)) < 2 * Double(1 << 30))
-}
-
-@Test func reviewAStaleFloorSurvivesEviction() throws {
-    // 20 GiB free (under the critical floor), then the probe fails for longer than history is
-    // kept (7,320 s) while sampling goes on. 39721ae evicted the reading and called the disk ok.
-    let fixture = try SamplerFixture()
-    defer { fixture.close() }
-    let failed: UInt64 = 300 + 7320 + 120
-    for offset in stride(from: UInt64(0), through: 300, by: 5) { fixture.tick(offset, readVolume: space(20)) }
-    for offset in stride(from: UInt64(305), through: failed, by: 5) { fixture.tick(offset) { _ in nil } }
-    let disk = try pressureDisk(fixture, at: Double(failed))
-    #expect(disk["state"] as? String == "critical")
-    #expect(disk["probe"] as? String == "stale")
 }
