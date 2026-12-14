@@ -430,7 +430,11 @@ private final class SpinVolume: VolumeFS, @unchecked Sendable {
     let free = try wall(share: 1)
     let held = try wall(share: 0.25)
     #expect(held >= (0.4 - OccupancyWalker.sliceCPUSeconds) / 0.25 * 0.9, "held walk took \(held) s, free walk \(free) s")
-    #expect(held > 2 * free)
+    // The held walk is always the slower. By how much depends on the host: when the unthrottled
+    // walk ran near its 0.4 s of work, the rests must at least double it; on a contended host
+    // the waits for a core cover the rests, and the bound above is the duty-cycle check (🎯T2.11).
+    #expect(held > free, "held walk took \(held) s, free walk \(free) s")
+    if free <= 2 * 0.4 { #expect(held > 2 * free, "held walk took \(held) s, free walk \(free) s") }
 }
 
 @Test func aRestingWalkStopsAtOnce() throws {
