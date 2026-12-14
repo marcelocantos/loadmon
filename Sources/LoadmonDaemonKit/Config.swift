@@ -26,6 +26,10 @@ public struct RuleConfig: Equatable, Sendable {
     /// A fill fast enough to reach `diskCriticalHoursToFull` needs only this much evidence: at
     /// that pace an hour's wait is an hour in which the disk fills.
     public var diskFastSustainSeconds: Double = 900
+    /// A stretch longer than this with no sample at all (the Mac asleep, loadmon down) is closed
+    /// up when disk windows are measured, and a disk reading this much older than the evaluation
+    /// is stale: the disk is forecast only from evidence that reaches the present.
+    public var diskGapSeconds: Double = 120
     /// A level that rose to `low` on the forecast stays `low` until the forecast has been clear
     /// this long, so a fill hovering at the 24 h line does not flap the level, the census request
     /// and Sentinel's hint with it.

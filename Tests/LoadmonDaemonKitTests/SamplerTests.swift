@@ -667,9 +667,10 @@ func memoryAndRateUnitsAgreeAcrossAPIConsumers(elapsed: Double) throws {
     defer { fixture.close() }
     let gib: UInt64 = 1 << 30
     let now = fixture.start
-    let points = (0...12).map { index in
-        SysPoint(ts: now - Double(12 - index) * 300, cpu: 0, mem: 0, memPressure: 1, swapBytes: 0,
-                 diskFreeBytes: (index < 12 ? 400 : 300) * gib)
+    // An hour at 400 GiB, then 100 GiB gone in the last five minutes, at the sampler's cadence.
+    let points = stride(from: now - 3600, through: now, by: 5).map { ts in
+        SysPoint(ts: ts, cpu: 0, mem: 0, memPressure: 1, swapBytes: 0,
+                 diskFreeBytes: UInt64((400 - max(ts - (now - 300), 0) / 300 * 100) * Double(gib)))
     }
     fixture.daemon.detector.seed(points)
     fixture.daemon.detector.fold(now: now, seconds: 60, batch: FoldBatch(minute: Int64(now))) { _, _, _ in [] }
@@ -681,7 +682,7 @@ func memoryAndRateUnitsAgreeAcrossAPIConsumers(elapsed: Double) throws {
     let disk = try #require(body["disk"] as? [String: Any])
     let burst = try #require(disk["burst"] as? [String: Any])
     let burstEstimate = try #require(burst["hours_to_full"] as? Double)
-    #expect(burstEstimate == 0.25)
+    #expect(abs(burstEstimate - 0.25) < 1e-6)
     // The hour's line, as fitted now, projects hours; a fall of five minutes is not sustained
     // evidence of a fill, so the published hour estimate (the one Sentinel reads) says nothing.
     let rawRate = try #require(disk["raw_fill_bytes_per_hour"] as? Double)
@@ -1002,4 +1003,42 @@ func memoryAndRateUnitsAgreeAcrossAPIConsumers(elapsed: Double) throws {
     let late = api.reply(method: "GET", target: "/v1/culprits?at=\(Int(fixture.start + 41))",
                          now: fixture.start + 8 * day)
     #expect(late.status == 404)
+}
+
+/// The disk forecast through the daemon's own sampler and detector (🎯T76): ticks every five
+/// seconds while awake, none while asleep, free space from `freeGiB`.
+@Test func theDetectorJudgesDiskFillOnObservedTime() throws {
+    let fixture = try SamplerFixture()
+    defer { fixture.close() }
+    let total: UInt64 = 1000 << 30
+    func volume(_ gib: Double) -> (String) -> VolumeSpace? {
+        { _ in VolumeSpace(freeBytes: UInt64(gib * Double(1 << 30)), totalBytes: total, usedPercent: 0) }
+    }
+    // Half an hour quiet at 300 GiB, asleep an hour, then 200 GiB an hour from waking.
+    for offset in stride(from: UInt64(0), through: 1800, by: 5) { fixture.tick(offset, readVolume: volume(300)) }
+    let wake: UInt64 = 1800 + 3600
+    func filling(_ offset: UInt64) -> Double { 300 - Double(offset - wake) / 3600 * 200 }
+    for offset in stride(from: wake, through: wake + 600, by: 5) { fixture.tick(offset, readVolume: volume(filling(offset))) }
+    #expect(fixture.daemon.detector.pressure.disk == .ok, "ten minutes is not the fast window")
+    for offset in stride(from: wake + 605, through: wake + 900, by: 5) { fixture.tick(offset, readVolume: volume(filling(offset))) }
+    let woke = fixture.daemon.detector.pressure
+    #expect(woke.disk == .critical)
+    #expect((woke.hoursToFull ?? 99) < 3)
+    // The probe fails for ten minutes while the sampler runs on: the forecast is stale and goes.
+    for offset in stride(from: wake + 905, through: wake + 1500, by: 5) { fixture.tick(offset) { _ in nil } }
+    let stale = fixture.daemon.detector.pressure
+    #expect(stale.fillBytesPerHour == nil)
+    #expect(stale.disk == .ok)
+}
+
+@Test func theDetectorDoesNotCallAFallThatStoppedCritical() throws {
+    let fixture = try SamplerFixture()
+    defer { fixture.close() }
+    let total: UInt64 = 1000 << 30
+    // 100 GiB free for five minutes, 25 GiB gone in two, then thirteen flat minutes.
+    for offset in stride(from: UInt64(0), through: 1200, by: 5) {
+        let gib = 100 - min(max(Double(offset) - 300, 0), 120) / 120 * 25
+        fixture.tick(offset) { _ in VolumeSpace(freeBytes: UInt64(gib * Double(1 << 30)), totalBytes: total, usedPercent: 0) }
+        #expect(fixture.daemon.detector.pressure.disk != .critical, "at +\(offset) s")
+    }
 }

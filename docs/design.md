@@ -849,12 +849,27 @@ filled a disk. The rate the level uses, and the rate `/v1/pressure` publishes as
 line refitted at every 5 minutes back across the last 60 minutes and of a line
 through the last 15 minutes. It is high only when the disk has been filling at
 that pace throughout, so a burst of an hour or less leaves it near zero, and a
-real fill is published about an hour and a half after it starts. A fill fast
-enough to reach the `critical` horizon needs only 15 minutes of that evidence.
+real fill is published about an hour and a half after it starts; before an
+hour of history exists, a positive rate is not published at all. A fill fast
+enough to reach the `critical` horizon needs only 15 minutes, but every
+5-minute slice of those 15 must itself fall at that pace, and the slowest slice
+is the rate: a fall that stopped, or a cliff in one slice, is not a critical
+fill (a cliff of 30 GiB or more is the burst projection's to judge). This holds
+whether or not quiet history lies before the 15 minutes.
+
+Every disk window is measured on observed time. A stretch of more than 2
+minutes with no sample at all (the Mac asleep, the daemon down) is closed up to
+one tick, so a fill that runs before and after a sleep keeps its forecast, and
+the 15 minutes after waking are judged like a cold start. A disk reading more
+than 2 minutes older than the evaluation (the volume probe failing while the
+sampler runs on) is stale: no fill rate, raw rate or burst is published from it,
+while the free-space floors still use the last reading.
+
 The raw fit is `raw_fill_bytes_per_hour`. A `low` the forecast set holds for 30
 minutes after the forecast clears, so a fill at the 24-hour line does not flap.
-(`RuleConfig.diskSustainSeconds`, `diskFastSustainSeconds` and `diskClearSeconds`;
-not yet in `config.json`.)
+(`RuleConfig.diskSustainSeconds`, `diskFastSustainSeconds`,
+`diskSustainStepSeconds`, `diskGapSeconds` and `diskClearSeconds`; not yet in
+`config.json`.)
 
 When the level rises from `ok` to `low`, or to `critical`, the daemon asks for
 a fresh volume census (section 16). A request the forecast makes starts one only

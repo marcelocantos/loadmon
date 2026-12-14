@@ -690,18 +690,22 @@ public enum Rules {
         }
 
         let free = Double(state.freeBytes)
-        let fill = sustainedFillRate(input.samples, now: now, rules: r)
-        state.rawFillBytesPerHour = fillRate(input.samples, since: now - r.diskProjectionSeconds, minimumSpan: r.diskProjectionSeconds / 2)
+        // Every disk window is measured on observed time and must reach the present (🎯T76).
+        let observed = diskTimeline(input.samples, now: now, tickSeconds: input.tickSeconds, rules: r)
+        let points = observed.points
+        let at = observed.now
+        let fill = sustainedFillRate(points, now: at, rules: r)
+        state.rawFillBytesPerHour = fillRate(points, since: at - r.diskProjectionSeconds, minimumSpan: r.diskProjectionSeconds / 2)
         state.fillBytesPerHour = fill
         state.projectionSeconds = r.diskProjectionSeconds
         state.hoursToFull = fill.flatMap { rate in rate > 0 ? free / rate : nil }
         // A burst is projected too, but only one that has already used real space: a step of a
         // few GiB in five minutes projects a fast line that the next minutes do not follow.
-        let burst = fillRate(input.samples, since: now - r.diskBurstSeconds, minimumSpan: r.diskBurstSeconds / 2)
+        let burst = fillRate(points, since: at - r.diskBurstSeconds, minimumSpan: r.diskBurstSeconds / 2)
         state.burstFillBytesPerHour = burst
         state.burstSeconds = r.diskBurstSeconds
         state.burstHoursToFull = burst.flatMap { rate in rate > 0 ? free / rate : nil }
-        state.burstFellBytes = freeFall(input.samples, since: now - r.diskBurstSeconds)
+        state.burstFellBytes = freeFall(points, since: at - r.diskBurstSeconds)
         if state.burstFellBytes >= r.diskBurstMinGiB * gib, let fast = state.burstHoursToFull,
            fast < (state.hoursToFull ?? .infinity) {
             state.projection = .burst
@@ -731,59 +735,90 @@ public enum Rules {
         return state
     }
 
-    /// The fill rate the level and Sentinel act on: the hour's line, re-fitted at every step
-    /// back across `diskSustainSeconds`, and the slowest of those fits. It is high only when the
-    /// disk has been filling at that pace for the whole sustain window; a burst that ended, or
-    /// began within it, is outvoted by the fits that predate it. A fill fast enough to reach
-    /// `diskCriticalHoursToFull` is held to `diskFastSustainSeconds` instead, so an emergency is
-    /// not delayed by the rule that quiets the routine (🎯T76). The fall must also be going on in
-    /// the last `diskFastSustainSeconds`. Nil when the current fit is.
-    static func sustainedFillRate(_ samples: [SysPoint], now: Double, rules r: RuleConfig) -> Double? {
-        func slowest(over window: Double) -> Double? {
-            guard let current = fillRate(samples, since: now - r.diskProjectionSeconds,
-                                         minimumSpan: r.diskProjectionSeconds / 2) else { return nil }
+    /// Disk evidence on observed time (🎯T76). One rule covers every kind of missing history:
+    /// a forecast is fitted only on measured points, a stretch with no sample of any kind longer
+    /// than `diskGapSeconds` (the Mac asleep, loadmon down) is closed up to one tick, so the
+    /// windows step back over time the disk was watched, and the latest disk reading must be
+    /// within `diskGapSeconds` of the evaluation. A probe that stopped answering while the
+    /// sampler ran on is time that passed unwatched: that evidence is stale, and no window
+    /// sees it. The returned `now` is the evaluation on the closed-up clock.
+    static func diskTimeline(_ samples: [SysPoint], now: Double, tickSeconds: Double,
+                             rules r: RuleConfig) -> (points: [SysPoint], now: Double) {
+        let gap = r.diskGapSeconds
+        var shift = 0.0
+        var previous: Double?
+        var points: [SysPoint] = []
+        for sample in samples {
+            if let previous, sample.ts - previous > gap { shift += sample.ts - previous - tickSeconds }
+            previous = sample.ts
+            guard sample.diskMeasured else { continue }
+            var point = sample
+            point.ts -= shift
+            points.append(point)
+        }
+        let at = now - shift
+        guard let last = points.last, at - last.ts <= gap else { return ([], at) }
+        return (points, at)
+    }
+
+    /// The fill rate the level and Sentinel act on, from `diskTimeline`'s points. Evidence is
+    /// asked for at two paces, each over the whole of its own window:
+    ///
+    /// - Critical: free space fell, in every `diskSustainStepSeconds` slice of the last
+    ///   `diskFastSustainSeconds`, at a pace that fills the disk within `diskCriticalHoursToFull`.
+    ///   The slowest slice is the rate. A fall that stopped, or a cliff in one slice, is outvoted
+    ///   by the flat slices; such a cliff is the burst rule's to judge. History with a slice
+    ///   missing (less than half of it measured) has not shown the pace.
+    /// - Routine: the hour's line, re-fitted at every step back across `diskSustainSeconds`, and
+    ///   the slowest of those fits, which must also hold over the last `diskFastSustainSeconds`.
+    ///   A positive rate needs `diskSustainSeconds` of history: before that, every fit agrees
+    ///   with whatever burst the history began with.
+    ///
+    /// Nil when the hour's line cannot be fitted and the pace is not critical.
+    static func sustainedFillRate(_ points: [SysPoint], now: Double, rules r: RuleConfig) -> Double? {
+        var critical: Double?
+        let step = r.diskSustainStepSeconds > 0 ? r.diskSustainStepSeconds : r.diskFastSustainSeconds
+        if let last = points.last, step > 0, r.diskFastSustainSeconds > 0 {
+            var slowest: Double?
+            var end = now
+            while end > now - r.diskFastSustainSeconds + 1 {
+                let length = min(step, end - (now - r.diskFastSustainSeconds))
+                guard let slice = fillRate(points, since: end - length, until: end, minimumSpan: length / 2) else {
+                    slowest = nil
+                    break
+                }
+                slowest = min(slowest ?? slice, slice)
+                end -= length
+            }
+            if let slowest, slowest > 0, Double(last.diskFreeBytes) / slowest < r.diskCriticalHoursToFull {
+                critical = slowest
+            }
+        }
+
+        var routine: Double?
+        if let current = fillRate(points, since: now - r.diskProjectionSeconds, minimumSpan: r.diskProjectionSeconds / 2) {
             var slowest = current
             // A burst that has ended leaves the hour's line sloped for another hour: the fall must
             // also be going on now.
-            if let recent = fillRate(samples, since: now - r.diskFastSustainSeconds, minimumSpan: r.diskFastSustainSeconds / 2) {
+            if let recent = fillRate(points, since: now - r.diskFastSustainSeconds, minimumSpan: r.diskFastSustainSeconds / 2) {
                 slowest = min(slowest, recent)
             }
             var back = r.diskSustainStepSeconds
-            while back <= window, r.diskSustainStepSeconds > 0 {
+            while back <= r.diskSustainSeconds, r.diskSustainStepSeconds > 0 {
                 let end = now - back
-                if let earlier = fillRate(samples, since: end - r.diskProjectionSeconds, until: end,
+                if let earlier = fillRate(points, since: end - r.diskProjectionSeconds, until: end,
                                           minimumSpan: r.diskProjectionSeconds / 2) {
                     slowest = min(slowest, earlier)
                 }
                 back += r.diskSustainStepSeconds
             }
-            return slowest
+            let span = (points.last?.ts ?? 0) - (points.first?.ts ?? 0)
+            // A positive rate that is the whole history is a burst.
+            routine = slowest > 0 && span < r.diskSustainSeconds ? nil : slowest
         }
-        guard let first = samples.first(where: { $0.diskMeasured }),
-              let last = samples.last(where: { $0.diskMeasured }) else {
-            return slowest(over: r.diskSustainSeconds)
-        }
-        let span = last.ts - first.ts
-        // The hour's projection needs half an hour of points. Until that exists, slowest()
-        // returns nil and the fast rule never runs, so a critical fill is fitted on the short
-        // window itself. Once the longer fit exists, a cliff at the end of a quiet hour stays
-        // on that fit: five minutes of fall is the burst rule, not the published fill.
-        if span >= r.diskFastSustainSeconds, span < r.diskProjectionSeconds / 2,
-           let fast = fillRate(samples, since: last.ts - r.diskFastSustainSeconds,
-                               minimumSpan: r.diskFastSustainSeconds / 2),
-           fast > 0,
-           Double(last.diskFreeBytes) / fast < r.diskCriticalHoursToFull {
-            return fast
-        }
-        guard let slow = slowest(over: r.diskSustainSeconds) else { return nil }
-        if let fast = slowest(over: r.diskFastSustainSeconds), fast > 0,
-           span >= r.diskFastSustainSeconds,
-           Double(last.diskFreeBytes) / fast < r.diskCriticalHoursToFull {
-            return max(slow, fast)
-        }
-        // A positive rate that is the whole history, and is not critical, is a burst.
-        if slow > 0, span < r.diskSustainSeconds { return nil }
-        return slow
+
+        if let critical { return max(critical, routine ?? critical) }
+        return routine
     }
 
     /// Hours until free space runs out on the least-squares line; nil when it does not fall
