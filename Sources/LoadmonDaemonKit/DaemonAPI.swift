@@ -333,6 +333,7 @@ public struct DaemonAPI {
                     "swap_bytes": NSNumber(value: row.swapBytes),
                     "swap_allocated_bytes": row.swapAllocatedBytes.map { NSNumber(value: $0) as Any } ?? NSNull(),
                     "disk_free_bytes": NSNumber(value: row.diskFreeBytes),
+                    "disk_measured": row.diskMeasured,
                 ]
             },
         ]

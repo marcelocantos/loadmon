@@ -647,6 +647,11 @@ public final class OccupancyWalker: @unchecked Sendable {
     public var onCensus: (@Sendable (VolumeCensus, Date, Double) -> Void)?
     /// Told when a walk starts or resumes, with the walk's original start.
     public var onWalkStart: (@Sendable (Date) -> Void)?
+    /// The duty cycle's wall clock, and its rest. A test replaces both to check the cycle
+    /// itself: on a host with no core to spare, the waits for a core cover the rests, and no
+    /// wall clock can tell a walk that rests from one that never does. Set before `start`.
+    var uptime: @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    var resting: (@Sendable (TimeInterval) -> Void)?
 
     public convenience init(tree: OccupancyTree, root: String, volumeID: VolumeID, cacheDirectory: URL? = nil) {
         self.init(tree: tree, root: root, volumeID: volumeID, fs: OSVolumeFS(), cacheDirectory: cacheDirectory)
@@ -825,13 +830,15 @@ public final class OccupancyWalker: @unchecked Sendable {
         wanted.clearRequest()
         condition.unlock()
         var nextCheckpoint = ProcessInfo.processInfo.systemUptime + checkpointSeconds
-        var slice = Slice()
+        var slice = Slice(uptime: uptime)
         while !isStopping, walk.progress.advance(volumeID: volumeID, fs: fs) {
             if cache != nil, ProcessInfo.processInfo.systemUptime >= nextCheckpoint {
                 checkpoint(&walk, cache: cache)
                 nextCheckpoint = ProcessInfo.processInfo.systemUptime + checkpointSeconds
             }
-            if let rest = slice.rest(share: coreShare) { sleep(rest) }
+            if let rest = slice.rest(share: coreShare) {
+                if let resting { resting(rest) } else { sleep(rest) }
+            }
         }
         // The final cursor is also useful if shutdown interrupts ranking.
         checkpoint(&walk, cache: cache)
@@ -863,18 +870,24 @@ public final class OccupancyWalker: @unchecked Sendable {
 
     /// Thread CPU and wall time since the last rest, so a walk can be held to `coreShare`.
     struct Slice {
+        private let uptime: @Sendable () -> TimeInterval
         private var cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
-        private var wall = ProcessInfo.processInfo.systemUptime
+        private var wall: TimeInterval
+
+        init(uptime: @escaping @Sendable () -> TimeInterval) {
+            self.uptime = uptime
+            wall = uptime()
+        }
 
         /// How long to rest now, once a slice has used `sliceCPUSeconds` of CPU; nil while it has not.
         /// The slice then starts over from the end of the rest.
         mutating func rest(share: Double) -> TimeInterval? {
             let used = Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) &- cpu) / 1e9
             guard share < 1, used >= OccupancyWalker.sliceCPUSeconds else { return nil }
-            let elapsed = ProcessInfo.processInfo.systemUptime - wall
+            let elapsed = uptime() - wall
             let owed = DiskTreeKeeper.pause(afterCPU: used, wall: elapsed, share: share)
             cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
-            wall = ProcessInfo.processInfo.systemUptime + owed
+            wall = uptime() + owed
             return owed > 0 ? owed : nil
         }
     }

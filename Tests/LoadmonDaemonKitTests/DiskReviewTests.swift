@@ -231,6 +231,21 @@ private func tick(_ daemon: Daemon, _ fixture: SamplerFixture, _ offset: UInt64,
     daemon.tick(reading: reading, now: fixture.start + Double(offset), source: fixture.kernel, readVolume: volume)
 }
 
+/// A daemon on the data directory of one that has stopped. The writer lease is an `flock`, and
+/// while another test's child process is between fork and exec it holds a copy of the stopped
+/// daemon's descriptor, so for a moment the lease can still read as held. launchd would start
+/// the daemon again; so does this.
+private func successor(of fixture: SamplerFixture) throws -> Daemon {
+    let deadline = Date().addingTimeInterval(20)
+    while true {
+        do {
+            return try Daemon(options: fixture.daemon.options)
+        } catch let error as POSIXError where error.code == .EAGAIN && Date() < deadline {
+            usleep(50_000)
+        }
+    }
+}
+
 @Test func review3AStalledSamplerIsStaleAndTheHoldIsWhatReadersSee() throws {
     // Findings 2 and 5: ten minutes after sampling stopped the API said `fresh`, age 0, 200
     // GiB/h; and a `low` the detector held was missing from both APIs.
@@ -267,7 +282,7 @@ private func tick(_ daemon: Daemon, _ fixture: SamplerFixture, _ offset: UInt64,
         for offset in stride(from: UInt64(1210), through: 1800, by: 5) { fixture.tick(offset) { _ in nil } }
         fixture.stop()
 
-        let restarted = try Daemon(options: fixture.daemon.options)
+        let restarted = try successor(of: fixture)
         defer { restarted.stop() }
         let back = 1800 + down
         // The outage is still an outage to the restarted daemon: stale, by its real age.

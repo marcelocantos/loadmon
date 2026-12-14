@@ -381,13 +381,6 @@ func aWalkWhoseCheckpointsFailStillPublishesAndSettles() throws {
     #expect(Date().timeIntervalSince(begin) < 1, "a zero share rested forever and ignored stop")
 }
 
-private final class Stamp: @unchecked Sendable {
-    private let lock = NSLock()
-    private var at = Date()
-    func set() { lock.withLock { at = Date() } }
-    var elapsed: Double { lock.withLock { Date().timeIntervalSince(at) } }
-}
-
 /// Spends thread CPU in every directory read, so a walk has a cost to be held to.
 private final class SpinVolume: VolumeFS, @unchecked Sendable {
     let directories: Int
@@ -407,34 +400,46 @@ private final class SpinVolume: VolumeFS, @unchecked Sendable {
     }
 }
 
+/// Seconds as a lock-guarded sum, for a clock a test owns.
+private final class Seconds: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0.0
+    func add(_ seconds: Double) { lock.withLock { value += seconds } }
+    var total: Double { lock.withLock { value } }
+}
+
 @Test func aWalkIsHeldToItsShareOfACore() throws {
-    // 80 directories at 5 ms of CPU each is 0.4 s of work. At a quarter of a core it takes at
-    // least four times that less one unrested slice; unthrottled it takes about the work itself.
-    func wall(share: Double) throws -> Double {
+    // 80 directories at 5 ms of CPU each is 0.4 s of work. The walker's wall clock here is its
+    // own thread's CPU time plus the rests it took, and a rest only adds to that clock. So the
+    // rests are the ones the duty cycle owes, the same on an idle host and on one with no core
+    // to spare, where the waits for a core would cover them and a wall-clock bound passes
+    // whether the walker rests or not (🎯T2.11).
+    let work = 0.4
+    func rested(share: Double) throws -> Double {
         let cache = tempCache("duty")
         defer { try? FileManager.default.removeItem(at: cache) }
         let started = Counter()
+        let rests = Seconds()
         let running = OccupancyWalker(tree: OccupancyTree(), root: "/vol", volumeID: volume,
-                                      fs: SpinVolume(directories: 80, spin: 0.005), cacheDirectory: cache,
+                                      fs: SpinVolume(directories: 80, spin: work / 80), cacheDirectory: cache,
                                       checkpointSeconds: 0, requestGap: 0, coreShare: share)
-        let begin = Stamp()
-        running.onWalkStart = { _ in begin.set(); started.bump() }
+        running.uptime = { Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)) / 1e9 + rests.total }
+        running.resting = { rests.add($0) }
+        running.onWalkStart = { _ in started.bump() }
         defer {
             running.stop()
             running.waitForStop(seconds: 30)
         }
         running.start()
         #expect(until { started.count == 1 && running.phase == .idle })
-        return begin.elapsed
+        return rests.total
     }
-    let free = try wall(share: 1)
-    let held = try wall(share: 0.25)
-    #expect(held >= (0.4 - OccupancyWalker.sliceCPUSeconds) / 0.25 * 0.9, "held walk took \(held) s, free walk \(free) s")
-    // The held walk is always the slower. By how much depends on the host: when the unthrottled
-    // walk ran near its 0.4 s of work, the rests must at least double it; on a contended host
-    // the waits for a core cover the rests, and the bound above is the duty-cycle check (🎯T2.11).
-    #expect(held > free, "held walk took \(held) s, free walk \(free) s")
-    if free <= 2 * 0.4 { #expect(held > 2 * free, "held walk took \(held) s, free walk \(free) s") }
+    #expect(try rested(share: 1) == 0, "a walk with a whole core does not rest")
+    // At a quarter of a core, three seconds of rest for each second of work. The last slice
+    // ends with the walk and is not rested, and the walker's own bookkeeping is CPU too.
+    let held = try rested(share: 0.25)
+    let owed = work * (1 / 0.25 - 1)
+    #expect(held >= owed - 3 * OccupancyWalker.sliceCPUSeconds && held <= owed * 1.5, "rested \(held) s for \(work) s of work")
 }
 
 @Test func aRestingWalkStopsAtOnce() throws {

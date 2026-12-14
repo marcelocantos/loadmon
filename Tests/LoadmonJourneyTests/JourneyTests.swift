@@ -27,12 +27,37 @@ private func builtBinary(_ name: String) -> URL {
 /// the internal disk (`$TMPDIR`), whatever volume the checkout is on. A freshly built binary
 /// run from, or working in, a removable volume (an external worktree) raises a macOS privacy
 /// prompt that nobody answers, and the journey stalls until it times out.
+///
+/// The directory is new for every test process and removed when it exits. It was named for
+/// the pid and never removed, so a later process given the same pid ran the binaries an
+/// earlier build had left there.
 private let stagedBinaries: URL = {
-    let directory = FileManager.default.temporaryDirectory
-        .appendingPathComponent("loadmon-journey-bin-\(getpid())", isDirectory: true)
-    try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    let parent = FileManager.default.temporaryDirectory
+    sweepAbandonedStaging(in: parent)
+    let directory = parent.appendingPathComponent("\(stagingPrefix)\(UUID().uuidString)", isDirectory: true)
+    do {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+    } catch {
+        Issue.record("could not create the journeys' staging directory: \(error)")
+    }
+    let path = canonical(directory).path
+    atexit_b { try? FileManager.default.removeItem(atPath: path) }
     return canonical(directory)
 }()
+
+private let stagingPrefix = "loadmon-journey-bin-"
+/// A staging directory this old was left by a test process that was killed: no gate runs a day.
+private let abandonedStagingSeconds: TimeInterval = 24 * 60 * 60
+
+private func sweepAbandonedStaging(in parent: URL) {
+    let fm = FileManager.default
+    let entries = (try? fm.contentsOfDirectory(at: parent, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+    for entry in entries where entry.lastPathComponent.hasPrefix(stagingPrefix) {
+        guard let modified = try? entry.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+              Date().timeIntervalSince(modified) > abandonedStagingSeconds else { continue }
+        try? fm.removeItem(at: entry)
+    }
+}
 
 /// The path the kernel reports for a file: `realpath`, which keeps `/private`. Foundation's
 /// `resolvingSymlinksInPath` drops it, so `$TMPDIR` would not match a process's executable.
