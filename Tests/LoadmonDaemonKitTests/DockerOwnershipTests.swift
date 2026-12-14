@@ -497,7 +497,9 @@ private func engine() -> FakeEngine {
     let none = DockerOwnership(store: DockerOwnerStore(path: nil), locator: locator(live: []), clients: { _ in [] })
     let containers = DockerContainers(home: NSHomeDirectory(), sockets: [fake.path], ownership: none)
     var row: [String: Any]?
-    for _ in 0..<100 {
+    // The same 60 s as the stored-owner test above: the engine's first list arrives on a
+    // background queue, and a loaded host running the suite in parallel can take that long.
+    for _ in 0..<600 {
         row = (containers.snapshot()["containers"] as? [[String: Any]])?.first
         if row?["owner"] != nil { break }
         Thread.sleep(forTimeInterval: 0.1)
