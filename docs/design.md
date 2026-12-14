@@ -677,7 +677,7 @@ CREATE TABLE sys_5s (
   external_disk_io REAL,             -- schema 10: external drive service time; NULL before
   internal_disk_used REAL,            -- schema 11: allocated share of mounted internal storage
   external_disk_used REAL,            -- schema 11: allocated share of mounted external storage
-  storage_writable_space INTEGER NOT NULL DEFAULT 0 -- the row's format: 0 storage figures from before schema 12, 1 current, 2 current and the volume probe failed (disk_free_bytes is the last reading carried forward)
+  storage_writable_space INTEGER NOT NULL DEFAULT 0 -- the row's format: 0 storage figures from before schema 12; otherwise 1 plus flags: 1 the volume probe failed (disk_free_bytes is the last reading carried forward), 2 a long interval since the row before was proved awake, 4 that interval held a sleep, 8 a disk_free_bytes of zero was read
 ) WITHOUT ROWID;
 
 -- sys_1h has the same shape as sys_1m. ts is the start of the minute or hour.
@@ -852,43 +852,46 @@ filled a disk. [disk-forecast.md](disk-forecast.md) states what the forecast
 guarantees and the model behind it; in short:
 
 Every rate is a slope on one **watched curve**: each disk reading at the
-seconds loadmon had been watching up to it, and at how far free space had
-fallen while it watched. Samples at most 2 minutes apart are continuous
-watching, and so is a longer interval the sampler proved awake (a starved
-sampler). Any other interval (asleep, daemon down) is unwatched: it has no
-width on the curve and the change in free space across it has no height, so no
-rate is a difference across unwatched time. A sample whose probe failed is
-watching without a reading, and is stored as that (`storage_writable_space`
-2), so a restart does not turn a probe outage into a sleep.
+seconds the Mac had been awake up to it, and at how far free space had fallen
+while awake. The time between two samples is recorded as one of three things:
+proved awake (a late tick, a restart with the Mac awake), known to hold a
+sleep, or not recorded (at most 2 minutes, watched; longer, taken for a
+sleep). Awake time without a reading keeps its real width and its true fall;
+a sleep has no width and the change across it no height, so no rate is a
+difference across a sleep. A failed probe is always stored, marked, so a
+restart does not turn an outage into a sleep (`storage_writable_space`,
+section 8).
 
-A **stretch** is two readings a grain of watching apart, and its pace the fall
-between them. Three nested scales, each the slowest of its own stretches and of
-the scale below:
+A **stretch** is two readings a grain of watching apart (up to 5 minutes more,
+so time without a reading of up to that leaves no hole), and its pace the fall
+between them. The grains are 2, 4, 8, 16 and 32 minutes and the hour. At each,
+the evidence is the stretches back from the latest reading until one ends 15
+minutes before it, or two grains if that is longer (62 minutes at the hour): a
+fall younger than that leaves that stretch flat.
 
-| Scale | Stretch | The fall must have lasted |
-|---|---|---|
-| present | the last 2 minutes of real time, in one awake span | |
-| fast | 5 minutes | 15 minutes |
-| long | 60 minutes | 62 minutes |
+A fall holds a pace (critical: full within 3 hours; low: within 24) when at
+some grain it has been at that pace throughout, at the finest such grain it
+still is, and no finer grain at which it was unbroken shows it stopped. `low`
+also needs the hour's evidence. The rate `/v1/pressure` publishes as
+`fill_bytes_per_hour` (which Sentinel reads) is the slowest stretch at that
+grain; with no level reached it is the slowest stretch at any grain, zero or
+below as soon as one is seen and positive only once the hour's evidence is
+complete. So:
 
-"Lasted" is exact: the stretches run back until one ends that long before the
-latest reading, and a fall younger than that leaves it flat. The rate
-`/v1/pressure` publishes as `fill_bytes_per_hour` (which Sentinel reads) is the
-fast scale when it would fill the disk within 3 hours, and otherwise the long
-one. While the long evidence is incomplete nothing positive is published; a
-pace of zero or below already seen is. So:
-
-- **Critical** by the forecast comes 15 to 20 minutes into a steady fall at a
+- **Critical** by the forecast comes 15 to 17 minutes into a smooth fall at a
   critical pace, never before 15, and clears within 2 minutes of the fall
-  stopping. A cliff is not critical unless it has used 30 GiB in five minutes
-  (the burst projection above, which reads only the current awake span).
+  stopping. A fall that arrives in lumps is judged at the grain of its lumps:
+  called once it has held at that grain, and not taken to have stopped by a
+  pause it has already shown. A cliff is not critical unless it has used 30 GiB
+  in five minutes (the burst projection above, which reads only the current
+  awake span).
 - **Low** by the forecast comes 62 to 122 minutes into a steady fill. A fall of
-  an hour or less never publishes a positive rate.
-- **The published rate never exceeds** the slowest five-minute stretch of the
-  last 20 minutes, or the pace of the last 2.
-- A sleep, a restart, or up to 7 minutes awake without a reading delays a
-  verdict by at most the 2 minutes the present needs. A longer probe outage,
-  or one beside unwatched time, starts the fast evidence again.
+  an hour or less never raises it.
+- **The published rate is never faster than the disk fell** over the newest
+  stretch at its grain.
+- A sleep delays a verdict by the 2 minutes of watching that must follow it.
+  Time awake without a reading, up to 5 minutes at once and however often,
+  delays nothing; longer, a coarser grain speaks until the finer ones can.
 
 Freshness is real time: with no reading within 2 minutes of the evaluation
 (the probe failing, or the sampler stopped) the probe is stale. No fill rate,
@@ -901,8 +904,10 @@ no level and sends no hint. The daemon trims its history by watched time, so a
 sleep does not age it out, and keeps the newest disk reading whatever its age.
 
 The raw fit is `raw_fill_bytes_per_hour`. A level that clears holds as `low`
-until the forecast has been clear for 30 minutes of watching with a fresh
-probe: time asleep does not count. (`RuleConfig.diskSustainSeconds`,
+until the forecast has been clear for 30 minutes, counted in the seconds
+between readings: time asleep or without a reading does not count. The level
+and its hold are worked out again from the stored history at start, so a
+restart changes neither. (`RuleConfig.diskSustainSeconds`,
 `diskFastSustainSeconds`, `diskSustainStepSeconds`, `diskGapSeconds` and
 `diskClearSeconds`; not yet in `config.json`.)
 

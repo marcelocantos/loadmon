@@ -14,7 +14,7 @@ import Testing
 ///     LOADMON_REPLAY_CSV=rows.csv swift test --filter replayStoredFreeSpace
 ///
 /// On real rows it also checks the forecast against them directly: wherever a positive rate
-/// is published, free space is lower than at the reading two minutes before.
+/// is published, free space is lower than it was one of the forecast's grains before.
 @Test func replayStoredFreeSpaceThroughTheRules() throws {
     guard let path = ProcessInfo.processInfo.environment["LOADMON_REPLAY_CSV"] else { return }
     let gib = Double(1 << 30)
@@ -44,8 +44,12 @@ import Testing
         minutes += 1
         let free = Double(state.freeBytes) / gib
         if let rate = state.fillBytesPerHour, rate > 0 {
-            let before = samples[low..<index].last { $0.diskMeasured && $0.ts <= samples[index - 1].ts - rules.diskGapSeconds }
-            #expect((before?.diskFreeBytes ?? 0) > state.freeBytes, "published \(rate / gib) GiB/h at \(Date(timeIntervalSince1970: minute))")
+            // At one of the forecast's grains, free space is lower than it was a grain ago.
+            let fell = DiskForecast.scales(rules).contains { scale in
+                let before = samples[low..<index].last { $0.diskMeasured && $0.ts <= samples[index - 1].ts - scale.grain }
+                return (before?.diskFreeBytes ?? 0) > state.freeBytes
+            }
+            #expect(fell, "published \(rate / gib) GiB/h at \(Date(timeIntervalSince1970: minute))")
         }
         var kind = "ok"
         if state.disk != .ok {

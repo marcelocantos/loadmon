@@ -144,20 +144,31 @@ public final class Detector: @unchecked Sendable {
         defer { lock.unlock() }
         samples = points
         evict(keep: config.rules.longestWindow + 2 * Double(config.foldSeconds), rules: config.rules)
-        guard let first = samples.first, let last = samples.last else { return }
+        // Only folds that fell while the sampler was running: one closed for a moment nobody
+        // was watching changes nothing, and a history can span days of sleep.
         let fold = Double(config.foldSeconds)
-        var minute = (first.ts / fold).rounded(.up) * fold
-        while minute <= last.ts {
-            let state = Rules.systemState(RuleInput(now: minute, samples: samples, folds: [], kinds: [:], drivers: [:],
-                                                    ncpu: ncpu, ramBytes: ramBytes, tickSeconds: tickSeconds,
-                                                    rules: config.rules, dev: config.dev,
-                                                    previousDisk: diskLevel, diskClear: diskClear))
-            if state.diskWatched {
-                diskLevel = state.disk
-                diskClear = state.diskClear
+        let gap = config.rules.diskGapSeconds
+        var previous: Double?
+        for sample in samples {
+            defer { previous = sample.ts }
+            guard let previous else { continue }
+            var minute = (previous / fold).rounded(.down) * fold + fold
+            while minute <= sample.ts {
+                if minute - previous <= gap || minute == sample.ts { foldDisk(at: minute, rules: config.rules, dev: config.dev) }
+                minute += fold
             }
-            minute += fold
         }
+    }
+
+    /// One fold's disk verdict from the history alone. Call with `lock` held.
+    private func foldDisk(at minute: Double, rules: RuleConfig, dev: DevConfig) {
+        let state = Rules.systemState(RuleInput(now: minute, samples: samples, folds: [], kinds: [:], drivers: [:],
+                                                ncpu: ncpu, ramBytes: ramBytes, tickSeconds: tickSeconds,
+                                                rules: rules, dev: dev,
+                                                previousDisk: diskLevel, diskClear: diskClear))
+        guard state.diskWatched else { return }
+        diskLevel = state.disk
+        diskClear = state.diskClear
     }
 
     /// Drops samples more than `keep` of watching old, so a sleep does not age history out, and

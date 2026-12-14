@@ -9,9 +9,9 @@ import Testing
 /// every five seconds with a volume reading or a failed probe, a starved sampler, a sleep, a
 /// restart. The clocks each tick carries say which of those happened, as the real ones would.
 ///
-/// The examples use only this class, so the same example file runs against an older build with
-/// a copy of this file that leaves the clocks out (`scripts/review-baseline` keeps none: the
-/// copy used for 0.14.0 and f7137b2 is in the report of 2026-12-14).
+/// The examples use only this class, so the same example file runs against an older build:
+/// there, copy this file without the one line that sets `reading.wakefulness`, which a build
+/// from before the clocks does not have.
 final class ReviewSampler {
     static let tick: UInt64 = 5
     let fixture: SamplerFixture

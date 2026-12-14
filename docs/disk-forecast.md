@@ -34,122 +34,126 @@ shared causes the conditions did not remove:
    falling. A fall younger than 15 minutes, a fall that stopped, and a cliff are
    not critical by the forecast. (A cliff that has already used 30 GiB in five
    watched minutes is the burst rule's, as before.)
-2. **A fast fall is never silent.** A critical-pace fall that has been watched
-   for 20 minutes is `critical`, whatever sleeps, restarts, sampler stalls or
-   short probe outages interrupt the watching (time awake without a reading
-   can add its own length to the 20). When there is less evidence than that,
-   the free-space floors (60 and 25 GiB) act on the last reading, at once,
-   including while the probe is stale.
-3. **Unwatched is not failing.** "Nobody was watching" (asleep, daemon down) and
-   "watching, but the probe failed" are different states, stored differently,
-   and a restart does not turn one into the other.
-4. **No rate across unwatched time.** The change in free space across a stretch
-   nobody watched is never divided by anything.
-5. **Sleep does not expire a hold.** A held `low` is released by 30 minutes of
-   watched, clear forecast, and by nothing else.
-6. **One rate, nested.** The published rate is never faster than the slowest
-   pace in any part of its evidence, so it is never faster than what the
-   critical rule accepted.
+2. **A fast fall is never silent.** A steady critical-pace fall that has been
+   watched for 22 minutes is `critical`, whatever sleeps, restarts, sampler
+   stalls or probe outages of up to five minutes interrupt the watching,
+   however many and wherever they fall. One that arrives in lumps is called at
+   the grain of its lumps. With less evidence than that, the free-space floors
+   (60 and 25 GiB) act on the last reading, at once, including while the probe
+   is stale.
+3. **Asleep, failing and unknown are different things**, stored differently, and
+   a restart does not turn one into another.
+4. **No rate across a sleep.** The change in free space across time the Mac
+   slept is never divided by anything, however short the sleep.
+5. **Only fresh, clear watching runs down a hold.** A held `low` is released by
+   30 minutes in which readings arrived and the forecast was clear. Sleep, a
+   stale probe and a restart add nothing to that and take nothing from it.
+6. **One rate.** The level's forecast part is the published rate set against
+   the 3- and 24-hour lines, and nothing else. The rate is the slowest stretch
+   of its evidence, so it is never faster than the disk fell.
+7. **A restart changes nothing.** The forecast, the level and the hold are a
+   function of what is stored. A daemon restarted on its database says what one
+   that never stopped would say.
 
 ## The model
 
-### Samples, readings and watching
+### Samples, readings and what lies between
 
 A **sample** is one sampler tick. A **reading** is a sample whose volume probe
-answered. Consecutive samples at most `diskGapSeconds` (2 minutes) apart are
-continuous **watching**. A longer interval is watched only if the sampler can
-prove the Mac was awake throughout, by two witnesses: the awake clock
-(`CLOCK_UPTIME_RAW`) advanced as far as the continuous one
-(`CLOCK_MONOTONIC_RAW`), and the kernel's record of the last wake
-(`kern.waketime`) is older than the sample before. That is a starved sampler,
-not a sleep (the live daemon skipped up to 209 s under load 500). Anything else
-is **unwatched**: asleep, or the daemon down. Unwatched is the default, so a
-mistake errs toward claiming less.
+answered. The time between a sample and the one before it is one of three
+things, recorded with the sample:
 
-A run of samples joined by watching is an **awake span**. Inside a span the
-probe may fail for a while (**blind**): the time is real and the readings on
-either side are real, so the mean pace between them is a fact.
+- **awake**: the Mac was proved awake for all of it, by two witnesses: the awake
+  clock (`CLOCK_UPTIME_RAW`) kept up with the continuous one
+  (`CLOCK_MONOTONIC_RAW`), and the kernel's record of the last wake and boot
+  (`kern.waketime`, `kern.boottime`) is older than the sample before. A late
+  tick is this (the live daemon skipped up to 209 s under load 500), and so is
+  a restart with the Mac awake: the clocks belong to the machine, and the last
+  ones a daemon read are kept in `meta` for the next.
+- **slept**: either witness says the Mac slept or was off, for any part of it,
+  however short.
+- **plain**: nothing is recorded, as in rows from before this build. At most 2
+  minutes long it is watched (an ordinary tick); longer, it is taken for a
+  sleep. Unknown errs toward claiming less.
 
-A sample whose probe failed is stored, marked in the row's format
-(`sys_5s.storage_writable_space = 2`) with the last reading carried forward
-for the graphs, so after a restart a blind stretch is still samples without
-readings, not a hole in the samples. It is a value in an existing column, not
-a schema step, so a 0.14 build still opens the database if this one has to be
+A sample whose probe failed is always stored, with the last reading carried
+forward for the graphs, and marked. So are a long interval proved awake, an
+interval that held a sleep, and a zero that was read (a zero in an older row
+may be a failed probe). These are flags in an existing column
+(`sys_5s.storage_writable_space`), not a schema step, and ordinary rows are
+unchanged, so a 0.14 build still opens the database if this one has to be
 rolled back.
 
 ### The watched curve
 
 Each reading is placed at two coordinates:
 
-- **watched**: the seconds of watching up to it. Unwatched time adds nothing.
-- **fell**: how far free space has fallen while watched, summed over
-  consecutive readings of the same awake span. The change across unwatched
-  time adds nothing.
+- **watched**: the seconds awake up to it.
+- **fell**: how far free space has fallen while awake.
 
-Every rate is a slope on this curve. Unwatched time has no width and the change
-across it no height, so property 4 is not a rule the code obeys but a thing it
-cannot express. A steady fill keeps its slope across a sleep; a drop across a
-sleep is not on the curve at all. The floors still read the true free space.
+Awake time without a reading (the probe failing, the sampler starved, the
+daemon restarting) keeps its real width, and the readings either side of it
+give its true fall. A sleep has no width and the change across it no height,
+so property 4 is not a rule the code obeys but a thing it cannot express: a
+steady fill keeps its slope across a sleep, and a drop across one is not on
+the curve at all. The floors still read the true free space.
 
-If the probe was blind for more than two minutes next to unwatched time (a
-restart in the middle of a probe outage), the curve starts again after it:
-what the disk did there is unknown and no evidence is joined across it.
+Awake time without a reading on one side of a sleep has no reading to close
+it. Up to five minutes of that is passed over; with more, what the disk did is
+unknown and the curve starts again.
 
-### Stretches
+### Stretches and grains
 
-A **stretch** at grain *L* ends at a reading and starts at the latest reading
-at least *L* of watching before it. It counts only if that reading is no more
-than two minutes further back. Its **pace** is the fall between its two
-readings over the watching between them. Both ends are readings, so the pace
-is exact whatever happened between them: a blind interval inside a stretch
-costs nothing, and one too long to bridge leaves a hole.
+A **stretch** at grain *g* ends at a reading and starts at the latest reading
+at least *g* of watching before it. Its **pace** is the fall between the two
+over the watching between them, exact whatever happened in between. It counts
+if it is at most five minutes longer than its grain (the **bridge**): so time
+awake without a reading, up to five minutes at once, never leaves a grain
+without a stretch, however often it happens. A longer one leaves the finer
+grains unable to speak for a while, and a coarser grain, whose stretches take
+it in whole, speaks instead.
 
-**Sustained** evidence at grain *L* that a fall has lasted *X* is the slowest
-pace over every stretch, back with no hole from where the finer scale already
-reaches, until one ends at least *X* before the latest reading. If the fall began less than *X* of watching ago,
-that last stretch lies wholly before it and its pace is zero. So a positive
-sustained pace proves the fall is at least *X* old, exactly, with no partial
-window to accept.
+The grains are 2, 4, 8, 16 and 32 minutes and the hour. At each, the
+**evidence** is the stretches ending from the latest reading back, with no
+hole, until one ends at least *X* before it: *X* is 15 minutes, or two grains
+if that is longer (62 minutes at the hour). That last stretch lies wholly
+before any fall younger than *X*, so evidence that is positive throughout
+proves the fall is at least 15 minutes old, exactly, with no partial window to
+accept. The stretches ending more than a grain ago are how the fall **has
+been**; the newer ones are how it **is**.
 
-### Three nested scales
+### The rate
 
-| Evidence | Grain | Must have lasted | Needs |
-|---|---|---|---|
-| present | 2 min of real time, one awake span | | 2 min of watching since any unwatched time |
-| fast | 5 min | 15 min | 20 min of watching |
-| long | 60 min | 62 min | 122 min of watching |
+A fall holds a pace (the critical one, which fills the disk within 3 hours, or
+the low one, within 24) when:
 
-- `fast` = slowest of the fast stretches and the present.
-- `long` = slowest of the hour stretches and `fast`.
-- **Published rate** (`fill_bytes_per_hour`): `fast` when it would fill the
-  disk within 3 hours; otherwise `long`. While the long evidence is incomplete
-  nothing positive is published; a pace of zero or below already seen anywhere
-  is published, because the slowest can only be slower.
-- **Level**: the floors, the published rate against the 3- and 24-hour
-  horizons, and the burst rule.
+- at some grain, it has been at that pace throughout; and
+- at the **finest** such grain, it still is; and
+- no finer grain at which it was unbroken shows it stopped.
 
-`long` is a minimum that includes `fast`, and `fast` one that includes the
-present, so property 6 is arithmetic: the published rate cannot exceed the
-slowest five-minute stretch of the last 20 minutes or the pace of the last two.
+A smooth fall has been at its pace at every grain, so it is judged at 2
+minutes: called 15 to 17 minutes after it starts, and seen to stop within 2
+minutes. A fall that arrives in lumps has flat stretches at every grain finer
+than its lumps, so it is judged at the grain of its lumps: a pause no longer
+than the ones it has already shown does not end it, and one twice as long
+does. With the grains doubling, a smooth fall that stops is never called at a
+coarser grain: the grain just finer than the pause always shows it.
 
-What follows from the table, each a tested bound:
+`low` also needs the hour's evidence, which a fall of an hour or less never
+has, so an hour's build cannot raise it; a steady fill raises it 62 to 122
+minutes in.
 
-- Forecast `critical` comes no sooner than 15 minutes after a fall starts and,
-  for a steady fall, no later than 20. A fast fall is called close to 15: the
-  oldest stretch clears the critical pace as soon as a little of it is filled.
-- It clears within 2 minutes of the fall stopping.
-- A fall shorter than an hour never publishes a positive routine rate, so an
-  hour's build cannot raise `low`. A steady fill raises `low` 62 to 122 minutes
-  after it starts.
-- A sleep or a restart delays a verdict by at most the two minutes the present
-  needs. Time awake without a reading (a stall, or a probe outage of up to 7
-  minutes) is bridged by the stretches around it and can delay a verdict by its
-  own length. A longer probe outage makes the fast evidence start again; the
-  floors and the burst rule cover those 20 minutes.
+The **published rate** (`fill_bytes_per_hour`) is the slowest stretch at the
+grain that held the level. With no level reached it is the slowest stretch at
+any grain: zero or below as soon as one is seen, and positive only once the
+hour's evidence is complete. It is nil until two minutes have been watched
+since any sleep (readings from before the sleep would otherwise speak for the
+present) and when the probe is stale.
 
-The burst rule (🎯T11) is unchanged in meaning: 30 GiB gone within five
-minutes, and its line fills the disk sooner. It now reads only the current
-awake span in real time, so a drop across a sleep cannot be a burst.
+The **level** is the floors, that rate against the two lines, and the burst
+rule (🎯T11), which is unchanged in meaning: 30 GiB gone within five minutes,
+and its line fills the disk sooner. It reads only the current awake span in
+real time, so a drop across a sleep cannot be a burst.
 
 ### Freshness and the probe
 
@@ -163,29 +167,38 @@ An evaluation for a moment nobody was watching (the minute folds a late tick
 closes after a sleep) changes nothing: the level, the hold and Sentinel's hints
 stay as they were. Only samples up to the evaluation's own time are read.
 
-### The hold
+### The hold, and restarts
 
 A `low` or `critical` that clears holds as `low` until the forecast has been
-clear for 30 minutes. That time is accumulated, not subtracted from a clock:
-each watched evaluation with a fresh probe and a clear forecast adds the time
-since the previous one, when that is at most two minutes. Sleep and a stale
-probe add nothing, which is property 5.
+clear for 30 minutes. That time is added up, not read off a clock: the seconds
+between consecutive readings at most two minutes apart, counted at each
+evaluation with a fresh probe and a clear forecast. Sleep, a starved sampler
+and a stale probe have no such seconds, and the first reading after an outage
+adds none.
+
+Nothing about the level is kept apart from the samples. At start the daemon
+works the level and its hold out again from the stored history, a verdict at
+each fold it covers, so a restart neither forgets a hold nor repeats a hint.
 
 ## What this gives up
 
-- **Slow, uneven fills.** A positive rate needs the fall to show at every
-  scale, including each five-minute stretch of the last 20 minutes. A slow fill
-  under several GiB of build churn rarely shows that, so it is caught by the 60
-  GiB floor, not the forecast. Reviews twice required that the published rate
-  not exceed the slowest recent stretch; a noise-tolerant slow forecast needs
-  a different estimator and its own evidence.
-- **Five minutes.** A cold start, or a fall at exactly the critical pace, is
-  called at 20 minutes where 0.14 aimed for 15.
-- **Carry across long sleeps.** A fill under way when the Mac slept and again
-  after it wakes is one fill on the curve, however long the sleep. Two minutes
-  of present watching must confirm it.
-- **Daemon down while awake** is unwatched, like sleep. What the disk did then
-  is not on the curve; the floors see it.
+- **Slow, uneven fills** are called later and less often than in 0.14: a level
+  needs a grain at which the fall has held throughout, and `low` needs the
+  hour's evidence too. The 60 GiB floor is the backstop (🎯T80).
+- **A long outage.** After more than five minutes awake without a reading the
+  finer grains cannot speak until they have their evidence again (17 minutes
+  at the finest). A coarser grain that takes the outage in whole speaks
+  meanwhile, at the true average across it; when the fall is too young for
+  that grain, nothing does, and the floors and the burst rule cover the gap.
+- **A pause in a lumpy fill** is not seen as a stop until it is twice the grain
+  of its lumps.
+- **A fill across a long sleep** is one fill on the curve, however long the
+  sleep. Two minutes of watching after waking must confirm it.
+- **Flicker at a line.** A fall at just the critical pace can cross the 3-hour
+  line back and forth. The hold damps `low`, not `critical`.
+- **A hold older than the history.** The level is worked out from about two
+  hours of watched history. A hold whose cause is older than that (the probe
+  stale for hours after a forecast `low`) is not rebuilt by a restart.
 
 ## Measured on stored rows
 
@@ -196,15 +209,14 @@ each minute with no hold. Over this Mac's rows for 6 to 14 December 2026
 
 | Minutes at a level set by the forecast | `f7137b2` | this model |
 |---|---|---|
-| `critical` | 34, in 27 spells | 3, in 3 spells |
-| `low` | 439 | 24 |
+| `critical` | 34, in 27 spells | 13, in 5 spells |
+| `low` | 439 | 110 |
 
-The three `critical` minutes are one minute each, at the three-hour line: 62
-and 61 GiB free falling 20 GiB an hour, and 27 GiB free falling 10, each after
-twenty minutes of unbroken fall. The drop in `low` is the cost named above. On
-10 December free space fell from 167 to 60 GiB over fourteen hours, unevenly;
-`f7137b2` called it `low` on and off from the start, and this model said nothing
-until the 60 GiB floor.
+Every `critical` spell has 64 GiB or less free and a fall of 10 to 23 GiB an
+hour that had held for at least a quarter of an hour; the longest, 8 minutes
+on 7 December, ended at the 60 GiB floor. On 10 December free space fell from
+167 to 60 GiB over fourteen hours, unevenly: this model calls it `low` on and
+off from 08:36, at 175 GiB.
 
 ## Sentinel
 

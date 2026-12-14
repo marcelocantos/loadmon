@@ -17,23 +17,24 @@ public struct RuleConfig: Equatable, Sendable {
     public var diskCriticalGiB: Double = 25
     public var diskProjectionSeconds: Double = 3600
     public var diskLowHoursToFull: Double = 24
-    /// The disk forecast's three scales (🎯T76, docs/disk-forecast.md). Every rate is the slowest
-    /// pace over stretches of a grain, back until one ends at least as long ago as the fall must
-    /// have lasted.
+    /// The disk forecast (🎯T76, docs/disk-forecast.md). Every rate is the slowest pace over
+    /// stretches of a grain, back until one ends as long ago as a fall must have lasted. The
+    /// grains double from `diskGapSeconds` up to `diskProjectionSeconds`.
     ///
-    /// Long: stretches of `diskProjectionSeconds`, lasting `diskSustainSeconds` (and a gap, so
-    /// a fall of exactly that long never counts). A release build that writes for an hour has
-    /// never filled a disk; one still filling two hours in is a fill.
+    /// At the coarsest grain a fall must have lasted `diskSustainSeconds` (and a gap, so one
+    /// of exactly that long never counts). A release build that writes for an hour has never
+    /// filled a disk; one still filling two hours in is a fill.
     public var diskSustainSeconds: Double = 3600
-    /// Fast: stretches of `diskSustainStepSeconds`, lasting `diskFastSustainSeconds`. A fill
-    /// fast enough to reach `diskCriticalHoursToFull` needs only this much evidence: at that
-    /// pace an hour's wait is an hour in which the disk fills.
+    /// The most a stretch may be longer than its grain: time awake without a reading (the
+    /// probe failing, the sampler starved) of up to this leaves no grain without a stretch.
     public var diskSustainStepSeconds: Double = 300
+    /// How long a fall must have lasted to count at the finer grains (two grains, where that
+    /// is longer). A fill fast enough to reach `diskCriticalHoursToFull` needs only this much
+    /// evidence: at that pace an hour's wait is an hour in which the disk fills.
     public var diskFastSustainSeconds: Double = 900
-    /// Samples further apart than this are not continuous watching: the time between is
-    /// unwatched (asleep, loadmon down) unless the sampler proved the Mac awake. A disk reading
-    /// older than this is stale. It is also the grain of the present, the forecast's finest
-    /// scale, and how far short of its grain a stretch may start.
+    /// Samples further apart than this with nothing recorded about the time between are taken
+    /// to span a sleep. A disk reading older than this is stale. It is also the finest grain,
+    /// and how long the Mac must be watched after a sleep before the forecast speaks.
     public var diskGapSeconds: Double = 120
     /// A level that clears stays `low` until the forecast has been clear this long, in watched
     /// time, so a fill hovering at the 24 h line does not flap the level, the census request
