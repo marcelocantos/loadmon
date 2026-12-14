@@ -764,18 +764,23 @@ public enum Rules {
             return slowest(over: r.diskSustainSeconds)
         }
         let span = last.ts - first.ts
-        // A cold start has no quiet hour before the samples. The hour's projection also asks
-        // for half an hour of points, so a critical fill is fitted on the short window directly:
-        // otherwise the fast rule never runs until that longer fit exists.
-        if span >= r.diskFastSustainSeconds,
+        // The hour's projection needs half an hour of points. Until that exists, slowest()
+        // returns nil and the fast rule never runs, so a critical fill is fitted on the short
+        // window itself. Once the longer fit exists, a cliff at the end of a quiet hour stays
+        // on that fit: five minutes of fall is the burst rule, not the published fill.
+        if span >= r.diskFastSustainSeconds, span < r.diskProjectionSeconds / 2,
            let fast = fillRate(samples, since: last.ts - r.diskFastSustainSeconds,
                                minimumSpan: r.diskFastSustainSeconds / 2),
            fast > 0,
            Double(last.diskFreeBytes) / fast < r.diskCriticalHoursToFull {
-            if let slow = slowest(over: r.diskSustainSeconds), slow > 0 { return max(slow, fast) }
             return fast
         }
         guard let slow = slowest(over: r.diskSustainSeconds) else { return nil }
+        if let fast = slowest(over: r.diskFastSustainSeconds), fast > 0,
+           span >= r.diskFastSustainSeconds,
+           Double(last.diskFreeBytes) / fast < r.diskCriticalHoursToFull {
+            return max(slow, fast)
+        }
         // A positive rate that is the whole history, and is not critical, is a burst.
         if slow > 0, span < r.diskSustainSeconds { return nil }
         return slow
