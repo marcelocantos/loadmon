@@ -81,13 +81,9 @@ public struct SysPoint: Equatable, Sendable {
     /// False when the volume probe did not answer on this sample: `diskFreeBytes` is then not
     /// a reading.
     var diskMeasured: Bool
-    /// How the time since the sample before is known: proved awake, known to hold a sleep, or
-    /// not recorded (🎯T76).
-    var since: Watching
 
     public init(ts: Double, cpu: Double, mem: Double, memPressure: Int, swapBytes: UInt64, diskFreeBytes: UInt64,
-                diskMeasured: Bool = true, since: Watching = .plain) {
-        self.since = since
+                diskMeasured: Bool = true) {
         self.ts = ts
         self.cpu = cpu
         self.mem = mem
@@ -249,9 +245,9 @@ public struct SystemState: Equatable, Sendable {
     /// forecast. A held `low` or a floor stays as it is; `stale` never pages.
     public var diskReport: String { disk == .ok && diskProbe == .stale ? "stale" : disk.rawValue }
     public var hoursToFull: Double?
-    /// How fast free space is falling, in bytes an hour, on sustained evidence
-    /// (`DiskForecast.rate`): zero or below when it is not. Nil while there is too little
-    /// evidence to say, or no fresh reading.
+    /// How fast free space falls, in bytes an hour, by 0.14.0's sustained-evidence rule
+    /// (`ReleasedForecast.sustainedFillRate`): negative when it rises. Nil when the samples
+    /// span less than half the projection window, or no reading is fresh.
     public var fillBytesPerHour: Double?
     /// The hour's line as fitted now, without the sustained-evidence rule `fillBytesPerHour`
     /// answers to (🎯T76). For a reader who wants to see a burst the level ignores.
@@ -716,34 +712,40 @@ public enum Rules {
         default: break
         }
 
-        // One view of the disk, as of this evaluation's own time, read by every disk verdict
-        // (🎯T76, docs/disk-forecast.md).
-        let history = DiskForecast.history(input.samples, now: now, gap: r.diskGapSeconds, bridge: r.diskSustainStepSeconds)
-        state.freeBytes = history.latest?.freeBytes ?? 0
-        state.diskMeasured = history.latest != nil
+        // The disk (🎯T76, docs/disk-forecast.md). The forecast is 0.14.0's, on the samples its
+        // detector would have held and at the moment it would have judged: a fold at its
+        // boundary, a request at the last sample.
+        let held = ReleasedForecast.held(input.samples, at: now)
+        let disk = held.last { $0.diskMeasured }
+        state.freeBytes = disk?.diskFreeBytes ?? 0
+        state.diskMeasured = disk != nil
         let free = Double(state.freeBytes)
-        state.diskReadingAgeSeconds = history.age
-        if let age = history.age {
-            state.diskProbe = history.fresh ? .fresh : (age > r.diskGapSeconds ? .stale : .none)
+        // Whether the probe is answering is real time: a reading within the gap of this
+        // evaluation. Without one nothing is forecast, where 0.14.0 went on fitting old readings.
+        let age = disk.map { now - $0.ts } ?? held.first.map { now - $0.ts }
+        let fresh = disk.map { now - $0.ts <= r.diskGapSeconds } ?? false
+        state.diskReadingAgeSeconds = age.map { max(0, $0) }
+        if let age { state.diskProbe = fresh ? .fresh : (age > r.diskGapSeconds ? .stale : .none) }
+        let at = min(now, held.last?.ts ?? now)
+        if fresh {
+            let fill = ReleasedForecast.sustainedFillRate(held, now: at, rules: r)
+            state.rawFillBytesPerHour = ReleasedForecast.fillRate(held, since: at - r.diskProjectionSeconds,
+                                                                 minimumSpan: r.diskProjectionSeconds / 2)
+            state.fillBytesPerHour = fill
+            state.hoursToFull = fill.flatMap { rate in rate > 0 ? free / rate : nil }
+            // A burst is projected too, but only one that has already used real space: a step of
+            // a few GiB in five minutes projects a fast line that the next minutes do not follow.
+            let burst = ReleasedForecast.fillRate(held, since: at - r.diskBurstSeconds, minimumSpan: r.diskBurstSeconds / 2)
+            state.burstFillBytesPerHour = burst
+            state.burstHoursToFull = burst.flatMap { rate in rate > 0 ? free / rate : nil }
+            state.burstFellBytes = ReleasedForecast.freeFall(held, since: at - r.diskBurstSeconds)
+            if state.burstFellBytes >= r.diskBurstMinGiB * gib, let fast = state.burstHoursToFull,
+               fast < (state.hoursToFull ?? .infinity) {
+                state.projection = .burst
+            }
         }
-        // Nothing is forecast from readings that do not reach the present.
-        let readings = history.fresh ? history.readings : []
-        let fill = DiskForecast.rate(readings, rules: r)
-        state.rawFillBytesPerHour = DiskForecast.line(readings, window: r.diskProjectionSeconds)
-        state.fillBytesPerHour = fill
         state.projectionSeconds = r.diskProjectionSeconds
-        state.hoursToFull = fill.flatMap { rate in rate > 0 ? free / rate : nil }
-        // A burst is projected too, but only one that has already used real space: a step of a
-        // few GiB in five minutes projects a fast line that the next minutes do not follow.
-        let burst = DiskForecast.burst(readings, now: now, rules: r)
-        state.burstFillBytesPerHour = burst.rate
         state.burstSeconds = r.diskBurstSeconds
-        state.burstHoursToFull = burst.rate.flatMap { rate in rate > 0 ? free / rate : nil }
-        state.burstFellBytes = burst.fell
-        if state.burstFellBytes >= r.diskBurstMinGiB * gib, let fast = state.burstHoursToFull,
-           fast < (state.hoursToFull ?? .infinity) {
-            state.projection = .burst
-        }
         let hours = state.levelHoursToFull
         if state.diskMeasured {
             if free == 0 || free < r.diskCriticalGiB * gib || (hours.map { $0 < r.diskCriticalHoursToFull } ?? false) {
@@ -758,12 +760,12 @@ public enum Rules {
         // evaluation add nothing, so none of them releases a hold.
         if state.diskUnheld != .ok {
             state.diskClear = nil
-        } else if history.fresh, let latest = history.latest {
+        } else if fresh, let disk {
             if let clear = input.diskClear {
-                let read = DiskForecast.read(input.samples, from: clear.at, to: now, gap: r.diskGapSeconds)
+                let read = DiskHold.read(input.samples, from: clear.at, to: now, gap: r.diskGapSeconds)
                 state.diskClear = DiskClear(seconds: clear.seconds + read.seconds, at: read.through)
             } else {
-                state.diskClear = DiskClear(seconds: 0, at: latest.ts)
+                state.diskClear = DiskClear(seconds: 0, at: min(disk.ts, now))
             }
         } else {
             state.diskClear = input.diskClear
@@ -774,9 +776,11 @@ public enum Rules {
            (state.diskClear?.seconds ?? 0) < r.diskClearSeconds {
             state.disk = .low
         }
-        // Nobody was watching at this moment, and later samples exist: it is a fold being
-        // closed after a sleep or a late tick. The level stays as it was.
-        if !history.watching, history.later {
+        // A fold being closed for a moment in the middle of a sleep or a late tick, a gap or
+        // more from any sample: nobody was watching, and the level stays as it was.
+        let before = input.samples.last { $0.ts <= now }
+        let after = input.samples.first { $0.ts > now }
+        if let after, after.ts - now > r.diskGapSeconds, before.map({ now - $0.ts > r.diskGapSeconds }) ?? true {
             state.diskWatched = false
             state.disk = input.previousDisk ?? state.disk
             state.diskClear = input.diskClear

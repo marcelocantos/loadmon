@@ -26,62 +26,6 @@ public struct SystemReading: Sendable {
     public var wifi: Bool
     var cpuMeasured = true
     var externalDiskServiceTime: [UInt64: UInt64]? = nil
-    /// What tells a late tick from a sleep. Nil when not read.
-    var wakefulness: Wakefulness? = nil
-}
-
-/// Two clocks read together, and the kernel's record of when the Mac last woke and booted.
-/// Between two readings the continuous clock runs through a sleep and the awake one stops, so
-/// their difference is the time slept; the kernel's record is a second witness. Both clocks
-/// belong to the machine, not the process, so a reading kept from before a restart serves too.
-struct Wakefulness: Equatable, Sendable {
-    /// `CLOCK_MONOTONIC_RAW`, nanoseconds.
-    var continuous: UInt64
-    /// `CLOCK_UPTIME_RAW`, nanoseconds.
-    var awake: UInt64
-    /// `kern.waketime` as Unix seconds; 0 when the Mac has not slept since boot.
-    var wokeAt: Double
-    /// `kern.boottime` as Unix seconds.
-    var bootedAt: Double
-
-    static func read() -> Wakefulness? {
-        func seconds(_ name: String) -> Double? {
-            var value = timeval()
-            var size = MemoryLayout<timeval>.size
-            guard sysctlbyname(name, &value, &size, nil, 0) == 0 else { return nil }
-            return Double(value.tv_sec) + Double(value.tv_usec) / 1e6
-        }
-        guard let woke = seconds("kern.waketime"), let booted = seconds("kern.boottime") else { return nil }
-        return Wakefulness(continuous: clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW), awake: clock_gettime_nsec_np(CLOCK_UPTIME_RAW),
-                           wokeAt: woke, bootedAt: booted)
-    }
-
-    /// What the time since `earlier`, read at the Unix time `at`, was. Awake needs both
-    /// witnesses: the awake clock kept up with the continuous one to within `slack`
-    /// nanoseconds, and the Mac neither woke nor booted after `at`. Anything else is a sleep.
-    func since(_ earlier: Wakefulness, at: Double, slack: UInt64) -> Watching {
-        guard bootedAt <= at, wokeAt <= at, continuous >= earlier.continuous, awake >= earlier.awake else { return .slept }
-        let elapsed = continuous - earlier.continuous
-        let up = awake - earlier.awake
-        return elapsed <= up || elapsed - up < slack ? .awake : .slept
-    }
-
-    /// Kept in the database's `meta` between runs.
-    var stored: String { "\(continuous) \(awake) \(wokeAt) \(bootedAt)" }
-
-    init(continuous: UInt64, awake: UInt64, wokeAt: Double, bootedAt: Double = 0) {
-        self.continuous = continuous
-        self.awake = awake
-        self.wokeAt = wokeAt
-        self.bootedAt = bootedAt
-    }
-
-    init?(stored: String) {
-        let parts = stored.split(separator: " ")
-        guard parts.count == 4, let continuous = UInt64(parts[0]), let awake = UInt64(parts[1]),
-              let woke = Double(parts[2]), let booted = Double(parts[3]) else { return nil }
-        self.init(continuous: continuous, awake: awake, wokeAt: woke, bootedAt: booted)
-    }
 }
 
 public final class SystemProbe {
@@ -115,8 +59,7 @@ public final class SystemProbe {
             linkMbps: net.linkMbps,
             wifi: net.wifi,
             cpuMeasured: cpu != nil,
-            externalDiskServiceTime: readExternalDiskServiceTime(),
-            wakefulness: Wakefulness.read()
+            externalDiskServiceTime: readExternalDiskServiceTime()
         )
     }
 

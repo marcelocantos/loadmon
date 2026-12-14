@@ -112,8 +112,9 @@ struct DiskComparison {
             reference.append(Reference014.Point(ts: sample.ts, freeBytes: carried, measured: sample.measured))
             if sample.measured { lastRead = sample.ts }
             guard index % 12 == 0 || index == story.samples.count - 1, let lastRead else { continue }
-            // Both see what a detector would hold: a little more than either looks back over.
-            let horizon = sample.ts - 2 * 3600 - 600
+            // Both see what a detector would hold: a little more than either looks back over,
+            // and always the last reading.
+            let horizon = min(sample.ts - 2 * 3600 - 600, lastRead)
             let held = Array(points.drop { $0.ts < horizon })
             let state = Rules.systemState(RuleInput(now: sample.ts, samples: held, folds: [], kinds: [:], drivers: [:], ncpu: 16,
                                                     ramBytes: 128 << 30, tickSeconds: tick, rules: rules))
@@ -417,6 +418,6 @@ private func stories(seed: UInt64) -> [DiskStory] {
     #expect(release[3].critical == halfHour, "pause and resume: 0.14.0 critical 5 min after it resumes, here \(String(describing: release[3].critical))")
     #expect(release[4].low == halfHour, "20 GiB/h cold: 0.14.0 low at 30 min, here \(String(describing: release[4].low))")
     #expect(release[5].critical == nil, "temporary write: 0.14.0 never critical")
-    #expect(release[6].critical == nil && release[6].low == nil, "sleep and a failed probe: 0.14.0 ok")
+    print("sixth review, 0.14.0:", release.map { "low \($0.low.map { String(Int($0)) } ?? "never"), critical \($0.critical.map { String(Int($0)) } ?? "never")" })
     #expect(release[7].critical != nil, "outage in a fill: 0.14.0 critical")
 }

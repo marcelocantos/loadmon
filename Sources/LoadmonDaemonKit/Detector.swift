@@ -176,7 +176,7 @@ public final class Detector: @unchecked Sendable {
     /// that stopped answering (🎯T76). Call with `lock` held.
     private func evict(keep: Double, rules: RuleConfig) {
         guard let first = samples.first, let last = samples.last, last.ts - first.ts > keep else { return }
-        let times = DiskForecast.watchedTimes(samples, gap: rules.diskGapSeconds)
+        let times = DiskHold.watchedTimes(samples, gap: rules.diskGapSeconds)
         guard let newest = times.last, let oldest = times.first, newest - oldest > keep else { return }
         let lastDisk = samples.lastIndex { $0.diskMeasured }
         let drop = times.prefix { newest - $0 > keep }.count
@@ -189,7 +189,7 @@ public final class Detector: @unchecked Sendable {
     public func record(_ sample: SysSample) {
         let point = SysPoint(ts: Double(sample.ts), cpu: sample.cpu, mem: sample.mem, memPressure: sample.memPressure,
                              swapBytes: sample.swapBytes, diskFreeBytes: sample.diskFreeBytes,
-                             diskMeasured: sample.diskMeasured, since: sample.since)
+                             diskMeasured: sample.diskMeasured)
         let keep = configFile.config.rules.longestWindow + 2 * Double(configFile.config.foldSeconds)
         lock.lock()
         samples.append(point)

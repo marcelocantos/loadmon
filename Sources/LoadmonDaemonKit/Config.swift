@@ -17,28 +17,22 @@ public struct RuleConfig: Equatable, Sendable {
     public var diskCriticalGiB: Double = 25
     public var diskProjectionSeconds: Double = 3600
     public var diskLowHoursToFull: Double = 24
-    /// The disk forecast (🎯T76, docs/disk-forecast.md). Every rate is the slowest pace over
-    /// stretches of a grain, back until one ends as long ago as a fall must have lasted. The
-    /// grains double from `diskGapSeconds` up to `diskProjectionSeconds`.
-    ///
-    /// At the coarsest grain a fall must have lasted `diskSustainSeconds` (and a gap, so one
-    /// of exactly that long never counts). A release build that writes for an hour has never
-    /// filled a disk; one still filling two hours in is a fill.
+    /// A fill must hold this long before it sets `low` or is published as the fill rate: the
+    /// hour's line is re-fitted at every step back across this window, and the slowest fit
+    /// counts. A release build that writes for an hour projects a fast line for an hour, and
+    /// has never filled a disk; one that is still filling two hours in is a fill (🎯T76).
     public var diskSustainSeconds: Double = 3600
-    /// The most a stretch may be longer than its grain: time awake without a reading (the
-    /// probe failing, the sampler starved) of up to this leaves no grain without a stretch.
     public var diskSustainStepSeconds: Double = 300
-    /// How long a fall must have lasted to count at the finer grains (two grains, where that
-    /// is longer). A fill fast enough to reach `diskCriticalHoursToFull` needs only this much
-    /// evidence: at that pace an hour's wait is an hour in which the disk fills.
+    /// A fill fast enough to reach `diskCriticalHoursToFull` needs only this much evidence: at
+    /// that pace an hour's wait is an hour in which the disk fills.
     public var diskFastSustainSeconds: Double = 900
-    /// Samples further apart than this with nothing recorded about the time between are taken
-    /// to span a sleep. A disk reading older than this is stale. It is also the finest grain,
-    /// and how long the Mac must be watched after a sleep before the forecast speaks.
+    /// A disk reading older than this is stale: nothing is forecast from it. It is also the
+    /// longest time between two readings that the hold counts as readings arriving, and
+    /// between two samples that the history's trim counts as sampling.
     public var diskGapSeconds: Double = 120
-    /// A level that clears stays `low` until the forecast has been clear this long, in watched
-    /// time, so a fill hovering at the 24 h line does not flap the level, the census request
-    /// and Sentinel's hint with it.
+    /// A level that clears stays `low` until the forecast has been clear this long, counted in
+    /// the seconds between readings, so a fill hovering at the 24 h line does not flap the level,
+    /// the census request and Sentinel's hint with it.
     public var diskClearSeconds: Double = 1800
     public var diskCriticalHoursToFull: Double = 3
     /// The burst projection's window, and how far free space must fall in it to count (🎯T11).
@@ -70,7 +64,7 @@ public struct RuleConfig: Equatable, Sendable {
 
     /// The longest window any rule looks back over, so history can be trimmed to it.
     public var longestWindow: Double {
-        [cpuBusySeconds, memWarnSeconds, diskProjectionSeconds + diskSustainSeconds + diskGapSeconds, orphanIdleSeconds, runawaySeconds,
+        [cpuBusySeconds, memWarnSeconds, diskProjectionSeconds + diskSustainSeconds, orphanIdleSeconds, runawaySeconds,
          memGrowthSeconds, diskWriterSeconds, unattributedSeconds].max() ?? runawaySeconds
     }
 }

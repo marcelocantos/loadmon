@@ -5,27 +5,23 @@ import Foundation
 @testable import LoadmonDaemonKit
 import Testing
 
-/// Drives the daemon's own sampler, database and API for the review examples (🎯T76): a tick
-/// every five seconds with a volume reading or a failed probe, a starved sampler, a sleep, a
-/// restart. The clocks each tick carries say which of those happened, as the real ones would.
-///
-/// The examples use only this class, so the same example file runs against an older build:
-/// there, copy this file without the one line that sets `reading.wakefulness`, which a build
-/// from before the clocks does not have.
+/// Drives the daemon's own sampler, database and API (🎯T76): a tick every five seconds with a
+/// volume reading or a failed probe, a stretch with no ticks, a restart. It keeps every sample
+/// it gave, so what 0.14.0 would say of the same samples (`Reference014`) is at hand beside
+/// what the daemon says.
 final class ReviewSampler {
     static let tick: UInt64 = 5
     let fixture: SamplerFixture
     private(set) var daemon: Daemon
     /// Seconds since the fixture's start.
     private(set) var offset: UInt64 = 0
-    private var slept: UInt64 = 0
-    private var wokeAt = 0.0
     private var successors: [Daemon] = []
+    private var given: [Reference014.Point] = []
 
     init() throws {
         fixture = try SamplerFixture()
         daemon = fixture.daemon
-        sample(nil)
+        sample(nil, baseline: true)
     }
 
     func close() {
@@ -33,14 +29,18 @@ final class ReviewSampler {
         fixture.close()
     }
 
-    private func sample(_ free: Double?) {
-        var reading = SystemReading(mono: offset * 1_000_000_000, cpuBusy: 0, cpuTotal: 0, gpuDevice: 0, gpuTimeByPid: [:],
+    private func sample(_ free: Double?, baseline: Bool = false) {
+        let reading = SystemReading(mono: offset * 1_000_000_000, cpuBusy: 0, cpuTotal: 0, gpuDevice: 0, gpuTimeByPid: [:],
                                     diskReadTime: 0, diskWriteTime: 0, diskReadBytes: 0, diskWriteBytes: 0, diskDevice: "",
                                     netRx: 0, netTx: 0, netIface: "", linkMbps: 0, wifi: false)
-        reading.wakefulness = Wakefulness(continuous: offset * 1_000_000_000, awake: (offset - slept) * 1_000_000_000, wokeAt: wokeAt)
+        let bytes = free.map { UInt64(max(0, $0) * Double(1 << 30)) }
         daemon.tick(reading: reading, now: fixture.start + Double(offset), source: fixture.kernel) { _ in
-            free.map { VolumeSpace(freeBytes: UInt64(max(0, $0) * Double(1 << 30)), totalBytes: 2000 << 30, usedPercent: 0) }
+            bytes.map { VolumeSpace(freeBytes: $0, totalBytes: 2000 << 30, usedPercent: 0) }
         }
+        // A sampler's first tick is its baseline: it records nothing.
+        guard !baseline else { return }
+        given.append(Reference014.Point(ts: fixture.start + Double(offset), freeBytes: bytes ?? given.last?.freeBytes ?? 0,
+                                        measured: bytes != nil))
     }
 
     /// One tick, five seconds on: `free` GiB read, or nil for a probe that fails.
@@ -54,21 +54,14 @@ final class ReviewSampler {
         for _ in 0..<(seconds / ReviewSampler.tick) { tick(free(offset + ReviewSampler.tick)) }
     }
 
-    /// The sampler gets no turn for `seconds` while the Mac is awake.
-    func stall(_ seconds: UInt64) { offset += seconds }
+    /// No ticks for `seconds`: the Mac asleep, or the sampler starved.
+    func silent(_ seconds: UInt64) { offset += seconds }
 
-    /// The Mac sleeps for `seconds`.
-    func sleep(_ seconds: UInt64) {
-        offset += seconds
-        slept += seconds
-        wokeAt = fixture.start + Double(offset)
-    }
-
-    /// The daemon stops and another starts on its database `down` seconds later, the Mac awake
-    /// throughout unless `asleep`. The successor's first tick is its sampler's baseline.
-    func restart(down: UInt64 = 0, asleep: Bool = false) throws {
+    /// The daemon stops and another starts on its database `down` seconds later. The
+    /// successor's first tick is its sampler's baseline.
+    func restart(down: UInt64 = 0) throws {
         if daemon === fixture.daemon { fixture.stop() } else { daemon.stop() }
-        if asleep { sleep(down) } else { stall(down) }
+        offset += down
         let deadline = Date().addingTimeInterval(20)
         while true {
             do {
@@ -81,7 +74,7 @@ final class ReviewSampler {
             }
         }
         successors.append(daemon)
-        sample(nil)
+        sample(nil, baseline: true)
     }
 
     /// The `disk` object of `/v1/pressure`, read `later` seconds after the last tick. Empty when
@@ -104,5 +97,30 @@ final class ReviewSampler {
         let rate = (disk["fill_bytes_per_hour"] as? Double).map { String(format: "%.1f", $0 / Double(1 << 30)) } ?? "none"
         return "+\(offset) s \(disk["state"] as? String ?? "?") probe \(disk["probe"] as? String ?? "?") rate \(rate) free "
             + String(format: "%.1f", freeGiB())
+    }
+
+    /// What 0.14.0 would say of the samples given so far, asked as its API was: at the last one.
+    func release() -> Reference014.Verdict {
+        let now = given.last?.ts ?? fixture.start
+        return Reference014.verdict(given.filter { $0.ts >= now - 2 * 3600 - 600 }, now: now)
+    }
+
+    /// How what the daemon publishes now differs from 0.14.0, with a fresh reading: its rate,
+    /// and whether it forecasts a level 0.14.0 would not, or misses one it would. Nil when they
+    /// agree. The daemon's `state` may be `low` where 0.14.0's verdict is `ok`: that is the hold.
+    func difference() -> String? {
+        let disk = disk()
+        guard disk["probe"] as? String == "fresh" else { return nil }
+        let was = release()
+        let rate = disk["fill_bytes_per_hour"] as? Double
+        if !DiskComparison.same(rate, was.fillBytesPerHour) {
+            return "+\(offset) s: rate \(rate.map { String($0 / Double(1 << 30)) } ?? "none"), 0.14.0 \(was.fillBytesPerHour.map { String($0 / Double(1 << 30)) } ?? "none")"
+        }
+        let state = disk["state"] as? String ?? ""
+        let level = state == "critical" ? 2 : state == "low" ? 1 : 0
+        if level < was.level || (level == 2 && was.level < 2) {
+            return "+\(offset) s: \(state), 0.14.0 level \(was.level)"
+        }
+        return nil
     }
 }

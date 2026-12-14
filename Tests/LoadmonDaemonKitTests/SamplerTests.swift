@@ -676,10 +676,9 @@ func memoryAndRateUnitsAgreeAcrossAPIConsumers(elapsed: Double) throws {
     defer { fixture.close() }
     let gib: UInt64 = 1 << 30
     let now = fixture.start
-    // An hour at 400 GiB, then 100 GiB gone in the last five minutes, at the sampler's cadence.
-    let points = stride(from: now - 3600, through: now, by: 5).map { ts in
-        SysPoint(ts: ts, cpu: 0, mem: 0, memPressure: 1, swapBytes: 0,
-                 diskFreeBytes: UInt64((400 - max(ts - (now - 300), 0) / 300 * 100) * Double(gib)))
+    let points = (0...12).map { index in
+        SysPoint(ts: now - Double(12 - index) * 300, cpu: 0, mem: 0, memPressure: 1, swapBytes: 0,
+                 diskFreeBytes: (index < 12 ? 400 : 300) * gib)
     }
     fixture.daemon.detector.seed(points)
     fixture.daemon.detector.fold(now: now, seconds: 60, batch: FoldBatch(minute: Int64(now))) { _, _, _ in [] }
@@ -691,7 +690,7 @@ func memoryAndRateUnitsAgreeAcrossAPIConsumers(elapsed: Double) throws {
     let disk = try #require(body["disk"] as? [String: Any])
     let burst = try #require(disk["burst"] as? [String: Any])
     let burstEstimate = try #require(burst["hours_to_full"] as? Double)
-    #expect(abs(burstEstimate - 0.25) < 1e-6)
+    #expect(burstEstimate == 0.25)
     // The hour's line, as fitted now, projects hours; a fall of five minutes is not sustained
     // evidence of a fill, so the published hour estimate (the one Sentinel reads) says nothing.
     let rawRate = try #require(disk["raw_fill_bytes_per_hour"] as? Double)
@@ -863,8 +862,13 @@ func memoryAndRateUnitsAgreeAcrossAPIConsumers(elapsed: Double) throws {
     }
     fixture.stop()
 
-    let successor = try Daemon(options: options)
-    successor.stop()
+    // The first daemon's writer lease can take a moment to free (EAGAIN), so wait for it briefly.
+    var successor: Daemon?
+    for _ in 0..<100 where successor == nil {
+        successor = try? Daemon(options: options)
+        if successor == nil { Thread.sleep(forTimeInterval: 0.02) }
+    }
+    try #require(successor).stop()
 }
 
 @Test func culpritsRanksWorkloadsWithTheirHeaviestProcesses() throws {
@@ -1014,48 +1018,6 @@ func memoryAndRateUnitsAgreeAcrossAPIConsumers(elapsed: Double) throws {
     #expect(late.status == 404)
 }
 
-/// The disk forecast through the daemon's own sampler and detector (🎯T76): ticks every five
-/// seconds while awake, none while asleep, free space from `freeGiB`.
-@Test func theDetectorJudgesDiskFillOnObservedTime() throws {
-    let fixture = try SamplerFixture()
-    defer { fixture.close() }
-    let total: UInt64 = 1000 << 30
-    func volume(_ gib: Double) -> (String) -> VolumeSpace? {
-        { _ in VolumeSpace(freeBytes: UInt64(gib * Double(1 << 30)), totalBytes: total, usedPercent: 0) }
-    }
-    // Half an hour quiet at 300 GiB, asleep an hour, then 200 GiB an hour from waking.
-    for offset in stride(from: UInt64(0), through: 1800, by: 5) { fixture.tick(offset, readVolume: volume(300)) }
-    let wake: UInt64 = 1800 + 3600
-    func filling(_ offset: UInt64) -> Double { 300 - Double(offset - wake) / 3600 * 200 }
-    for offset in stride(from: wake, through: wake + 600, by: 5) { fixture.tick(offset, readVolume: volume(filling(offset))) }
-    #expect(fixture.pressure.disk == .ok, "ten minutes is not the fast window")
-    for offset in stride(from: wake + 605, through: wake + 900, by: 5) { fixture.tick(offset, readVolume: volume(filling(offset))) }
-    #expect(fixture.pressure.disk == .ok, "the stretch that ends fifteen minutes back is still the quiet before the sleep")
-    for offset in stride(from: wake + 905, through: wake + 1200, by: 5) { fixture.tick(offset, readVolume: volume(filling(offset))) }
-    let woke = fixture.pressure
-    #expect(woke.disk == .critical)
-    #expect((woke.hoursToFull ?? 99) < 3)
-    // The probe fails for ten minutes while the sampler runs on: the forecast is stale and goes.
-    for offset in stride(from: wake + 1205, through: wake + 1800, by: 5) { fixture.tick(offset) { _ in nil } }
-    // The fold's critical is held as `low`, the probe is reported stale beside it.
-    let stale = fixture.pressure
-    #expect(stale.fillBytesPerHour == nil)
-    #expect(stale.disk == .low)
-    #expect(stale.diskProbe == .stale)
-}
-
-@Test func theDetectorDoesNotCallAFallThatStoppedCritical() throws {
-    let fixture = try SamplerFixture()
-    defer { fixture.close() }
-    let total: UInt64 = 1000 << 30
-    // 100 GiB free for five minutes, 25 GiB gone in two, then thirteen flat minutes.
-    for offset in stride(from: UInt64(0), through: 1200, by: 5) {
-        let gib = 100 - min(max(Double(offset) - 300, 0), 120) / 120 * 25
-        fixture.tick(offset) { _ in VolumeSpace(freeBytes: UInt64(gib * Double(1 << 30)), totalBytes: total, usedPercent: 0) }
-        #expect(fixture.pressure.disk != .critical, "at +\(offset) s")
-    }
-}
-
 /// A disk probe that stops answering is reported as `stale`, not `ok`, wherever disk pressure is
 /// reported, never pages as a critical disk, and clears when readings return (🎯T76).
 @Test func aStaleDiskProbeIsReportedAndClearsWhenReadingsReturn() throws {
@@ -1076,10 +1038,10 @@ func memoryAndRateUnitsAgreeAcrossAPIConsumers(elapsed: Double) throws {
         return try #require(body["disk"] as? [String: Any])
     }
 
-    // Twenty minutes from 300 GiB at 200 GiB an hour: a forecast-only critical.
-    let filled: UInt64 = 1205
+    // Half an hour from 400 GiB at 200 GiB an hour: a forecast-only critical.
+    let filled: UInt64 = 1805
     for offset in stride(from: UInt64(0), through: filled, by: 5) {
-        fixture.tick(offset, readVolume: volume(300 - Double(offset) / 3600 * 200))
+        fixture.tick(offset, readVolume: volume(400 - Double(offset) / 3600 * 200))
     }
     var body = try pressure(filled)
     var disk = try #require(body["disk"] as? [String: Any])
@@ -1112,15 +1074,16 @@ func memoryAndRateUnitsAgreeAcrossAPIConsumers(elapsed: Double) throws {
 
     // Readings return, flat: the probe is fresh again and the note goes; the hold runs its course.
     let back = filled + 605
-    for offset in stride(from: back, through: back + 60, by: 5) { fixture.tick(offset, readVolume: volume(230)) }
+    for offset in stride(from: back, through: back + 60, by: 5) { fixture.tick(offset, readVolume: volume(290)) }
     body = try pressure(back + 60)
     disk = try #require(body["disk"] as? [String: Any])
     #expect(disk["probe"] as? String == "fresh")
     #expect(disk["state"] as? String == "low")
     #expect(!(body["advice"] as? String ?? "").contains("disk probe"))
-    // Thirty minutes of flat readings later the hold is released: `ok` means ok.
-    for offset in stride(from: back + 65, through: back + 1920, by: 5) { fixture.tick(offset, readVolume: volume(230)) }
-    disk = try #require(try pressure(back + 1920)["disk"] as? [String: Any])
+    // The line through the old readings flattens, and thirty minutes of flat readings after
+    // that the hold is released: `ok` means ok.
+    for offset in stride(from: back + 65, through: back + 3600, by: 5) { fixture.tick(offset, readVolume: volume(290)) }
+    disk = try #require(try pressure(back + 3600)["disk"] as? [String: Any])
     #expect(disk["probe"] as? String == "fresh")
     #expect(disk["state"] as? String == "ok")
 }

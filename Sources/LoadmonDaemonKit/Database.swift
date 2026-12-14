@@ -22,9 +22,6 @@ public struct SysSample: Equatable, Sendable {
     /// False when the volume probe did not answer on this sample: `diskFreeBytes` and `diskUsed`
     /// are then the last reading carried forward, not a reading (🎯T76).
     public var diskMeasured: Bool
-    /// How the time since the sample before is known (🎯T76). A long interval proved awake, and
-    /// any that held a sleep, are stored with the row.
-    public var since: Watching = .plain
     /// A stored zero that is a reading. Zero in a row from before 🎯T76 may be a failed probe.
     public var zeroIsReading = false
     public var diskUsed: Double
@@ -66,12 +63,8 @@ struct SysRowFormat: Equatable {
     static let current: Int64 = 1
     /// The volume probe did not answer: free space is the last reading carried forward.
     static let unmeasured: Int64 = 1
-    /// The Mac was proved awake for the whole of a long interval since the row before.
-    static let awake: Int64 = 2
-    /// The Mac slept in the interval since the row before.
-    static let slept: Int64 = 4
     /// Free space of zero is a reading. Rows from before 🎯T76 used zero for a failed probe too.
-    static let zeroRead: Int64 = 8
+    static let zeroRead: Int64 = 2
 
     var flags: Int64
 
@@ -81,17 +74,11 @@ struct SysRowFormat: Equatable {
         flags = 0
         if !sample.diskMeasured { flags |= SysRowFormat.unmeasured }
         if sample.diskMeasured, sample.diskFreeBytes == 0 { flags |= SysRowFormat.zeroRead }
-        switch sample.since {
-        case .awake: flags |= SysRowFormat.awake
-        case .slept: flags |= SysRowFormat.slept
-        case .plain: break
-        }
     }
 
     var stored: Int64 { SysRowFormat.current + flags }
     var measured: Bool { flags & SysRowFormat.unmeasured == 0 }
     var zeroIsReading: Bool { flags & SysRowFormat.zeroRead != 0 }
-    var since: Watching { flags & SysRowFormat.slept != 0 ? .slept : flags & SysRowFormat.awake != 0 ? .awake : .plain }
 
     /// SQL that is true for a row whose free space is a reading, not one carried forward.
     static let measuredSQL = "(storage_writable_space = 0 OR ((storage_writable_space - 1) & 1) = 0)"
@@ -1261,7 +1248,6 @@ public final class Database: @unchecked Sendable {
             externalDiskUsed: row.int(15) != SysRowFormat.legacy && !row.isNull(14) ? row.double(14) : nil,
             diskMeasured: format.measured
         )
-        sample.since = format.since
         sample.zeroIsReading = format.zeroIsReading
         return sample
     }

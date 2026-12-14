@@ -13,8 +13,8 @@ import Testing
 ///       "SELECT ts, disk_free_bytes FROM sys_5s ORDER BY ts" > rows.csv
 ///     LOADMON_REPLAY_CSV=rows.csv swift test --filter replayStoredFreeSpace
 ///
-/// On real rows it also checks the forecast against them directly: wherever a positive rate
-/// is published, free space is lower than it was one of the forecast's grains before.
+/// On real rows it also checks the forecast against 0.14.0's (`Reference014`): the same level
+/// and the same published rate at every minute judged.
 @Test func replayStoredFreeSpaceThroughTheRules() throws {
     guard let path = ProcessInfo.processInfo.environment["LOADMON_REPLAY_CSV"] else { return }
     let gib = Double(1 << 30)
@@ -32,24 +32,29 @@ import Testing
     var low = 0
     var index = 0
     var minutes = 0
+    var differs = 0
     var counts: [String: Int] = [:]
     var episodes: [String] = []
     var open: (kind: String, from: Double, peak: Double, free: Double)?
     for minute in stride(from: (first.ts / 60).rounded(.up) * 60, through: last.ts, by: 60) {
-        while index < samples.count, samples[index].ts <= minute { index += 1 }
+        while index < samples.count, samples[index].ts < minute { index += 1 }
         guard index > 0, minute - samples[index - 1].ts <= rules.diskGapSeconds else { continue }
         while samples[low].ts < minute - kept { low += 1 }
-        let state = Rules.systemState(RuleInput(now: minute, samples: Array(samples[low..<index]), folds: [], kinds: [:], drivers: [:],
+        // What a fold at this minute holds: the samples up to the tick that crossed it.
+        let held = Array(samples[low..<min(index + 1, samples.count)])
+        let state = Rules.systemState(RuleInput(now: minute, samples: held, folds: [], kinds: [:], drivers: [:],
                                                 ncpu: 16, ramBytes: 128 << 30, tickSeconds: 5, rules: rules))
         minutes += 1
         let free = Double(state.freeBytes) / gib
-        if let rate = state.fillBytesPerHour, rate > 0 {
-            // At one of the forecast's grains, free space is lower than it was a grain ago.
-            let fell = DiskForecast.scales(rules).contains { scale in
-                let before = samples[low..<index].last { $0.diskMeasured && $0.ts <= samples[index - 1].ts - scale.grain }
-                return (before?.diskFreeBytes ?? 0) > state.freeBytes
+        // On real rows too, the forecast is 0.14.0's: the same level and the same published rate.
+        let was = Reference014.verdict(held.map { Reference014.Point(ts: $0.ts, freeBytes: $0.diskFreeBytes, measured: $0.diskMeasured) },
+                                       now: minute)
+        let level = state.diskUnheld == .critical ? 2 : state.diskUnheld == .low ? 1 : 0
+        if level != was.level || !DiskComparison.same(state.fillBytesPerHour, was.fillBytesPerHour) {
+            differs += 1
+            if differs <= 3 {
+                Issue.record("\(Date(timeIntervalSince1970: minute)): level \(level), rate \(String(describing: state.fillBytesPerHour)); 0.14.0 level \(was.level), rate \(String(describing: was.fillBytesPerHour))")
             }
-            #expect(fell, "published \(rate / gib) GiB/h at \(Date(timeIntervalSince1970: minute))")
         }
         var kind = "ok"
         if state.disk != .ok {
@@ -71,4 +76,6 @@ import Testing
     print("replay: \(samples.count) rows, \(Date(timeIntervalSince1970: first.ts)) to \(Date(timeIntervalSince1970: last.ts)), \(minutes) minutes judged")
     print("replay: minutes by verdict: \(counts.sorted { $0.key < $1.key }.map { "\($0.key) \($0.value)" }.joined(separator: ", "))")
     for episode in episodes { print("replay:", episode) }
+    print("replay: \(differs) minutes differ from 0.14.0")
+    #expect(differs == 0)
 }
