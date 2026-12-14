@@ -31,8 +31,16 @@ private let stagedBinaries: URL = {
     let directory = FileManager.default.temporaryDirectory
         .appendingPathComponent("loadmon-journey-bin-\(getpid())", isDirectory: true)
     try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-    return directory
+    return canonical(directory)
 }()
+
+/// The path the kernel reports for a file: `realpath`, which keeps `/private`. Foundation's
+/// `resolvingSymlinksInPath` drops it, so `$TMPDIR` would not match a process's executable.
+private func canonical(_ url: URL) -> URL {
+    guard let resolved = realpath(url.path, nil) else { return url }
+    defer { free(resolved) }
+    return URL(fileURLWithPath: String(cString: resolved))
+}
 private let stagingLock = NSLock()
 
 private func binary(_ name: String) -> URL {
@@ -568,7 +576,17 @@ func journeyAProjectsUsualBurstStaysQuietUnlessTheDiskIsLow() throws {
     let first = try burn(["--delay", "5", "--write", "400", "--hold", "12"], environment: environment, in: repo)
     #expect(waitUntil(60) { !incidents(journey, key, "disk_writer").isEmpty }, "the first burst opened no disk_writer incident: workload \(journey.get("/v1/workloads/\(key)?window=120") ?? "none"); profiles \(journey.get("/v1/profiles") ?? ""); pressure \(journey.get("/v1/pressure") ?? ""); burner exit \(first.isRunning ? "running" : String(first.terminationStatus)); daemon log \((try? String(contentsOf: journey.root.appendingPathComponent("daemon.log"), encoding: .utf8)) ?? "")")
     first.waitUntilExit()
-    #expect(waitUntil(60) { journey.hints.filter { $0.hasPrefix("incident.opened") }.count == 1 }, "the first hint was not sent")
+    // On a loaded host the burner's write can stall past `clear_after_seconds`, so the first
+    // burst may open, clear and reopen. Each phase is judged against what the one before it left.
+    // Only disk_writer's hints: the memory rule also names the burner while the host itself is
+    // under memory pressure, which is not what this journey is about.
+    func opened() -> Int {
+        let ids = Set(incidents(journey, key, "disk_writer").compactMap { ($0["id"] as? NSNumber)?.intValue })
+        return journey.hints.filter { hint in
+            hint.hasPrefix("incident.opened ") && Int(hint.dropFirst("incident.opened ".count)).map(ids.contains) == true
+        }.count
+    }
+    #expect(waitUntil(60) { opened() >= 1 }, "the first hint was not sent")
     // The run ends after its quiet spell and is filed with its sizes; the incident clears.
     #expect(waitUntil(60) { runs(journey, repo.path).count == 1 }, "the first run was not recorded: \(journey.get("/v1/profiles") ?? "")")
     let learned = runs(journey, repo.path).first
@@ -576,6 +594,8 @@ func journeyAProjectsUsualBurstStaysQuietUnlessTheDiskIsLow() throws {
     #expect(learned?["size_after_bytes"] is NSNumber)
     #expect(project(journey, repo.path)?["trained"] as? Bool == true)
     #expect(waitUntil(60) { journey.incidents(all: false).isEmpty }, "the first incident did not resolve")
+    let openedByFirst = opened()
+    let firstIncidents = incidents(journey, key, "disk_writer").count
 
     // Second burst, the same size: within the envelope, so quiet. No incident, no hint, and
     // the decision is readable on /v1/profiles and in the daemon's log.
@@ -586,8 +606,8 @@ func journeyAProjectsUsualBurstStaysQuietUnlessTheDiskIsLow() throws {
     }, "the usual burst was not recorded as quiet: \(journey.get("/v1/profiles") ?? "")")
     second.waitUntilExit()
     #expect(waitUntil(60) { runs(journey, repo.path).count == 2 }, "the second run was not recorded: \(journey.get("/v1/profiles") ?? "")")
-    #expect(incidents(journey, key, "disk_writer").count == 1, "the usual burst opened an incident")
-    #expect(journey.hints.filter { $0.hasPrefix("incident.opened") }.count == 1, "the usual burst sent a hint")
+    #expect(incidents(journey, key, "disk_writer").count == firstIncidents, "the usual burst opened an incident")
+    #expect(opened() == openedByFirst, "the usual burst sent a hint: hints \(journey.hints); incidents \(journey.incidents(all: true).map { "\($0["id"] ?? "?") \($0["rule"] ?? "?") \($0["workload"] ?? "?") \($0["severity"] ?? "?")" })")
     #expect(journey.daemonLog.contains("loadmon: quiet disk_writer on \(key)"))
     let shown = try journey.ctl(["profiles"])
     #expect(shown.status == 0)
@@ -607,12 +627,13 @@ func journeyAProjectsUsualBurstStaysQuietUnlessTheDiskIsLow() throws {
         c["locations"] = current["locations"]
         return c
     }(), options: [.sortedKeys])
+    let before = incidents(journey, key, "disk_writer").compactMap { ($0["id"] as? NSNumber)?.intValue }.max() ?? 0
     try critical.write(to: journey.root.appendingPathComponent("config.json"))
     let third = try burn(["--delay", "5", "--write", "400", "--hold", "12"], environment: environment, in: repo)
     defer { if third.isRunning { third.terminate() } }
     var fired: [String: Any]?
     #expect(waitUntil(60) {
-        fired = incidents(journey, key, "disk_writer").first { ($0["id"] as? NSNumber)?.intValue ?? 0 > 1 }
+        fired = incidents(journey, key, "disk_writer").first { ($0["id"] as? NSNumber)?.intValue ?? 0 > before }
         return fired != nil
     }, "a burst with the disk below the floor opened no incident")
     let id = (fired?["id"] as? NSNumber)?.intValue ?? 0
@@ -948,7 +969,7 @@ func journeyExecutableEvidenceMatchesLiveAliasAndKegWithoutBasenameCollision() t
 
 @Test(.enabled(if: enabled), .timeLimit(.minutes(6)))
 func journeySampledExecutableHistorySurvivesDaemonRestart() throws {
-    let executable = binary("loadmon-burn").resolvingSymlinksInPath()
+    let executable = canonical(binary("loadmon-burn"))
     let journey = try Journey(config: ["executable_history_roots": [executable.deletingLastPathComponent().path]])
     defer { journey.stop() }
     try journey.start()
@@ -986,7 +1007,7 @@ func journeyExecutableEvidenceIdentifiesLaunchdManagedJob() throws {
     let journey = try Journey(config: [:])
     defer { journey.stop() }
     try journey.start()
-    let executable = binary("loadmon-burn").resolvingSymlinksInPath()
+    let executable = canonical(binary("loadmon-burn"))
     let label = "com.marcelocantos.loadmon-test." + UUID().uuidString.lowercased()
     func launchctl(_ arguments: [String]) throws -> Int32 {
         let command = Process()
