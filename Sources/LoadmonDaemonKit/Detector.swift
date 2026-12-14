@@ -134,13 +134,30 @@ public final class Detector: @unchecked Sendable {
         profiles = ProfileBook(runs: runs, historyRuns: configFile.config.profiles.historyRuns)
     }
 
-    /// Seeds the system history after a restart.
+    /// Seeds the system history after a restart, and works the disk level and its hold out
+    /// again from it: a verdict at each fold the history covers, as the folds gave them. The
+    /// level is a function of what was observed, so a restart neither forgets a hold nor
+    /// repeats a hint (🎯T76).
     public func seed(_ points: [SysPoint]) {
         let config = configFile.config
         lock.lock()
+        defer { lock.unlock() }
         samples = points
         evict(keep: config.rules.longestWindow + 2 * Double(config.foldSeconds), rules: config.rules)
-        lock.unlock()
+        guard let first = samples.first, let last = samples.last else { return }
+        let fold = Double(config.foldSeconds)
+        var minute = (first.ts / fold).rounded(.up) * fold
+        while minute <= last.ts {
+            let state = Rules.systemState(RuleInput(now: minute, samples: samples, folds: [], kinds: [:], drivers: [:],
+                                                    ncpu: ncpu, ramBytes: ramBytes, tickSeconds: tickSeconds,
+                                                    rules: config.rules, dev: config.dev,
+                                                    previousDisk: diskLevel, diskClear: diskClear))
+            if state.diskWatched {
+                diskLevel = state.disk
+                diskClear = state.diskClear
+            }
+            minute += fold
+        }
     }
 
     /// Drops samples more than `keep` of watching old, so a sleep does not age history out, and
@@ -158,11 +175,10 @@ public final class Detector: @unchecked Sendable {
         samples = kept
     }
 
-    /// `awake`: the sampler proved the Mac awake since the sample before (see `SysPoint.awake`).
-    public func record(_ sample: SysSample, awake: Bool = false) {
+    public func record(_ sample: SysSample) {
         let point = SysPoint(ts: Double(sample.ts), cpu: sample.cpu, mem: sample.mem, memPressure: sample.memPressure,
                              swapBytes: sample.swapBytes, diskFreeBytes: sample.diskFreeBytes,
-                             diskMeasured: sample.diskMeasured, awake: awake)
+                             diskMeasured: sample.diskMeasured, since: sample.since)
         let keep = configFile.config.rules.longestWindow + 2 * Double(configFile.config.foldSeconds)
         lock.lock()
         samples.append(point)

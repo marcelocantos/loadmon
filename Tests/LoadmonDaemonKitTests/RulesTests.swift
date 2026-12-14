@@ -543,11 +543,11 @@ private func dump(_ name: String, _ readings: [DiskReading]) {
 }
 
 @Test func aCriticalColdStartOnTheFastWindowIsCritical() {
-    // Twenty minutes from 200 GiB at 200 GiB/h, and nothing before it: the stretch that ends
-    // fifteen minutes back is the proof the fall is that old. Full in 40 minutes at the end,
-    // still above the free-space floor. The five-minute burst is under 30 GiB, so the level
-    // comes from the fast evidence, not from the burst rule or the 25 GiB floor.
-    let seconds = 1200.0
+    // Seventeen minutes from 200 GiB at 200 GiB/h, and nothing before it: the two-minute
+    // stretch that ends fifteen minutes back is the proof the fall is that old. Full in 43
+    // minutes at the end, still above the free-space floor. The five-minute burst is under 30
+    // GiB, so the level comes from the forecast, not from the burst rule or the 25 GiB floor.
+    let seconds = 1020.0
     let points = samples(seconds) { ts in
         let fell = (ts - (now - seconds)) / 3600 * 200
         return UInt64((200 - fell) * Double(gib))
@@ -560,8 +560,8 @@ private func dump(_ name: String, _ readings: [DiskReading]) {
 }
 
 @Test func aCriticalPaceShorterThanTheFastWindowStaysQuiet() {
-    // The same pace for nineteen minutes: one stretch short of proving fifteen minutes of fall.
-    let seconds = 1140.0
+    // The same pace five seconds less: a tick short of proving fifteen minutes of fall.
+    let seconds = 1015.0
     let points = samples(seconds) { ts in
         let fell = (ts - (now - seconds)) / 3600 * 200
         return UInt64((200 - fell) * Double(gib))
@@ -781,10 +781,11 @@ private func state(_ points: [SysPoint], at: Double = now, rules: RuleConfig = R
     #expect(abs((pastGap.fillBytesPerHour ?? 0) - (long.fillBytesPerHour ?? 1)) < 0.01 * Double(gib))
     #expect(abs((long.fillBytesPerHour ?? 0) - 22 * Double(gib)) < 0.01 * Double(gib))
     #expect(long.disk == .low && pastGap.disk == .low)
-    // At the gap: two watched minutes in which nothing fell, so the slowest five-minute stretch
-    // of the last fifteen fell for three of its five minutes.
-    #expect(abs((atGap.fillBytesPerHour ?? 0) - 22 * 180 / 300 * Double(gib)) < 0.01 * Double(gib),
+    // At the gap: two watched minutes in which nothing fell. The finest grain at which the
+    // fall still holds a `low` pace is eight minutes, whose slowest stretch fell for six.
+    #expect(abs((atGap.fillBytesPerHour ?? 0) - 22 * 360 / 480 * Double(gib)) < 0.01 * Double(gib),
             "published \((atGap.fillBytesPerHour ?? 0) / Double(gib)) GiB/h")
+    #expect(atGap.disk == .low)
 
     // Freshness: the last disk reading exactly `gap` old still counts; one tick older does not.
     let fill = { (ts: Double) -> Double in 300 - max(ts - (now - 1800), 0) / 3600 * 200 }

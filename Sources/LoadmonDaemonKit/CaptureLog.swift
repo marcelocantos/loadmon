@@ -144,6 +144,7 @@ extension SysSample {
         var mask: UInt64 = 0
         for (index, value) in optional.enumerated() where value != nil { mask |= 1 << index }
         if !diskMeasured { mask |= SysSample.diskUnmeasuredBit }
+        mask |= UInt64(since.rawValue) << SysSample.sinceShift
         for value in [UInt64(bitPattern: ts), cpu.bitPattern, gpu.bitPattern, net.bitPattern, diskIO.bitPattern,
                       mem.bitPattern, UInt64(bitPattern: Int64(memPressure)), swapBytes, diskFreeBytes,
                       diskUsed.bitPattern, netBytes, diskBytes, mask] {
@@ -169,11 +170,17 @@ extension SysSample {
                   internalDiskUsed: optional(2).map(Double.init(bitPattern:)),
                   externalDiskUsed: optional(3).map(Double.init(bitPattern:)),
                   diskMeasured: mask & SysSample.diskUnmeasuredBit == 0)
+        since = Watching(rawValue: Int((mask >> SysSample.sinceShift) & 3)) ?? .plain
+        // A captured sample is one this build or 0.14 took, and both capture a failed probe
+        // as such or not at all: a zero here was read.
+        zeroIsReading = diskMeasured && diskFreeBytes == 0
     }
 
     /// Set in the frame's mask when the volume probe did not answer. The bits below it mark the
     /// optional words. Frames from before 🎯T76 never set it: every stored sample was a reading.
     static let diskUnmeasuredBit: UInt64 = 1 << 4
+    /// Two bits above it hold `since`.
+    static let sinceShift: UInt64 = 5
 }
 
 private struct FoldCaptureReader {

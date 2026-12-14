@@ -3,13 +3,25 @@
 
 import Foundation
 
+/// How the time between a sample and the one before it is known (🎯T76).
+public enum Watching: Int, Sendable {
+    /// Nothing is recorded about it. At most a gap long it counts as watched (an ordinary tick,
+    /// or a row from before this was recorded); longer, as unwatched.
+    case plain = 0
+    /// The Mac was proved awake for all of it, however long: a late tick, a daemon restart.
+    case awake = 1
+    /// The Mac slept, or was off, for some of it, however short.
+    case slept = 2
+}
+
 /// The disk forecast of section 9.1 (🎯T76). docs/disk-forecast.md states what it guarantees
 /// and why it is built this way.
 ///
 /// Every rate is a slope on one curve. Each disk reading is placed at the seconds loadmon had
-/// been watching up to it, and at how far free space had fallen while it watched. Time nobody
-/// watched (the Mac asleep, loadmon down) has no width on that curve and the change in free
-/// space across it has no height, so no rate can be a difference across unwatched time.
+/// been watching up to it, and at how far free space had fallen while it watched. Time the Mac
+/// slept has no width on that curve and the change in free space across it has no height, so
+/// no rate can be a difference across a sleep. Time awake without a reading (the probe failing,
+/// the sampler starved, the daemon restarting) keeps its real width and its real fall.
 enum DiskForecast {
     /// One disk reading on the watched curve.
     struct Reading: Equatable {
@@ -26,7 +38,7 @@ enum DiskForecast {
 
     /// What one evaluation knows about the disk: the samples up to its own time, and no later.
     struct History {
-        /// The readings no evidence is barred from joining, oldest first.
+        /// The readings evidence may join, oldest first.
         var readings: [Reading] = []
         /// The newest reading, whatever its age.
         var latest: Reading?
@@ -41,14 +53,27 @@ enum DiskForecast {
         var later = false
     }
 
-    /// The watched curve as of `now`. Consecutive samples at most `gap` apart are continuous
-    /// watching, and so is a longer interval the sampler proved awake (`SysPoint.awake`). Any
-    /// other interval is unwatched and starts a new awake span.
-    static func history(_ samples: [SysPoint], now: Double, gap: Double) -> History {
+    /// Whether the time between a sample and the one `step` seconds before it was watched.
+    static func watched(_ sample: SysPoint, step: Double, gap: Double) -> Bool {
+        switch sample.since {
+        case .awake: return true
+        case .slept: return false
+        case .plain: return step <= gap
+        }
+    }
+
+    /// The watched curve as of `now`. Readings of one awake span are joined in real time,
+    /// across whatever went unread between them. Across unwatched time the next reading joins
+    /// at the same place, at no height. Time awake without a reading on one side of unwatched
+    /// time has no reading to close it, so what the disk did in it is unknown: up to `bridge`
+    /// of that is passed over, and past it the curve starts again.
+    static func history(_ samples: [SysPoint], now: Double, gap: Double, bridge: Double) -> History {
         var history = History()
         var watched = 0.0
         var fell = 0.0
         var span = 0
+        // Watched seconds since the last reading, in its span and in later ones.
+        var unread = 0.0
         var previous: SysPoint?
         var first: Double?
         for sample in samples {
@@ -58,20 +83,20 @@ enum DiskForecast {
             }
             if first == nil { first = sample.ts }
             if let previous {
-                let step = sample.ts - previous.ts
-                if step <= gap || sample.awake { watched += max(0, step) } else { span += 1 }
+                let step = max(0, sample.ts - previous.ts)
+                if DiskForecast.watched(sample, step: step, gap: gap) { unread += step } else { span += 1 }
             }
             previous = sample
             guard sample.diskMeasured else { continue }
             if let last = history.latest {
                 if last.span == span {
+                    watched += unread
                     fell += Double(last.freeBytes) - Double(sample.diskFreeBytes)
-                } else if watched - last.watched > gap {
-                    // The probe was blind next to unwatched time (a restart in the middle of an
-                    // outage). What the disk did there is unknown: nothing joins across it.
+                } else if unread > bridge {
                     history.readings.removeAll(keepingCapacity: true)
                 }
             }
+            unread = 0
             let reading = Reading(ts: sample.ts, watched: watched, fell: fell, span: span, freeBytes: sample.diskFreeBytes)
             history.readings.append(reading)
             history.latest = reading
@@ -88,9 +113,9 @@ enum DiskForecast {
 
     /// The stretch of `grain` seconds of watching that ends at reading `end`: it starts at the
     /// latest reading at least `grain` before. Its pace, in bytes an hour, is exact whatever
-    /// happened between the two readings. Nil when that reading is more than `slack` further
-    /// back: nothing was read where the stretch should begin.
-    static func stretch(_ readings: [Reading], end: Int, grain: Double, slack: Double) -> (start: Int, pace: Double)? {
+    /// happened between the two readings. Nil when that reading is more than `bridge` further
+    /// back: too much went unread for this grain to say anything there.
+    static func stretch(_ readings: [Reading], end: Int, grain: Double, bridge: Double) -> (start: Int, pace: Double)? {
         let target = readings[end].watched - grain
         var low = 0
         var high = end
@@ -101,66 +126,126 @@ enum DiskForecast {
         let start = low - 1
         guard start >= 0 else { return nil }
         let seconds = readings[end].watched - readings[start].watched
-        guard seconds > 0, seconds <= grain + slack else { return nil }
+        guard seconds > 0, seconds <= grain + bridge else { return nil }
         return (start, (readings[end].fell - readings[start].fell) / seconds * 3600)
     }
 
-    /// The slowest pace over every `grain` stretch, back from the latest reading with no hole,
-    /// until one ends at least `lasted` before it. That stretch lies wholly before any fall
-    /// younger than `lasted`, so a positive result proves the fall is at least that old.
-    /// `complete` is false when the stretches stop short: history too short, or a hole.
-    ///
-    /// `covered` is how far back a finer scale already reaches. The stretches need only join
-    /// that, not end at the latest reading: after a few minutes without a reading, the stretch
-    /// that would end now has nowhere to start, and the present already covers those minutes.
-    /// `reach` is how far back these stretches cover in turn.
-    static func sustained(_ readings: [Reading], grain: Double, lasted: Double, slack: Double,
-                          covered: Double) -> (slowest: Double?, complete: Bool, reach: Double) {
-        guard let last = readings.last, grain > 0 else { return (nil, false, covered) }
-        var reach = covered
-        var slowest: Double?
-        for end in readings.indices.reversed() {
-            guard let found = stretch(readings, end: end, grain: grain, slack: slack) else { continue }
-            guard readings[end].watched >= reach - slack else { break }
-            slowest = min(slowest ?? found.pace, found.pace)
-            reach = min(reach, readings[found.start].watched)
-            if readings[end].watched <= last.watched - lasted { return (slowest, true, reach) }
+    /// One grain of the forecast: stretches this long, and how long a fall must have lasted to
+    /// count at it.
+    struct Scale: Equatable {
+        var grain: Double
+        var lasted: Double
+    }
+
+    /// What the stretches of one grain show, from the latest reading back with no hole.
+    struct Evidence {
+        /// The slowest stretch ending at least a grain before the latest reading: the fall as
+        /// it was, without its newest stretch. Nil with none.
+        var before: Double?
+        /// The slowest stretch ending within a grain of the latest reading: the fall as it is.
+        /// Nil when no stretch ends at the latest reading.
+        var recent: Double?
+        /// One stretch ends at least `lasted` before the latest reading. It lies wholly before
+        /// any fall younger than that, so a positive `before` proves the fall is that old.
+        var complete = false
+
+        /// The slowest of them all.
+        var slowest: Double? {
+            guard let recent else { return nil }
+            return min(before ?? recent, recent)
         }
-        return (slowest, false, reach)
     }
 
-    /// The pace over the last `gap` seconds, all of them in the latest awake span, so in real
-    /// time, and how far back on the watched curve that reaches. Nil until that much has been
-    /// watched since any unwatched time.
-    static func present(_ readings: [Reading], gap: Double) -> (pace: Double, reach: Double)? {
-        guard let end = readings.indices.last, let found = stretch(readings, end: end, grain: gap, slack: gap),
-              readings[found.start].span == readings[end].span else { return nil }
-        return (found.pace, readings[found.start].watched)
+    static func evidence(_ readings: [Reading], scale: Scale, bridge: Double) -> Evidence {
+        var evidence = Evidence()
+        guard let last = readings.last, scale.grain > 0 else { return evidence }
+        var reach = last.watched
+        for end in readings.indices.reversed() {
+            guard let found = stretch(readings, end: end, grain: scale.grain, bridge: bridge) else {
+                // No stretch ends now: this grain cannot say what the fall is doing.
+                if end == readings.count - 1 { return evidence }
+                continue
+            }
+            // A hole: nothing older joins what has been gathered.
+            guard readings[end].watched >= reach else { break }
+            reach = min(reach, readings[found.start].watched)
+            if readings[end].watched > last.watched - scale.grain {
+                evidence.recent = min(evidence.recent ?? found.pace, found.pace)
+            } else {
+                evidence.before = min(evidence.before ?? found.pace, found.pace)
+            }
+            if readings[end].watched <= last.watched - scale.lasted {
+                evidence.complete = true
+                break
+            }
+        }
+        return evidence
     }
 
-    /// The fill rate the level and Sentinel act on, in bytes an hour. Three nested scales, each
-    /// the slowest of its own stretches and of the scale below: the present (the last `gap`),
-    /// fast (`diskSustainStepSeconds` stretches, lasting `diskFastSustainSeconds`) and long
-    /// (`diskProjectionSeconds` stretches, lasting `diskSustainSeconds` and a gap, so a fall
-    /// of exactly `diskSustainSeconds` never counts).
+    /// The grains, finest first: the gap, doubling up to the projection window. A fall must have
+    /// lasted `diskFastSustainSeconds` to count, or two grains if that is longer: the stretches
+    /// that show how it has been then end over at least a grain, and a fall that comes in lumps
+    /// further apart than the grain always leaves one of them flat. At the coarsest it is
+    /// `diskSustainSeconds` and a gap, so a fall of exactly that never counts.
+    static func scales(_ r: RuleConfig) -> [Scale] {
+        var scales: [Scale] = []
+        var grain = r.diskGapSeconds
+        while grain > 0, grain < r.diskProjectionSeconds {
+            scales.append(Scale(grain: grain, lasted: max(r.diskFastSustainSeconds, 2 * grain)))
+            grain *= 2
+        }
+        scales.append(Scale(grain: r.diskProjectionSeconds, lasted: r.diskSustainSeconds + r.diskGapSeconds))
+        return scales
+    }
+
+    /// Whether the latest awake span reaches back `gap` seconds from the latest reading: the
+    /// present has been watched in real time since any sleep. Until then readings from before
+    /// the sleep would speak for now.
+    static func present(_ readings: [Reading], gap: Double) -> Bool {
+        guard let last = readings.last else { return false }
+        return readings.last { $0.watched <= last.watched - gap }?.span == last.span
+    }
+
+    /// The fill rate the level and Sentinel act on, in bytes an hour.
     ///
-    /// The fast scale speaks alone only to say critical. Otherwise the rate is the long one,
-    /// which cannot exceed the fast. While the evidence is incomplete nothing positive is
-    /// published; a pace of zero or below already seen is, because the slowest can only be
-    /// slower. Nil without a present: the readings do not reach now.
+    /// A fall counts at a level's pace (full within `diskCriticalHoursToFull`, or
+    /// `diskLowHoursToFull`) when there is a grain at which it has held that pace for as long
+    /// as the grain requires, at the finest such grain its newest stretches hold it too, and
+    /// no finer grain at which it was unbroken shows it stopped. A smooth fall is judged at
+    /// the finest grain, so it is seen to stop within the gap; one that arrives in lumps is
+    /// judged at the grain of its lumps, and a pause no longer than the ones it has already
+    /// shown does not end it. `low` also needs the coarsest grain's evidence, which a fall of
+    /// an hour or less never has.
+    ///
+    /// The rate is the slowest stretch at that grain. With no level reached it is the slowest
+    /// stretch at any grain: zero or below as soon as one is seen, positive only once the
+    /// coarsest evidence is complete. Nil without a present: the readings do not reach now.
     static func rate(_ readings: [Reading], rules r: RuleConfig) -> Double? {
-        guard let last = readings.last, let now = present(readings, gap: r.diskGapSeconds) else { return nil }
-        let step = r.diskSustainStepSeconds > 0 ? min(r.diskSustainStepSeconds, r.diskFastSustainSeconds)
-                                                : r.diskFastSustainSeconds
-        let fast = sustained(readings, grain: step, lasted: r.diskFastSustainSeconds, slack: r.diskGapSeconds,
-                             covered: now.reach)
-        let quick = min(fast.slowest ?? now.pace, now.pace)
-        if fast.complete, quick > 0, Double(last.freeBytes) / quick < r.diskCriticalHoursToFull { return quick }
-        let long = sustained(readings, grain: r.diskProjectionSeconds, lasted: r.diskSustainSeconds + r.diskGapSeconds,
-                             slack: r.diskGapSeconds, covered: fast.reach)
-        let slowest = min(long.slowest ?? quick, quick)
-        if fast.complete, long.complete { return slowest }
-        return slowest <= 0 ? slowest : nil
+        let bridge = r.diskSustainStepSeconds
+        guard let last = readings.last, present(readings, gap: r.diskGapSeconds) else { return nil }
+        let free = Double(last.freeBytes)
+        let shown = scales(r).map { evidence(readings, scale: $0, bridge: bridge) }
+        /// The slowest stretch at the finest grain whose history holds the pace. Nil when there
+        /// is none, or when a finer grain at which the fall was unbroken shows it broken now:
+        /// its history fell throughout and its newest stretch did not fall at all.
+        func steady(_ holds: (Double) -> Bool) -> Double? {
+            for evidence in shown where evidence.complete {
+                guard let before = evidence.before, let recent = evidence.recent else { continue }
+                if holds(before) { return min(before, recent) }
+                if before > 0, recent <= 0 { return nil }
+            }
+            return nil
+        }
+        let critical = free / r.diskCriticalHoursToFull
+        if let pace = steady({ $0 >= critical }), pace > 0, pace >= critical { return pace }
+        let coarsest = shown.last.flatMap { $0.complete ? $0.slowest : nil }
+        let low = free / r.diskLowHoursToFull
+        if let pace = steady({ $0 >= low }), let coarsest, pace > 0, pace >= low, coarsest >= low { return min(pace, coarsest) }
+        // No level. The rate is then the slowest stretch at any grain: what is known not to be a
+        // fall is said, and a fall too slow to matter only once the coarsest evidence is complete.
+        guard let slowest = shown.compactMap(\.slowest).min() else { return nil }
+        if slowest <= 0 { return slowest }
+        return coarsest != nil && slowest < low ? slowest : nil
     }
 
     /// The least-squares line through the last `window` seconds of the watched curve, in bytes
@@ -174,7 +259,7 @@ enum DiskForecast {
 
     /// The burst projection (🎯T11): the line through the readings of the latest awake span in
     /// the `diskBurstSeconds` of real time before `now`, and how far free space fell across
-    /// them. A drop across unwatched time is in another span, so it is never a burst.
+    /// them. A drop across a sleep is in another span, so it is never a burst.
     static func burst(_ readings: [Reading], now: Double, rules r: RuleConfig) -> (rate: Double?, fell: Double) {
         guard let last = readings.last else { return (nil, 0) }
         let points = readings.filter { $0.span == last.span && $0.ts >= now - r.diskBurstSeconds }
@@ -201,39 +286,44 @@ enum DiskForecast {
         return sxy / sxx * 3600
     }
 
-    /// Seconds of watching between two real times, whatever the cadence of the evaluations
-    /// that ask: the hold counts these, so time asleep is not time the forecast was clear.
-    static func watched(_ samples: [SysPoint], from: Double, to: Double, gap: Double) -> Double {
-        guard to > from else { return 0 }
+    /// Seconds between two real times in which readings were arriving: between consecutive
+    /// readings at most `gap` apart with watching between them. `through` is the last reading
+    /// counted up to, or `from` with none. The hold counts these, so time asleep, time without
+    /// a reading and a late evaluation add nothing, and nothing after the last reading is
+    /// counted until another confirms it.
+    static func read(_ samples: [SysPoint], from: Double, to: Double, gap: Double) -> (seconds: Double, through: Double) {
         var total = 0.0
+        var through = from
         var previous: SysPoint?
+        var reading: Double?
         for sample in samples where sample.ts <= to {
-            if let previous, sample.ts - previous.ts <= gap || sample.awake {
-                total += max(0, sample.ts - max(previous.ts, from))
-            }
+            if let previous, !watched(sample, step: sample.ts - previous.ts, gap: gap) { reading = nil }
             previous = sample
+            guard sample.diskMeasured else { continue }
+            if let reading, sample.ts - reading <= gap, sample.ts > from { total += sample.ts - max(reading, from) }
+            reading = sample.ts
+            through = max(through, sample.ts)
         }
-        if let previous, to - previous.ts <= gap { total += max(0, to - max(previous.ts, from)) }
-        return total
+        return (total, through)
     }
 
     /// Seconds of watching up to each sample, for trimming history: a sleep does not age it out.
     static func watchedTimes(_ samples: [SysPoint], gap: Double) -> [Double] {
-        var watched = 0.0
+        var total = 0.0
         var previous: Double?
         return samples.map { sample in
             if let previous {
-                let step = sample.ts - previous
-                if step <= gap || sample.awake { watched += max(0, step) }
+                let step = max(0, sample.ts - previous)
+                if watched(sample, step: step, gap: gap) { total += step }
             }
             previous = sample.ts
-            return watched
+            return total
         }
     }
 }
 
-/// How long the disk forecast has been clear, for the hold (🎯T76): `seconds` of watching with
-/// no forecast level, counted up to the evaluation at `at`.
+/// How long the disk forecast has been clear, for the hold (🎯T76): `seconds` in which readings
+/// were arriving and the forecast set no level, counted up to the reading at `at`.
 public struct DiskClear: Equatable, Sendable {
     public var seconds: Double
     public var at: Double

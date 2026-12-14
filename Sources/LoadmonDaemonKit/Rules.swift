@@ -81,13 +81,13 @@ public struct SysPoint: Equatable, Sendable {
     /// False when the volume probe did not answer on this sample: `diskFreeBytes` is then not
     /// a reading.
     var diskMeasured: Bool
-    /// The sampler proved the Mac awake, and itself running, for the whole time since the
-    /// sample before: a late tick, not a sleep (🎯T76). False when it could not tell.
-    var awake: Bool
+    /// How the time since the sample before is known: proved awake, known to hold a sleep, or
+    /// not recorded (🎯T76).
+    var since: Watching
 
     public init(ts: Double, cpu: Double, mem: Double, memPressure: Int, swapBytes: UInt64, diskFreeBytes: UInt64,
-                diskMeasured: Bool = true, awake: Bool = false) {
-        self.awake = awake
+                diskMeasured: Bool = true, since: Watching = .plain) {
+        self.since = since
         self.ts = ts
         self.cpu = cpu
         self.mem = mem
@@ -718,7 +718,7 @@ public enum Rules {
 
         // One view of the disk, as of this evaluation's own time, read by every disk verdict
         // (🎯T76, docs/disk-forecast.md).
-        let history = DiskForecast.history(input.samples, now: now, gap: r.diskGapSeconds)
+        let history = DiskForecast.history(input.samples, now: now, gap: r.diskGapSeconds, bridge: r.diskSustainStepSeconds)
         state.freeBytes = history.latest?.freeBytes ?? 0
         state.diskMeasured = history.latest != nil
         let free = Double(state.freeBytes)
@@ -753,14 +753,18 @@ public enum Rules {
             }
         }
         state.diskUnheld = state.disk
-        // Clear time is added up, never read off a clock: the watching since the last clear
-        // evaluation counts, and only at an evaluation with a fresh probe. Neither sleep nor a
-        // stale probe releases a hold.
+        // Clear time is added up, never read off a clock: the seconds since the last clear
+        // evaluation in which readings were arriving. Sleep, a stale probe and a late
+        // evaluation add nothing, so none of them releases a hold.
         if state.diskUnheld != .ok {
             state.diskClear = nil
-        } else if history.fresh {
-            let added = input.diskClear.map { DiskForecast.watched(input.samples, from: $0.at, to: now, gap: r.diskGapSeconds) } ?? 0
-            state.diskClear = DiskClear(seconds: (input.diskClear?.seconds ?? 0) + added, at: now)
+        } else if history.fresh, let latest = history.latest {
+            if let clear = input.diskClear {
+                let read = DiskForecast.read(input.samples, from: clear.at, to: now, gap: r.diskGapSeconds)
+                state.diskClear = DiskClear(seconds: clear.seconds + read.seconds, at: read.through)
+            } else {
+                state.diskClear = DiskClear(seconds: 0, at: latest.ts)
+            }
         } else {
             state.diskClear = input.diskClear
         }

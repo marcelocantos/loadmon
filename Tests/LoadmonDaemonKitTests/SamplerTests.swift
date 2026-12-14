@@ -124,12 +124,13 @@ final class SamplerFixture {
 
     let db = try Database(path: fixture.daemon.options.databasePath)
     defer { db.close() }
-    // The probe that failed before any reading has nothing true to store. The one that failed
-    // after is stored, marked, with the last reading carried forward (🎯T76).
+    // A failed probe is stored, marked, with the last reading carried forward; and the zero
+    // that was read is marked as a reading, which a zero from an older build is not (🎯T76).
     let samples = db.sysSamples(from: Int64(fixture.start), to: Int64(fixture.start + 60), limit: 10).rows
-    #expect(samples.map(\.ts) == [Int64(fixture.start + 10), Int64(fixture.start + 60)])
-    #expect(samples.map(\.diskMeasured) == [true, false])
-    #expect(samples.map(\.diskFreeBytes) == [0, 0])
+    #expect(samples.map(\.ts) == [5, 10, 60].map { Int64(fixture.start) + $0 })
+    #expect(samples.map(\.diskMeasured) == [false, true, false])
+    #expect(samples.map(\.zeroIsReading) == [false, true, false])
+    #expect(samples.map(\.diskFreeBytes) == [0, 0, 0])
 }
 
 @Test(arguments: [false, true])

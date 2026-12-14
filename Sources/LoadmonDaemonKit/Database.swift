@@ -22,6 +22,11 @@ public struct SysSample: Equatable, Sendable {
     /// False when the volume probe did not answer on this sample: `diskFreeBytes` and `diskUsed`
     /// are then the last reading carried forward, not a reading (🎯T76).
     public var diskMeasured: Bool
+    /// How the time since the sample before is known (🎯T76). A long interval proved awake, and
+    /// any that held a sleep, are stored with the row.
+    public var since: Watching = .plain
+    /// A stored zero that is a reading. Zero in a row from before 🎯T76 may be a failed probe.
+    public var zeroIsReading = false
     public var diskUsed: Double
     public var netBytes: UInt64
     public var diskBytes: UInt64
@@ -51,15 +56,45 @@ public struct SysSample: Equatable, Sendable {
 }
 
 /// `sys_5s.storage_writable_space`: what a stored system row means. The column began as a flag
-/// for the storage figures (schema 12) and is the row's format. A failed volume probe is a
-/// value here, not a new column, so a build from before 🎯T76 still opens the database: it reads
-/// such a row as one without storage figures.
-enum SysRowFormat {
+/// for the storage figures (schema 12) and is the row's format: 0 for figures from before then,
+/// and otherwise 1 plus the flags below. They are values in an existing column, not a schema
+/// step, so a build from before 🎯T76 still opens the database: it reads a flagged row as one
+/// without storage figures. Ordinary rows stay 1.
+struct SysRowFormat: Equatable {
     /// Storage figures from before schema 12, which counted APFS reservations as occupied.
     static let legacy: Int64 = 0
     static let current: Int64 = 1
-    /// Current figures, and the volume probe did not answer: free space is carried forward.
-    static let diskUnmeasured: Int64 = 2
+    /// The volume probe did not answer: free space is the last reading carried forward.
+    static let unmeasured: Int64 = 1
+    /// The Mac was proved awake for the whole of a long interval since the row before.
+    static let awake: Int64 = 2
+    /// The Mac slept in the interval since the row before.
+    static let slept: Int64 = 4
+    /// Free space of zero is a reading. Rows from before 🎯T76 used zero for a failed probe too.
+    static let zeroRead: Int64 = 8
+
+    var flags: Int64
+
+    init(stored: Int64) { flags = stored <= SysRowFormat.legacy ? 0 : stored - SysRowFormat.current }
+
+    init(_ sample: SysSample) {
+        flags = 0
+        if !sample.diskMeasured { flags |= SysRowFormat.unmeasured }
+        if sample.diskMeasured, sample.diskFreeBytes == 0 { flags |= SysRowFormat.zeroRead }
+        switch sample.since {
+        case .awake: flags |= SysRowFormat.awake
+        case .slept: flags |= SysRowFormat.slept
+        case .plain: break
+        }
+    }
+
+    var stored: Int64 { SysRowFormat.current + flags }
+    var measured: Bool { flags & SysRowFormat.unmeasured == 0 }
+    var zeroIsReading: Bool { flags & SysRowFormat.zeroRead != 0 }
+    var since: Watching { flags & SysRowFormat.slept != 0 ? .slept : flags & SysRowFormat.awake != 0 ? .awake : .plain }
+
+    /// SQL that is true for a row whose free space is a reading, not one carried forward.
+    static let measuredSQL = "(storage_writable_space = 0 OR ((storage_writable_space - 1) & 1) = 0)"
 }
 
 public struct StoredProc: Equatable, Sendable {
@@ -244,7 +279,7 @@ public final class Database: @unchecked Sendable {
                  .int(sample.netBytes), .int(sample.diskBytes), sample.swapAllocatedBytes.map { .int($0) } ?? .null,
                  sample.externalDiskIO.map { .double($0) } ?? .null,
                  sample.internalDiskUsed.map { .double($0) } ?? .null, sample.externalDiskUsed.map { .double($0) } ?? .null,
-                 .int(sample.diskMeasured ? SysRowFormat.current : SysRowFormat.diskUnmeasured)]
+                 .int(SysRowFormat(sample).stored)]
             )
             rows += 1
         }
@@ -254,7 +289,9 @@ public final class Database: @unchecked Sendable {
                 INSERT INTO sys_1m (ts, cpu_avg, cpu_max, gpu_avg, gpu_max, net_avg, net_max, disk_io_avg, disk_io_max,
                                     mem_avg, mem_max, mem_pressure_max, swap_bytes_max, disk_free_bytes_min, net_bytes, disk_bytes)
                 SELECT ?, avg(cpu), max(cpu), avg(gpu), max(gpu), avg(net), max(net), avg(disk_io), max(disk_io),
-                       avg(mem), max(mem), max(mem_pressure), max(swap_bytes), min(disk_free_bytes), sum(net_bytes), sum(disk_bytes)
+                       avg(mem), max(mem), max(mem_pressure), max(swap_bytes),
+                       coalesce(min(CASE WHEN \(SysRowFormat.measuredSQL) THEN disk_free_bytes END), min(disk_free_bytes)),
+                       sum(net_bytes), sum(disk_bytes)
                 FROM sys_5s
                 WHERE ts >= ? AND ts < ?
                 HAVING count(*) > 0
@@ -820,9 +857,9 @@ public final class Database: @unchecked Sendable {
             try db.run(
                 """
                 SELECT ts, disk_free_bytes, swap_bytes, swap_allocated_bytes FROM sys_5s
-                WHERE ts >= ? AND disk_free_bytes > 0 AND storage_writable_space != ? ORDER BY ts LIMIT 1
+                WHERE ts >= ? AND disk_free_bytes > 0 AND \(SysRowFormat.measuredSQL) ORDER BY ts LIMIT 1
                 """,
-                [.int(ts), .int(SysRowFormat.diskUnmeasured)]
+                [.int(ts)]
             ) { row in
                 out = WindowStart(ts: row.int(0), freeBytes: UInt64(max(0, row.int(1))), swapUsedBytes: UInt64(max(0, row.int(2))),
                                   swapAllocatedBytes: row.isNull(3) ? nil : UInt64(max(0, row.int(3))))
@@ -1212,7 +1249,8 @@ public final class Database: @unchecked Sendable {
     }
 
     private static func sample(_ row: Row) -> SysSample {
-        SysSample(
+        let format = SysRowFormat(stored: row.int(15))
+        var sample = SysSample(
             ts: row.int(0), cpu: row.double(1), gpu: row.double(2), net: row.double(3), diskIO: row.double(4),
             mem: row.double(5), memPressure: Int(row.int(6)), swapBytes: UInt64(max(0, row.int(7))),
             swapAllocatedBytes: row.isNull(11) ? nil : UInt64(max(0, row.int(11))),
@@ -1221,7 +1259,10 @@ public final class Database: @unchecked Sendable {
             externalDiskIO: row.isNull(12) ? nil : row.double(12),
             internalDiskUsed: row.int(15) != SysRowFormat.legacy && !row.isNull(13) ? row.double(13) : nil,
             externalDiskUsed: row.int(15) != SysRowFormat.legacy && !row.isNull(14) ? row.double(14) : nil,
-            diskMeasured: row.int(15) != SysRowFormat.diskUnmeasured
+            diskMeasured: format.measured
         )
+        sample.since = format.since
+        sample.zeroIsReading = format.zeroIsReading
+        return sample
     }
 }

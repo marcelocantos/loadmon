@@ -155,9 +155,11 @@ public final class Daemon: @unchecked Sendable {
     /// The reading's clock at the last tick the ledger took; it differs from `previous` after
     /// ticks the process list was blocked for.
     private var ledgerMono: UInt64?
-    /// The clocks at the last sample the detector was given, and its time, to prove the next
-    /// one's interval awake. Nil until this process has recorded one.
+    /// The clocks at the last sample the detector was given, and its time, to say what the
+    /// interval to the next one was. Kept in `meta` (`watchKey`) so the first sample after a
+    /// restart can be judged against the last one before it. Nil when there is none.
     private var sampledAwake: (clocks: Wakefulness, at: Double)?
+    static let watchKey = "disk_watch_clocks"
     /// The last free-space reading and usage, carried into samples whose probe failed.
     private var lastVolumeReading: VolumeSpace?
     /// Bounds the process reads (🎯T31). The sampler thread alone uses it.
@@ -319,15 +321,25 @@ public final class Daemon: @unchecked Sendable {
         history = recent.map { sample in
             GraphPoint(ts: Double(sample.ts), values: Daemon.graphValues(sample, total: volumeTotal))
         }
-        // The detector trims on the observed clock, so a sleep inside the window keeps the
-        // history before it (🎯T76).
-        detector.seed(recent.map { sample in
-            // Rows from before 🎯T76 used zero for both a failed probe and a full disk; later
-            // ones mark a failed probe.
+        // The detector trims by watched time, so a sleep inside the window keeps the history
+        // before it (🎯T76). Rows from before 🎯T76 used zero for both a failed probe and a full
+        // disk; later ones mark a failed probe, and a zero that was read.
+        let seeded = recent.map { sample in
             SysPoint(ts: Double(sample.ts), cpu: sample.cpu, mem: sample.mem, memPressure: sample.memPressure,
                      swapBytes: sample.swapBytes, diskFreeBytes: sample.diskFreeBytes,
-                     diskMeasured: sample.diskMeasured && sample.diskFreeBytes > 0)
-        })
+                     diskMeasured: sample.diskMeasured && (sample.diskFreeBytes > 0 || sample.zeroIsReading), since: sample.since)
+        }
+        detector.seed(seeded)
+        // What the last run knew carries over: the reading a failed probe is stored with, and
+        // the clocks that say whether the Mac slept while the daemon was down.
+        if let read = seeded.last(where: { $0.diskMeasured }) {
+            let used = volumeTotal > read.diskFreeBytes ? 100 * Double(volumeTotal - read.diskFreeBytes) / Double(volumeTotal) : 0
+            lastVolumeReading = VolumeSpace(freeBytes: read.diskFreeBytes, totalBytes: volumeTotal, usedPercent: used)
+        }
+        if let stored = database.meta(Daemon.watchKey)?.split(separator: "@"), stored.count == 2,
+           let clocks = Wakefulness(stored: String(stored[0])), let at = Double(stored[1]) {
+            sampledAwake = (clocks, at)
+        }
     }
 
     /// Records when collection of each history root began, once per configuration change.
@@ -392,8 +404,9 @@ public final class Daemon: @unchecked Sendable {
         ledgerLock.unlock()
         locations.saveState()
         let failure = captureError
+        let watch = sampledAwake
         dbQueue.sync {
-            indexCaptured(includeWorkloads: true, captureFailure: failure)
+            indexCaptured(includeWorkloads: true, captureFailure: failure, watch: watch)
             database.close()
             // Close the lease's descriptor now, so its flock is gone when stop returns; releasing
             // the handle left that to deallocation, and a successor started at once could find the
@@ -819,7 +832,7 @@ public final class Daemon: @unchecked Sendable {
         stateLock.lock()
         let occupancy = driveOccupancy
         stateLock.unlock()
-        let sample = SysSample(
+        var sample = SysSample(
             ts: Int64(now),
             cpu: cpu,
             gpu: gpu,
@@ -881,18 +894,19 @@ public final class Daemon: @unchecked Sendable {
         }
         stateLock.unlock()
 
-        // A sample whose probe failed is stored too, marked, with the last reading carried
-        // forward: after a restart it is still "watching, no reading", not a hole that reads as
-        // sleep (🎯T76). With no reading yet to carry there is nothing true to store.
-        if volume != nil || carried != nil { appendCapture(sample.capturePayload(), to: systemCapture) }
-        // A starved sampler is late, not asleep: the interval since the last sample was watched
-        // if the clocks prove the Mac awake for all of it. Unproven, it is unwatched.
-        var awake = false
+        // What the time since the last sample was: a starved sampler or a restart with the Mac
+        // awake is watching without a reading; a sleep, however short, is not watching. An
+        // ordinary tick needs no mark: at most a gap long, it is watched either way.
         if let clocks = reading.wakefulness, let last = sampledAwake {
-            awake = clocks.provesAwake(since: last.clocks, at: last.at, slack: Defaults.awakeSlackNanoseconds)
+            let since = clocks.since(last.clocks, at: last.at, slack: Defaults.awakeSlackNanoseconds)
+            sample.since = since == .awake && now - last.at <= configFile.config.rules.diskGapSeconds ? .plain : since
         }
         sampledAwake = reading.wakefulness.map { ($0, now) }
-        detector.record(sample, awake: awake)
+        // A sample whose probe failed is stored too, marked, with the last reading carried
+        // forward: after a restart it is still "watching, no reading", not a hole that reads as
+        // a sleep (🎯T76).
+        appendCapture(sample.capturePayload(), to: systemCapture)
+        detector.record(sample)
         // Before the fold: a runaway opens on this sample, not at the next minute. While the
         // process list is blocked there is no process to name, so the rule waits for the next list.
         if let result {
@@ -979,8 +993,9 @@ public final class Daemon: @unchecked Sendable {
         let includeWorkloads = foldCount >= Defaults.foldsPerWrite || runHourly
         if includeWorkloads { foldCount = 0 }
         let failure = captureError
+        let watch = sampledAwake
         dbQueue.async { [weak self] in
-            self?.indexCaptured(includeWorkloads: includeWorkloads, captureFailure: failure,
+            self?.indexCaptured(includeWorkloads: includeWorkloads, captureFailure: failure, watch: watch,
                                 hourlyAt: runHourly ? Int64(now) : nil)
         }
     }
@@ -995,8 +1010,11 @@ public final class Daemon: @unchecked Sendable {
     }
 
     /// Each projection has its own transaction, replay cursor, and error handling.
-    private func indexCaptured(includeWorkloads: Bool, captureFailure: String?, hourlyAt: Int64? = nil) {
+    private func indexCaptured(includeWorkloads: Bool, captureFailure: String?, watch: (clocks: Wakefulness, at: Double)? = nil,
+                               hourlyAt: Int64? = nil) {
         if let hourlyAt { pendingHourlyAt = hourlyAt }
+        // The clocks at the last sample go in with its rows, for the daemon that starts next.
+        if let watch { try? database.setMeta(Daemon.watchKey, "\(watch.clocks.stored)@\(watch.at)") }
         var rows = 0
         var procs = 0
         var wrote = false

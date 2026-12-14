@@ -140,12 +140,13 @@ private func fall(from start: Double, to end: Double = .infinity, pace: Double, 
 }
 
 @Test func review3AQuietSliceDelaysCritical() {
-    // The review's own check: a quiet middle slice keeps critical back until the fill has run
-    // fifteen minutes since.
+    // The review's own check: a quiet middle slice keeps critical back. Ten minutes of fill are
+    // not fifteen, nor are they once it pauses; and when it goes on, it is called once the fall
+    // has held at some grain for as long as that grain asks, by seventeen minutes at the latest.
     let points = samples([-600...2400]) { offset in
         300 - (min(max(offset, 0), 600) + max(offset - 900, 0)) / 3600 * 200
     }
-    for at in stride(from: 0.0, through: 900 + 895, by: 15) {
+    for at in stride(from: 0.0, through: 900, by: 15) {
         #expect(state(points, at: at).disk != .critical, "at +\(Int(at)) s")
     }
     #expect(state(points, at: 900 + 1200).disk == .critical)
