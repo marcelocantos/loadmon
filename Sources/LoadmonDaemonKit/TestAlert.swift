@@ -9,11 +9,12 @@ import LoadmonKit
 ///
 /// Live hints stay in `SentinelEvents`: fire-and-forget, kind and id only, no
 /// acknowledgement. This probe is a different argv on purpose. It adds `--ack`
-/// and kind `test.alert`, waits for that one process, and treats a receipt as
-/// real only when sen prints one for this id with `paging` false. The sen
-/// installed today exits 2 on a trailing `--ack` before it opens the event
-/// socket, so the probe does not wake a check. Exit 0 without that receipt is
-/// unknown, never delivery. Blurter is never claimed from this reply.
+/// and kind `test.alert`, and waits for that one process. Sen's receipt is
+/// acknowledged when it prints one JSON object for this id, including when
+/// `paging` is true. `ok` is true only when that receipt has `paging` false.
+/// The sen installed today exits 2 on a trailing `--ack` before it opens the
+/// event socket, so the probe does not wake a check. Exit 0 without that
+/// object is unknown, never delivery. Blurter is never claimed from this reply.
 public enum TestAlert {
     public static let kind = "test.alert"
     public static let timeoutSeconds = 2.0

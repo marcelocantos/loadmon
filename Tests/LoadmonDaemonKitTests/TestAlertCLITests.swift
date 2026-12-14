@@ -105,6 +105,19 @@ private func withServer(_ reply: APIReply, _ body: (UInt16) throws -> Void) thro
         #expect(result.stdout.contains("paging: unknown"))
     }
 
+    let paged: [String: Any] = [
+        "ok": false, "outcome": "failed", "handoff": "accepted", "receipt": "acknowledged",
+        "paging": true, "incident_opened": false, "failure": "paging is true", "id": "test-cli",
+        "note": "Blurter is not checked.",
+    ]
+    try withServer(report(paged)) { port in
+        let result = try runTool(ctl, ["--addr", "127.0.0.1:\(port)", "test-alert"])
+        #expect(result.status == 1)
+        #expect(result.stdout.contains("outcome: failed"))
+        #expect(result.stdout.contains("receipt: acknowledged"))
+        #expect(result.stdout.contains("paging: true"))
+    }
+
     let failed: [String: Any] = [
         "ok": false, "outcome": "failed", "handoff": "rejected", "receipt": "not_applicable",
         "paging": NSNull(), "incident_opened": false, "failure": "sen exited 2", "id": "test-cli",
