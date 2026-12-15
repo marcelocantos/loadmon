@@ -647,6 +647,14 @@ public final class Detector: @unchecked Sendable {
         return book.open.values.sorted { $0.id > $1.id }
     }
 
+    func healthIncidents(limit: Int) -> (open: Int, rows: [Incident]) {
+        lock.lock()
+        defer { lock.unlock() }
+        let open = book.open.values.sorted { $0.id > $1.id }.prefix(limit)
+        let resolved = book.lastResolved.values.sorted { ($0.resolved ?? 0) > ($1.resolved ?? 0) }.prefix(limit)
+        return (book.open.count, Array(open) + resolved)
+    }
+
     public func live(_ id: Int64) -> Incident? {
         lock.lock()
         defer { lock.unlock() }

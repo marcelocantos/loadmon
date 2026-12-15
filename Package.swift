@@ -11,6 +11,9 @@ let package = Package(
         .executable(name: "loadmon-burn", targets: ["loadmon-burn"]),
         .executable(name: "loadmonctl", targets: ["loadmonctl"]),
     ],
+    dependencies: [
+        .package(url: "https://github.com/marcelocantos/sqlpipe.git", exact: "0.39.0"),
+    ],
     targets: [
         // Shared by the app, loadmonctl and the daemon. Links nothing but Foundation,
         // so the app cannot open the database or sample the kernel.
@@ -21,7 +24,7 @@ let package = Package(
         .target(name: "LoadmonCRC"),
         .target(
             name: "LoadmonDaemonKit",
-            dependencies: ["LoadmonKit", "LoadmonCRC"],
+            dependencies: ["LoadmonKit", "LoadmonCRC", .product(name: "CSqlpipe", package: "sqlpipe")],
             swiftSettings: [.swiftLanguageMode(.v5)],
             linkerSettings: [
                 .linkedLibrary("sqlite3"),

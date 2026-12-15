@@ -445,6 +445,7 @@ public struct HostMemory: Equatable, Sendable {
     /// Swap allocated: the size of the swap files on the VM volume, which shares the APFS
     /// container's free space with the Data volume. Nil when the kernel would not say.
     public var swapAllocated: UInt64?
+    var measured = true
 }
 
 public struct VolumeSpace: Equatable, Sendable {
@@ -474,13 +475,14 @@ public enum HostProbe {
         }
         var level: Int32 = 1
         var size = MemoryLayout<Int32>.size
-        if sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &size, nil, 0) != 0 { level = 1 }
-        let pressure = [1, 2, 4].contains(Int(level)) ? Int(level) : 1
+        let pressureRead = sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &size, nil, 0) == 0
+            && [1, 2, 4].contains(Int(level))
+        let pressure = pressureRead ? Int(level) : 1
         var swap = xsw_usage()
         size = MemoryLayout<xsw_usage>.size
         let swapRead = sysctlbyname("vm.swapusage", &swap, &size, nil, 0) == 0
         return HostMemory(usedPercent: used, pressure: pressure, swapUsed: swapRead ? swap.xsu_used : 0,
-                          swapAllocated: swapRead ? swap.xsu_total : nil)
+                          swapAllocated: swapRead ? swap.xsu_total : nil, measured: kr == KERN_SUCCESS && pressureRead)
     }
 
     public static func volume(_ path: String) -> VolumeSpace? {

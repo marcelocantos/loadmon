@@ -238,21 +238,15 @@ public final class SystemProbe {
     }
 
     private func diskutilPhysicalStore() -> String? {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/sbin/diskutil")
-        process.arguments = ["info", "-plist", "/"]
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = FileHandle.nullDevice
-        do {
-            try process.run()
-        } catch {
-            return nil
-        }
-        process.waitUntilExit()
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        guard process.terminationStatus == 0,
-              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+        // Drain stdout while diskutil runs. Waiting for exit before reading
+        // can block the whole sampler if its first plist fills the pipe.
+        let plistLimit = 64 * 1024
+        let result = CommandRunner.run(["/usr/sbin/diskutil", "info", "-plist", "/"],
+                                       stdin: nil, timeout: Defaults.tickSeconds,
+                                       home: NSHomeDirectory(), stdoutLimit: plistLimit)
+        guard !result.timedOut, result.status == 0,
+              let plist = try? PropertyListSerialization.propertyList(
+                  from: Data(result.stdout.utf8), format: nil) as? [String: Any],
               let stores = plist["APFSPhysicalStores"] as? [[String: Any]],
               let name = stores.first?["APFSPhysicalStore"] as? String,
               !name.isEmpty

@@ -1,0 +1,15 @@
+{
+  "originHash" : "424416bb13692d482874851d9bac5dfa6f7a13d9262eace5906ccd7d8eed48c0",
+  "pins" : [
+    {
+      "identity" : "sqlpipe",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/marcelocantos/sqlpipe.git",
+      "state" : {
+        "revision" : "89ad5d87efd9e6dfa64008f13d2e6e699c480814",
+        "version" : "0.39.0"
+      }
+    }
+  ],
+  "version" : 3
+}

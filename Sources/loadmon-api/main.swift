@@ -26,6 +26,7 @@ if CommandLine.arguments.contains("--help") || CommandLine.arguments.contains("-
         --data-dir DIR  use DIR instead of ~/Library/Application Support/Loadmon.
                         A run with --data-dir is a development run.
         --no-disk-walk  do not build the disk-use census
+        --health-pipe   publish the local sqlpipe health projection (enabled in production)
 
         GET /health is one plain-text line. GET /v1 lists the JSON routes.
 
@@ -85,7 +86,6 @@ if CommandLine.arguments.contains("--help") || CommandLine.arguments.contains("-
     )
     exit(0)
 }
-
 signal(SIGPIPE, SIG_IGN)
 
 func argumentValue(_ name: String) -> String? {
@@ -132,6 +132,18 @@ do {
 } catch {
     fputs("loadmon-api: \(error)\n", stderr)
     exit(1)
+}
+
+let healthProjection: HealthProjection?
+if !development || CommandLine.arguments.contains("--health-pipe") {
+    do {
+        healthProjection = try HealthProjection(daemon: daemon)
+    } catch {
+        fputs("loadmon: health projection unavailable: \(error)\n", stderr)
+        healthProjection = nil
+    }
+} else {
+    healthProjection = nil
 }
 
 let occupancy = OccupancyTree()
@@ -218,6 +230,7 @@ for number in [SIGTERM, SIGINT] {
     signal(number, SIG_IGN)
     let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
     source.setEventHandler {
+        healthProjection?.stop()
         server.stop()
         peerTunnels.stop()
         walker?.stop()

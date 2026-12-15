@@ -73,6 +73,22 @@ Space a project keeps outside its tree counts too. A spec at `~/.config/loadmon/
 
 `loadmonctl` is the command-line client, installed to `~/.local/bin` by `make supervise`: `status`, `pressure` (exit 0 ok, 1 busy, 2 critical), `me`, `workloads`, `workload <key>`, `culprits`, `incidents`, `incident <id>`, `profiles [--project PATH]`, `locations [--candidates]`, `peers` and `selfcheck`. `--host PEER` asks another Mac's daemon instead (see below). `loadmonctl --help-agent` explains incidents to an agent.
 
+## Local machine-health replica
+
+The Loadmon LaunchAgent publishes a bounded sqlpipe projection alongside the
+HTTP API. The Unix socket is `health-pipe/state.sock` under the Loadmon data
+directory. That directory also holds a separate `state.sqlite` owned by
+Loadmon. Subscribers get an opaque host identifier, CPU, memory and volume
+capacity, the latest observation, the most recent 120 observations and up
+to 64 open plus 64 recently resolved incidents. Incident rows contain only
+IDs, rule, severity, state and dates.
+
+Use `sample.observed_at` (Unix seconds) and `capacity.tick_seconds` to judge
+freshness. An observation older than three ticks is stale. Missing CPU,
+memory or volume measurements are NULL and make that observation incomplete.
+A subscriber may keep reading the last observation through a disconnect.
+Development daemons publish only when started with `--health-pipe`.
+
 ## Another Mac's load
 
 The popover can show another Mac's own load: its graph, history and Culprits, against its own cores and memory. Nothing is pooled with this Mac or copied into this Mac's store. Add the other Mac, which runs its own loadmon, to `peers` in `config.json`:

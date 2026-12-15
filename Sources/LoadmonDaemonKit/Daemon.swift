@@ -30,6 +30,9 @@ public struct SystemTick: Equatable, Sendable {
     public var diskDevice: String
     public var wifi: Bool
     var volumeMeasured = true
+    var cpuMeasured = true
+    var memoryMeasured = true
+    var volumeBytes: UInt64 = 0
 }
 
 /// What API readers see. Replaced whole after each tick; never mutated.
@@ -763,10 +766,14 @@ public final class Daemon: @unchecked Sendable {
         let ledgerSeconds = Double(reading.mono > ledgerStart ? reading.mono &- ledgerStart : wall) / 1e9
 
         var cpu = 0.0
+        var cpuMeasured = false
         if reading.cpuMeasured, let previousCPU {
             let busy = reading.cpuBusy &- previousCPU.busy
             let total = reading.cpuTotal &- previousCPU.total
-            if total != 0 { cpu = clamp(100 * Double(busy) / Double(total)) }
+            if total != 0 {
+                cpu = clamp(100 * Double(busy) / Double(total))
+                cpuMeasured = true
+            }
         }
         let allGauges = [reading.gpuDevice] + gauges
         let gpu = clamp(allGauges.reduce(0, +) / Double(allGauges.count))
@@ -853,7 +860,10 @@ public final class Daemon: @unchecked Sendable {
             interface: reading.netIface,
             diskDevice: reading.diskDevice,
             wifi: reading.wifi,
-            volumeMeasured: volume != nil
+            volumeMeasured: volume != nil,
+            cpuMeasured: cpuMeasured,
+            memoryMeasured: memory.measured,
+            volumeBytes: volumeTotal
         )
 
         var processes: (byID: [ProcID: LiveProcess], loads: [ProcessDemand], ranked: [ProcessDemand], tree: [ProcessNode])?
