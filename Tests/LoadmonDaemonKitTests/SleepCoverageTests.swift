@@ -401,3 +401,30 @@ func fullyObservedMemoryKeepsReleaseTiming(cadence: Int) throws {
     rig.tick(mono: step, wall: step, bytes: high)
     #expect(rig.incidents(.memory).first?.id == incident.id)
 }
+
+@Test func anUnreadPeerCannotHideARunaway() throws {
+    let rig = try machine()
+    defer { rig.close() }
+    rig.kernel.spawn(43, parent: 1, name: "peer")
+    rig.boot(bytes: small)
+    rig.kernel.procs[43]?.readable = false
+    rig.minute(bytes: ProcessInfo.processInfo.physicalMemory)
+    #expect(rig.incidents(.memory).count == 1)
+}
+
+@Test func unreadMinutesFreezeAnExistingClearUntilTheWorkloadIsRead() throws {
+    let rig = try machine()
+    defer { rig.close() }
+    rig.boot(bytes: held)
+    for step in 0..<32 { rig.minute(bytes: bytes(16 + (24.6 - 16) * Double(step) / 31)) }
+    let ids = try [RuleName.memGrowth, .memPressure].map { rule in try #require(rig.incidents(rule).first).id }
+    rig.minute(bytes: small)
+    rig.minute(bytes: small)
+    let before = ids.map { rig.daemon.detector.live($0) }
+    for _ in 0..<6 { rig.tick(mono: 60, wall: 60, bytes: 0, readable: false) }
+    #expect(ids.map { rig.daemon.detector.live($0) } == before)
+    for _ in 0..<3 { rig.minute(bytes: small) }
+    for id in ids { #expect(rig.daemon.detector.live(id)?.state == .open) }
+    rig.minute(bytes: small)
+    for id in ids { #expect(rig.daemon.detector.live(id)?.state == .resolved) }
+}

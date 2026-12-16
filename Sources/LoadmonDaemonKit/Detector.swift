@@ -216,14 +216,9 @@ public final class Detector: @unchecked Sendable {
     /// `awake` is how long the monotonic clock moved since the previous reading. Wall time
     /// beyond that is sleep. Callers that do not know the monotonic clock leave it nil, and the
     /// sample gap stays the wall-clock one.
-    public func observeMemory(_ processes: [MemoryProcess], complete: Bool = true, awake: Double? = nil) {
+    public func observeMemory(_ processes: [MemoryProcess], unread: Set<String> = [], awake: Double? = nil) {
         let config = configFile.config
         lock.lock()
-        guard complete else {
-            // A process we could not read is not a zero footprint, and it has not exited.
-            lock.unlock()
-            return
-        }
         guard let now = samples.last?.ts else {
             lock.unlock()
             return
@@ -246,9 +241,10 @@ public final class Detector: @unchecked Sendable {
         memoryExplainsPressure = outcome.finding != nil
         var evaluation = Evaluation(system: system, findings: [], clears: [], loaded: [])
         mergeMemory(outcome, into: &evaluation)
+        evaluation.clears = evaluation.clears.filter { !unread.contains($0.workload ?? "") }
         var only: Set<RuleName> = [.memory]
         if outcome.finding != nil { only.insert(.unattributed) }
-        var step = book.step(now: now + labelOffset, evaluation: evaluation, live: Set(processes.map(\.workload)),
+        var step = book.step(now: now + labelOffset, evaluation: evaluation, live: Set(processes.map(\.workload)).union(unread),
                              rules: config.rules, only: only, sampled: accept ? tickCovered : 0,
                              acceptClears: accept, covered: tickCovered)
         if let offender = outcome.offender {
@@ -306,18 +302,15 @@ public final class Detector: @unchecked Sendable {
         // that clock through every minute it spans, and those minutes are not gaps. Whether a
         // system-sample timestamp happens to fall inside the wall-clock minute does not decide.
         let hole = sampled <= 0
-        // The minute that finishes the settle is still frozen: clears start on the sample after it.
-        let finishing = !hole && settleRemaining > 0
-        if hole {
+        guard !hole else {
+            lock.lock()
             settleRemaining = Detector.clearSettleSeconds
-        } else if finishing {
-            settleRemaining = max(0, settleRemaining - sampled)
+            folds.removeAll(keepingCapacity: true)
+            lock.unlock()
+            return
         }
-        let freeze = hole || finishing
-        let counted = hole ? 0.0 : sampled
-        coveredNow += counted
         let point = FoldPoint(ts: now, seconds: seconds, systemCPUNs: systemCPUNs, workloads: batch.detection,
-                              covered: hole ? 0 : sampled, gap: hole, unobserved: batch.unobserved)
+                              covered: sampled, unobserved: batch.unobserved)
         // Projects (section 24.1). Resolving reads the disk, so it happens before the lock.
         var projectOf: [String: String] = [:]
         if config.profiles.enabled {
@@ -331,6 +324,11 @@ public final class Detector: @unchecked Sendable {
         }
 
         lock.lock()
+        // The minute that finishes the settle is still frozen: clears start on the sample after it.
+        let freeze = settleRemaining > 0
+        settleRemaining = max(0, settleRemaining - sampled)
+        let counted = sampled
+        coveredNow += counted
         folds.append(point)
         let horizon = now - config.rules.longestWindow - 2 * seconds
         if let first = folds.first, first.ts < horizon { folds.removeFirst(folds.prefix { $0.ts < horizon }.count) }

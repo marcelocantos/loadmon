@@ -384,8 +384,8 @@ public struct LedgerTick: Sendable {
     public var processes: [LiveProcess]
     public var measuredCPUNs: UInt64
     public var unmeasured: Int
-    /// False when a process that had been readable could not be read this tick. It is still here.
-    public var readingsComplete = true
+    /// A listed workload with at least one missing process reading.
+    public var unread: Set<String> = []
 }
 
 /// Rows a minute fold hands to the database.
@@ -777,14 +777,13 @@ public final class Ledger {
         out.reserveCapacity(entries.count)
         var measuredCPU: UInt64 = 0
         var unmeasured = 0
-        var readingsComplete = true
+        var unread = Set<String>()
         for proc in listed {
             let id = ProcID(pid: proc.pid, startUs: proc.startUs)
             guard let entry = entries[id] else { continue }
-            if entry.usageUnread {
-                readingsComplete = false
+            if entry.usageUnread || !entry.measured {
+                unread.insert(entry.workload)
                 unmeasured += 1
-                workloads[entry.workload]?.minute.markUnobserved(elapsed: elapsed, at: boundary)
                 let parentPid = entry.parent.flatMap { entries[$0] != nil ? $0.pid : nil } ?? 0
                 out.append(LiveProcess(
                     id: id, parentPid: parentPid, parent: entry.parent, uid: entry.uid,
@@ -796,23 +795,19 @@ public final class Ledger {
             }
             let usage = entry.usage
             entry.minute.add(usage, elapsed: elapsed, at: boundary)
-            if entry.measured {
-                measuredCPU &+= usage.cpuNs &+ usage.reapedNs
-                appendRing(id, point: RingPoint(ts: now, elapsed: elapsed, usage: usage))
-                ringOwners[id] = (entry.presentationName, entry.facts.cwd, entry.workload, entry.parent)
-                if let state = workloads[entry.workload] {
-                    state.current.cpuNs &+= usage.cpuNs &+ usage.reapedNs
-                    state.current.memBytes &+= usage.memBytes
-                    state.current.readBytes &+= usage.readBytes
-                    state.current.writtenBytes &+= usage.writtenBytes
-                    state.current.gpuNs &+= usage.gpuNs
-                    state.current.netBytes &+= usage.netBytes
-                    state.current.procs += 1
-                }
-                ruleMinute[entry.workloadRef.rule, default: MinuteAcc()].add(usage, elapsed: elapsed, at: boundary)
-            } else {
-                unmeasured += 1
+            measuredCPU &+= usage.cpuNs &+ usage.reapedNs
+            appendRing(id, point: RingPoint(ts: now, elapsed: elapsed, usage: usage))
+            ringOwners[id] = (entry.presentationName, entry.facts.cwd, entry.workload, entry.parent)
+            if let state = workloads[entry.workload] {
+                state.current.cpuNs &+= usage.cpuNs &+ usage.reapedNs
+                state.current.memBytes &+= usage.memBytes
+                state.current.readBytes &+= usage.readBytes
+                state.current.writtenBytes &+= usage.writtenBytes
+                state.current.gpuNs &+= usage.gpuNs
+                state.current.netBytes &+= usage.netBytes
+                state.current.procs += 1
             }
+            ruleMinute[entry.workloadRef.rule, default: MinuteAcc()].add(usage, elapsed: elapsed, at: boundary)
             let parentPid = entry.parent.flatMap { entries[$0] != nil ? $0.pid : nil } ?? 0
             out.append(LiveProcess(
                 id: id,
@@ -832,6 +827,11 @@ public final class Ledger {
         for state in workloads.values where state.live > 0 || state.current.procs > 0 {
             let point = state.current
             state.lastSeen = now
+            if unread.contains(state.ref.key) {
+                state.minute.markUnobserved(elapsed: elapsed, at: boundary)
+                // An incomplete total is no memory level. Keep measured counters.
+                guard point.procs > 0 else { continue }
+            }
             state.minute.add(TickUsage(cpuNs: point.cpuNs, memBytes: point.memBytes, readBytes: point.readBytes,
                                        writtenBytes: point.writtenBytes, gpuNs: point.gpuNs, netBytes: point.netBytes),
                              elapsed: elapsed, at: boundary, procs: point.procs)
@@ -847,7 +847,7 @@ public final class Ledger {
         trimRings(now: now)
         previousTick = now
         return LedgerTick(ts: now, elapsed: elapsed, processes: out, measuredCPUNs: measuredCPU,
-                          unmeasured: unmeasured, readingsComplete: readingsComplete)
+                          unmeasured: unmeasured, unread: unread)
     }
 
     /// Closes the minute: notable processes get a row, exited ones are written as ended.
@@ -903,7 +903,7 @@ public final class Ledger {
                 batch.detection[state.ref.key] = WorkloadFold(cpuNs: acc.cpuNs,
                                                               memBytes: acc.levelObserved ? acc.memMax : 0,
                                                               writtenBytes: acc.writtenBytes, procs: acc.procs,
-                                                              memObserved: acc.levelObserved)
+                                                              memObserved: acc.levelObserved && !acc.unobserved, complete: !acc.unobserved)
             } else if state.live > 0 || acc.unobserved {
                 batch.unobserved.insert(state.ref.key)
             }

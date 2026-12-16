@@ -925,11 +925,11 @@ public final class Daemon: @unchecked Sendable {
         // Before the fold: a runaway opens on this sample, not at the next minute. While the
         // process list is blocked there is no process to name, so the rule waits for the next list.
         if let result {
-            let snapshots = result.processes.filter(\.measured).map { process in
+            let snapshots = result.processes.filter { $0.measured && !result.unread.contains($0.workload) }.map { process in
                 MemoryProcess(workload: process.workload, pid: process.id.pid, name: process.name,
                               memBytes: process.usage.memBytes, cwd: process.cwd, id: process.id.key.text)
             }
-            detector.observeMemory(snapshots, complete: result.readingsComplete, awake: seconds)
+            detector.observeMemory(snapshots, unread: result.unread, awake: seconds)
         }
         foldIfDue(now: boundary, labelOffset: (now - boundary).rounded())
     }

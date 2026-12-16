@@ -214,17 +214,7 @@ public struct IncidentBook: Sendable {
             let ended = incident.workload.map { !live.contains($0) } ?? false
             if !ended {
                 if let sampled {
-                    if !acceptClears {
-                        // The hole is not covered time, and it is not a reading to clear on.
-                        if incident.clearSince != nil {
-                            let covered = clearCovered[pair] ?? 0
-                            clearCovered[pair] = covered
-                            incident.clearSince = now - covered
-                            open[pair] = incident
-                            out.changed.append(incident)
-                        }
-                        continue
-                    }
+                    guard acceptClears else { continue }
                     if evaluation.clears.contains(pair) {
                         if incident.clearSince == nil {
                             // The condition became true at this sample. The interval that ended
@@ -236,19 +226,14 @@ public struct IncidentBook: Sendable {
                             out.changed.append(incident)
                             continue
                         }
-                        var covered = clearCovered[pair] ?? 0
-                        if let since = incident.clearSince, clearCovered[pair] == nil {
-                            let wall = max(0, now - since)
-                            covered = wall > max(sampled, 1) * 3 ? 0 : wall
-                        }
-                        let total = covered + sampled
+                        let total = (clearCovered[pair] ?? 0) + sampled
                         clearCovered[pair] = total
-                        incident.clearSince = now - total
                         guard total >= rules.clearAfterSeconds else {
                             open[pair] = incident
                             continue
                         }
                     } else {
+                        guard evaluation.holds.contains(pair) else { continue }
                         clearCovered.removeValue(forKey: pair)
                         if incident.clearSince != nil {
                             incident.clearSince = nil

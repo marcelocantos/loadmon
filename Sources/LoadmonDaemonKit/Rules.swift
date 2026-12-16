@@ -104,14 +104,16 @@ public struct WorkloadFold: Equatable, Sendable {
     /// False when this fold is awake time past the level-hold bound: the counters happened,
     /// and the memory level was not observed here.
     public var memObserved: Bool = true
+    public var complete: Bool = true
 
     public init(cpuNs: UInt64 = 0, memBytes: UInt64 = 0, writtenBytes: UInt64 = 0, procs: Int = 0,
-                memObserved: Bool = true) {
+                memObserved: Bool = true, complete: Bool = true) {
         self.cpuNs = cpuNs
         self.memBytes = memBytes
         self.writtenBytes = writtenBytes
         self.procs = procs
         self.memObserved = memObserved
+        self.complete = complete
     }
 }
 
@@ -374,6 +376,8 @@ public struct Evaluation: Sendable {
     public var loaded: Set<String>
     /// Findings a project profile kept quiet. Their pairs are in `clears`.
     public var quiet: [Quiet] = []
+    /// A definite non-clear without a new finding. No verdict at all freezes the pair.
+    public var holds: Set<PairKey> = []
 }
 
 /// Thresholds for the one-sample `memory` rule. A profile cannot quiet it.
@@ -436,6 +440,7 @@ public enum Rules {
         let clock = input.clock
         var findings: [Finding] = []
         var clears = Set<PairKey>()
+        var holds = Set<PairKey>()
         var loaded = Set<String>()
         let keys = input.kinds.keys.filter { input.scope.includes($0) }.sorted()
         let scoped = !input.scope.only.isEmpty
@@ -623,6 +628,8 @@ public enum Rules {
         }
 
         for key in keys {
+            guard let latestFold = latest, !latestFold.gap, latestFold.covered > 0,
+                  let measured = reading(key, latestFold).value, measured.complete else { continue }
             // orphan. Idle is sampled time (`clock`), and a workload we could not read is not idle at zero.
             let idleFolds = folds(r.orphanIdleSeconds)
             let orphanPair = PairKey(workload: key, rule: .orphan)
@@ -630,7 +637,12 @@ public enum Rules {
                let mem = latest.flatMap({ memSample(key, $0) }) {
                 let idleCores = Double(ns) / 1e9 / r.orphanIdleSeconds
                 let orphanLoad = idleCores >= r.orphanMinCores || Double(mem) >= r.orphanMinGiB * gib
-                if orphanLoad { loaded.insert(key) } else { clears.insert(orphanPair) }
+                if orphanLoad {
+                    loaded.insert(key)
+                    holds.insert(orphanPair)
+                } else {
+                    clears.insert(orphanPair)
+                }
                 if orphanLoad, let driver = input.drivers[key], let since = driver.since, clock - since >= r.orphanIdleSeconds {
                     let idleFor = clock - since
                     let what = driver.name == "gone" ? "The agent that started this workload has exited" : "The thread has been idle for \(Format.duration(idleFor))"
@@ -668,7 +680,7 @@ public enum Rules {
 
             // cpu_runaway: at least `cores` in every sampled fold of the window. An unobserved fold is not a zero.
             let runFolds = fresh(folds(r.runawaySeconds))
-            let runObserved = !runFolds.isEmpty && runFolds.allSatisfy { reading(key, $0).value != nil }
+            let runObserved = !runFolds.isEmpty && runFolds.allSatisfy { reading(key, $0).value?.complete == true }
             let runaway = runObserved && covered(runFolds, r.runawaySeconds) && runFolds.allSatisfy { fold in
                 guard let ns = reading(key, fold).value?.cpuNs else { return false }
                 return rate(ns, fold) >= r.runawayCores
@@ -735,7 +747,13 @@ public enum Rules {
             let current = heldNow
             let earlier = series.dropLast().compactMap { $0 }.last
             let fell = current.flatMap { now in earlier.map { Double(now) < (1 - r.memGrowthMaxDrop) * Double($0) } } ?? false
-            if let current, Double(current) < r.memGrowthMinGiB * gib || fell { clears.insert(growthPair) }
+            if let current {
+                if Double(current) < r.memGrowthMinGiB * gib || fell {
+                    clears.insert(growthPair)
+                } else {
+                    holds.insert(growthPair)
+                }
+            }
 
             // disk_writer. Writes we did not read are not zero, so they neither name the workload nor clear it.
             if case let .observed(wrote) = sum(key, writerFolds, r.diskWriterSeconds, \.writtenBytes) {
@@ -794,7 +812,7 @@ public enum Rules {
         } else {
             clears.insert(unattributedPair)
         }
-        return Evaluation(system: system, findings: findings, clears: clears, loaded: loaded, quiet: quiet)
+        return Evaluation(system: system, findings: findings, clears: clears, loaded: loaded, quiet: quiet, holds: holds)
     }
 
     /// A profile measure, formatted for a message.
