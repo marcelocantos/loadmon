@@ -718,7 +718,13 @@ public enum Rules {
             let contentionPair = PairKey(workload: key, rule: .cpuContention)
             if case let .observed(busyNs) = sum(key, busyFolds, r.cpuBusySeconds, \.cpuNs),
                case let .observed(total) = busyTotal {
-                let busy = input.counterInterval.map { ($0.cpu ?? 0) >= r.cpuBusyPercent } ?? (system.cpu == .busy)
+                // A late counter can prove the workload's share immediately. A
+                // short sweep cannot also prove the host was busy for the whole
+                // window, even when the workload is the only one in scope.
+                let busy = input.counterInterval.map { interval in
+                    (interval.cpu ?? 0) >= r.cpuBusyPercent &&
+                        ((latest?.seconds ?? 0) >= r.cpuBusySeconds || system.cpu == .busy)
+                } ?? (system.cpu == .busy)
                 // Compare the delta with one window at the observed host load.
                 // Letting the required CPU seconds grow with a delay hides the
                 // same burst. The reported share is still the measured fraction

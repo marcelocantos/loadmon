@@ -732,6 +732,41 @@ func aLateWriterOpensAtObservationAndRefreshesTheSameIncident(seconds: Double) t
     }
 }
 
+/// The CPU journey's burner is the only in-scope workload. That makes its
+/// share 100%, even on the first busy reading after the daemon starts.
+@Test func aBusyTickDoesNotEstablishFiveMinutesOfContention() throws {
+    let rig = try SleepMachine(config: """
+    {"sen_path":"","profiles":{"enabled":false},"locations":{"enabled":false},
+     "scope":{"only":["svc:vm"]},"dev":{"force_memory_state":"ok"},
+     "rules":{"cpu_runaway":{"cores":0.2,"seconds":20}}}
+    """)
+    defer { rig.close() }
+    rig.busy = 100
+    rig.boot(bytes: small)
+    rig.kernel.burn(rig.pid, 6_000_000_000)
+    rig.tick(mono: 6, wall: 6, bytes: small)
+    #expect(rig.incidents(.cpuRunaway).count == 1)
+    #expect(rig.incidents(.cpuContention).isEmpty)
+    for _ in 0..<59 { rig.tick(mono: 5, wall: 5, bytes: small) }
+    rig.kernel.burn(rig.pid, 6_000_000_000)
+    rig.tick(mono: 6, wall: 6, bytes: small)
+    #expect(rig.incidents(.cpuContention).count == 1)
+}
+
+@Test func aBusyFinishDoesNotOverrideAQuietHostWindow() throws {
+    let rig = try SleepMachine(config: """
+    {"sen_path":"","profiles":{"enabled":false},"locations":{"enabled":false},
+     "dev":{"force_memory_state":"ok"},"rules":{"cpu_busy_seconds":60}}
+    """)
+    defer { rig.close() }
+    rig.boot(bytes: small)
+    for _ in 0..<6 { rig.tick(mono: 5, wall: 5, bytes: small) }
+    rig.busy = 100
+    rig.kernel.burn(rig.pid, UInt64(ProcessInfo.processInfo.processorCount) * 30_000_000_000)
+    rig.tick(mono: 30, wall: 30, bytes: small)
+    #expect(rig.incidents(.cpuContention).isEmpty)
+}
+
 @Test func aLateCpuTotalNamesTheWorkloadWithoutClaimingContinuousUse() throws {
     let rig = try SleepMachine(config: """
     {"sen_path":"","profiles":{"enabled":false},"locations":{"enabled":false},

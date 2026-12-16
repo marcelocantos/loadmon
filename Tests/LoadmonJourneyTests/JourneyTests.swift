@@ -188,6 +188,11 @@ private final class Journey {
         let process = Process()
         process.executableURL = binary("loadmon-api")
         process.currentDirectoryURL = root
+        // --data-dir isolates the database and disables background collection
+        // from the router. Home-relative lookups (including LaunchAgents)
+        // must also see only this journey's fixtures.
+        process.environment = ProcessInfo.processInfo.environment.merging(
+            ["HOME": root.path, "CFFIXED_USER_HOME": root.path]) { _, fixture in fixture }
         process.arguments = ["--addr", "127.0.0.1:\(port)", "--data-dir", root.path]
             + (walk.map { ["--disk-walk-root", $0.path, "--census-request-gap", "0"] } ?? ["--no-disk-walk"])
         process.standardOutput = FileHandle.nullDevice
@@ -947,6 +952,11 @@ func journeyLoadmonReportsRealOrbStackContainerCounters() throws {
     defer { if !removed { _ = try? docker(["rm", "-f", id]) } }
     let journey = try Journey(config: [:])
     defer { journey.stop() }
+    // This opt-in journey needs only the socket from the real home.
+    let run = journey.root.appendingPathComponent(".orbstack/run")
+    try FileManager.default.createDirectory(at: run, withIntermediateDirectories: true)
+    try FileManager.default.createSymbolicLink(atPath: run.appendingPathComponent("docker.sock").path,
+                                              withDestinationPath: socket)
     try journey.start()
 
     func rows() throws -> [[String: Any]] {
@@ -1079,7 +1089,8 @@ func journeyExecutableEvidenceFindsLiveLaunchAgentCalendar() throws {
     defer { journey.stop() }
     try journey.start()
     let label = "com.marcelocantos.loadmon-schedule-test." + UUID().uuidString.lowercased()
-    let directory = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/LaunchAgents")
+    let directory = journey.root.appendingPathComponent("Library/LaunchAgents")
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     let plist = directory.appendingPathComponent(label + ".plist")
     let executable = "/usr/bin/true"
     let marker = "loadmon-fixture-argument-not-for-api"
