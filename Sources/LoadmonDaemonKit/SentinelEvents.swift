@@ -21,10 +21,13 @@ public struct SentinelHint: Equatable, Sendable {
 
     public var kind: Kind
     public var id: String
+    /// Why a `disk.level` hint is what it is (🎯T94). Not part of the argv.
+    public var basis: String?
 
-    public init(kind: Kind, id: String) {
+    public init(kind: Kind, id: String, basis: String? = nil) {
         self.kind = kind
         self.id = id
+        self.basis = basis
     }
 
     /// The hints for one incident step: an incident that opened or reopened, changed severity,

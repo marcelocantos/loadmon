@@ -40,6 +40,12 @@ public struct RuleConfig: Equatable, Sendable {
     /// The burst projection's window, and how far free space must fall in it to count (🎯T11).
     public var diskBurstSeconds: Double = 300
     public var diskBurstMinGiB: Double = 30
+    /// How long a burst must keep looking critical before it sets the level (🎯T94). Zero is
+    /// today's behaviour: a burst that has already moved `diskBurstMinGiB` sets the level at once.
+    public var diskBurstSustainSeconds: Double = 0
+    /// Bytes the burst would write over `diskBurstSustainSeconds`. At least this, and the burst
+    /// may set critical without waiting. Zero disables that bypass.
+    public var diskBurstProjectedMinGiB: Double = 0
     public var orphanIdleSeconds: Double = 600
     public var orphanMinCores: Double = 0.25
     public var orphanMinGiB: Double = 2
@@ -231,9 +237,16 @@ public struct DaemonConfig: Equatable, Sendable {
                 try o.number("swap_growth_gib", &r.memorySwapGrowthGiB)
             }
             guard r.memoryRAMShare > 0, r.memoryRAMShare <= 1 else { throw ConfigError.bad("rules.memory.ram_share") }
+            if let o = try rules.object("disk") {
+                try o.number("low_hours_to_full", &r.diskLowHoursToFull)
+                try o.number("critical_hours_to_full", &r.diskCriticalHoursToFull)
+                try o.number("downgrade_after_seconds", &r.diskClearSeconds)
+            }
             if let o = try rules.object("disk_burst") {
                 try o.number("seconds", &r.diskBurstSeconds)
                 try o.number("min_gib", &r.diskBurstMinGiB)
+                try o.number("sustain_seconds", &r.diskBurstSustainSeconds)
+                try o.number("projected_min_gib", &r.diskBurstProjectedMinGiB)
             }
             if let o = try rules.object("disk_writer") {
                 try o.number("share", &r.diskWriterShare)

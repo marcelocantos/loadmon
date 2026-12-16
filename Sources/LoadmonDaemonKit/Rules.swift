@@ -198,6 +198,9 @@ public struct RuleInput: Sendable {
     public var clock: Double
     /// Positive-only evaluation of the full delta between two late readings.
     var counterInterval: (cpu: Double?, drop: UInt64?)?
+    /// How long a burst has already looked critical, and the basis of the level being held.
+    public var burstSustain: DiskClear?
+    public var previousBasis: SystemState.DiskBasis?
 
     public init(now: Double, samples: [SysPoint], folds: [FoldPoint], kinds: [String: String],
                 drivers: [String: DriverState], ncpu: Int, ramBytes: UInt64, tickSeconds: Double,
@@ -205,12 +208,15 @@ public struct RuleInput: Sendable {
                 levelSince: Double? = nil, profiles: [String: ProfileView] = [:],
                 profileConfig: ProfileConfig = ProfileConfig(), alerts: [RetainedAlert] = [],
                 previousDisk: SystemState.Disk? = nil, diskClear: DiskClear? = nil, asked: Double? = nil,
-                diskReadAt: Double? = nil, clock: Double? = nil) {
+                diskReadAt: Double? = nil, burstSustain: DiskClear? = nil,
+                previousBasis: SystemState.DiskBasis? = nil, clock: Double? = nil) {
         self.previousDisk = previousDisk
         self.diskClear = diskClear
         self.asked = asked
         self.diskReadAt = diskReadAt
         self.clock = clock ?? now
+        self.burstSustain = burstSustain
+        self.previousBasis = previousBasis
         self.now = now
         self.samples = samples
         self.folds = folds
@@ -320,6 +326,16 @@ public struct SystemState: Equatable, Sendable {
     public var projection: Projection = .hour
 
     public enum Projection: String, Sendable { case hour, burst }
+
+    /// Why the disk level is what it is (🎯T94). Nil while the level is `ok`.
+    public enum DiskBasis: String, Sendable {
+        case timeToFull = "time_to_full"
+        case freeFloor = "free_floor"
+    }
+
+    public var diskBasis: DiskBasis?
+    /// How long a burst has already looked critical, in seconds the sampler was watching.
+    var burstSustain: DiskClear?
 
     /// The time to full the level used.
     public var levelHoursToFull: Double? { projection == .burst ? burstHoursToFull : hoursToFull }
@@ -978,18 +994,44 @@ public enum Rules {
         state.burstFillBytesPerHour = burst
         state.burstHoursToFull = burst.flatMap { rate in rate > 0 ? free / rate : nil }
         state.burstFellBytes = ReleasedForecast.freeFall(held, since: at - r.diskBurstSeconds)
-        if state.burstFellBytes >= r.diskBurstMinGiB * gib, let fast = state.burstHoursToFull,
-           fast < (state.hoursToFull ?? .infinity) {
+        let burstSooner = state.burstFellBytes >= r.diskBurstMinGiB * gib
+            && (state.burstHoursToFull ?? .infinity) < (state.hoursToFull ?? .infinity)
+        let criticalBurst = burstSooner && (state.burstHoursToFull ?? .infinity) < r.diskCriticalHoursToFull
+        if criticalBurst {
+            if let have = input.burstSustain {
+                let watched = DurationClock.watched(samples: input.samples, now: now, since: have.at, gap: r.diskGapSeconds)
+                state.burstSustain = DiskClear(seconds: have.seconds + watched.seconds, at: watched.through)
+            } else if let started = input.samples.last(where: { $0.ts <= now }) {
+                state.burstSustain = DiskClear(seconds: 0, at: started.ts)
+            }
+        } else {
+            state.burstSustain = nil
+        }
+        // Zero sustain is today's rule: a burst that has already moved the minimum sets the level
+        // at once. A positive sustain waits, unless the burst would write at least
+        // `projected_min_gib` over that wait (a finite download is not extrapolated to a full disk).
+        let projectedFill = (state.burstFillBytesPerHour ?? 0) * (r.diskBurstSustainSeconds / 3600)
+        let projectedEnough = r.diskBurstProjectedMinGiB > 0 && projectedFill >= r.diskBurstProjectedMinGiB * gib
+        let burstHeld = r.diskBurstSustainSeconds <= 0
+            || (state.burstSustain?.seconds ?? 0) >= r.diskBurstSustainSeconds
+            || projectedEnough
+        if burstSooner && (!criticalBurst || burstHeld) {
             state.projection = .burst
         }
         state.projectionSeconds = r.diskProjectionSeconds
         state.burstSeconds = r.diskBurstSeconds
         let hours = state.levelHoursToFull
         if state.diskMeasured {
-            if free == 0 || free < r.diskCriticalGiB * gib || (hours.map { $0 < r.diskCriticalHoursToFull } ?? false) {
+            let floorCritical = free == 0 || free < r.diskCriticalGiB * gib
+            let floorLow = free < r.diskLowGiB * gib
+            let hoursCritical = hours.map { $0 < r.diskCriticalHoursToFull } ?? false
+            let hoursLow = hours.map { $0 < r.diskLowHoursToFull } ?? false
+            if floorCritical || hoursCritical {
                 state.disk = .critical
-            } else if free < r.diskLowGiB * gib || (hours.map { $0 < r.diskLowHoursToFull } ?? false) {
+                state.diskBasis = floorCritical ? .freeFloor : .timeToFull
+            } else if floorLow || hoursLow {
                 state.disk = .low
+                state.diskBasis = floorLow ? .freeFloor : .timeToFull
             }
         }
         state.diskUnheld = state.disk
@@ -1003,7 +1045,7 @@ public enum Rules {
             state.diskClear = nil
         } else if let before, now - before.ts <= r.diskGapSeconds {
             if let clear = input.diskClear {
-                let watched = DiskHold.watched(input.samples, from: clear.at, to: now, gap: r.diskGapSeconds)
+                let watched = DurationClock.watched(samples: input.samples, now: now, since: clear.at, gap: r.diskGapSeconds)
                 state.diskClear = DiskClear(seconds: clear.seconds + watched.seconds, at: watched.through)
             } else {
                 state.diskClear = DiskClear(seconds: 0, at: before.ts)
@@ -1011,11 +1053,12 @@ public enum Rules {
         } else {
             state.diskClear = input.diskClear
         }
-        // Hysteresis: a level that clears holds as `low` until the forecast has been clear for
-        // `diskClearSeconds`. The floors and `critical` follow the disk at once.
+        // Hysteresis: a level drops only after it has held lower for `downgrade_after_seconds`
+        // (`diskClearSeconds`), counted in seconds the sampler was watching (🎯T94, the folds' hold).
         if state.diskMeasured, state.disk == .ok, let previous = input.previousDisk, previous != .ok,
            (state.diskClear?.seconds ?? 0) < r.diskClearSeconds {
             state.disk = .low
+            if state.diskBasis == nil { state.diskBasis = input.previousBasis }
         }
         // A fold being closed for a moment in the middle of a sleep or a late tick, a gap or
         // more from any sample: nobody was watching, and the level stays as it was.
@@ -1023,6 +1066,7 @@ public enum Rules {
         if let after, after.ts - now > r.diskGapSeconds, before.map({ now - $0.ts > r.diskGapSeconds }) ?? true {
             state.diskWatched = false
             state.disk = input.previousDisk ?? state.disk
+            state.diskBasis = input.previousBasis ?? state.diskBasis
             state.diskClear = input.diskClear
         }
         switch input.dev.forceDiskState {
