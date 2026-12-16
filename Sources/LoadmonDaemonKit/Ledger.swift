@@ -161,12 +161,13 @@ struct MinuteAcc {
         writtenBytes &+= usage.writtenBytes
         gpuNs &+= usage.gpuNs
         netBytes &+= usage.netBytes
+        // The peak is the tick's rate, the same on every slice the tick overlaps.
+        peakMilliCores = max(peakMilliCores, peak)
         // Memory and the proc count are levels. They are known only inside the hold.
         guard levelSeconds >= 0 else { return }
         guard levelSeconds > 0 || elapsed == 0 else { return }
         levelObserved = true
         self.procs = max(self.procs, procs)
-        peakMilliCores = max(peakMilliCores, peak)
         memMax = max(memMax, usage.memBytes)
         memMBSeconds += Double(usage.memBytes >> 20) * levelSeconds
     }

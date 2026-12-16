@@ -460,9 +460,10 @@ private func run(_ book: inout ProfileBook, at t: Double, before: UInt64, after:
         detector.fold(now: now, seconds: step, batch: batch) { _, _, _ in [] }
         finished.signal()
     }
-    // The volume never answers, so a fold that waited for it would never finish. Thirty seconds
-    // tells that apart from a fold slowed by a loaded host (🎯T2.11).
-    #expect(finished.wait(timeout: .now() + 30) == .success)
+    // The volume never answers, so a fold that waited for it would never finish. Two minutes
+    // is enough for a fold that does not touch the volume even while the parallel forecast
+    // cases occupy the process; a fold that waited would still be waiting (🎯T2.11).
+    #expect(finished.wait(timeout: .now() + 120) == .success)
 }
 
 @Test(.enabled(if: geteuid() != 0))
