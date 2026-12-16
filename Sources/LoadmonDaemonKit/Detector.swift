@@ -620,8 +620,12 @@ public final class Detector: @unchecked Sendable {
         // through: no change, no hint, and the hold does not move.
         if evaluation.system.diskWatched {
             if let previous = diskLevel, previous != evaluation.system.disk {
-                var hint = SentinelHint(kind: .diskLevel, id: evaluation.system.disk.rawValue)
-                hint.basis = evaluation.system.diskBasis?.rawValue
+                var hint = SentinelHint(kind: .diskLevel, id: evaluation.system.disk.rawValue,
+                                        basis: evaluation.system.diskBasis?.rawValue)
+                if config.hintDetail != .off {
+                    hint.detailJSON = HintPayload.disk(evaluation.system, previous: previous)
+                    hint.detailDelivery = config.hintDetail
+                }
                 toSentinel.append(hint)
                 if evaluation.system.disk == .critical || (evaluation.system.disk == .low && previous == .ok) {
                     worse = evaluation.system.disk
@@ -670,7 +674,8 @@ public final class Detector: @unchecked Sendable {
     private func hintIncidents(_ step: inout IncidentStep, config: DaemonConfig, now: Double) -> [SentinelHint] {
         let incidents = Dictionary(step.changed.map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
         let decision = HintGate.decide(events: step.events, incidents: incidents, distinctReopen: config.hintDistinctReopen,
-                                       policy: config.notify, now: now, rules: config.rules)
+                                       policy: config.notify, now: now, rules: config.rules,
+                                       detail: config.hintDetail, titles: workloadTitles())
         for (id, hinted) in decision.lastHinted {
             book.setLastHinted(id, hinted)
             if let index = step.changed.firstIndex(where: { $0.id == id }) {
@@ -679,6 +684,16 @@ public final class Detector: @unchecked Sendable {
         }
         hints.noteSuppressed(decision.suppressed)
         return decision.hints
+    }
+
+    /// Thread titles for the hint payload. Call with `lock` held.
+    private func workloadTitles() -> [String: String] {
+        var titles: [String: String] = [:]
+        for (key, entry) in threads {
+            let title = entry.thread?.title ?? ""
+            if !title.isEmpty { titles[key] = title }
+        }
+        return titles
     }
 
     /// Puts the memory finding into a full evaluation, and clears `unattributed` while it fires

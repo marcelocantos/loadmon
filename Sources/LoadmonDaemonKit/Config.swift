@@ -138,6 +138,8 @@ public struct DaemonConfig: Equatable, Sendable {
     /// When true, a reopen within `cooldown_seconds` is hinted as `incident.reopened`.
     /// Off, it stays `incident.opened`, so a config with no new keys keeps today's argv.
     public var hintDistinctReopen = false
+    /// `off` keeps the argv and sends nothing on stdin. `stdin` or `flag` is how a consumer opts in.
+    public var hintDetail: HintDetailMode = .off
     /// Nil when `notify` is absent: every lifecycle hint is sent. Set, the policy runs first.
     public var notify: NotifyPolicy?
     public var profiles = ProfileConfig()
@@ -189,6 +191,10 @@ public struct DaemonConfig: Equatable, Sendable {
         if let path = try reader.string("sen_path") { config.senPath = expandTilde(path, home: home) }
         if let hints = try reader.object("hints") {
             if let distinct = try hints.bool("distinct_reopen") { config.hintDistinctReopen = distinct }
+            if let detail = try hints.string("detail") {
+                guard let mode = HintDetailMode(rawValue: detail) else { throw ConfigError.bad("hints.detail") }
+                config.hintDetail = mode
+            }
         }
         if let notify = try reader.object("notify") { config.notify = try notifyPolicy(notify) }
         if let scope = try reader.object("scope") {

@@ -1031,6 +1031,13 @@ sen event --source loadmon --kind <kind> --id <id>
   `ignore_lost_baseline` drops a `mem_growth` whose start is 0. A hint the
   policy withholds is counted, and `/v1/health` reports it as
   `sentinel_hints.suppressed`. With no `notify` key, none of this runs.
+- `hints.detail` (default `off`) is how a consumer opts into the facts on the
+  hint, so it does not have to read them back. `stdin` writes one JSON object
+  on standard input and leaves the argv unchanged. `flag` appends
+  `--detail <json>`. An incident object has `rule`, `severity`,
+  `previous_severity`, `reopened`, `magnitude`, `previous_magnitude` and
+  `workload_title`. A disk object has `level`, `previous_level`, `basis`,
+  `free_bytes`, `fill_bytes_per_hour`, `hours_to_full` and `projection`.
 - `disk.level` uses the levels of `/v1/pressure` (`ok`, `low`, `critical`),
   so the hint and the facts Sentinel then reads use the same words.
 - Fire and forget. A 2-second timeout, no retry, and no queue beyond 16
@@ -1938,7 +1945,7 @@ good configuration and is reported on `/health` as `config=bad`.
 {
   "t3_state": "~/.t3/userdata",
   "sen_path": "~/.local/bin/sen",
-  "hints": {"distinct_reopen": false},
+  "hints": {"distinct_reopen": false, "detail": "off"},
   "notify": {
     "on_resolve": ["critical"],
     "reopen_same_situation_seconds": 86400,
