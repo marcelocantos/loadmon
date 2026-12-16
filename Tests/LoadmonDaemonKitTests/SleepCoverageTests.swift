@@ -66,6 +66,23 @@ private final class SleepMachine {
         guard !booted else { return }
         tick(mono: 0, wall: 0, bytes: bytes)
     }
+
+    /// Cumulative bytes written, so the next tick sees the rise.
+    func wrote(_ bytes: UInt64) { kernel.procs[pid]?.written = bytes }
+
+    func incidentIDs() -> [String] {
+        daemon.detector.openIncidents().map { "\($0.id) \($0.rule.rawValue)" }.sorted()
+    }
+}
+
+/// Disk low, memory pinned ok, a short writer window: a 400 MiB burst is a disk_writer incident.
+private func writerMachine() throws -> SleepMachine {
+    try SleepMachine(config: """
+    {"sen_path":"","profiles":{"enabled":false},"locations":{"enabled":false},\
+    "dev":{"force_disk_state":"low","force_memory_state":"ok"},\
+    "rules":{"clear_after_seconds":300,\
+    "disk_writer":{"seconds":20,"min_gib":0.05,"written_gib":1000,"free_drop_gib":1000}}}
+    """)
 }
 
 private let gib = Double(1 << 30)
@@ -279,4 +296,59 @@ private func machine(_ extra: String = "") throws -> SleepMachine {
     #expect(reboundCovered.events.map(\.kind) == [.reopened])
     #expect(reboundCovered.events.map(\.kind) == reboundWall.events.map(\.kind))
     #expect(reboundCovered.events.first?.incidentID == reboundWall.events.first?.incidentID)
+}
+
+/// A tick that arrives late while the machine stayed awake is not a sleep. The same 400 MiB
+/// burst opens the same incident when the ticks are on time and when they arrive late.
+@Test func aLateTickDoesNotHideAMeasuredWrite() throws {
+    let burst = UInt64(400) << 20
+    func onTime() throws -> [String] {
+        let rig = try writerMachine()
+        defer { rig.close() }
+        rig.boot(bytes: 1 << 20)
+        for _ in 0..<6 { rig.tick(mono: 5, wall: 5, bytes: 1 << 20) }
+        rig.wrote(burst)
+        // Long enough that the minute holding the burst has closed, wherever it sat.
+        for _ in 0..<16 { rig.tick(mono: 5, wall: 5, bytes: 1 << 20) }
+        return rig.incidentIDs()
+    }
+    let punctual = try onTime()
+    #expect(punctual.contains { $0.hasSuffix("disk_writer") })
+
+    // Journey 6: a 400 MiB burst inside about five seconds, carried by a tick that is behind.
+    // The machine was awake the whole time, so the monotonic clock moved with the wall clock.
+    // Before the fix the closed minutes had no system-sample timestamp, were marked gaps, and
+    // the rule ignored the writes: the same schedules opened [] instead of ["1 disk_writer"].
+    let rig = try writerMachine()
+    defer { rig.close() }
+    rig.boot(bytes: 1 << 20)
+    rig.wrote(burst)
+    rig.tick(mono: 125, wall: 125, bytes: 1 << 20)
+    for _ in 0..<16 { rig.tick(mono: 5, wall: 5, bytes: 1 << 20) }
+    #expect(rig.incidentIDs() == punctual)
+
+    // A few dozen awake-but-irregular schedules. Sleep (wall ahead of the monotonic clock)
+    // is not one of them: that is the other clock.
+    var state: UInt64 = 0xC0FFEE
+    func next() -> UInt64 {
+        state = state &* 6364136223846793005 &+ 1
+        return state
+    }
+    let lates = [10.0, 30, 45, 90, 120]
+    for n in 0..<36 {
+        let rig = try writerMachine()
+        defer { rig.close() }
+        rig.boot(bytes: 1 << 20)
+        let steps = 4 + Int(next() % 5)
+        for _ in 0..<steps {
+            let gap = lates[Int(next() % UInt64(lates.count))]
+            rig.tick(mono: gap, wall: gap, bytes: 1 << 20)
+        }
+        rig.wrote(burst)
+        let late = lates[Int(next() % UInt64(lates.count))]
+        rig.tick(mono: late, wall: late, bytes: 1 << 20)
+        for _ in 0..<16 { rig.tick(mono: 5, wall: 5, bytes: 1 << 20) }
+        let ids = rig.incidentIDs()
+        #expect(ids == punctual, "schedule \(n) opened \(ids), on time opened \(punctual)")
+    }
 }

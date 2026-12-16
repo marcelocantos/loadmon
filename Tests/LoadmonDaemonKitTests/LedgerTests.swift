@@ -122,8 +122,13 @@ let ms: UInt64 = 1_000_000
     #expect(slices.reduce(0) { $0 + $1.writtenBytes } == usage.writtenBytes)
     #expect(slices.reduce(0) { $0 + $1.gpuNs } == usage.gpuNs)
     #expect(slices.reduce(0) { $0 + $1.netBytes } == usage.netBytes)
-    #expect(slices.allSatisfy { $0.memMax == usage.memBytes && $0.procs == 3 && $0.peakMilliCores == 1500 })
-    #expect(slices.reduce(0) { $0 + $1.memMBSeconds } == 128 * 190)
+    // Counters above are the whole 190s. Memory, the proc count and the peak are levels:
+    // they hold only for the last minute of awake time, which is the third and fourth slices.
+    #expect(slices.map(\.memMax) == [0, 0, usage.memBytes, usage.memBytes])
+    #expect(slices.map(\.procs) == [0, 0, 3, 3])
+    #expect(slices.map(\.peakMilliCores) == [0, 0, 1500, 1500])
+    #expect(slices.map(\.levelObserved) == [false, false, true, true])
+    #expect(slices.reduce(0) { $0 + $1.memMBSeconds } == 128 * LedgerLimits.levelHoldSeconds)
     #expect(acc.isEmpty)
 }
 

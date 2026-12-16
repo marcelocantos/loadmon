@@ -765,6 +765,9 @@ public final class Daemon: @unchecked Sendable {
             }
             return
         }
+        // Two clocks. `reading.mono` stops while the Mac sleeps; `now` is the wall clock.
+        // Awake time is the monotonic delta. Wall time beyond it is the gap. A late tick
+        // moves both clocks, so the whole span was awake.
         let wall = reading.mono > prior.mono ? reading.mono &- prior.mono : 0
         guard wall >= 200_000_000 else { return }
         let seconds = Double(wall) / 1e9
@@ -918,7 +921,7 @@ public final class Daemon: @unchecked Sendable {
                 MemoryProcess(workload: process.workload, pid: process.id.pid, name: process.name,
                               memBytes: process.usage.memBytes, cwd: process.cwd, id: process.id.key.text)
             }
-            detector.observeMemory(snapshots, complete: result.readingsComplete)
+            detector.observeMemory(snapshots, complete: result.readingsComplete, awake: seconds)
         }
         foldIfDue(now: now)
     }

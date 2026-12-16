@@ -87,6 +87,8 @@ struct MinuteAcc {
     var observed = false
     /// A tick in the slice could not be read.
     var unobserved = false
+    /// A reading's memory is inside the level-hold bound for this slice.
+    var levelObserved = false
     private var points: [(point: RingPoint, procs: Int, peak: Int64, observed: Bool)] = []
 
     var isEmpty: Bool { points.isEmpty }
@@ -108,9 +110,26 @@ struct MinuteAcc {
         var out = MinuteAcc()
         var remaining: [(point: RingPoint, procs: Int, peak: Int64, observed: Bool)] = []
         for (point, procs, peak, observed) in points {
+            // No awake time: the whole counter belongs to the minute of the later reading.
+            if point.elapsed <= 0 {
+                if point.ts <= until {
+                    out.include(point.usage, elapsed: 0, procs: procs, peak: peak, observed: observed,
+                                levelSeconds: observed ? 0 : -1)
+                } else {
+                    remaining.append((point, procs, peak, observed))
+                }
+                continue
+            }
             let fraction = intervalFraction(end: point.ts, elapsed: point.elapsed, from: -.infinity, to: until)
             let before = point.usage.scaled(by: fraction)
-            if fraction > 0 { out.include(before, elapsed: point.elapsed * fraction, procs: procs, peak: peak, observed: observed) }
+            // The level holds only across the last `levelHoldSeconds` of awake time.
+            let held = min(point.elapsed, LedgerLimits.levelHoldSeconds)
+            let levelFraction = intervalFraction(end: point.ts, elapsed: held, from: -.infinity, to: until)
+            if fraction > 0 {
+                let levelSeconds = levelFraction > 0 ? held * levelFraction : 0
+                out.include(before, elapsed: point.elapsed * fraction, procs: procs, peak: peak,
+                            observed: observed, levelSeconds: levelSeconds)
+            }
             if fraction < 1 {
                 var after = point.usage
                 after.cpuNs -= before.cpuNs
@@ -126,7 +145,10 @@ struct MinuteAcc {
         return out
     }
 
-    private mutating func include(_ usage: TickUsage, elapsed: Double, procs: Int, peak: Int64, observed pointObserved: Bool) {
+    /// `levelSeconds` is how much of this slice is inside the level-hold bound. Negative means
+    /// the reading was not observed at all.
+    private mutating func include(_ usage: TickUsage, elapsed: Double, procs: Int, peak: Int64,
+                                  observed pointObserved: Bool, levelSeconds: Double) {
         covered += elapsed
         if !pointObserved {
             unobserved = true
@@ -139,10 +161,14 @@ struct MinuteAcc {
         writtenBytes &+= usage.writtenBytes
         gpuNs &+= usage.gpuNs
         netBytes &+= usage.netBytes
-        memMax = max(memMax, usage.memBytes)
+        // Memory and the proc count are levels. They are known only inside the hold.
+        guard levelSeconds >= 0 else { return }
+        guard levelSeconds > 0 || elapsed == 0 else { return }
+        levelObserved = true
         self.procs = max(self.procs, procs)
-        memMBSeconds += Double(usage.memBytes >> 20) * elapsed
         peakMilliCores = max(peakMilliCores, peak)
+        memMax = max(memMax, usage.memBytes)
+        memMBSeconds += Double(usage.memBytes >> 20) * levelSeconds
     }
 }
 
@@ -477,6 +503,9 @@ public enum LedgerLimits {
     /// A workload below both of these in a fold is left out of the rules' history: no rule can fire on it.
     public static let detectionCPUNs: UInt64 = 10_000_000
     public static let detectionMemBytes: UInt64 = 64 << 20
+    /// A level (memory) is known at a reading and is assumed to hold only this far back
+    /// along the awake time before that reading. Further back it was not observed.
+    public static let levelHoldSeconds = 60.0
 }
 
 /// The process table. Pure given a `ProcessSource`: no clock and no files.
@@ -867,8 +896,10 @@ public final class Ledger {
             // A measured 20 MiB is observed and small. Leaving it out makes it look unobserved,
             // and an open incident then never clears and never alerts again.
             if acc.observed {
-                batch.detection[state.ref.key] = WorkloadFold(cpuNs: acc.cpuNs, memBytes: acc.memMax,
-                                                              writtenBytes: acc.writtenBytes, procs: acc.procs)
+                batch.detection[state.ref.key] = WorkloadFold(cpuNs: acc.cpuNs,
+                                                              memBytes: acc.levelObserved ? acc.memMax : 0,
+                                                              writtenBytes: acc.writtenBytes, procs: acc.procs,
+                                                              memObserved: acc.levelObserved)
             } else if state.live > 0 || acc.unobserved {
                 batch.unobserved.insert(state.ref.key)
             }

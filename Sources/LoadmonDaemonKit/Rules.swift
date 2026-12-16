@@ -101,12 +101,17 @@ public struct WorkloadFold: Equatable, Sendable {
     public var memBytes: UInt64 = 0
     public var writtenBytes: UInt64 = 0
     public var procs = 0
+    /// False when this fold is awake time past the level-hold bound: the counters happened,
+    /// and the memory level was not observed here.
+    public var memObserved: Bool = true
 
-    public init(cpuNs: UInt64 = 0, memBytes: UInt64 = 0, writtenBytes: UInt64 = 0, procs: Int = 0) {
+    public init(cpuNs: UInt64 = 0, memBytes: UInt64 = 0, writtenBytes: UInt64 = 0, procs: Int = 0,
+                memObserved: Bool = true) {
         self.cpuNs = cpuNs
         self.memBytes = memBytes
         self.writtenBytes = writtenBytes
         self.procs = procs
+        self.memObserved = memObserved
     }
 }
 
@@ -501,7 +506,8 @@ public enum Rules {
         let latest = input.folds.last
         func memSample(_ key: String, _ fold: FoldPoint) -> UInt64? {
             guard !fold.gap, fold.covered > 0 else { return nil }
-            return reading(key, fold).value?.memBytes
+            guard let load = reading(key, fold).value, load.memObserved else { return nil }
+            return load.memBytes
         }
 
         func combined(_ members: [String], _ window: ArraySlice<FoldPoint>, _ seconds: Double, _ pick: (WorkloadFold) -> UInt64) -> Sampled<UInt64> {

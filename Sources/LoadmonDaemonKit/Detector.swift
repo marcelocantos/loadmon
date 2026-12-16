@@ -211,7 +211,10 @@ public final class Detector: @unchecked Sendable {
 
     /// The memory rule, on this sample. Opens or refreshes one incident within the sample that
     /// crossed, and reads the offender's arguments once while that pid is in the sample.
-    public func observeMemory(_ processes: [MemoryProcess], complete: Bool = true) {
+    /// `awake` is how long the monotonic clock moved since the previous reading. Wall time
+    /// beyond that is sleep. Callers that do not know the monotonic clock leave it nil, and the
+    /// sample gap stays the wall-clock one.
+    public func observeMemory(_ processes: [MemoryProcess], complete: Bool = true, awake: Double? = nil) {
         let config = configFile.config
         lock.lock()
         guard complete else {
@@ -225,10 +228,13 @@ public final class Detector: @unchecked Sendable {
             return
         }
         let previous = samples.dropLast().last?.ts
-        // The same gap the fold uses. A minute between samples is one fold, not a sleep.
-        let sampleGap = previous.map { now - $0 > Detector.foldGapFactor * Double(config.foldSeconds) } ?? false
+        let wallDelta = previous.map { max(0, now - $0) } ?? 0
+        // Sleep is wall time the monotonic clock did not cover. A late tick was awake for the
+        // whole span, so it is not a gap. Without that clock, a long wall jump still is.
+        let asleep = awake.map { max(0, wallDelta - $0) }
+        let sampleGap = asleep.map { $0 > 1 } ?? (wallDelta > Detector.foldGapFactor * Double(config.foldSeconds))
         if sampleGap { settleRemaining = Detector.clearSettleSeconds }
-        let tickCovered = sampleGap ? 0 : previous.map { min(max(0, now - $0), tickSeconds * Detector.foldGapFactor) } ?? 0
+        let tickCovered = sampleGap ? 0 : min(awake ?? wallDelta, tickSeconds * Detector.foldGapFactor)
         let accept = !sampleGap && settleRemaining <= 0
         let outcome = memoryRule(rules: config.rules, scope: config.scope, dev: config.dev)
         var evaluation = Evaluation(system: system, findings: [], clears: [], loaded: [])
@@ -288,11 +294,11 @@ public final class Detector: @unchecked Sendable {
         let config = configFile.config
         let systemCPUNs = UInt64(max(0, batch.ruleMinutes.first { $0.rule == 0 }?.cpuMs ?? 0)) * 1_000_000
         let sampled = batch.covered >= 0 ? batch.covered : seconds
-        // A minute with no sample is the gap. The minute that holds the wake's reading is not a
-        // gap: the empty minutes already closed behind it are. A fold the caller filled in is a
-        // sample even when its clock jumped; the jump is not a second copy of the gap.
-        let unsampled = !samples.isEmpty && !samples.contains { now - seconds < $0.ts && $0.ts <= now }
-        let hole = sampled <= 0 || unsampled
+        // Awake time sliced into this minute is covered time. A minute with none of it is the
+        // gap: the machine was asleep, so the monotonic clock did not move. A late tick moves
+        // that clock through every minute it spans, and those minutes are not gaps. Whether a
+        // system-sample timestamp happens to fall inside the wall-clock minute does not decide.
+        let hole = sampled <= 0
         // The minute that finishes the settle is still frozen: clears start on the sample after it.
         let finishing = !hole && settleRemaining > 0
         if hole {

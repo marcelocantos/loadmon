@@ -354,32 +354,54 @@ private func stories(seed: UInt64) -> [DiskStory] {
 /// Over generated histories of every kind: never later than 0.14.0 to a level on a true fill,
 /// never a level on a history that is not a fill where 0.14.0 gave none, and the same level
 /// and the same published rate at every minute, a stale probe and a stopped sampler included.
-@Test func theForecastIsNeverWorseThanTheRelease() {
-    var kinds: [String: Int] = [:]
+/// The same 24 seeds as before, one case each so they run together. The per-story comparisons
+/// are unchanged. The totals are the same sums, checked once the whole set has reported.
+@Test(arguments: 0..<UInt64(24)) func theForecastIsNeverWorseThanTheRelease(seed: UInt64) {
     var fills = 0
     var called = 0
     var stale = 0
     var staleAlarms = 0
-    for seed in 0..<UInt64(24) {
-        for story in stories(seed: seed) {
-            let comparison = DiskComparison(story)
-            let label = "seed \(seed), \(story.name)"
-            if story.fill == true { fills += 1 }
-            if comparison.release.critical != nil { called += 1 }
-            stale += comparison.stale
-            staleAlarms += comparison.staleAlarms
-            kinds[story.name.split(separator: " ").first.map(String.init) ?? "", default: 0] += 1
-            #expect(comparison.later(story) == nil, "\(label): later than 0.14.0 on a true fill: \(comparison.later(story) ?? "")")
-            #expect(comparison.falser(story) == nil, "\(label): a level 0.14.0 never gave, on what was not a fill: \(comparison.falser(story) ?? "")")
-            #expect(comparison.disagreements == 0,
-                    "\(label): \(comparison.disagreements) minutes differ from 0.14.0, first \(comparison.differences.joined(separator: "; "))")
-        }
+    for story in stories(seed: seed) {
+        let comparison = DiskComparison(story)
+        let label = "seed \(seed), \(story.name)"
+        if story.fill == true { fills += 1 }
+        if comparison.release.critical != nil { called += 1 }
+        stale += comparison.stale
+        staleAlarms += comparison.staleAlarms
+        #expect(comparison.later(story) == nil, "\(label): later than 0.14.0 on a true fill: \(comparison.later(story) ?? "")")
+        #expect(comparison.falser(story) == nil, "\(label): a level 0.14.0 never gave, on what was not a fill: \(comparison.falser(story) ?? "")")
+        #expect(comparison.disagreements == 0,
+                "\(label): \(comparison.disagreements) minutes differ from 0.14.0, first \(comparison.differences.joined(separator: "; "))")
     }
+    guard let totals = ForecastTally.shared.add(seed: seed, fills: fills, called: called, stale: stale, staleAlarms: staleAlarms) else { return }
     // The generator must reach what the oracle is about: true fills, and histories 0.14.0 calls.
-    #expect(fills >= 40 && called >= 40, "\(fills) true fills, \(called) histories 0.14.0 called critical")
+    #expect(totals.fills >= 40 && totals.called >= 40, "\(totals.fills) true fills, \(totals.called) histories 0.14.0 called critical")
     // And a stale probe, with 0.14.0 forecasting a level through it.
-    #expect(stale >= 500 && staleAlarms >= 100, "\(stale) verdicts with a stale probe, \(staleAlarms) of them at a level 0.14.0 forecast")
-    print("differential: \(fills) true fills, \(called) called critical, \(stale) stale verdicts, \(staleAlarms) stale at a forecast level")
+    #expect(totals.stale >= 500 && totals.staleAlarms >= 100, "\(totals.stale) verdicts with a stale probe, \(totals.staleAlarms) of them at a level 0.14.0 forecast")
+    print("differential: \(totals.fills) true fills, \(totals.called) called critical, \(totals.stale) stale verdicts, \(totals.staleAlarms) stale at a forecast level")
+}
+
+/// Adds each seed's counts and, on the last of the 24, returns the same totals the serial loop summed.
+private final class ForecastTally: @unchecked Sendable {
+    static let shared = ForecastTally()
+    private let lock = NSLock()
+    private var fills = 0
+    private var called = 0
+    private var stale = 0
+    private var staleAlarms = 0
+    private var seen = Set<UInt64>()
+
+    func add(seed: UInt64, fills: Int, called: Int, stale: Int, staleAlarms: Int) -> (fills: Int, called: Int, stale: Int, staleAlarms: Int)? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard seen.insert(seed).inserted else { return nil }
+        self.fills += fills
+        self.called += called
+        self.stale += stale
+        self.staleAlarms += staleAlarms
+        guard seen.count == 24 else { return nil }
+        return (self.fills, self.called, self.stale, self.staleAlarms)
+    }
 }
 
 // MARK: The sixth review's table, by name
