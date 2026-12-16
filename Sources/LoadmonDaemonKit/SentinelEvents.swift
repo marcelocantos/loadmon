@@ -23,11 +23,24 @@ public struct SentinelHint: Equatable, Sendable {
     public var id: String
     /// Why a `disk.level` hint is what it is (🎯T94). Not part of the argv.
     public var basis: String?
+    /// Facts a consumer opted into (🎯T93). Nil leaves the argv and stdin as they are today.
+    public var detailJSON: String?
+    public var detailDelivery: HintDetailMode?
 
-    public init(kind: Kind, id: String, basis: String? = nil) {
+    public init(kind: Kind, id: String, basis: String? = nil, detailJSON: String? = nil,
+                detailDelivery: HintDetailMode? = nil) {
         self.kind = kind
         self.id = id
         self.basis = basis
+        self.detailJSON = detailJSON
+        self.detailDelivery = detailDelivery
+    }
+
+    /// The `sen event` argv. `--detail` is added only when the consumer opted into the flag.
+    func argv(senPath: String) -> [String] {
+        var argv = [senPath, "event", "--source", "loadmon", "--kind", kind.rawValue, "--id", id]
+        if detailDelivery == .flag, let detailJSON { argv += ["--detail", detailJSON] }
+        return argv
     }
 
     /// The hints for one incident step: an incident that opened or reopened, changed severity,
@@ -101,10 +114,11 @@ public final class SentinelEvents: @unchecked Sendable {
             }
             pending += 1
             lock.unlock()
-            let argv = [senPath, "event", "--source", "loadmon", "--kind", hint.kind.rawValue, "--id", hint.id]
+            let argv = hint.argv(senPath: senPath)
+            let stdin = hint.detailDelivery == .stdin ? hint.detailJSON : nil
             let home = self.home
             queue.async { [weak self] in
-                let result = CommandRunner.run(argv, stdin: nil, timeout: SentinelEvents.timeoutSeconds, home: home)
+                let result = CommandRunner.run(argv, stdin: stdin, timeout: SentinelEvents.timeoutSeconds, home: home)
                 guard let self else { return }
                 self.lock.lock()
                 self.pending -= 1

@@ -15,8 +15,13 @@ struct HintDecision: Equatable {
 enum HintGate {
     /// `policy` nil is a config with no `notify` key: every lifecycle hint is sent, as today.
     static func decide(events: [IncidentEvent], incidents: [Int64: Incident], distinctReopen: Bool,
-                       policy: NotifyPolicy? = nil, now: Double = 0, rules: RuleConfig = RuleConfig()) -> HintDecision {
-        guard let policy else {
+                       policy: NotifyPolicy? = nil, now: Double = 0, rules: RuleConfig = RuleConfig(),
+                       detail: HintDetailMode = .off, titles: [String: String] = [:]) -> HintDecision {
+        var decision: HintDecision
+        if let policy {
+            decision = filtered(events: events, incidents: incidents, distinctReopen: distinctReopen,
+                                policy: policy, now: now, rules: rules)
+        } else {
             let hints = SentinelHint.hints(for: events, distinctReopen: distinctReopen)
             var last: [Int64: LastHinted] = [:]
             for hint in hints {
@@ -24,8 +29,24 @@ enum HintGate {
                 let ts = events.filter { $0.incidentID == id }.map(\.ts).max() ?? incident.opened
                 last[id] = LastHinted(severity: incident.severity, numbers: incident.evidence.numbers, ts: ts)
             }
-            return HintDecision(hints: hints, lastHinted: last)
+            decision = HintDecision(hints: hints, lastHinted: last)
         }
+        guard detail != .off else { return decision }
+        decision.hints = decision.hints.map { hint in
+            guard let id = Int64(hint.id), let incident = incidents[id] else { return hint }
+            var hint = hint
+            let event = events.last { event in
+                event.incidentID == id && SentinelHint.hints(for: [event], distinctReopen: distinctReopen).first?.kind == hint.kind
+            }
+            hint.detailJSON = HintPayload.incident(incident, event: event, titles: titles, rules: rules, policy: policy)
+            hint.detailDelivery = detail
+            return hint
+        }
+        return decision
+    }
+
+    private static func filtered(events: [IncidentEvent], incidents: [Int64: Incident], distinctReopen: Bool,
+                                 policy: NotifyPolicy, now: Double, rules: RuleConfig) -> HintDecision {
         var decision = HintDecision()
         var seen = Set<String>()
         for event in events {
