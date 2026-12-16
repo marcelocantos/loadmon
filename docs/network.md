@@ -28,22 +28,30 @@ sample. History starts when Loadmon begins collecting.
 
 ## Setup and recovery
 
-Only the user LaunchAgent can collect. Development daemons never connect
-to the router or open Keychain. A router-capable installation needs a
-Developer ID provisioning profile authorising the application identifier
-and Keychain access group N29CRQ669R.com.marcelocantos.loadmon-api.
-Set LOADMON_ROUTER_PROFILE to its path for the first local install.
-The installer embeds the profile in a background-only app-like bundle
-and links the usual executable path to its command. Subsequent installs
-reuse that profile. Ordinary standalone builds still monitor the Mac.
-They cannot access this Keychain item. See [Apple TN3137](https://developer.apple.com/documentation/technotes/tn3137-on-mac-keychains).
+Only the user LaunchAgent collects. The installed daemon and the login
+command are the same standalone Developer ID executable. No provisioning
+profile is needed. Development daemons never connect to the router or
+open the keychain.
 
-The gate signs a copy of the built daemon ad hoc using the same hardened
-runtime flags as the installer, then verifies the signature and runtime
-flag. This does not test the production identity, provisioning or Keychain.
-The installed program also checks its signature, runtime flag and access
-group before using Data Protection Keychain. The password item is local
-to this Mac, unsynchronised and available only when unlocked.
+### What protects the password
+
+Loadmon stores the password in the user's local, file-based login keychain
+with synchronisation disabled. The item's access list grants prompt-free
+access only to its creator. The Developer ID team and executable identifier
+give that creator a stable signing identity across rebuilds. Loadmon checks
+its signature and hardened runtime before opening the login keychain.
+It disables keychain prompts and fails if the login keychain is locked.
+See [Apple TN3137](https://developer.apple.com/documentation/technotes/tn3137-on-mac-keychains).
+
+The login keychain can stay unlocked when the screen locks. The item has
+no device-only restriction on backup or migration. Another program running
+as you could read it if the keychain is unlocked and you approve its access
+prompt. The hardened runtime helps keep other code out of Loadmon, but the
+item's access list cannot require that runtime. A future build with the same
+signing identity and no hardened runtime could still qualify for access.
+The installer and gate reject a missing runtime flag. The gate signs a copy
+of the built daemon ad hoc and verifies its signature and runtime flag.
+It does not exercise the production signing identity or the keychain.
 
 ### Establishing trust
 

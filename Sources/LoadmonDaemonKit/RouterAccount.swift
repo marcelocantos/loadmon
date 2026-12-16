@@ -3,7 +3,6 @@
 
 import Foundation
 import LoadmonKit
-import LocalAuthentication
 import Security
 import SystemConfiguration
 
@@ -19,25 +18,40 @@ protocol RouterVault {
 }
 
 struct KeychainVault: RouterVault {
-    static let group = "N29CRQ669R.com.marcelocantos.loadmon-api"
     static var attributes: [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
          kSecAttrService as String: "com.marcelocantos.loadmon-api.router",
          kSecAttrAccount as String: "admin",
-         kSecAttrAccessGroup as String: group,
-         kSecUseDataProtectionKeychain as String: true,
+         kSecUseDataProtectionKeychain as String: false,
          kSecAttrSynchronizable as String: false]
     }
 
-    static var protection: [String: Any] {
-        [kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly]
+    // Separate the request dictionaries from Security calls so tests can use stand-ins.
+    static func search(login: Any) -> [String: Any] {
+        var query = attributes
+        query[kSecMatchSearchList as String] = [login]
+        return query
+    }
+
+    static func addition(login: Any, access: Any, data: Data) -> [String: Any] {
+        var item = attributes
+        item[kSecUseKeychain as String] = login
+        item[kSecAttrAccess as String] = access
+        item[kSecValueData as String] = data
+        return item
     }
 
     /// Match scripts/sign.sh. A development binary must never become the item's creator.
-    func query() throws -> [String: Any] {
+    private func loginKeychain() throws -> SecKeychain {
         var code: SecCode?
         var requirement: SecRequirement?
-        let signed = #"anchor apple generic and identifier "com.marcelocantos.loadmon-api" and certificate leaf[subject.OU] = "N29CRQ669R""#
+        // Require the Developer ID intermediate and Developer ID Application leaf.
+        let signed = """
+        anchor apple generic and identifier "com.marcelocantos.loadmon-api"
+        and certificate 1[field.1.2.840.113635.100.6.2.6] exists
+        and certificate leaf[field.1.2.840.113635.100.6.1.13] exists
+        and certificate leaf[subject.OU] = "N29CRQ669R"
+        """
         guard getuid() != 0, SecCodeCopySelf([], &code) == errSecSuccess, let code,
               SecRequirementCreateWithString(signed as CFString, [], &requirement) == errSecSuccess,
               let requirement, SecCodeCheckValidity(code, [], requirement) == errSecSuccess
@@ -48,19 +62,24 @@ struct KeychainVault: RouterVault {
               SecCodeCopySigningInformation(codeOnDisk, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
               let details = info as? [String: Any],
               let flags = details[kSecCodeInfoFlags as String] as? UInt32,
-              flags & SecCodeSignatureFlags.runtime.rawValue != 0,
-              let entitlements = details[kSecCodeInfoEntitlementsDict as String] as? [String: Any],
-              let groups = entitlements["keychain-access-groups"] as? [String], groups.contains(Self.group)
+              flags & SecCodeSignatureFlags.runtime.rawValue != 0
         else { throw RouterProblem.credentials }
-        let context = LAContext()
-        context.interactionNotAllowed = true
-        var query = Self.attributes
-        query[kSecUseAuthenticationContext as String] = context
-        return query
+
+        // The legacy APIs explicitly select the file-based login keychain. Neither
+        // mode of loadmon-api may prompt or fall back to another search-list entry.
+        let path = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Keychains/login.keychain-db").path
+        var login: SecKeychain?
+        var status: SecKeychainStatus = 0
+        guard SecKeychainSetUserInteractionAllowed(false) == errSecSuccess,
+              SecKeychainOpen(path, &login) == errSecSuccess, let login,
+              SecKeychainGetStatus(login, &status) == errSecSuccess,
+              status & kSecUnlockStateStatus != 0 else { throw RouterProblem.credentials }
+        return login
     }
 
     func load() throws -> RouterAccount? {
-        var q = try query()
+        var q = Self.search(login: try loginKeychain())
         q[kSecReturnData as String] = true
         var item: CFTypeRef?
         let status = SecItemCopyMatching(q as CFDictionary, &item)
@@ -72,13 +91,17 @@ struct KeychainVault: RouterVault {
     }
 
     func save(_ account: RouterAccount) throws {
-        let q = try query()
+        let login = try loginKeychain()
         let data = try JSONEncoder().encode(account)
-        var update = Self.protection
-        update[kSecValueData as String] = data
-        let result = SecItemUpdate(q as CFDictionary, update as CFDictionary)
+        let update = [kSecValueData as String: data]
+        let result = SecItemUpdate(Self.search(login: login) as CFDictionary, update as CFDictionary)
         if result == errSecItemNotFound {
-            let add = q.merging(update) { _, new in new }
+            // A nil trusted list grants prompt-free access only to the creator.
+            // Updating the value above preserves that item's ACL across rebuilds.
+            var access: SecAccess?
+            guard SecAccessCreate("Loadmon router password" as CFString, nil, &access) == errSecSuccess,
+                  let access else { throw RouterProblem.credentials }
+            let add = Self.addition(login: login, access: access, data: data)
             guard SecItemAdd(add as CFDictionary, nil) == errSecSuccess else { throw RouterProblem.credentials }
         } else if result != errSecSuccess { throw RouterProblem.credentials }
     }

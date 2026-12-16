@@ -27,8 +27,9 @@ runtime="$(dirname "$0")/check-runtime.sh"
 
 sig="$(codesign --display --verbose=2 "$target" 2>&1 || true)"
 if codesign --verify --strict "$target" >/dev/null 2>&1 &&
-  printf '%s\n' "$sig" | grep -qx "Identifier=$identifier" &&
-  printf '%s\n' "$sig" | grep -qx "TeamIdentifier=$SIGN_TEAM" &&
+  printf '%s\n' "$sig" | grep -Fxq "Identifier=$identifier" &&
+  printf '%s\n' "$sig" | grep -Fxq "TeamIdentifier=$SIGN_TEAM" &&
+  printf '%s\n' "$sig" | grep -Fxq "Authority=$SIGN_IDENTITY" &&
   "$runtime" "$target" >/dev/null 2>&1; then
   exit 0
 fi
@@ -46,9 +47,6 @@ if ! security find-identity -v -p codesigning 2>/dev/null | grep -qF "\"$SIGN_ID
   fail "the identity \"$SIGN_IDENTITY\" is not in the keychain"
 fi
 set -- --sign "$SIGN_IDENTITY" --identifier "$identifier"
-if [ "$identifier" = com.marcelocantos.loadmon-api ] && [ -d "$target" ]; then
-  set -- "$@" --entitlements "$(dirname "$0")/../launchd/Router.entitlements"
-fi
 if out="$("$(dirname "$0")/sign-runtime.sh" "$target" "$@" 2>&1)"; then
   echo "signed $target as $identifier (team $SIGN_TEAM)"
 else

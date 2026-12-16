@@ -12,7 +12,7 @@ enum RouterProblem: String, Error {
     case unavailable = "Router service temporarily unavailable"
     case changed = "Router certificate changed. Verify the router before reconnecting."
     case invalid = "Unexpected response from the router"
-    case credentials = "Router login unavailable. Check the provisioned installation, unlocked keychain and password pipe."
+    case credentials = "Router login unavailable. Check the Developer ID signature, unlocked login keychain and password pipe."
     case gateway = "No private IPv4 router on this connection"
     case waiting = "Router certificate not ready. Stay on the home network for ten minutes before signing in."
     case challenge = "Router requested an unsupported authentication method"

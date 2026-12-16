@@ -34,31 +34,9 @@ if [ "${LAUNCHD_SKIP_LOAD:-}" != 1 ]; then
   cp "$REPO/.build/release/loadmon-api" "$new_bin"
   chmod 755 "$new_bin"
   # A stable signature keeps loadmon-api's privacy grants across deploys (🎯T28).
-  # Data Protection Keychain access requires a provisioned app-like bundle.
-  # Stage alongside the old version so the executable link switches atomically.
-  profile="${LOADMON_ROUTER_PROFILE:-}"
-  if [ -z "$profile" ] && [ -L "$BIN" ]; then
-    profile="$(dirname "$(readlink "$BIN")")/../embedded.provisionprofile"
-  fi
-  if [ -n "$profile" ]; then
-    bundle="$(mktemp -d "$BIN_DIR/.loadmon-router.XXXXXX")/LoadmonAPI.app"
-    mkdir -p "$bundle/Contents/MacOS"
-    cp "$profile" "$bundle/Contents/embedded.provisionprofile"
-    cp "$REPO/launchd/Router-Info.plist" "$bundle/Contents/Info.plist"
-    mv "$new_bin" "$bundle/Contents/MacOS/loadmon-api"
-    "$REPO/scripts/sign.sh" com.marcelocantos.loadmon-api "$bundle"
-    ln -s "$bundle/Contents/MacOS/loadmon-api" "$new_bin"
-  else
-    "$REPO/scripts/sign.sh" com.marcelocantos.loadmon-api "$new_bin"
-  fi
+  "$REPO/scripts/sign.sh" com.marcelocantos.loadmon-api "$new_bin"
   if [ -f "$BIN" ]; then
-    previous="$(mktemp "$BIN_DIR/.loadmon-previous.XXXXXX")"
-    if [ -L "$BIN" ]; then
-      ln -sf "$(readlink "$BIN")" "$previous"
-    else
-      cp -p "$BIN" "$previous"
-    fi
-    mv -f "$previous" "$BIN.previous"
+    cp -p "$BIN" "$BIN.previous"
   fi
   mv "$new_bin" "$BIN"
 

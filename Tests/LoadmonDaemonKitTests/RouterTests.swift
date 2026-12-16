@@ -177,10 +177,19 @@ private final class StandIn: RouterVault {
 
 
 @Test func reviewH1ProtectionAttributes() {
-    let query = KeychainVault.attributes
-    #expect(query[kSecUseDataProtectionKeychain as String] as? Bool == true)
+    let query = KeychainVault.search(login: "login")
+    #expect(query[kSecMatchSearchList as String] as? [String] == ["login"])
+    let item = KeychainVault.addition(login: "login", access: "creator", data: Data([1]))
+    #expect(item[kSecUseKeychain as String] as? String == "login")
+    #expect(item[kSecAttrAccess as String] as? String == "creator")
+    #expect(item[kSecMatchSearchList as String] == nil)
+    #expect(item[kSecAttrSynchronizable as String] as? Bool == false)
+    #expect(item[kSecUseDataProtectionKeychain as String] as? Bool == false)
+    #expect(query[kSecUseDataProtectionKeychain as String] as? Bool == false)
     #expect(query[kSecAttrSynchronizable as String] as? Bool == false)
-    #expect(KeychainVault.protection[kSecAttrAccessible as String] as? String == kSecAttrAccessibleWhenUnlockedThisDeviceOnly as String)
+    #expect(query[kSecAttrAccessGroup as String] == nil)
+    #expect(query[kSecAttrAccessible as String] == nil)
+    #expect(query[kSecAttrAccessControl as String] == nil)
 }
 
 @Test func reviewM8BudgetSurvivesRestarts() throws {
