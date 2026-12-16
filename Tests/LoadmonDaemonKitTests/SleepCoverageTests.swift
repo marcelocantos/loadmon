@@ -23,6 +23,7 @@ private final class SleepMachine {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         try config.write(to: root.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
         daemon = try Daemon(options: DaemonOptions(dataDirectory: root.path, home: root.path, development: true))
+        daemon.detector.readOffenderArguments = { _ in nil }
         kernel.spawn(pid, parent: 1, name: "vm")
         wall = start
         reading = SystemReading(mono: 0, cpuBusy: 0, cpuTotal: 1_000, gpuDevice: 0, gpuTimeByPid: [:],
@@ -34,6 +35,7 @@ private final class SleepMachine {
         daemon.stop()
         daemon = try Daemon(options: DaemonOptions(dataDirectory: root.path, home: root.path, development: true),
                             startedAt: wall)
+        daemon.detector.readOffenderArguments = { _ in nil }
         tick(mono: 0, wall: 0, bytes: small)
     }
 
@@ -554,4 +556,105 @@ func sparseLevelsStillRevealGrowth(cadence: Int) throws {
     let writer = try #require(rig.incidents(.diskWriter).first)
     #expect(writer.evidence.numbers["written_bytes"] == Double(400 << 20))
     #expect(writer.opened == rig.start + 3720)
+}
+
+/// A single named workload, an unrelated reader and a counter with a known delta.
+/// The reference knows the last verdict and awake seconds, never folds or wall dates.
+/// Eight independent groups bound concurrent SQLite writers and process-list workers.
+@Test(arguments: 0..<8)
+func generatedAwakeIncidentHistories(shard: Int) throws {
+    var seeds = Array(UInt64(shard * 32)..<UInt64(shard * 32 + 32))
+    if shard == 0 {
+        let extra = UInt64.random(in: .min ... .max)
+        print("T89 seed \(extra)")
+        seeds.append(extra)
+    }
+    for seed in seeds {
+        var state = seed
+        func draw(_ n: Int) -> Int {
+            state = state &* 6364136223846793005 &+ 1442695040888963407
+            return Int((state >> 32) % UInt64(n))
+        }
+        let rig = try SleepMachine(config: """
+        {"sen_path":"","profiles":{"enabled":false},"locations":{"enabled":false},
+         "dev":{"force_memory_state":"ok"},"rules":{"clear_after_seconds":120,"cooldown_seconds":180}}
+        """)
+        defer { rig.close() }
+        let other: Int32 = 43
+        rig.kernel.spawn(other, parent: 1, name: "other")
+        rig.kernel.procs[other]?.mem = small
+        rig.kernel.spawn(44, parent: 1, name: "writer")
+        rig.boot(bytes: small)
+        var open = false
+        var clearing: Int?
+        var lastID: Int64?
+        var sinceResolution = 0
+        var settle = 0
+        var trace: [String] = []
+        var writerTotal: UInt64 = 0
+        for step in 0..<16 {
+            let action = draw(10)
+            let awake = [2, 5, 30, 60, 90, 300][draw(6)]
+            let slept = action == 0
+            let absent = action == 1
+            let unread = action == 2
+            let large = action >= 7
+            if step == 8 && seed.isMultiple(of: 4) {
+                try rig.restart()
+                trace.append("restart")
+            }
+            if action == 3 { rig.adjustWall(draw(2) == 0 ? -600 : 600) }
+            if absent { rig.kernel.exitAndReap(rig.pid) }
+            else if rig.kernel.procs[rig.pid] == nil { rig.kernel.spawn(rig.pid, parent: 1, name: "vm") }
+            rig.kernel.procs[other]?.readable = action != 8
+            // A separate always-readable counter gives an independent oracle for
+            // the late-sweep report, including a reading spanning both sleep and load.
+            let bytesWritten = UInt64(step + 1) << 20
+            writerTotal += bytesWritten
+            rig.kernel.procs[44]?.written = writerTotal
+            let size = large ? ProcessInfo.processInfo.physicalMemory : small
+            rig.tick(mono: Double(awake), wall: Double(awake + (slept ? 1200 : 0)), bytes: size, readable: !unread)
+            trace.append("\(action)/\(awake)")
+            sinceResolution += awake
+            if slept { settle = 60 }
+            let frozen = settle > 0
+            settle = max(0, settle - awake)
+            let wasOpen = open
+            let opening = !open && large
+            if large {
+                open = true
+                clearing = nil
+            } else if open && absent {
+                open = false
+            } else if open && !unread && !frozen {
+                clearing = clearing.map { $0 + awake } ?? 0
+                if let clearing, clearing >= 120 { open = false }
+            }
+            let current = rig.daemon.detector.openIncidents().filter { $0.rule == .memory }
+            let context = "seed \(seed), step \(step), \(trace)"
+            if awake > 60 {
+                let response = DaemonAPI(daemon: rig.daemon, disk: { nil }).reply(method: "GET", target: "/v1/health", now: rig.start)
+                let body = try #require(JSONSerialization.jsonObject(with: response.body) as? [String: Any])
+                let late = body["last_late_sample"] as? [String: Any]
+                #expect(late?["written_bytes"] as? UInt64 == bytesWritten, "\(context)")
+                #expect(late?["awake_seconds"] as? Int == awake, "\(context)")
+            }
+            guard current.count == (open ? 1 : 0) else {
+                Issue.record("Expected open \(open), got \(current.count): \(context)")
+                return
+            }
+            if let item = current.first {
+                if let lastID {
+                    let reuse = !opening || sinceResolution <= 180
+                    #expect((item.id == lastID) == reuse, "\(context)")
+                }
+                #expect((item.clearSince != nil) == (clearing != nil), "\(context)")
+                lastID = item.id
+                sinceResolution = 0
+            } else if wasOpen {
+                clearing = nil
+                sinceResolution = 0
+            }
+        }
+    }
 }
