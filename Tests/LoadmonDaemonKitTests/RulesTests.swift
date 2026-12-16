@@ -174,6 +174,69 @@ private func rules(_ evaluation: Evaluation, _ key: String?) -> [RuleName] {
     #expect(rules(Rules.evaluate(input(samples: samples(3600, pressure: 2), folds: small, kinds: kinds)), thread).isEmpty)
 }
 
+@Test func aMissingWorkloadFoldIsNotZeroMemoryAndASleepDoesNotResolve() throws {
+    let held = UInt64(24.6 * Double(gib))
+    // One fold in the window has no sample of the workload. That is not 0 bytes, so a flat
+    // footprint neither clears nor reopens as growth from 0.
+    let holed = folds(31) { index in
+        index == 10 ? [:] : [thread: WorkloadFold(memBytes: held)]
+    }
+    let steady = Rules.evaluate(input(folds: holed, kinds: [thread: "t3"]))
+    #expect(rules(steady, thread).isEmpty)
+    #expect(!steady.clears.contains(PairKey(workload: thread, rule: .memGrowth)))
+    #expect(steady.findings.allSatisfy { $0.evidence.numbers["mem_start_bytes"] != 0 })
+
+    // The newest fold missing the workload used to read as 0 and clear both memory rules.
+    var newestMissing = holed
+    newestMissing[newestMissing.count - 1].workloads = [:]
+    let missingNow = Rules.evaluate(input(folds: newestMissing, kinds: [thread: "t3"]))
+    #expect(!missingNow.clears.contains(PairKey(workload: thread, rule: .memGrowth)))
+    #expect(!missingNow.clears.contains(PairKey(workload: thread, rule: .memPressure)))
+
+    // A first sample of 0 can never be a growth finding, even when the rest of the window is large.
+    let fromZero = folds(31) { index in
+        [thread: WorkloadFold(memBytes: index == 0 ? 0 : held)]
+    }
+    let grown = Rules.evaluate(input(folds: fromZero, kinds: [thread: "t3"]))
+    #expect(rules(grown, thread).isEmpty)
+    #expect(grown.findings.allSatisfy { ($0.evidence.numbers["mem_start_bytes"] ?? 1) > 0 })
+
+    // A clear already underway, then a 20-minute gap with one 2-second sample that does not
+    // see the workload, then the workload back. No clear, no resolve, no reopen.
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("loadmon-sleep-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let path = root.appendingPathComponent("config.json").path
+    try #"{"sen_path":"","profiles":{"enabled":false},"locations":{"enabled":false}}"#.write(toFile: path, atomically: true, encoding: .utf8)
+    let config = ConfigFile(path: path, development: true, home: root.path)
+    let evidence = Evidence(window: 1800, finding: "grew", numbers: ["mem_bytes": Double(held), "mem_start_bytes": Double(16 * gib)])
+    let t0 = 1_700_000_000.0
+    let open = try #require(Incident(id: 1, workload: thread, rule: .memGrowth, severity: .warn,
+                                     opened: t0 - 400, clearSince: t0 - 100, evidence: evidence))
+    final class Sink: @unchecked Sendable {
+        var events: [IncidentEvent] = []
+    }
+    let sink = Sink()
+    let detector = Detector(configFile: config, development: true, home: root.path, ncpu: 16, ramBytes: ram,
+                            tickSeconds: 5, stored: ([open], [], 2), persist: { _, events in sink.events.append(contentsOf: events) })
+    func fold(_ at: Double, _ seconds: Double, bytes: UInt64?) {
+        var batch = FoldBatch(minute: Int64(at))
+        batch.liveKinds = [thread: "t3"]
+        if let bytes { batch.detection = [thread: WorkloadFold(memBytes: bytes)] }
+        detector.fold(now: at, seconds: seconds, batch: batch, processes: { _, _, _ in [] })
+    }
+    // Still high enough that the rule is not clearing, then a drop that starts a clear,
+    // then the gap. The drop is one sampled minute, not the twenty minutes asleep.
+    fold(t0, 60, bytes: held)
+    fold(t0 + 60, 60, bytes: gib)
+    fold(t0 + 20 * 60, 2, bytes: nil)
+    fold(t0 + 44 * 60, 60, bytes: held)
+    #expect(sink.events.filter { $0.kind == .resolve || $0.kind == .reopened }.isEmpty)
+    let still = detector.live(1)
+    #expect(still?.state == .open)
+    #expect(still?.resolved == nil)
+    #expect(still?.evidence.numbers["mem_start_bytes"] != 0)
+}
+
 @Test func memGrowthNeedsASteadyRiseToAHighFootprint() {
     let rising = folds(31) { index in [thread: WorkloadFold(memBytes: UInt64((9 + Double(index) * 0.4) * Double(gib)))] }
     let fires = Rules.evaluate(input(folds: rising, kinds: [thread: "t3"]))

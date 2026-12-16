@@ -9,6 +9,10 @@ import Foundation
 public final class Detector: @unchecked Sendable {
     public static let pollSeconds = 60.0
     public static let evidenceProcesses = 5
+    /// A fold this many intervals after the previous one is a sleep or a stall, not a sample.
+    static let foldGapFactor = 3.0
+    /// After a gap, clears wait until this much fresh time has been sampled.
+    static let clearSettleSeconds = 60.0
 
     public let configFile: ConfigFile
     public let development: Bool
@@ -32,6 +36,9 @@ public final class Detector: @unchecked Sendable {
     private var threads: [String: (thread: T3Thread?, polledAt: Double, idleSince: Double?)] = [:]
     private var polling = Set<String>()
     private var tickSeconds: Double
+    /// End of the previous fold, and until when a gap still freezes clears.
+    private var lastFoldAt: Double?
+    private var clearFrozenUntil: Double = 0
     /// Processes from the latest sample, for the memory rule. Empty until the first tick that has one.
     private var memoryProcesses: [MemoryProcess] = []
     /// Arguments already read for the open offender. A failed read is tried once more.
@@ -261,7 +268,13 @@ public final class Detector: @unchecked Sendable {
         configFile.reload()
         let config = configFile.config
         let systemCPUNs = UInt64(max(0, batch.ruleMinutes.first { $0.rule == 0 }?.cpuMs ?? 0)) * 1_000_000
-        let point = FoldPoint(ts: now, seconds: seconds, systemCPUNs: systemCPUNs, workloads: batch.detection)
+        let interval = Double(config.foldSeconds)
+        let unsampled = !samples.isEmpty && !samples.contains { now - seconds < $0.ts && $0.ts <= now }
+        let hole = unsampled || lastFoldAt.map { now - $0 > Detector.foldGapFactor * interval } ?? false
+        if hole { clearFrozenUntil = now + Detector.clearSettleSeconds }
+        let freeze = hole || now < clearFrozenUntil
+        let point = FoldPoint(ts: now, seconds: seconds, systemCPUNs: systemCPUNs, workloads: batch.detection, gap: hole)
+        lastFoldAt = now
         // Projects (section 24.1). Resolving reads the disk, so it happens before the lock.
         var projectOf: [String: String] = [:]
         if config.profiles.enabled {
@@ -366,7 +379,8 @@ public final class Detector: @unchecked Sendable {
             levelSince = now
         }
         loaded = evaluation.loaded
-        var step = book.step(now: now, evaluation: evaluation, live: live.union(projectKeys), rules: config.rules)
+        var step = book.step(now: now, evaluation: evaluation, live: live.union(projectKeys), rules: config.rules,
+                             sampled: freeze ? 0 : seconds, acceptClears: !freeze)
 
         // Evidence: the heaviest processes, for incidents that opened or whose evidence was refreshed.
         for index in step.changed.indices where step.changed[index].isOpen {

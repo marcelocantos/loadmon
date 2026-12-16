@@ -117,11 +117,15 @@ public struct FoldPoint: Equatable, Sendable {
     public var systemCPUNs: UInt64
     public var workloads: [String: WorkloadFold]
 
-    public init(ts: Double, seconds: Double, systemCPUNs: UInt64, workloads: [String: WorkloadFold]) {
+    /// A fold that covers a sleep or a minute with no sample. It is not a memory baseline.
+    public var gap: Bool
+
+    public init(ts: Double, seconds: Double, systemCPUNs: UInt64, workloads: [String: WorkloadFold], gap: Bool = false) {
         self.ts = ts
         self.seconds = seconds
         self.systemCPUNs = systemCPUNs
         self.workloads = workloads
+        self.gap = gap
     }
 }
 
@@ -444,6 +448,13 @@ public enum Rules {
         }
         let latest = input.folds.last
         func memNow(_ key: String) -> UInt64 { latest?.workloads[key]?.memBytes ?? 0 }
+        // A workload absent from a fold was not sampled. Zero would clear a steady
+        // footprint and, once that fold is the oldest in the window, reopen it as
+        // growth from 0 (the 16 Dec 2026 dark-wake incidents).
+        func memSample(_ key: String, _ fold: FoldPoint) -> UInt64? {
+            guard !fold.gap else { return nil }
+            return fold.workloads[key]?.memBytes
+        }
 
         // Shares compare against the in-scope workloads when scope.only is set (section 18).
         let busyFolds = folds(r.cpuBusySeconds)
@@ -452,7 +463,10 @@ public enum Rules {
             : systemCPU(busyFolds, r.cpuBusySeconds)
         let writerFolds = folds(r.diskWriterSeconds)
         let writtenTotal: UInt64 = keys.reduce(0) { $0 &+ written($1, writerFolds, r.diskWriterSeconds) }
-        let largest = keys.max { memNow($0) == memNow($1) ? $0 > $1 : memNow($0) < memNow($1) }
+        let largest = keys.compactMap { key -> (String, UInt64)? in
+            guard let latest, let mem = memSample(key, latest) else { return nil }
+            return (key, mem)
+        }.max { $0.1 == $1.1 ? $0.0 > $1.0 : $0.1 < $1.1 }?.0
         let freeDrop = freeFall(input.samples, since: now - r.diskWriterSeconds)
 
         // Profiles (section 24.3): a burst inside its project's envelope stays quiet, unless the
@@ -580,27 +594,40 @@ public enum Rules {
                 clears.insert(PairKey(workload: key, rule: .cpuRunaway))
             }
 
-            // mem_pressure
-            if system.memory != .ok, key == largest, Double(mem) >= r.memPressureMinRAMShare * Double(input.ramBytes), mem > 0 {
+            // mem_pressure. No sample of this workload in the newest fold is not a reading of 0.
+            let heldNow = latest.flatMap { memSample(key, $0) }
+            if let heldNow, system.memory != .ok, key == largest,
+               Double(heldNow) >= r.memPressureMinRAMShare * Double(input.ramBytes), heldNow > 0 {
                 findings.append(Finding(
                     workload: key, rule: .memPressure, severity: system.memory == .critical ? .critical : .warn,
                     evidence: Evidence(
                         window: r.memWarnSeconds,
-                        finding: "Memory pressure is \(system.memory.rawValue) and this workload holds the most memory: \(Format.bytes(mem)) (\(Format.percent(Double(mem) / Double(max(1, input.ramBytes)))) of RAM).",
-                        numbers: ["mem_bytes": Double(mem), "mem_pressure": Double(system.memPressure),
+                        finding: "Memory pressure is \(system.memory.rawValue) and this workload holds the most memory: \(Format.bytes(heldNow)) (\(Format.percent(Double(heldNow) / Double(max(1, input.ramBytes)))) of RAM).",
+                        numbers: ["mem_bytes": Double(heldNow), "mem_pressure": Double(system.memPressure),
                                   "swap_bytes": Double(system.swapBytes)]
                     )
                 ))
-            } else {
+            } else if heldNow != nil {
                 clears.insert(PairKey(workload: key, rule: .memPressure))
             }
 
-            // mem_growth
+            // mem_growth. The first and last folds of the window must both have a real sample,
+            // and a start of 0 is not growth. A missing fold is skipped, not read as 0.
             let growthFolds = folds(r.memGrowthSeconds)
-            let series = growthFolds.map { $0.workloads[key]?.memBytes ?? 0 }
+            let series = growthFolds.map { memSample(key, $0) }
             let growthPair = PairKey(workload: key, rule: .memGrowth)
-            if let first = series.first, let last = series.last, covered(growthFolds, r.memGrowthSeconds) {
-                let steady = zip(series, series.dropFirst()).allSatisfy { Double($1) >= (1 - r.memGrowthMaxDrop) * Double($0) }
+            if let first = series.first ?? nil, let last = series.last ?? nil, first > 0,
+               covered(growthFolds, r.memGrowthSeconds) {
+                var steady = true
+                var prior: UInt64?
+                for sample in series {
+                    guard let sample else { continue }
+                    if let prior, Double(sample) < (1 - r.memGrowthMaxDrop) * Double(prior) {
+                        steady = false
+                        break
+                    }
+                    prior = sample
+                }
                 if steady, Double(last) - Double(first) >= r.memGrowthRiseGiB * gib, Double(last) >= r.memGrowthMinGiB * gib {
                     emit(Finding(
                         workload: key, rule: .memGrowth, severity: .warn,
@@ -612,9 +639,10 @@ public enum Rules {
                     ))
                 }
             }
-            let previous = series.count >= 2 ? series[series.count - 2] : nil
-            let fell = previous.map { Double(mem) < (1 - r.memGrowthMaxDrop) * Double($0) } ?? false
-            if Double(mem) < r.memGrowthMinGiB * gib || fell { clears.insert(growthPair) }
+            let current = heldNow
+            let earlier = series.dropLast().compactMap { $0 }.last
+            let fell = current.flatMap { now in earlier.map { Double(now) < (1 - r.memGrowthMaxDrop) * Double($0) } } ?? false
+            if let current, Double(current) < r.memGrowthMinGiB * gib || fell { clears.insert(growthPair) }
 
             // disk_writer
             let wrote = written(key, writerFolds, r.diskWriterSeconds)

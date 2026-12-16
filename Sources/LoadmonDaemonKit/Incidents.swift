@@ -123,6 +123,9 @@ public struct IncidentBook: Sendable {
     public private(set) var open: [PairKey: Incident] = [:]
     public private(set) var lastResolved: [PairKey: Incident] = [:]
     public private(set) var nextID: Int64
+    /// Covered seconds the clear condition has held. Wall time across a sleep is not covered.
+    /// Absent until a step is told how much of it was sampled.
+    private var clearCovered: [PairKey: Double] = [:]
 
     public init(open: [Incident] = [], lastResolved: [Incident] = [], nextID: Int64 = 1) {
         for incident in open where incident.isOpen { self.open[incident.pair] = incident }
@@ -141,8 +144,13 @@ public struct IncidentBook: Sendable {
     /// One evaluation. `live` is the set of live workloads; an incident whose workload is not
     /// in it has ended. `only` limits the step to those rules, so a sample that knows about
     /// one rule does not reset the clear timers of the others.
+    ///
+    /// `sampled` is how many seconds of this step were actually sampled. When it is set, the
+    /// clear timer counts that, not the wall clock, so a sleep between steps does not resolve
+    /// an incident. `acceptClears` is false across a sleep and for the settle that follows:
+    /// a clear does not start, and one already running does not resolve.
     public mutating func step(now: Double, evaluation: Evaluation, live: Set<String>, rules: RuleConfig,
-                             only: Set<RuleName>? = nil) -> IncidentStep {
+                             only: Set<RuleName>? = nil, sampled: Double? = nil, acceptClears: Bool = true) -> IncidentStep {
         var out = IncidentStep()
         var touched = Set<PairKey>()
         for finding in evaluation.findings {
@@ -178,6 +186,7 @@ public struct IncidentBook: Sendable {
             }
             incident.evidence = finding.evidence
             incident.clearSince = nil
+            clearCovered.removeValue(forKey: pair)
             open[pair] = incident
             out.changed.append(incident)
         }
@@ -186,7 +195,48 @@ public struct IncidentBook: Sendable {
             if let only, !only.contains(pair.rule) { continue }
             let ended = incident.workload.map { !live.contains($0) } ?? false
             if !ended {
-                if evaluation.clears.contains(pair) {
+                if let sampled {
+                    if !acceptClears {
+                        // The hole is not covered time, and it is not a reading to clear on.
+                        if incident.clearSince != nil {
+                            let covered = clearCovered[pair] ?? 0
+                            clearCovered[pair] = covered
+                            incident.clearSince = now - covered
+                            open[pair] = incident
+                            out.changed.append(incident)
+                        }
+                        continue
+                    }
+                    if evaluation.clears.contains(pair) {
+                        var covered = clearCovered[pair]
+                        if covered == nil {
+                            if let since = incident.clearSince {
+                                let wall = max(0, now - since)
+                                // A stored timer that already spans a hole is the hole, not coverage.
+                                covered = wall > max(sampled, 1) * 3 ? 0 : wall
+                            } else {
+                                covered = 0
+                            }
+                        }
+                        let started = incident.clearSince == nil
+                        let total = (covered ?? 0) + sampled
+                        clearCovered[pair] = total
+                        incident.clearSince = now - total
+                        guard total >= rules.clearAfterSeconds else {
+                            open[pair] = incident
+                            if started { out.changed.append(incident) }
+                            continue
+                        }
+                    } else {
+                        clearCovered.removeValue(forKey: pair)
+                        if incident.clearSince != nil {
+                            incident.clearSince = nil
+                            open[pair] = incident
+                            out.changed.append(incident)
+                        }
+                        continue
+                    }
+                } else if evaluation.clears.contains(pair) {
                     let since = incident.clearSince ?? now
                     incident.clearSince = since
                     guard now - since >= rules.clearAfterSeconds else {
@@ -208,6 +258,7 @@ public struct IncidentBook: Sendable {
             out.events.append(IncidentEvent(incidentID: incident.id, ts: now, kind: .resolve,
                                             detail: ["why": .string(ended ? "workload ended" : "cleared")]))
             open.removeValue(forKey: pair)
+            clearCovered.removeValue(forKey: pair)
             lastResolved[pair] = incident
             out.changed.append(incident)
         }
