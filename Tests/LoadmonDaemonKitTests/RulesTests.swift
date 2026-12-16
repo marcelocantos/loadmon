@@ -278,6 +278,20 @@ private func rules(_ evaluation: Evaluation, _ key: String?) -> [RuleName] {
     let recent = folds(5) { _ in [thread: WorkloadFold(writtenBytes: gib)] }
     #expect(rules(Rules.evaluate(input(samples: samples(3600, free: 50 * gib), folds: recent, kinds: kinds)), thread).isEmpty)
 
+    // Journey 6. The burner is absent from the minutes before it starts, so those folds have
+    // no sample of it. That is not a reason to ignore the 400 MiB the later fold did read.
+    var burstRule = RuleConfig()
+    burstRule.diskWriterSeconds = 20
+    burstRule.diskWriterMinGiB = 0.05
+    burstRule.diskWriterWrittenGiB = 1000
+    let burst = UInt64(400) << 20
+    let before = FoldPoint(ts: now - 10, seconds: 60, systemCPUNs: UInt64(4 * 60 * 1e9), workloads: [:])
+    let during = FoldPoint(ts: now, seconds: 60, systemCPUNs: UInt64(4 * 60 * 1e9),
+                           workloads: [thread: WorkloadFold(writtenBytes: burst)])
+    let opened = Rules.evaluate(input(samples: samples(3600, free: 50 * gib), folds: [before, during],
+                                      kinds: [thread: "t3"], rules: burstRule))
+    #expect(rules(opened, thread) == [.diskWriter])
+
     // Plenty free, but 24 GiB written while free space fell 12 GiB.
     let heavy = folds(60) { _ in [thread: WorkloadFold(writtenBytes: 410 << 20)] }
     let falling = samples(3600) { ts in UInt64(400 * Double(gib) - (ts - (now - 3600)) / 3600 * 12 * Double(gib)) }

@@ -486,13 +486,18 @@ public enum Rules {
             guard !live.isEmpty else { return .unobserved }
             let from = now - seconds
             var total: UInt64 = 0
+            var saw = false
+            // A minute that was not read is not a zero, and it does not erase a minute that was.
+            // The writes measured in the minutes we did read still happened.
             for fold in live {
                 switch reading(key, fold) {
-                case .unobserved: return .unobserved
-                case let .observed(load): total &+= weighted(pick(load), fold, from: from)
+                case .unobserved: continue
+                case let .observed(load):
+                    saw = true
+                    total &+= weighted(pick(load), fold, from: from)
                 }
             }
-            return .observed(total)
+            return saw ? .observed(total) : .unobserved
         }
         func rate(_ ns: UInt64, _ fold: FoldPoint) -> Double {
             let denom = fold.covered > 0 ? fold.covered : fold.seconds
@@ -515,7 +520,7 @@ public enum Rules {
             var any = false
             for member in members {
                 switch sum(member, window, seconds, pick) {
-                case .unobserved: return .unobserved
+                case .unobserved: continue
                 case let .observed(value):
                     any = true
                     total &+= value
