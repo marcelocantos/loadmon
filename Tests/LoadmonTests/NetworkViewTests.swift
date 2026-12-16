@@ -106,6 +106,73 @@ import Testing
     }
 }
 
+@MainActor @Test func networkDeviceIconPersistsRendersAndResets() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = DeviceIcons(directory: dir)
+    let source = dir.appendingPathComponent("example.png")
+    try Data("invalid".utf8).write(to: source)
+    #expect(throws: (any Error).self) { try DeviceIcons.prepare(source) }
+    let nonFile = try #require(URL(string: "https://example.invalid/icon.png"))
+    #expect(throws: (any Error).self) { try DeviceIcons.prepare(nonFile) }
+    _ = try capture(Color(nsColor: .magenta).frame(width: 600, height: 400), scheme: .light, path: source.path)
+    let png = try DeviceIcons.prepare(source)
+    let bitmap = try #require(NSBitmapImageRep(data: png))
+    #expect(bitmap.pixelsWide == DeviceIcons.maxSide)
+    try FileManager.default.removeItem(at: source)
+
+    let id = UUID()
+    let row = LoadmonKit.Attachment(mac: "02:00:00:00:00:01", name: "Example")
+    let second = "02:00:00:00:00:02"
+    var edits = DeviceEdits()
+    edits.icon = id
+    edits.flavour = .car
+    var choices = NetworkChoices()
+    choices.apply(edits, to: [row.mac, second])
+    try store.save(choices, replacing: NetworkChoices(), additions: [id: png])
+    let saved = try NetworkChoices.read(in: dir)
+    let attrs = try FileManager.default.attributesOfItem(atPath: store.file(id).path)
+    #expect(attrs[.posixPermissions] as? Int == 0o600)
+
+    var device = HomeDevice(name: row.name, addresses: [.init(latest: row, first: 1, last: 2, since: 1)])
+    device.profile = DeviceProfile(row, owner: saved.metadata?[row.mac])
+    let report = HomeNetwork(sampled: 2, devices: [device])
+    let images = DeviceIcons(directory: dir).load(report)
+    #expect(images[id] != nil)
+    #expect(FlavourIcon(profile: device.profile, images: images).label == "Car (set by you)")
+    #expect(report.groups(by: .flavour).first?.title == "Car")
+    for mode in NetworkGrouping.allCases {
+        for scheme in [ColorScheme.light, .dark] {
+            let rep = try render(report, mode: mode, path: nil, scheme: scheme, images: images)
+            // The fixture's custom artwork is the only magenta object in the row.
+            let visible = stride(from: 0, to: rep.pixelsHigh, by: 4).contains { y in
+                let x = Int(75 * CGFloat(rep.pixelsWide) / rep.size.width)
+                guard let pixel = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { return false }
+                return min(pixel.redComponent, pixel.blueComponent) - pixel.greenComponent > 0.45
+            }
+            #expect(visible, "\(mode) \(scheme)")
+        }
+    }
+
+    let nextID = UUID()
+    edits.icon = nextID
+    choices.apply(edits, to: [row.mac])
+    try store.save(choices, replacing: saved, additions: [nextID: png])
+    #expect(FileManager.default.fileExists(atPath: store.file(id).path))
+    let replaced = choices
+    edits.icon = nil
+    choices.apply(edits, to: [row.mac, second])
+    try store.save(choices, replacing: replaced, additions: [:])
+    #expect(!FileManager.default.fileExists(atPath: store.file(id).path))
+    #expect(!FileManager.default.fileExists(atPath: store.file(nextID).path))
+    #expect(store.load(report).isEmpty)
+    #expect(FlavourIcon(profile: device.profile, images: store.load(report)).custom == nil)
+    let reset = try NetworkChoices.read(in: dir)
+    #expect(reset.metadata?[row.mac]?.flavour == .car)
+    #expect(reset.metadata?[row.mac]?.icon == nil)
+}
+
 // Explicit local opt-in. A normal test or gate never reads the owner's inventory.
 @MainActor @Test(.enabled(if: ProcessInfo.processInfo.environment["LOADMON_LOCAL_PICTURES"] != nil))
 func networkLocalPictures() throws {
@@ -121,20 +188,22 @@ func networkLocalPictures() throws {
         let row = try #require(full.devices.first { $0.id == id }?.addresses.first?.latest)
         report.devices[i].profile = DeviceProfile(row)
     }
+    let images = DeviceIcons.local.load(report)
     for mode in NetworkGrouping.allCases {
         let key = mode == .none ? "none" : mode == .node ? "node" : "flavour"
         for scheme in [ColorScheme.light, .dark] {
             let tone = scheme == .light ? "light" : "dark"
-            try render(report, mode: mode, path: "\(prefix)-\(key)-\(tone).png", scheme: scheme)
+            try render(report, mode: mode, path: "\(prefix)-\(key)-\(tone).png", scheme: scheme, images: images)
         }
     }
 }
 
 @discardableResult
 @MainActor private func render(_ report: HomeNetwork, mode: NetworkGrouping, path: String?,
-                               editing: String? = nil, scheme: ColorScheme = .light) throws -> NSBitmapImageRep {
-    let view = NetworkList(network: report, edit: editing == nil ? nil : { _ in },
-                           expanded: .constant(editing), grouping: .constant(mode))
+                               editing: String? = nil, scheme: ColorScheme = .light,
+                               images: [UUID: NSImage] = [:]) throws -> NSBitmapImageRep {
+    let view = NetworkList(network: report, edit: editing == nil ? nil : { _, _ in },
+                           expanded: .constant(editing), grouping: .constant(mode), images: images)
         .frame(width: Panel.width - Panel.padding * 2)
         .padding(Panel.padding)
     let image = try capture(view, scheme: scheme, path: path)

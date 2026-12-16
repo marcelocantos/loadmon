@@ -8,6 +8,7 @@ import SwiftUI
 struct NetworkTab: View {
     let endpoint: DaemonEndpoint
     @State private var network: HomeNetwork?
+    @State private var images = [UUID: NSImage]()
     @State private var changeError: String?
     @State private var revision = 0
     @State private var expanded: String?
@@ -17,7 +18,8 @@ struct NetworkTab: View {
         VStack(alignment: .leading) {
             if let changeError { Text(changeError).foregroundStyle(.red) }
             if let network {
-                NetworkList(network: network, edit: endpoint == .local ? update : nil, expanded: $expanded, grouping: $grouping)
+                NetworkList(network: network, edit: endpoint == .local ? update : nil, expanded: $expanded,
+                            grouping: $grouping, images: endpoint == .local ? images : [:])
             } else {
                 Text("Reading network…").foregroundStyle(.secondary)
             }
@@ -31,6 +33,7 @@ struct NetworkTab: View {
                     guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
                     let result = try JSONDecoder().decode(HomeNetwork.self, from: data)
                     guard !Task.isCancelled else { return }
+                    if endpoint == .local { images = DeviceIcons.local.load(result, reusing: images) }
                     network = result
                 } catch {
                     guard !Task.isCancelled else { return }
@@ -43,12 +46,12 @@ struct NetworkTab: View {
         }
     }
 
-    private func update(_ change: (inout NetworkChoices) -> Void) {
-        let directory = URL.applicationSupportDirectory.appendingPathComponent("Loadmon")
+    private func update(_ additions: [UUID: Data], _ change: (inout NetworkChoices) -> Void) {
         do {
-            var choices = try NetworkChoices.read(in: directory)
+            let old = try NetworkChoices.read(in: DeviceIcons.local.directory)
+            var choices = old
             change(&choices)
-            try choices.save(in: directory)
+            try DeviceIcons.local.save(choices, replacing: old, additions: additions)
             changeError = nil
             revision += 1
         } catch {
@@ -61,14 +64,16 @@ struct FlavourIcon: View {
     let flavour: DeviceFlavour
     enum Source { case heading, automatic, owner }
     let source: Source
+    var custom: NSImage?
 
     init(_ flavour: DeviceFlavour, source: Source = .heading) {
         self.flavour = flavour
         self.source = source
     }
 
-    init(profile: DeviceProfile?) {
+    init(profile: DeviceProfile?, images: [UUID: NSImage] = [:]) {
         self.init(profile?.flavour ?? .other, source: profile?.owner?.flavour == nil ? .automatic : .owner)
+        custom = profile?.owner?.icon.flatMap { images[$0] }
     }
 
     var symbol: String {
@@ -100,7 +105,16 @@ struct FlavourIcon: View {
         }
     }
 
-    var body: some View {
+    @ViewBuilder private var artwork: some View {
+        if let custom {
+            Image(nsImage: custom).renderingMode(.original).resizable().interpolation(.high)
+                .scaledToFit().frame(width: 52, height: 35)
+        } else {
+            standard
+        }
+    }
+
+    private var standard: some View {
         Image(systemName: symbol)
             .font(.system(size: flavour == .other ? 14 : 17, weight: source == .owner ? .semibold : .regular))
             .overlay {
@@ -110,6 +124,10 @@ struct FlavourIcon: View {
             }
             .frame(width: 25, height: 24)
             .foregroundStyle(source == .automatic || flavour == .other ? Color.secondary : Color.primary)
+    }
+
+    var body: some View {
+        artwork
             .overlay(alignment: .bottomTrailing) {
                 if source == .owner {
                     Image(systemName: "checkmark.circle.fill").font(.system(size: 9).bold())
@@ -125,9 +143,12 @@ struct FlavourIcon: View {
 
 struct NetworkList: View {
     let network: HomeNetwork
-    var edit: (((inout NetworkChoices) -> Void) -> Void)?
+    var edit: (([UUID: Data], (inout NetworkChoices) -> Void) -> Void)?
     @Binding var expanded: String?
     var grouping: Binding<NetworkGrouping> = .constant(.none)
+    var images = [UUID: NSImage]()
+    @State private var pendingIcon: Data?
+    @State private var iconError: String?
     @State private var metadata = DeviceEdits()
     @State private var label = ""
     @State private var unitLabel = ""
@@ -229,6 +250,8 @@ struct NetworkList: View {
             expanded = expanded == device.id ? nil : device.id
             label = device.name
             metadata = device.profile?.owner ?? DeviceEdits()
+            pendingIcon = nil
+            iconError = nil
             unitLabel = network.units[address.latest.unit] ?? ""
         } label: {
             HStack(spacing: 9) {
@@ -236,7 +259,8 @@ struct NetworkList: View {
                     .font(.caption.bold()).frame(width: 10).foregroundStyle(.secondary)
                 Circle().fill(device.online && network.problem == nil ? Color.green : Color.secondary.opacity(0.4))
                     .frame(width: 7, height: 7)
-                FlavourIcon(profile: device.profile)
+                FlavourIcon(profile: device.profile, images: images)
+                    .frame(width: images.isEmpty ? 25 : 52)
                 VStack(alignment: .leading, spacing: 3) {
                     HStack {
                         Text(verbatim: device.name).fontWeight(.semibold).lineLimit(2)
@@ -318,12 +342,55 @@ struct NetworkList: View {
         }
     }
 
+    private func chooseIcon(_ urls: [URL]) {
+        do {
+            guard urls.count == 1, let url = urls.first else { throw CocoaError(.fileReadUnknown) }
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            pendingIcon = try DeviceIcons.prepare(url)
+            metadata.icon = UUID()
+            iconError = nil
+        } catch {
+            iconError = "Choose one local PNG, JPEG or HEIC image up to 16 MB."
+        }
+    }
+
+    @ViewBuilder private var iconEditor: some View {
+        HStack(spacing: 12) {
+            if let id = metadata.icon {
+                if let image = pendingIcon.flatMap({ NSImage(data: $0) }) ?? images[id] {
+                    Image(nsImage: image).resizable().scaledToFit().frame(width: 52, height: 35)
+                        .accessibilityLabel("Custom device icon")
+                } else {
+                    Text("Icon unavailable").foregroundStyle(.orange)
+                }
+            }
+            Text("Drop an icon here or copy a file in Finder")
+            PasteButton(payloadType: URL.self, onPaste: chooseIcon)
+            if metadata.icon != nil {
+                Button("Use flavour icon") {
+                    metadata.icon = nil
+                    pendingIcon = nil
+                    iconError = nil
+                }.fixedSize()
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+        .dropDestination(for: URL.self) { urls, _ in
+            chooseIcon(urls)
+            return iconError == nil
+        }
+        if let iconError { Text(iconError).foregroundStyle(.orange) }
+    }
+
     private func detail(_ device: HomeDevice, latest: LoadmonKit.Attachment) -> some View {
         let addresses = device.addresses.map(\.id)
         return VStack(alignment: .leading, spacing: 7) {
             Text(device.evidence).font(.callout)
             facts(device, latest: latest)
-            if let edit {
+            if let save = edit {
+                let edit: ((inout NetworkChoices) -> Void) -> Void = { save([:], $0) }
                 HStack {
                     TextField("Device name", text: $label)
                     Button("Rename") { edit { $0.rename(addresses, to: label) } }
@@ -347,10 +414,15 @@ struct NetworkList: View {
                     TextField("Manufacturer", text: $metadata.manufacturer)
                     TextField("Model", text: $metadata.model)
                 }
+                iconEditor
                 HStack(spacing: 12) {
                     TextField("Notes", text: $metadata.notes, axis: .vertical).lineLimit(1...4)
-                    Button("Save details") { edit { $0.apply(metadata, to: addresses) } }
-                        .fixedSize().disabled(metadata == (device.profile?.owner ?? DeviceEdits()))
+                    Button("Save details") {
+                        var additions = [UUID: Data]()
+                        if let id = metadata.icon, let pendingIcon { additions[id] = pendingIcon }
+                        save(additions) { $0.apply(metadata, to: addresses) }
+                    }
+                    .fixedSize().disabled(metadata == (device.profile?.owner ?? DeviceEdits()))
                 }
                 if !device.possible.isEmpty {
                     ForEach(network.devices.filter { other in
@@ -382,7 +454,7 @@ struct NetworkList: View {
                     Spacer()
                     Text(address.since == nil || network.problem != nil ? time(address.last) : "Connected")
                     if let edit, addresses.count > 1 {
-                        Button("Separate") { edit { $0.separate(address.id, from: addresses) } }
+                        Button("Separate") { edit([:]) { $0.separate(address.id, from: addresses) } }
                     }
                 }.font(.caption)
             }

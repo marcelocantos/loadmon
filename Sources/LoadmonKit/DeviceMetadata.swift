@@ -13,6 +13,8 @@ public enum DeviceFlavour: String, Codable, CaseIterable, Sendable {
 /// Owner choices are a separate layer. An explicit Other also overrides inference.
 public struct DeviceEdits: Codable, Hashable, Sendable {
     public var flavour: DeviceFlavour?
+    /// Local image reference only. Image data and file paths stay out of the API.
+    public var icon: UUID?
     public var manufacturer = ""
     public var model = ""
     public var notes = ""

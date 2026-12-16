@@ -62,6 +62,17 @@ belong to IoT. Unrecognised devices stay in Other. The icon beside a name
 shows the flavour in every grouping. A subdued icon indicates an automatic
 classification. A checkmark indicates a flavour you chose, including Other.
 Hover over the icon or expand the row to read the flavour and its source.
+
+To replace a symbol, expand a device and drop a PNG, JPEG or HEIC file
+on the icon row, or copy the file in Finder and click **Paste**. Choose
+**Save details**. **Use flavour icon** followed by **Save details** restores
+the symbol. The image follows the same address group as the other edits.
+The flavour still determines the group and the accessible label.
+
+The app accepts a local image up to 16 MiB and stores an owner-only PNG
+up to 512 pixels on its longest side in Loadmon’s data folder. The original
+can move or be deleted. Only an opaque identifier travels with the device
+metadata. Peer views and unavailable images fall back to the flavour symbol.
 No address, name or lookup leaves the Mac.
 
 To regenerate the compiled prefix table from the public registry, run

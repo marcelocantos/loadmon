@@ -159,6 +159,8 @@ private func meshReply(_ payload: String) -> RouterResponse {
     edits.manufacturer = "  Example  "
     edits.model = "Air"
     edits.notes = "Shared"
+    let icon = UUID()
+    edits.icon = icon
     choices.apply(edits, to: [first.mac])
     try choices.save(in: directory)
     choices = try NetworkChoices.read(in: directory)
@@ -167,6 +169,11 @@ private func meshReply(_ payload: String) -> RouterResponse {
     #expect(view.devices.first?.profile?.flavour == .laptop)
     #expect(view.devices.first?.profile?.manufacturer == "Example")
     #expect(view.devices.first?.profile?.owner?.notes == "Shared")
+    let restarted = try JSONDecoder().decode(NetworkHistory.self, from: JSONEncoder().encode(history))
+    let restored = restarted.view(choices: try NetworkChoices.read(in: directory), now: 62)
+    #expect(restored.devices.first?.addresses.first?.id == rotated.mac)
+    #expect(restored.devices.first?.profile?.owner?.icon == icon)
+    #expect(restored.devices.last?.profile?.owner?.icon == nil)
     #expect(view.devices.first?.profile?.owner?.model == "Air")
     #expect(view.devices.first?.firstSeen == 1)
     for mode in NetworkGrouping.allCases {
