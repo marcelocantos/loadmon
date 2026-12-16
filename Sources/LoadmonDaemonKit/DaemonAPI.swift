@@ -197,7 +197,7 @@ public struct DaemonAPI {
             "incidents_open": snap.incidentsOpen,
             "config_ok": snap.configError == nil,
             "config_error": snap.configError.map { $0 as Any } ?? NSNull(),
-            "sentinel_hints": ["sent": snap.hintsSent, "dropped": snap.hintsDropped],
+            "sentinel_hints": ["sent": snap.hintsSent, "dropped": snap.hintsDropped, "suppressed": snap.hintsSuppressed],
             "health_pipe": snap.healthPipe,
             "last_late_sample": snap.lastLateSample.map(lateSampleJSON) as Any? ?? NSNull(),
             "census": ["scanning": census?.scanning ?? false,

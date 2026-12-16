@@ -61,15 +61,24 @@ public final class SentinelEvents: @unchecked Sendable {
     private var pending = 0
     private var sentCount = 0
     private var droppedCount = 0
+    private var suppressedCount = 0
 
     public init(home: String) {
         self.home = home
     }
 
-    public var counts: (sent: Int, dropped: Int) {
+    public var counts: (sent: Int, dropped: Int, suppressed: Int) {
         lock.lock()
         defer { lock.unlock() }
-        return (sentCount, droppedCount)
+        return (sentCount, droppedCount, suppressedCount)
+    }
+
+    /// A hint the lifecycle would have sent that `notify` withheld. It is counted, never dropped quietly.
+    public func noteSuppressed(_ count: Int) {
+        guard count > 0 else { return }
+        lock.lock()
+        suppressedCount += count
+        lock.unlock()
     }
 
     /// `senPath` empty: the hints are counted as dropped and nothing runs.

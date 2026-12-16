@@ -93,9 +93,10 @@ public struct DaemonSnapshot: Sendable {
     public var level: Level = .ok
     public var incidentsOpen = 0
     public var configError: String?
-    /// Hints to Sentinel that went through, and those dropped (section 11).
+    /// Hints to Sentinel that went through, those dropped, and those `notify` withheld (🎯T91).
     public var hintsSent = 0
     public var hintsDropped = 0
+    public var hintsSuppressed = 0
     /// True while the optional root probe (`loadmond`) answered the latest tick.
     public var rootProbe = false
     /// Whether the process list is blocked now, and the blocks that ended (🎯T31).
@@ -468,8 +469,13 @@ public final class Daemon: @unchecked Sendable {
 
     public func snapshot() -> DaemonSnapshot {
         stateLock.lock()
-        defer { stateLock.unlock() }
-        return published
+        var snap = published
+        stateLock.unlock()
+        let counts = detector.hintCounts
+        snap.hintsSent = counts.sent
+        snap.hintsDropped = counts.dropped
+        snap.hintsSuppressed = counts.suppressed
+        return snap
     }
 
     /// Records whether the health projection is publishing. A failure stays on `/v1/health`.
@@ -1214,6 +1220,7 @@ public final class Daemon: @unchecked Sendable {
         let hints = detector.hintCounts
         published.hintsSent = hints.sent
         published.hintsDropped = hints.dropped
+        published.hintsSuppressed = hints.suppressed
         stateLock.unlock()
     }
 

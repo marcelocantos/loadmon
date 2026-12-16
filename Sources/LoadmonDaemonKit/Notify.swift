@@ -1,0 +1,113 @@
+// Copyright 2026 Marcelo Cantos
+// SPDX-License-Identifier: Apache-2.0
+
+import Foundation
+
+/// One rule's extra bar in `notify.rules` (🎯T91). Absent fields do not filter.
+public struct NotifyRule: Equatable, Sendable {
+    var minSeverity: Severity?
+    var minCores: Double?
+    var minGiB: Double?
+    var orOpenSeconds: Double?
+
+    /// False when this incident is below the rule's bar. An escalation is not asked.
+    func passes(_ incident: Incident, now: Double) -> Bool {
+        if let minSeverity, incident.severity < minSeverity { return false }
+        guard incident.rule == .orphan, minCores != nil || minGiB != nil || orOpenSeconds != nil else { return true }
+        let cores = incident.evidence.numbers["cpu_cores"] ?? 0
+        let gibs = (incident.evidence.numbers["mem_bytes"] ?? 0) / Magnitude.gib
+        if minCores.map({ cores >= $0 }) == true || minGiB.map({ gibs >= $0 }) == true { return true }
+        if let orOpenSeconds, DurationClock.elapsed(now: now, since: incident.opened) >= orOpenSeconds { return true }
+        return false
+    }
+}
+
+/// `notify` in config.json. Nil on the daemon means the key is absent and every hint is sent.
+public struct NotifyPolicy: Equatable, Sendable {
+    /// Nil announces every close. A set announces only those severities.
+    var onResolve: Set<Severity>?
+    var reopenSameSituationSeconds: Double = 0
+    /// Same-severity growth, as a ratio of the last hinted magnitude, that is worth a hint.
+    /// Zero means same-severity growth is not, by itself, a hint.
+    var materiality: Double = 0
+    var ignoreLostBaseline = false
+    var rules: [RuleName: NotifyRule] = [:]
+
+    func allows(_ event: IncidentEvent, incident: Incident, now: Double, rulesConfig: RuleConfig) -> Bool {
+        if ignoreLostBaseline, Magnitude.lostBaseline(incident) { return false }
+        if escalation(event, incident: incident) { return true }
+        if let rule = rules[incident.rule], !rule.passes(incident, now: now) { return false }
+        switch event.kind {
+        case .resolve:
+            return onResolve?.contains(incident.severity) ?? true
+        case .reopened:
+            guard reopenSameSituationSeconds > 0, let previous = incident.lastHinted else { return true }
+            let elapsed = DurationClock.elapsed(now: now, since: previous.ts)
+            guard elapsed < reopenSameSituationSeconds else { return true }
+            return materiallyWorse(incident, than: previous, rulesConfig: rulesConfig)
+        case .opened:
+            return true
+        case .severity:
+            // A rise already returned. A drop is not materially worse, so it is not a hint.
+            return false
+        }
+    }
+
+    /// A rise in severity. It hints even when the reopen window, the rule bar or materiality would not.
+    func escalation(_ event: IncidentEvent, incident: Incident) -> Bool {
+        guard event.kind == .severity || event.kind == .reopened else { return false }
+        if event.kind == .severity, case let .string(from)? = event.detail["from"],
+           let previous = Severity(rawValue: from), incident.severity > previous {
+            return true
+        }
+        if let hinted = incident.lastHinted, incident.severity > hinted.severity { return true }
+        return false
+    }
+
+    func materiallyWorse(_ incident: Incident, than previous: LastHinted, rulesConfig: RuleConfig) -> Bool {
+        guard materiality > 0 else { return false }
+        let rule = rules[incident.rule]
+        guard let now = Magnitude.of(incident.rule, numbers: incident.evidence.numbers, notify: rule, rules: rulesConfig),
+              let then = Magnitude.of(incident.rule, numbers: previous.numbers, notify: rule, rules: rulesConfig)
+        else { return false }
+        if then <= 0 { return now > 0 }
+        return now >= then * materiality
+    }
+}
+
+/// The one number each rule is judged on (🎯T91).
+enum Magnitude {
+    static let gib = 1024.0 * 1024.0 * 1024.0
+
+    static func of(_ rule: RuleName, numbers: [String: Double], notify: NotifyRule?, rules: RuleConfig) -> Double? {
+        switch rule {
+        case .diskWriter:
+            return numbers["written_bytes"]
+        case .diskRetained:
+            return numbers["retained_bytes"]
+        case .memPressure, .memory:
+            return numbers["mem_bytes"]
+        case .memGrowth:
+            let end = numbers["mem_bytes"] ?? 0
+            let start = numbers["mem_start_bytes"] ?? 0
+            return end - start
+        case .orphan:
+            let cores = numbers["cpu_cores"] ?? 0
+            let mem = numbers["mem_bytes"] ?? 0
+            let minCores = notify?.minCores ?? rules.orphanMinCores
+            let minGiB = notify?.minGiB ?? rules.orphanMinGiB
+            let coreRatio = minCores > 0 ? cores / minCores : 0
+            let gibRatio = minGiB > 0 ? (mem / gib) / minGiB : 0
+            return max(coreRatio, gibRatio)
+        case .cpuContention, .cpuRunaway:
+            return numbers["cpu_cores"]
+        case .unattributed:
+            return nil
+        }
+    }
+
+    /// A growth whose start was lost. Item 1's false reopen said it grew from 0.
+    static func lostBaseline(_ incident: Incident) -> Bool {
+        incident.rule == .memGrowth && (incident.evidence.numbers["mem_start_bytes"] ?? 0) == 0
+    }
+}

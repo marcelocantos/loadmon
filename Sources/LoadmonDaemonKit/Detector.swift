@@ -19,7 +19,7 @@ public final class Detector: @unchecked Sendable {
     private let home: String
     private let ncpu: Int
     private let ramBytes: UInt64
-    private let hints: SentinelEvents
+    let hints: SentinelEvents
     private let persist: ([Incident], [IncidentEvent], Timing, FoldPoint?) -> Void
 
     /// Durations and their common origin travel with the incident transaction.
@@ -310,7 +310,7 @@ public final class Detector: @unchecked Sendable {
             }
         }
         let senPath = config.senPath
-        let outgoing = step.changed.isEmpty ? [] : hintIncidents(&step, distinctReopen: config.hintDistinctReopen)
+        let outgoing = step.changed.isEmpty ? [] : hintIncidents(&step, config: config, now: now + labelOffset)
         let checkpoint = timing
         lock.unlock()
         if !step.changed.isEmpty || !checkpoint.book.clearing.isEmpty || hadCooldown
@@ -455,7 +455,7 @@ public final class Detector: @unchecked Sendable {
             step.changed[index].processes = top
             book.setProcesses(incident.id, top)
         }
-        let outgoing = hintIncidents(&step, distinctReopen: config.hintDistinctReopen)
+        let outgoing = hintIncidents(&step, config: config, now: tick.ts)
         let checkpoint = timing
         lock.unlock()
         persist(step.changed, step.events, checkpoint, nil)
@@ -638,7 +638,7 @@ public final class Detector: @unchecked Sendable {
             step.changed[index].processes = rows
             book.setProcesses(incident.id, rows)
         }
-        let outgoing = hintIncidents(&step, distinctReopen: config.hintDistinctReopen)
+        let outgoing = hintIncidents(&step, config: config, now: label ?? now)
         let toPoll = pollCandidates(now: now)
         let worseCall = diskWorse
         let walk = assignWalks(profileStep.measure)
@@ -653,16 +653,19 @@ public final class Detector: @unchecked Sendable {
         for key in toPoll { poll(key) }
     }
 
-    /// Records `last_hinted` for every incident hint this step sends. Call with `lock` held.
-    private func hintIncidents(_ step: inout IncidentStep, distinctReopen: Bool) -> [SentinelHint] {
+    /// Records `last_hinted` for every incident hint this step sends, and counts the ones `notify` withholds.
+    /// Call with `lock` held.
+    private func hintIncidents(_ step: inout IncidentStep, config: DaemonConfig, now: Double) -> [SentinelHint] {
         let incidents = Dictionary(step.changed.map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
-        let decision = HintGate.decide(events: step.events, incidents: incidents, distinctReopen: distinctReopen)
+        let decision = HintGate.decide(events: step.events, incidents: incidents, distinctReopen: config.hintDistinctReopen,
+                                       policy: config.notify, now: now, rules: config.rules)
         for (id, hinted) in decision.lastHinted {
             book.setLastHinted(id, hinted)
             if let index = step.changed.firstIndex(where: { $0.id == id }) {
                 step.changed[index].lastHinted = hinted
             }
         }
+        hints.noteSuppressed(decision.suppressed)
         return decision.hints
     }
 
@@ -882,8 +885,8 @@ public final class Detector: @unchecked Sendable {
         return diskLevel
     }
 
-    /// Hints to Sentinel that went through, and those dropped.
-    public var hintCounts: (sent: Int, dropped: Int) { hints.counts }
+    /// Hints to Sentinel that went through, those dropped, and those `notify` withheld.
+    public var hintCounts: (sent: Int, dropped: Int, suppressed: Int) { hints.counts }
 
     public var openCount: Int {
         lock.lock()

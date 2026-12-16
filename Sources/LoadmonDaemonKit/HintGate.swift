@@ -13,16 +13,67 @@ struct HintDecision: Equatable {
 }
 
 enum HintGate {
-    /// Every lifecycle hint is sent. A notify policy, added with 🎯T91, filters before this.
-    static func decide(events: [IncidentEvent], incidents: [Int64: Incident], distinctReopen: Bool) -> HintDecision {
-        let hints = SentinelHint.hints(for: events, distinctReopen: distinctReopen)
-        var last: [Int64: LastHinted] = [:]
-        for hint in hints {
-            guard let id = Int64(hint.id), let incident = incidents[id] else { continue }
-            let ts = events.filter { $0.incidentID == id }.map(\.ts).max() ?? incident.opened
-            last[id] = LastHinted(severity: incident.severity, numbers: incident.evidence.numbers, ts: ts)
+    /// `policy` nil is a config with no `notify` key: every lifecycle hint is sent, as today.
+    static func decide(events: [IncidentEvent], incidents: [Int64: Incident], distinctReopen: Bool,
+                       policy: NotifyPolicy? = nil, now: Double = 0, rules: RuleConfig = RuleConfig()) -> HintDecision {
+        guard let policy else {
+            let hints = SentinelHint.hints(for: events, distinctReopen: distinctReopen)
+            var last: [Int64: LastHinted] = [:]
+            for hint in hints {
+                guard let id = Int64(hint.id), let incident = incidents[id] else { continue }
+                let ts = events.filter { $0.incidentID == id }.map(\.ts).max() ?? incident.opened
+                last[id] = LastHinted(severity: incident.severity, numbers: incident.evidence.numbers, ts: ts)
+            }
+            return HintDecision(hints: hints, lastHinted: last)
         }
-        return HintDecision(hints: hints, lastHinted: last)
+        var decision = HintDecision()
+        var seen = Set<String>()
+        for event in events {
+            guard let incident = incidents[event.incidentID] else { continue }
+            if !policy.allows(event, incident: incident, now: now, rulesConfig: rules) {
+                decision.suppressed += 1
+                continue
+            }
+            let kind: SentinelHint.Kind
+            switch event.kind {
+            case .opened: kind = .incidentOpened
+            case .reopened: kind = distinctReopen ? .incidentReopened : .incidentOpened
+            case .severity: kind = .incidentChanged
+            case .resolve: kind = .incidentClosed
+            }
+            let hint = SentinelHint(kind: kind, id: String(event.incidentID))
+            if seen.insert("\(hint.kind.rawValue) \(hint.id)").inserted { decision.hints.append(hint) }
+            let ts = max(decision.lastHinted[event.incidentID]?.ts ?? event.ts, event.ts)
+            decision.lastHinted[event.incidentID] = LastHinted(
+                severity: incident.severity, numbers: incident.evidence.numbers, ts: ts)
+        }
+        decision.noteQuietChanges(incidents: incidents, policy: policy, now: now, rules: rules, seen: &seen)
+        return decision
+    }
+}
+
+extension HintDecision {
+    /// A fold that only refreshes evidence. A magnitude that has grown enough is a hint, and an
+    /// incident the rule bar previously withheld is a hint once it has been open long enough.
+    fileprivate mutating func noteQuietChanges(incidents: [Int64: Incident], policy: NotifyPolicy, now: Double,
+                                               rules: RuleConfig, seen: inout Set<String>) {
+        for incident in incidents.values where incident.isOpen && lastHinted[incident.id] == nil {
+            if policy.ignoreLostBaseline, Magnitude.lostBaseline(incident) { continue }
+            if let rule = policy.rules[incident.rule], !rule.passes(incident, now: now) { continue }
+            let kind: SentinelHint.Kind
+            if let previous = incident.lastHinted {
+                guard incident.severity == previous.severity,
+                      policy.materiallyWorse(incident, than: previous, rulesConfig: rules) else { continue }
+                kind = .incidentChanged
+            } else if policy.rules[incident.rule] != nil {
+                kind = .incidentOpened
+            } else {
+                continue
+            }
+            let hint = SentinelHint(kind: kind, id: String(incident.id))
+            if seen.insert("\(hint.kind.rawValue) \(hint.id)").inserted { hints.append(hint) }
+            lastHinted[incident.id] = LastHinted(severity: incident.severity, numbers: incident.evidence.numbers, ts: now)
+        }
     }
 }
 
