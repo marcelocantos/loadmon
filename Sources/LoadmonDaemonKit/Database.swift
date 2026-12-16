@@ -936,11 +936,15 @@ public final class Database: @unchecked Sendable {
     private static let incidentColumns = "id, workload, rule, severity, state, opened, resolved, clear_since, evidence"
 
     /// Incidents and their events, in one transaction.
-    public func saveIncidents(_ incidents: [Incident], events: [IncidentEvent]) throws {
-        guard !incidents.isEmpty || !events.isEmpty else { return }
+    public func saveIncidents(_ incidents: [Incident], events: [IncidentEvent], timing: Detector.Timing? = nil) throws {
+        guard !incidents.isEmpty || !events.isEmpty || timing != nil else { return }
         writeLock.lock()
         defer { writeLock.unlock() }
         try writer.transaction {
+            if let timing {
+                let value = String(decoding: try JSONEncoder().encode(timing), as: UTF8.self)
+                try writer.run("INSERT OR REPLACE INTO meta (key, value) VALUES ('incident_timing', ?)", [.text(value)])
+            }
             for i in incidents {
                 func time(_ value: Double?) -> SQLValue { value.map { .integer(Int64($0.rounded(.down))) } ?? .null }
                 try writer.run(

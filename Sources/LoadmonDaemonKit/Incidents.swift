@@ -136,6 +136,35 @@ public struct IncidentBook: Sendable {
     /// `coveredNow` when the pair last resolved, on the sampled path.
     private var resolvedAtCovered: [PairKey: Double] = [:]
 
+    /// Store elapsed time by incident id so a stale row can never supply another
+    /// incident's clear or cooldown. The daemon is unobserved while it is down.
+    struct Progress: Codable, Sendable {
+        var clearing: [Int64: Double] = [:]
+        var resolved: [Int64: Double] = [:]
+    }
+
+    var hasCooldown: Bool { !resolvedAtCovered.isEmpty }
+
+    var progress: Progress {
+        var result = Progress()
+        for (pair, seconds) in clearCovered {
+            if let id = open[pair]?.id { result.clearing[id] = seconds }
+        }
+        for (pair, mark) in resolvedAtCovered {
+            if let id = lastResolved[pair]?.id { result.resolved[id] = clock(pair) - mark }
+        }
+        return result
+    }
+
+    mutating func restore(_ progress: Progress) {
+        for (pair, incident) in open where incident.clearSince != nil {
+            clearCovered[pair] = progress.clearing[incident.id]
+        }
+        for (pair, incident) in lastResolved {
+            if let age = progress.resolved[incident.id] { resolvedAtCovered[pair] = clock(pair) - age }
+        }
+    }
+
     public init(open: [Incident] = [], lastResolved: [Incident] = [], nextID: Int64 = 1) {
         for incident in open where incident.isOpen { self.open[incident.pair] = incident }
         for incident in lastResolved where !incident.isOpen {
@@ -169,12 +198,16 @@ public struct IncidentBook: Sendable {
             if only?.contains(.memory) != false { tickNow += elapsed }
             if only == nil || only?.contains(.memory) == false { coveredNow += elapsed }
         }
+        for (pair, mark) in resolvedAtCovered where clock(pair) - mark > rules.cooldownSeconds {
+            resolvedAtCovered[pair] = nil
+        }
         var out = IncidentStep()
         var touched = Set<PairKey>()
         for finding in evaluation.findings {
             if let only, !only.contains(finding.rule) { continue }
             let pair = finding.pair
             touched.insert(pair)
+            defer { resolvedAtCovered[pair] = nil }
             var incident: Incident
             if let existing = open[pair] {
                 incident = existing
@@ -275,7 +308,8 @@ public struct IncidentBook: Sendable {
 
     /// Cooldown on the sampled path is covered time since the resolve. The wall path keeps the clock.
     private func withinCooldown(now: Double, resolved: Double, pair: PairKey, rules: RuleConfig, sampled: Bool) -> Bool {
-        if sampled, let mark = resolvedAtCovered[pair] {
+        if sampled {
+            guard let mark = resolvedAtCovered[pair] else { return false }
             return clock(pair) - mark <= rules.cooldownSeconds
         }
         return now - resolved <= rules.cooldownSeconds

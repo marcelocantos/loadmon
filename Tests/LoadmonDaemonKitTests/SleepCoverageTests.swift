@@ -463,3 +463,42 @@ func sparseLevelsStillRevealGrowth(cadence: Int) throws {
     for _ in 0..<(360 / cadence) { rig.tick(mono: step, wall: step, bytes: small) }
     #expect(rig.daemon.detector.live(growth.id)?.state == .resolved)
 }
+
+@Test func restartFreezesTheClearAndCooldownAtTheirSampledAges() throws {
+    let rig = try machine(#", "rules": {"clear_after_seconds": 300, "cooldown_seconds": 120}"#)
+    defer { rig.close() }
+    let high = ProcessInfo.processInfo.physicalMemory
+    rig.boot(bytes: high)
+    rig.minute(bytes: high)
+    let id = try #require(rig.incidents(.memory).first).id
+    for _ in 0..<5 { rig.minute(bytes: small) }
+    rig.adjustWall(3600)
+    try rig.restart()
+    rig.tick(mono: 59, wall: 59, bytes: small)
+    #expect(rig.daemon.detector.live(id)?.state == .open)
+    rig.tick(mono: 1, wall: 1, bytes: small)
+    #expect(rig.daemon.detector.live(id)?.state == .resolved)
+    rig.minute(bytes: small)
+    rig.adjustWall(3600)
+    try rig.restart()
+    rig.minute(bytes: high)
+    #expect(rig.incidents(.memory).first?.id == id)
+}
+@Test func cooldownExpiryUsesOnlyObservedTimeAcrossRestarts() throws {
+    for age in [120, 121] {
+        let rig = try machine(#", "rules": {"clear_after_seconds": 60, "cooldown_seconds": 120}"#)
+        defer { rig.close() }
+        let high = ProcessInfo.processInfo.physicalMemory
+        rig.boot(bytes: high)
+        rig.minute(bytes: high)
+        let id = try #require(rig.incidents(.memory).first).id
+        rig.minute(bytes: small)
+        rig.minute(bytes: small)
+        rig.minute(bytes: small)
+        rig.adjustWall(7200)
+        try rig.restart()
+        rig.tick(mono: Double(age - 60), wall: Double(age - 60), bytes: high)
+        let again = try #require(rig.incidents(.memory).first)
+        #expect((again.id == id) == (age <= 120))
+    }
+}

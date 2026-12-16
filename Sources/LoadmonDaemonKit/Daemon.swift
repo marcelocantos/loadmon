@@ -321,17 +321,23 @@ public final class Daemon: @unchecked Sendable {
             },
             locationAlerts: { locations.alerts() },
             t3: t3,
-            persist: { incidents, events in
-                guard !incidents.isEmpty || !events.isEmpty else { return }
+            persistTimed: { incidents, events, timing in
                 dbQueue.async {
                     do {
-                        try database.saveIncidents(incidents, events: events)
+                        try database.saveIncidents(incidents, events: events, timing: timing)
                     } catch {
                         fputs("loadmon: incidents: \(error)\n", stderr)
                     }
                 }
             }
         )
+        if let saved = database.meta("incident_timing") {
+            do {
+                detector.restoreTiming(try JSONDecoder().decode(Detector.Timing.self, from: Data(saved.utf8)))
+            } catch {
+                fputs("loadmon: cannot restore incident timers: \(error)\n", stderr)
+            }
+        }
         published = DaemonSnapshot(
             started: now,
             installed: Daemon.installTime(),
@@ -811,15 +817,15 @@ public final class Daemon: @unchecked Sendable {
         } else {
             boundary = now
         }
-        let wall = reading.mono > prior.mono ? reading.mono &- prior.mono : 0
-        guard wall >= 200_000_000 else { return }
-        let seconds = Double(wall) / 1e9
+        let awakeNs = reading.mono > prior.mono ? reading.mono &- prior.mono : 0
+        guard awakeNs >= 200_000_000 else { return }
+        let seconds = Double(awakeNs) / 1e9
         // The process reads run on their own thread, outside the ledger lock, and a tick waits
         // for them only so long (🎯T31). While they are blocked the system is still sampled.
         let listing = listProcesses(now: now, source: source)
         if case .failed = listing { return }
         let ledgerStart = ledgerMono ?? prior.mono
-        let ledgerSeconds = Double(reading.mono > ledgerStart ? reading.mono &- ledgerStart : wall) / 1e9
+        let ledgerSeconds = Double(reading.mono > ledgerStart ? reading.mono &- ledgerStart : awakeNs) / 1e9
 
         var cpu = 0.0
         var cpuMeasured = false
@@ -846,7 +852,7 @@ public final class Daemon: @unchecked Sendable {
         if reading.diskDevice == prior.diskDevice, !reading.diskDevice.isEmpty,
            reading.diskReadTime >= prior.diskReadTime, reading.diskWriteTime >= prior.diskWriteTime {
             let service = (reading.diskReadTime - prior.diskReadTime) + (reading.diskWriteTime - prior.diskWriteTime)
-            diskIO = clamp(100 * Double(service) / Double(wall))
+            diskIO = clamp(100 * Double(service) / Double(awakeNs))
             diskBytes = Ledger.rise(reading.diskReadBytes, from: prior.diskReadBytes)
                 &+ Ledger.rise(reading.diskWriteBytes, from: prior.diskWriteBytes)
         }
@@ -903,7 +909,7 @@ public final class Daemon: @unchecked Sendable {
             netBytes: UInt64(netBytes),
             diskBytes: diskBytes,
             externalDiskIO: Self.externalDiskIO(current: reading.externalDiskServiceTime,
-                                                previous: prior.externalDiskServiceTime, wall: wall),
+                                                previous: prior.externalDiskServiceTime, wall: awakeNs),
             internalDiskUsed: occupancy.internalPercent,
             externalDiskUsed: occupancy.externalPercent,
             diskMeasured: volume != nil
@@ -967,7 +973,12 @@ public final class Daemon: @unchecked Sendable {
                 MemoryProcess(workload: process.workload, pid: process.id.pid, name: process.name,
                               memBytes: process.usage.memBytes, cwd: process.cwd, id: process.id.key.text)
             }
-            detector.observeMemory(snapshots, unread: result.unread, awake: seconds)
+            // Compare readings from this run, never a persisted calendar date from
+            // before a restart. The raw clocks are read separately, so tolerate skew.
+            let slept = reading.continuous.flatMap { end in
+                prior.continuous.map { start in end - start > awakeNs + 1_000_000_000 }
+            }
+            detector.observeMemory(snapshots, unread: result.unread, awake: seconds, slept: slept)
         }
         foldIfDue(now: boundary, labelOffset: (now - boundary).rounded())
     }

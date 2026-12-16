@@ -20,7 +20,33 @@ public final class Detector: @unchecked Sendable {
     private let ncpu: Int
     private let ramBytes: UInt64
     private let hints: SentinelEvents
-    private let persist: ([Incident], [IncidentEvent]) -> Void
+    private let persist: ([Incident], [IncidentEvent], Timing) -> Void
+
+    /// Durations and their common origin travel with the incident transaction.
+    public struct Timing: Codable, Sendable {
+        let book: IncidentBook.Progress
+        let covered: Double
+        let levelSince: Double?
+        let idle: [String: Double]
+        let gone: [String: Double]
+        let tickSettle: Double
+        let foldSettle: Double
+    }
+
+    private var timing: Timing {
+        Timing(book: book.progress, covered: coveredNow, levelSince: levelSince,
+               idle: idleCovered, gone: goneCovered, tickSettle: tickSettleRemaining, foldSettle: settleRemaining)
+    }
+
+    func restoreTiming(_ timing: Timing) {
+        book.restore(timing.book)
+        coveredNow = timing.covered
+        levelSince = timing.levelSince
+        idleCovered = timing.idle
+        goneCovered = timing.gone
+        tickSettleRemaining = timing.tickSettle
+        settleRemaining = timing.foldSettle
+    }
     private let lock = NSLock()
     /// Driver state for `t3` workloads, from T3's own state database (🎯T31).
     private let t3: T3Store
@@ -133,7 +159,8 @@ public final class Detector: @unchecked Sendable {
                 persistRuns: @escaping ([ProjectRun]) -> Void = { _ in },
                 locationAlerts: @escaping @Sendable () -> [RetainedAlert] = { [] },
                 t3: T3Store? = nil,
-                persist: @escaping ([Incident], [IncidentEvent]) -> Void) {
+                persistTimed: (([Incident], [IncidentEvent], Timing) -> Void)? = nil,
+                persist: @escaping ([Incident], [IncidentEvent]) -> Void = { _, _ in }) {
         self.t3 = t3 ?? T3Store(directory: configFile.config.t3State)
         self.configFile = configFile
         self.development = development
@@ -141,7 +168,7 @@ public final class Detector: @unchecked Sendable {
         self.ncpu = ncpu
         self.ramBytes = ramBytes
         self.tickSeconds = tickSeconds
-        self.persist = persist
+        self.persist = persistTimed ?? { rows, events, _ in persist(rows, events) }
         hints = SentinelEvents(home: home)
         book = IncidentBook(open: stored.open, lastResolved: stored.lastResolved, nextID: stored.nextID)
         self.resolver = resolver ?? ProjectResolver(home: home)
@@ -216,7 +243,7 @@ public final class Detector: @unchecked Sendable {
     /// `awake` is how long the monotonic clock moved since the previous reading. Wall time
     /// beyond that is sleep. Callers that do not know the monotonic clock leave it nil, and the
     /// sample gap stays the wall-clock one.
-    public func observeMemory(_ processes: [MemoryProcess], unread: Set<String> = [], awake: Double? = nil) {
+    public func observeMemory(_ processes: [MemoryProcess], unread: Set<String> = [], awake: Double? = nil, slept: Bool? = nil) {
         let config = configFile.config
         lock.lock()
         guard let now = samples.last?.ts else {
@@ -228,8 +255,9 @@ public final class Detector: @unchecked Sendable {
         // Sleep is wall time the monotonic clock did not cover. A late tick was awake for the
         // whole span, so it is not a gap. Without that clock, a long wall jump still is.
         let asleep = awake.map { max(0, wallDelta - $0) }
-        let sampleGap = asleep.map { $0 > 1 } ?? (wallDelta > Detector.foldGapFactor * Double(config.foldSeconds))
+        let sampleGap = slept ?? asleep.map { $0 > 1 } ?? (wallDelta > Detector.foldGapFactor * Double(config.foldSeconds))
         if sampleGap {
+            folds.removeAll(keepingCapacity: true)
             tickSettleRemaining = Detector.clearSettleSeconds
             settleRemaining = Detector.clearSettleSeconds
         }
@@ -244,6 +272,7 @@ public final class Detector: @unchecked Sendable {
         evaluation.clears = evaluation.clears.filter { !unread.contains($0.workload ?? "") }
         var only: Set<RuleName> = [.memory]
         if outcome.finding != nil { only.insert(.unattributed) }
+        let hadCooldown = book.hasCooldown
         var step = book.step(now: now + labelOffset, evaluation: evaluation, live: Set(processes.map(\.workload)).union(unread),
                              rules: config.rules, only: only, sampled: accept ? tickCovered : 0,
                              acceptClears: accept, covered: tickCovered)
@@ -260,9 +289,13 @@ public final class Detector: @unchecked Sendable {
             }
         }
         let senPath = config.senPath
+        let checkpoint = timing
         lock.unlock()
+        if !step.changed.isEmpty || !checkpoint.book.clearing.isEmpty || hadCooldown
+            || !accept || sampleGap {
+            persist(step.changed, step.events, checkpoint)
+        }
         guard !step.changed.isEmpty else { return }
-        persist(step.changed, step.events)
         hints.send(SentinelHint.hints(for: step.events), senPath: senPath)
     }
 
@@ -354,6 +387,9 @@ public final class Detector: @unchecked Sendable {
                 if goneCovered[key] == nil { goneCovered[key] = coveredNow }
                 idleCovered[key] = nil
                 drivers[key] = .gone(since: goneCovered[key] ?? coveredNow)
+            case .unknown:
+                // A restart has no driver verdict until the first successful poll.
+                continue
             default:
                 idleCovered[key] = nil
                 goneCovered[key] = nil
@@ -464,9 +500,10 @@ public final class Detector: @unchecked Sendable {
         let toPoll = pollCandidates(now: now)
         let worseCall = diskWorse
         let walk = assignWalks(profileStep.measure)
+        let checkpoint = timing
         lock.unlock()
 
-        persist(step.changed, step.events)
+        persist(step.changed, step.events, checkpoint)
         hints.send(SentinelHint.hints(for: step.events) + toSentinel, senPath: config.senPath)
         if let worse { worseCall?(worse) }
         if !profileStep.completed.isEmpty { persistRuns(profileStep.completed) }
