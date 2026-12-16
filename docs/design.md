@@ -923,7 +923,7 @@ shorter than the window, still does not count (🎯T25).
 
 | Rule | Fires for a workload when | Clears when | Severity |
 |---|---|---|---|
-| `orphan` | driver state has been `idle` or `gone` for 10 minutes, and the workload averaged at least 0.25 cores over those 10 minutes or holds at least 2 GiB | the load half of the condition is false (driver activity alone does not clear it) | warn |
+| `orphan` | driver state has been `idle` or `gone` for 10 minutes, and the workload averaged at least 0.25 cores over those 10 minutes or holds at least 2 GiB. Below that line and at or above `floor_cores` or `floor_gib`, only after `persist_seconds` | the load is under the floor | warn |
 | `cpu_contention` | CPU state is `busy`, and the workload used at least 50% of all CPU consumed on the host over the same 5 minutes | condition false | warn |
 | `cpu_runaway` | the workload averaged at least 2 cores in every one of the last 120 minutes | condition false | warn |
 | `mem_pressure` | memory state is `warn` or `critical`, and the workload has the largest footprint and holds at least 10% of `ram` | condition false | warn, or critical when memory is critical |
@@ -1965,7 +1965,7 @@ good configuration and is reported on `/health` as `config=bad`.
     "disk_critical_gib": 25,
     "disk": {"low_hours_to_full": 24, "critical_hours_to_full": 3, "downgrade_after_seconds": 1800},
     "disk_burst": {"seconds": 300, "min_gib": 30, "sustain_seconds": 0, "projected_min_gib": 0},
-    "orphan": {"idle_seconds": 600, "min_cores": 0.25, "min_gib": 2},
+    "orphan": {"idle_seconds": 600, "min_cores": 0.25, "min_gib": 2, "floor_cores": 0.25, "floor_gib": 2, "persist_seconds": 0},
     "cpu_contention": {"share": 0.5},
     "cpu_runaway": {"cores": 2, "seconds": 7200},
     "mem_pressure": {"min_ram_share": 0.10},

@@ -49,6 +49,12 @@ public struct RuleConfig: Equatable, Sendable {
     public var orphanIdleSeconds: Double = 600
     public var orphanMinCores: Double = 0.25
     public var orphanMinGiB: Double = 2
+    /// Below `min_cores` and `min_gib`, but at or above these, an orphan is raised only after
+    /// `orphanPersistSeconds` (🎯T92). Defaults equal the minimums, so the band is empty.
+    public var orphanFloorCores: Double = 0.25
+    public var orphanFloorGiB: Double = 2
+    /// Zero: the lower band never fires. The immediate line is unchanged.
+    public var orphanPersistSeconds: Double = 0
     public var contentionShare: Double = 0.5
     public var runawayCores: Double = 2
     public var runawaySeconds: Double = 7200
@@ -220,6 +226,11 @@ public struct DaemonConfig: Equatable, Sendable {
                 try o.number("idle_seconds", &r.orphanIdleSeconds)
                 try o.number("min_cores", &r.orphanMinCores)
                 try o.number("min_gib", &r.orphanMinGiB)
+                if let floor = try o.optionalNumber("floor_cores") { r.orphanFloorCores = floor }
+                else { r.orphanFloorCores = r.orphanMinCores }
+                if let floor = try o.optionalNumber("floor_gib") { r.orphanFloorGiB = floor }
+                else { r.orphanFloorGiB = r.orphanMinGiB }
+                try o.number("persist_seconds", &r.orphanPersistSeconds)
             }
             if let o = try rules.object("cpu_contention") { try o.number("share", &r.contentionShare) }
             if let o = try rules.object("cpu_runaway") {

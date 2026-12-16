@@ -709,15 +709,15 @@ public enum Rules {
             if case let .observed(ns) = sum(key, idleFolds, r.orphanIdleSeconds, \.cpuNs),
                let mem = latest.flatMap({ memSample(key, $0) }) {
                 let idleCores = Double(ns) / 1e9 / r.orphanIdleSeconds
-                let orphanLoad = idleCores >= r.orphanMinCores || Double(mem) >= r.orphanMinGiB * gib
-                if orphanLoad {
+                let idleFor = input.drivers[key]?.since.map { DurationClock.elapsed(now: now, since: $0) } ?? 0
+                let orphan = OrphanRule.judge(cores: idleCores, memBytes: Double(mem), idleSeconds: idleFor, rules: r)
+                if orphan.loaded {
                     loaded.insert(key)
                     holds.insert(orphanPair)
                 } else {
                     clears.insert(orphanPair)
                 }
-                if orphanLoad, let driver = input.drivers[key], let since = driver.since, now - since >= r.orphanIdleSeconds {
-                    let idleFor = now - since
+                if orphan.fire, let driver = input.drivers[key] {
                     let what = driver.name == "gone" ? "The agent that started this workload has exited" : "The thread has been idle for \(Format.duration(idleFor))"
                     emit(Finding(
                         workload: key, rule: .orphan, severity: .warn,
