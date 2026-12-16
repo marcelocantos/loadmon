@@ -23,7 +23,7 @@ import Testing
         return HomeDevice(name: name, addresses: addresses, isNew: n == 3)
     }
     var report = HomeNetwork(sampled: now, devices: [
-        device("Avery’s phone", 9, "a", "5 GHz", "866", count: 15),
+        device(String(repeating: "Long phone name ", count: 8), 9, "a", "5 GHz", "866", count: 15),
         device("Kitchen speaker", 7, "b", "2.4 GHz", "72"),
         device("Studio Mac", 12, "a", "Wired", "1000"),
         device("Tablet", 3, "c", "6 GHz", "1200"),

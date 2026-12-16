@@ -7,6 +7,16 @@ import LoadmonKit
 @testable import LoadmonDaemonKit
 import Testing
 
+func testEnrollment() throws -> Data {
+    try JSONEncoder().encode(RouterEnrollment(host: "10.0.0.1", pin: Data([1])))
+}
+
+extension NetworkMonitor {
+    func poll(open: () throws -> Orbi?) async {
+        await poll(gateway: { "10.0.0.1" }, observe: { _ in Data([1]) }) { _ in try open() }
+    }
+}
+
 private func response(_ body: String, code: String = "000") -> RouterResponse {
     RouterResponse(status: 200, cookie: "sample=abc; Path=/; Secure", body: Data("""
         <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>
@@ -98,7 +108,7 @@ private final class StandIn: RouterVault {
     await #expect(throws: RouterProblem.waiting) { try await attempt(540) }
     try RouterWitness.record(host: host, digest: digest, at: 600, in: directory)
     await #expect(throws: RouterProblem.changed) { try await attempt(600, current: Data([2])) }
-    await #expect(throws: RouterProblem.changed) { try await attempt(600, gateway: "10.0.0.2") }
+    await #expect(throws: RouterProblem.gateway) { try await attempt(600, gateway: "10.0.0.2") }
     #expect(vault.value == nil)
     try await attempt(600)
     #expect(vault.value?.password == secret)
@@ -124,7 +134,81 @@ private final class StandIn: RouterVault {
     #expect(!sent)
 }
 
+@Test func routerAwayAndHomeUsesSameEnrollment() async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    try testEnrollment().write(to: dir.appendingPathComponent(RouterSetup.marker))
+    let monitor = NetworkMonitor(directory: dir.path)
+    var observations = 0, sent = 0, opened = 0
+    func visit(_ host: String, _ pin: UInt8) async {
+        await monitor.poll(gateway: { host }, observe: { _ in
+            observations += 1
+            return Data([pin])
+        }) { enrollment in
+            opened += 1
+            return try Orbi(host: enrollment.host, credential: { "fixture" }) { _ in
+                sent += 1
+                return list("")
+            }
+        }
+    }
+    await visit("10.0.0.2", 2)
+    #expect(monitor.snapshot(now: 0).problem == "Not on the home network")
+    #expect(observations == 0 && opened == 0)
+    await visit("10.0.0.1", 1)
+    #expect(sent == 2)
+    await visit("10.0.0.2", 1)
+    #expect(monitor.snapshot(now: 0).problem == RouterProblem.gateway.rawValue)
+    #expect(sent == 2 && observations == 1)
+    await visit("10.0.0.1", 2)
+    #expect(monitor.snapshot(now: 0).problem == RouterProblem.changed.rawValue)
+    #expect(sent == 2)
+    await visit("10.0.0.1", 1)
+    #expect(monitor.snapshot(now: Date().timeIntervalSince1970).problem == nil)
+    #expect(opened == 1 && sent == 3)
+    // Route changed between the observation and the actual request.
+    let request = URLRequest(url: try Orbi.endpoint("10.0.0.1"))
+    #expect(throws: RouterProblem.gateway) {
+        try RouterTLS.checkRoute(request, host: "10.0.0.1", gateway: "10.0.0.2")
+    }
+}
+
+@Test func routerPollRecoversAfterRestoringCertificateAndHistory() async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let file = dir.appendingPathComponent("network-history.json")
+    let enrollment = RouterEnrollment(host: "10.0.0.1", pin: Data([1]))
+    try JSONEncoder().encode(enrollment).write(to: dir.appendingPathComponent(RouterSetup.marker))
+    var changed = false
+    let reader = try Orbi(host: enrollment.host, credential: { "fixture" }) { _ in
+        if changed { throw RouterProblem.changed }
+        return list("")
+    }
+    let monitor = NetworkMonitor(directory: dir.path)
+    await monitor.poll { reader }
+    changed = true
+    await monitor.poll { reader }
+    #expect(monitor.snapshot(now: 0).problem == RouterProblem.changed.rawValue)
+    changed = false
+    await monitor.poll { reader }
+    #expect(monitor.snapshot(now: Date().timeIntervalSince1970).problem == nil)
+
+    try Data("broken".utf8).write(to: file)
+    let repaired = NetworkMonitor(directory: dir.path)
+    await repaired.poll { Issue.record("must not overwrite damaged history"); return nil }
+    #expect(repaired.snapshot(now: 0).problem == RouterProblem.storage.rawValue)
+    #expect(try Data(contentsOf: file) == Data("broken".utf8))
+    try JSONEncoder().encode(NetworkHistory()).write(to: file)
+    await repaired.poll { reader }
+    #expect(repaired.snapshot(now: Date().timeIntervalSince1970).problem == nil)
+}
+
 @Test func reviewH3BoundsAndLiteralText() throws {
+    let literal = try list("<Device><MAC>02:00:00:00:00:01</MAC><Name>A &lt; B &lt;b&gt;C&lt;/b&gt;</Name></Device>")
+        .parse(.devices)
+    #expect(literal.first?.name == "A < B C")
     let long = String(repeating: "x", count: 180)
     let result = try list("""
         <Device><MAC>02:00:00:00:00:01</MAC><Name> A \n   B\u{202e} \(long)</Name>
@@ -149,7 +233,7 @@ private final class StandIn: RouterVault {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
     defer { try? FileManager.default.removeItem(at: dir) }
-    try Data([1]).write(to: dir.appendingPathComponent(RouterSetup.marker))
+    try testEnrollment().write(to: dir.appendingPathComponent(RouterSetup.marker))
     var count = 0
     let client = try Orbi(host: "10.0.0.1", credential: { "sample" }) { _ in
         count += 1

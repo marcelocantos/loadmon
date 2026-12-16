@@ -15,58 +15,64 @@ public final class NetworkMonitor {
 
     public init(directory: String) {
         self.directory = URL(fileURLWithPath: directory)
-        do {
-            history = try JSONDecoder().decode(NetworkHistory.self, from: Data(contentsOf: file))
-        } catch CocoaError.fileReadNoSuchFile {
-            // First use.
-        } catch {
-            problem = RouterProblem.storage.rawValue
-            canWrite = false
-        }
+        do { try restoreHistory() }
+        catch { problem = RouterProblem.storage.rawValue }
     }
 
-    private var canWrite = true
+    private var historyLoaded = false
     private var generation: Data?
     private var reader: Orbi?
     private var refused = false
 
+    // A failed read must never be followed by overwriting a recoverable history.
+    private func restoreHistory() throws {
+        do {
+            let saved = try JSONDecoder().decode(NetworkHistory.self, from: Data(contentsOf: file))
+            lock.withLock { history = saved }
+        } catch CocoaError.fileReadNoSuchFile {
+            // First use.
+        }
+        historyLoaded = true
+    }
+
     public func start() {
-        guard canWrite else { return }
         Task.detached(priority: .utility) { [self] in
             while !Task.isCancelled {
                 let next = ContinuousClock.now + .seconds(HomeNetwork.interval)
-                do {
-                    let host = try RouterSetup.gateway()
-                    let digest = try await RouterTLS.observe(host)
-                    try RouterWitness.record(host: host, digest: digest, at: Date().timeIntervalSince1970, in: directory)
-                    await poll {
-                        let data = try Data(contentsOf: self.directory.appendingPathComponent(RouterSetup.marker))
-                        let enrollment = try JSONDecoder().decode(RouterEnrollment.self, from: data)
-                        guard enrollment.host == host && enrollment.pin == digest else { throw RouterProblem.changed }
-                        return try RouterSetup.reader(directory: self.directory, enrollment: enrollment)
-                    }
-                } catch {
-                    lock.withLock { problem = (error as? RouterProblem ?? .storage).rawValue }
+                await poll(gateway: RouterSetup.gateway, observe: RouterTLS.observe) { enrollment in
+                    try RouterSetup.reader(directory: directory, enrollment: enrollment)
                 }
                 do { try await Task.sleep(until: next, clock: .continuous) } catch { return }
             }
         }
     }
 
-    func poll(open: () throws -> Orbi?) async {
-        guard canWrite else { return }
+    func poll(gateway: () throws -> String, observe: (String) async throws -> Data,
+              open: (RouterEnrollment) throws -> Orbi?) async {
         do {
-            let marker = try Data(contentsOf: directory.appendingPathComponent(RouterSetup.marker))
+            if !historyLoaded { try restoreHistory() }
+            let marker: Data?
+            do { marker = try Data(contentsOf: directory.appendingPathComponent(RouterSetup.marker)) }
+            catch CocoaError.fileReadNoSuchFile { marker = nil }
             if generation != marker {
-                reader = try open()
+                reader = nil
                 generation = marker
                 refused = false
             }
-            guard !refused else { return }
-            guard let reader else {
+            let enrollment = try marker.map { try JSONDecoder().decode(RouterEnrollment.self, from: $0) }
+            // Check the route before observing, even with a cached session.
+            let host = try gateway()
+            if let enrollment, enrollment.host != host { throw RouterProblem.gateway }
+            let digest = try await observe(host)
+            try RouterWitness.record(host: host, digest: digest, at: Date().timeIntervalSince1970, in: directory)
+            guard let enrollment else {
                 lock.withLock { problem = HomeNetwork.signedOut.problem }
                 return
             }
+            guard enrollment.pin == digest else { throw RouterProblem.changed }
+            guard !refused else { throw RouterProblem.refused }
+            if reader == nil { reader = try open(enrollment) }
+            guard let reader else { throw RouterProblem.credentials }
             let devices = try await reader.devices()
             let current = lock.withLock { history }
             let choices = try NetworkChoices.read(in: directory)
@@ -77,14 +83,10 @@ public final class NetworkMonitor {
                 history = next
                 problem = nil
             }
-        } catch CocoaError.fileReadNoSuchFile {
-            generation = nil
-            reader = nil
-            lock.withLock { problem = HomeNetwork.signedOut.problem }
         } catch {
             let failure = error as? RouterProblem ?? (error is URLError ? .unreachable : .storage)
             // A rejected password should never become a minute-by-minute login attempt.
-            refused = failure == .refused || failure == .changed
+            if failure == .refused { refused = true }
             lock.withLock { problem = failure.rawValue }
         }
     }

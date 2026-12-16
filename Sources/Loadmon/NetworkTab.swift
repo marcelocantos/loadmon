@@ -127,13 +127,13 @@ struct NetworkList: View {
                     HStack {
                         Text(verbatim: device.name).fontWeight(.semibold).lineLimit(2)
                         if device.isNew {
-                            Text("NEW").font(.caption2.bold()).foregroundStyle(Color.accentColor)
+                            Text("NEW").fixedSize().font(.caption2.bold()).foregroundStyle(Color.accentColor)
                         }
                         if device.addressCount > 1 {
-                            Text("\(device.addressCount) addresses").font(.caption).foregroundStyle(.secondary)
+                            Text("\(device.addressCount) addresses").fixedSize().font(.caption).foregroundStyle(.secondary)
                         }
                         if device.newAddress {
-                            Text("New address today").font(.caption.bold()).foregroundStyle(Color.accentColor)
+                            Text("New address today").fixedSize().font(.caption.bold()).foregroundStyle(Color.accentColor)
                         }
                     }
                     Text(verbatim: description(address.latest)).lineLimit(2).foregroundStyle(.secondary).font(.callout)

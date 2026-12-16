@@ -99,7 +99,7 @@ import Testing
     let monitor = NetworkMonitor(directory: directory.path)
     await monitor.poll { Issue.record("signed out should not open the vault"); return nil }
     #expect(monitor.snapshot(now: 0).problem == HomeNetwork.signedOut.problem)
-    try Data("first".utf8).write(to: directory.appendingPathComponent(RouterSetup.marker))
+    try testEnrollment().write(to: directory.appendingPathComponent(RouterSetup.marker))
     var calls = 0
     let reader = try Orbi(host: "10.0.0.1", credential: { "sample" }) { _ in
         calls += 1
@@ -134,7 +134,7 @@ import Testing
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
     defer { try? FileManager.default.removeItem(at: directory) }
     let marker = directory.appendingPathComponent(RouterSetup.marker)
-    try Data([1]).write(to: marker)
+    try testEnrollment().write(to: marker)
     let monitor = NetworkMonitor(directory: directory.path)
     var attempts = 0
     let rejected = try Orbi(host: "10.0.0.1", credential: { "dummy" }) { _ in
@@ -143,9 +143,12 @@ import Testing
     }
     await monitor.poll { rejected }
     await monitor.poll { rejected }
+    await monitor.poll(gateway: { "10.0.0.2" }, observe: { _ in Data([1]) }) { _ in rejected }
+    #expect(monitor.snapshot(now: 0).problem == RouterProblem.gateway.rawValue)
+    await monitor.poll { rejected }
     #expect(attempts == 1)
     #expect(monitor.snapshot(now: 0).problem == RouterProblem.refused.rawValue)
-    try Data([2]).write(to: marker)
+    try testEnrollment().write(to: marker)
     await monitor.poll { try Orbi(host: "10.0.0.1", credential: { "new" }) { _ in
         attempts += 1
         return RouterResponse(status: 401, cookie: nil, body: Data())
@@ -172,7 +175,10 @@ private func handsets(_ name: String, count: Int = 3) -> [LoadmonKit.Attachment]
 }
 
 @Test func reviewH5GenericNamesAndOwnerJoins() throws {
-    for name in ["My iPhone", "Apple Watch", "TV", "Guest", "Z", "Samsung Galaxy S26"] {
+    for name in ["My iPhone", "Apple Watch", "TV", "Guest", "Z", "Samsung Galaxy S26",
+                 "Chromecast", "Google Nest Hub", "Kindle", "Echo Dot", "Fire TV Stick", "Roku",
+                 "HomePod", "AirPods", "Nintendo Switch", "PlayStation", "Xbox", "Surface Pro",
+                 "MacBookPro", "iMac", "Chromebook", "Galaxy Tab", "OnePlus", "Sonos", "AppleTV"] {
         var history = NetworkHistory()
         for (i, row) in handsets(name).enumerated() { history.observe([row], at: Double(i)) }
         #expect(history.view(choices: NetworkChoices(), now: 5).devices.count == 3)

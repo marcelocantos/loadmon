@@ -124,7 +124,11 @@ struct NetworkHistory: Codable {
         "my", "the", "new", "old", "home", "guest", "family", "smart", "pro", "max", "ultra", "plus", "mini",
         "apple", "android", "phone", "iphone", "ipad", "galaxy", "samsung", "pixel", "google", "macbook",
         "mac", "tv", "tablet", "laptop", "desktop", "computer", "watch", "unknown", "device", "default",
-        "localhost", "speaker", "wifi", "wireless", "camera", "printer", "fold", "air", "windows", "amazon"
+        "localhost", "speaker", "wifi", "wireless", "camera", "printer", "fold", "air", "windows", "amazon",
+        "chromecast", "nest", "hub", "kindle", "echo", "dot", "fire", "stick", "roku", "homepod", "airpods",
+        "nintendo", "switch", "playstation", "xbox", "surface", "macbookpro", "macbookair", "imac", "chromebook",
+        "tab", "oneplus", "sonos", "appletv", "applewatch", "androidtv", "playstation5", "ps5", "firetv",
+        "fitbit", "garmin", "huawei", "xiaomi", "redmi", "oppo", "motorola", "lenovo", "dell", "asus", "hp"
     ]
 
     private func canJoin(_ rows: [Record], name: String) -> Bool {

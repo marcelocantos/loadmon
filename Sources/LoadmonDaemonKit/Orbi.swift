@@ -13,7 +13,7 @@ enum RouterProblem: String, Error {
     case changed = "Router certificate changed. Verify the router before reconnecting."
     case invalid = "Unexpected response from the router"
     case credentials = "Router login unavailable. Check the Developer ID signature, unlocked login keychain and password pipe."
-    case gateway = "No private IPv4 router on this connection"
+    case gateway = "Not on the home network"
     case waiting = "Router certificate not ready. Stay on the home network for ten minutes before signing in."
     case challenge = "Router requested an unsupported authentication method"
     case throttled = "Router sign-in paused after recent attempts"
@@ -112,12 +112,15 @@ private extension XMLNode {
         let limit = name == "Name" ? 128 : 64
         var value = ""
         var space = false
-        var inTag = false
+        let scalars = (child(name)?.stringValue ?? "").unicodeScalars
+        var index = scalars.startIndex
         // Bound scalars, too: a single grapheme can contain arbitrarily many marks.
-        for scalar in (child(name)?.stringValue ?? "").unicodeScalars {
-            if scalar == "<" { inTag = true }
-            if inTag {
-                if scalar == ">" { inTag = false }
+        while index < scalars.endIndex {
+            let scalar = scalars[index]
+            scalars.formIndex(after: &index)
+            if scalar == "<", let end = scalars[index...].firstIndex(where: { $0 == "<" || $0 == ">" }),
+               scalars[end] == ">" {
+                index = scalars.index(after: end)
                 continue
             }
             if scalar.properties.isWhitespace { space = !value.isEmpty; continue }
@@ -225,10 +228,14 @@ final class RouterTLS: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         throw RouterProblem.invalid
     }
 
+    static func checkRoute(_ request: URLRequest, host: String, gateway: String) throws {
+        guard gateway == host, request.url == (try Orbi.endpoint(host)) else { throw RouterProblem.gateway }
+    }
+
     static func pinned(host: String, digest: Data) -> Orbi.Send {
         { request in
-            guard !digest.isEmpty, request.url == (try Orbi.endpoint(host)),
-                  try RouterSetup.gateway() == host else { throw RouterProblem.changed }
+            try checkRoute(request, host: host, gateway: RouterSetup.gateway())
+            guard !digest.isEmpty else { throw RouterProblem.credentials }
             return try await RouterTLS(host: host, expected: digest).run(request)
         }
     }

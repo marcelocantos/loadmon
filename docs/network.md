@@ -47,9 +47,14 @@ The login keychain can stay unlocked when the screen locks. The item has
 no device-only restriction on backup or migration. Another program running
 as you could read it if the keychain is unlocked and you approve its access
 prompt. The hardened runtime helps keep other code out of Loadmon, but the
-item's access list cannot require that runtime. A future build with the same
-signing identity and no hardened runtime could still qualify for access.
-The installer and gate reject a missing runtime flag. The gate signs a copy
+item's access list cannot require that runtime. This leaves a risk from
+any past or future build with the same signing identity and no hardened runtime.
+Earlier releases of loadmon-api are such builds. Someone already running
+code as you could bring an old copy back. Keeping the signing identity
+avoids prompting again for the Mac permissions Loadmon already has.
+
+The installer, release packager and gate reject a missing runtime flag.
+The installer also discards unhardened backups. The gate signs a copy
 of the built daemon ad hoc and verifies its signature and runtime flag.
 It does not exercise the production signing identity or the keychain.
 
@@ -73,7 +78,10 @@ connection. Subsequent requests check the gateway and pin again.
 No system trust setting changes. The enrollment file contains a generation
 identifier, address and digest. Only Keychain holds the password.
 Verify any replacement independently before removing the old Loadmon
-router item in Keychain Access and enrolling again.
+router item in Keychain Access and enrolling again. If the gateway address
+also changed, move router-generation out of the Loadmon data directory
+under Library/Application Support after verification. This returns the
+daemon to signed-out observation for the new gateway.
 
 The daemon reads the password only for a login. Success leaves a cookie
 in memory. The command and daemon share a rolling three-attempt hourly
@@ -82,6 +90,34 @@ attempt for 5, 15, 30 and then 60 minutes. A refusal stops automatic attempts
 for that enrollment in the current daemon. Supply the corrected password
 through the same pipe. Router-specific lockout policies and attempts by
 other clients remain outside Loadmon's control.
+
+After enrollment, a different gateway pauses collection and shows
+“Not on the home network”. Loadmon checks again every minute and resumes
+automatically. A different certificate at the enrolled gateway stops
+authenticated requests until the pinned certificate returns or you
+verify and enroll a replacement. Loadmon never accepts a new pin by itself.
+
+### Rolling back the first deployment
+
+The first install discards the old, unhardened executable. To roll back
+this change from the clean landing checkout, rebuild the previous commit's
+sources with the current hardened installer and signing scripts. The
+subshell restores the checkout on exit. Use the same login account.
+
+```sh
+(
+  set -eu
+  cd ~/work/github.com/marcelocantos/loadmon
+  test -z "$(git status --porcelain -- Sources Tests)"
+  trap 'git restore --source=HEAD --worktree -- Sources Tests' EXIT
+  git restore --source=d4ecb4b --worktree -- Sources Tests
+  timeout 120 make supervise
+  timeout 120 make run
+)
+```
+
+Check `svc status loadmon` and `curl -fsS http://127.0.0.1:18746/health`.
+The running binaries stay on the previous sources until the next install.
 
 ## Reading the list
 

@@ -10,6 +10,7 @@ test:
 	cp "$$(swift build --show-bin-path)/loadmon-api" .build/gate-loadmon-api
 	scripts/sign-runtime.sh .build/gate-loadmon-api --sign - --identifier com.marcelocantos.loadmon-api
 	scripts/check-runtime.sh .build/gate-loadmon-api
+	scripts/test-runtime.sh
 	swift test --skip LoadmonJourneyTests
 	$(MAKE) journey
 
@@ -33,9 +34,13 @@ app: build
 	scripts/sign.sh com.marcelocantos.loadmon .build/Loadmon.app
 
 run: app
-	-pkill -x Loadmon
-	@# LaunchServices refuses to open the app (error -600) while the old one is still exiting.
-	@n=0; while pgrep -x Loadmon >/dev/null && [ $$n -lt 50 ]; do sleep 0.1; n=$$((n + 1)); done
+	@# Quit only the instance from this checkout and wait for LaunchServices to let it reopen.
+	@set -e; app="$$(pwd -P)/.build/Loadmon.app/Contents/MacOS/Loadmon"; \
+	for pid in $$(ps -ax -o pid=,comm= | awk -v app="$$app" '{pid=$$1; sub(/^[[:space:]]*[0-9]+[[:space:]]+/, ""); if ($$0 == app) print pid}'); do \
+		[ "$$(ps -p "$$pid" -o comm=)" = "$$app" ] || continue; \
+		kill -TERM "$$pid"; \
+		n=0; while kill -0 "$$pid" 2>/dev/null && [ $$n -lt 50 ]; do sleep 0.1; n=$$((n + 1)); done; \
+	done
 	open .build/Loadmon.app || { sleep 1; open .build/Loadmon.app; }
 
 # Build the release API and install/restart the com.marcelocantos.loadmon

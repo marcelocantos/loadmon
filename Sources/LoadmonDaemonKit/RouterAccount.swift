@@ -225,8 +225,12 @@ public enum RouterSetup {
                          authenticate: (Data, String, String) async throws -> Void) async throws {
         _ = try Orbi.endpoint(gateway)
         guard let witness = try RouterWitness.read(directory), witness.ready(at: now) else { throw RouterProblem.waiting }
-        guard witness.host == gateway, try await observe(gateway) == witness.digest else { throw RouterProblem.changed }
-        if let old = try vault.load(), old.host != gateway || old.pin != witness.digest { throw RouterProblem.changed }
+        guard witness.host == gateway else { throw RouterProblem.gateway }
+        guard try await observe(gateway) == witness.digest else { throw RouterProblem.changed }
+        if let old = try vault.load() {
+            guard old.host == gateway else { throw RouterProblem.gateway }
+            guard old.pin == witness.digest else { throw RouterProblem.changed }
+        }
         try await authenticate(witness.digest, gateway, password)
         try vault.save(RouterAccount(host: gateway, password: password, pin: witness.digest))
         let enrollment = RouterEnrollment(host: gateway, pin: witness.digest)
@@ -265,7 +269,7 @@ public enum RouterSetup {
     static func reader(directory: URL, enrollment: RouterEnrollment, vault: RouterVault = KeychainVault()) throws -> Orbi {
         try Orbi(host: enrollment.host, credential: {
             guard let account = try vault.load() else { throw RouterProblem.credentials }
-            guard account.host == enrollment.host, account.pin == enrollment.pin else { throw RouterProblem.changed }
+            guard account.host == enrollment.host, account.pin == enrollment.pin else { throw RouterProblem.credentials }
             return account.password
         }, attempts: LoginBudget(directory: directory),
            send: RouterTLS.pinned(host: enrollment.host, digest: enrollment.pin))
