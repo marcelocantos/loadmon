@@ -933,7 +933,7 @@ public final class Database: @unchecked Sendable {
 
     // MARK: Incidents
 
-    private static let incidentColumns = "id, workload, rule, severity, state, opened, resolved, clear_since, evidence"
+    private static let incidentColumns = "id, workload, rule, severity, state, opened, resolved, clear_since, evidence, last_hinted"
 
     /// Only the detector's bounded rolling window. The reporting tables omit small
     /// workloads, round counters and cannot distinguish an unread minute from a zero.
@@ -977,15 +977,17 @@ public final class Database: @unchecked Sendable {
                 try writer.run(
                     """
                     INSERT INTO incident (\(Database.incidentColumns))
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT (id) DO UPDATE SET
                       severity = excluded.severity, state = excluded.state, resolved = excluded.resolved,
-                      clear_since = excluded.clear_since, evidence = excluded.evidence
+                      clear_since = excluded.clear_since, evidence = excluded.evidence,
+                      last_hinted = excluded.last_hinted
                     """,
                     [
                         .integer(i.id), i.workload.map { .text($0) } ?? .null, .text(i.rule.rawValue),
                         .text(i.severity.rawValue), .text(i.state.rawValue), time(i.opened), time(i.resolved),
                         time(i.clearSince), .text(IncidentJSON.text(IncidentJSON.evidence(i))),
+                        i.lastHinted.map { .text(IncidentJSON.lastHintedText($0)) } ?? .null,
                     ]
                 )
             }
@@ -1101,6 +1103,9 @@ public final class Database: @unchecked Sendable {
                                       severity: severity, state: state, opened: Double(row.int(5)), resolved: resolved,
                                       clearSince: clearSince, evidence: stored.evidence) else { return nil }
         incident.processes = stored.processes
+        if !row.isNull(9), let hinted = IncidentJSON.lastHinted(from: row.text(9)) {
+            incident.lastHinted = hinted
+        }
         return incident
     }
 

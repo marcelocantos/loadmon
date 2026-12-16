@@ -8,13 +8,17 @@ import Foundation
 enum Schema {
     static let steps: [String] = [stepOne, stepTwo, stepThree, stepFour, stepFive, stepSix, stepSeven, stepEight, stepNine,
                                   "ALTER TABLE sys_5s ADD COLUMN external_disk_io REAL;", stepEleven, stepTwelve, stepThirteen,
-                                  stepFourteen, stepFifteen, stepSixteen, stepSeventeen, stepEighteen]
+                                  stepFourteen, stepFifteen, stepSixteen, stepSeventeen, stepEighteen, stepNineteen]
 
     /// proc_1m's (proc_id, ts) index took half of the WAL's frames on the live database: every
     /// notable process's minute row lands on its own index page (🎯T5). A process's minute series is
     /// read from the (ts, proc_id) key over the process's own lifetime instead (`procSeries`), and
     /// the prune's check is one list subquery.
     private static let stepEighteen = "DROP INDEX IF EXISTS proc_1m_by_proc;"
+
+    /// Severity and evidence numbers as they stood the last time a hint was sent for the incident
+    /// (🎯T90). Null until the first hint. The API exposes the same JSON as `last_hinted`.
+    private static let stepNineteen = "ALTER TABLE incident ADD COLUMN last_hinted TEXT;"
 
     /// Each new process row updated six indexes, three of them (name, cwd, parent) keyed so that
     /// every insert dirtied pages across a million-row table: 28.7 MiB/h of WAL for 65 inserts a

@@ -310,6 +310,7 @@ public final class Detector: @unchecked Sendable {
             }
         }
         let senPath = config.senPath
+        let outgoing = step.changed.isEmpty ? [] : hintIncidents(&step, distinctReopen: config.hintDistinctReopen)
         let checkpoint = timing
         lock.unlock()
         if !step.changed.isEmpty || !checkpoint.book.clearing.isEmpty || hadCooldown
@@ -317,7 +318,7 @@ public final class Detector: @unchecked Sendable {
             persist(step.changed, step.events, checkpoint, nil)
         }
         guard !step.changed.isEmpty else { return }
-        hints.send(SentinelHint.hints(for: step.events), senPath: senPath)
+        hints.send(outgoing, senPath: senPath)
     }
 
     // Fold, poll and driver() (🎯T58). gone of .some(nil) clears. archived and settled are not inputs.
@@ -454,10 +455,11 @@ public final class Detector: @unchecked Sendable {
             step.changed[index].processes = top
             book.setProcesses(incident.id, top)
         }
+        let outgoing = hintIncidents(&step, distinctReopen: config.hintDistinctReopen)
         let checkpoint = timing
         lock.unlock()
         persist(step.changed, step.events, checkpoint, nil)
-        hints.send(SentinelHint.hints(for: step.events), senPath: config.senPath)
+        hints.send(outgoing, senPath: config.senPath)
     }
 
     /// One fold: evaluate, step the incidents, hint Sentinel about what changed.
@@ -636,6 +638,7 @@ public final class Detector: @unchecked Sendable {
             step.changed[index].processes = rows
             book.setProcesses(incident.id, rows)
         }
+        let outgoing = hintIncidents(&step, distinctReopen: config.hintDistinctReopen)
         let toPoll = pollCandidates(now: now)
         let worseCall = diskWorse
         let walk = assignWalks(profileStep.measure)
@@ -643,11 +646,24 @@ public final class Detector: @unchecked Sendable {
         lock.unlock()
 
         persist(step.changed, step.events, checkpoint, point)
-        hints.send(SentinelHint.hints(for: step.events) + toSentinel, senPath: config.senPath)
+        hints.send(outgoing + toSentinel, senPath: config.senPath)
         if let worse { worseCall?(worse) }
         if !profileStep.completed.isEmpty { persistRuns(profileStep.completed) }
         if let walk { startWalker(walk) }
         for key in toPoll { poll(key) }
+    }
+
+    /// Records `last_hinted` for every incident hint this step sends. Call with `lock` held.
+    private func hintIncidents(_ step: inout IncidentStep, distinctReopen: Bool) -> [SentinelHint] {
+        let incidents = Dictionary(step.changed.map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
+        let decision = HintGate.decide(events: step.events, incidents: incidents, distinctReopen: distinctReopen)
+        for (id, hinted) in decision.lastHinted {
+            book.setLastHinted(id, hinted)
+            if let index = step.changed.firstIndex(where: { $0.id == id }) {
+                step.changed[index].lastHinted = hinted
+            }
+        }
+        return decision.hints
     }
 
     /// Puts the memory finding into a full evaluation, and clears `unattributed` while it fires

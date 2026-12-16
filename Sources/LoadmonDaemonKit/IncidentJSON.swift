@@ -70,6 +70,23 @@ public enum IncidentJSON {
         return out
     }
 
+    static func lastHinted(from text: String) -> LastHinted? {
+        guard let object = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any],
+              let severity = (object["severity"] as? String).flatMap(Severity.init(rawValue:))
+        else { return nil }
+        var numbers: [String: Double] = [:]
+        for (key, value) in object["numbers"] as? [String: Any] ?? [:] {
+            if let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() {
+                numbers[key] = number.doubleValue
+            }
+        }
+        return LastHinted(severity: severity, numbers: numbers, ts: (object["ts"] as? NSNumber)?.doubleValue ?? 0)
+    }
+
+    static func lastHintedText(_ hinted: LastHinted) -> String {
+        text(["severity": hinted.severity.rawValue, "numbers": hinted.numbers, "ts": hinted.ts])
+    }
+
     public static func incident(_ i: Incident, events: [IncidentEvent]?) -> [String: Any] {
         var body: [String: Any] = [
             "id": NSNumber(value: i.id),
@@ -80,6 +97,9 @@ public enum IncidentJSON {
             "opened": i.opened,
             "resolved": i.resolved.map { $0 as Any } ?? NSNull(),
             "evidence": evidence(i),
+            "last_hinted": i.lastHinted.map { hinted -> [String: Any] in
+                ["severity": hinted.severity.rawValue, "numbers": hinted.numbers, "ts": hinted.ts]
+            } ?? NSNull(),
         ]
         if let events {
             body["events"] = events.map { event -> [String: Any] in

@@ -123,6 +123,9 @@ public struct DaemonConfig: Equatable, Sendable {
     /// Where hints to Sentinel go (section 11). Empty: none are sent. A development run
     /// sends none unless its config names one.
     public var senPath = "~/.local/bin/sen"
+    /// When true, a reopen within `cooldown_seconds` is hinted as `incident.reopened`.
+    /// Off, it stays `incident.opened`, so a config with no new keys keeps today's argv.
+    public var hintDistinctReopen = false
     public var profiles = ProfileConfig()
     public var locations = LocationConfig()
     public var executableHistoryRoots: [String] = []
@@ -170,6 +173,9 @@ public struct DaemonConfig: Equatable, Sendable {
         }
         if let path = try reader.string("t3_state") { config.t3State = expandTilde(path, home: home) }
         if let path = try reader.string("sen_path") { config.senPath = expandTilde(path, home: home) }
+        if let hints = try reader.object("hints") {
+            if let distinct = try hints.bool("distinct_reopen") { config.hintDistinctReopen = distinct }
+        }
         if let scope = try reader.object("scope") {
             config.scope.only = try scope.strings("only") ?? []
             config.scope.exempt = try scope.strings("exempt") ?? []
