@@ -79,7 +79,11 @@ struct NetworkList: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if let problem = network.problem {
-                Label(problem, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+                if problem == HomeNetwork.connecting.problem {
+                    Label(problem, systemImage: "wifi").foregroundStyle(.secondary)
+                } else {
+                    Label(problem, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+                }
                 if problem == HomeNetwork.signedOut.problem {
                     Text("On your home network, wait ten minutes, then pipe the password to loadmon-api router login.")
                         .font(.callout).foregroundStyle(.secondary)

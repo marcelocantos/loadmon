@@ -128,21 +128,25 @@ import Testing
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
     defer { try? FileManager.default.removeItem(at: directory) }
     let monitor = NetworkMonitor(directory: directory.path)
+    #expect(monitor.snapshot(now: 0).problem == HomeNetwork.signedOut.problem)
     await monitor.poll { Issue.record("signed out should not open the vault"); return nil }
     #expect(monitor.snapshot(now: 0).problem == HomeNetwork.signedOut.problem)
     try testEnrollment().write(to: directory.appendingPathComponent(RouterSetup.marker))
-    var calls = 0
-    let reader = try Orbi(host: "10.0.0.1", credential: { "sample" }) { _ in
-        calls += 1
-        if calls > 2 { throw RouterProblem.unreachable }
-        let payload = calls == 1 ? "" : """
-            <GetAttachDevice2Response><NewAttachDevice><Device><MAC>02:00:00:00:00:01</MAC>
-            <Name>Sample</Name></Device></NewAttachDevice></GetAttachDevice2Response>
-            """
-        return RouterResponse(status: 200, cookie: "test=abc", body: Data("""
-            <Envelope><Body>\(payload)<ResponseCode>0</ResponseCode></Body></Envelope>
-            """.utf8))
+    func makeReader() throws -> Orbi {
+        var calls = 0
+        return try Orbi(host: "10.0.0.1", credential: { "sample" }) { _ in
+            calls += 1
+            if calls > 2 { throw RouterProblem.unreachable }
+            let payload = calls == 1 ? "" : """
+                <GetAttachDevice2Response><NewAttachDevice><Device><MAC>02:00:00:00:00:01</MAC>
+                <Name>Sample</Name></Device></NewAttachDevice></GetAttachDevice2Response>
+                """
+            return RouterResponse(status: 200, cookie: "test=abc", body: Data("""
+                <Envelope><Body>\(payload)<ResponseCode>0</ResponseCode></Body></Envelope>
+                """.utf8))
+        }
     }
+    let reader = try makeReader()
     await monitor.poll { reader }
     let now = Date().timeIntervalSince1970
     let good = monitor.snapshot(now: now)
@@ -155,9 +159,15 @@ import Testing
     let stale = monitor.snapshot(now: now)
     #expect(stale.problem == RouterProblem.unreachable.rawValue)
     #expect(stale.sampled == good.sampled)
-    let restored = NetworkMonitor(directory: directory.path).snapshot(now: now)
+    let restarted = NetworkMonitor(directory: directory.path)
+    let restored = restarted.snapshot(now: now)
+    #expect(restored.problem == "Connecting to the router…")
     #expect(restored.devices.first?.name == "Office")
     #expect(restored.sampled == good.sampled)
+    await restarted.poll { try makeReader() }
+    let fresh = restarted.snapshot(now: Date().timeIntervalSince1970)
+    #expect(fresh.problem == nil)
+    #expect(fresh.devices.first?.addresses.first?.since == good.devices.first?.addresses.first?.since)
 }
 
 @Test func networkRefusalWaitsForReplacementAndKeepsCorrections() async throws {

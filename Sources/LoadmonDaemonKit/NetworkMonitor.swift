@@ -10,13 +10,20 @@ public final class NetworkMonitor {
     private let directory: URL
     private let lock = NSLock()
     private var history = NetworkHistory()
-    private var problem: String? = HomeNetwork.signedOut.problem
+    private var problem: String? = HomeNetwork.connecting.problem
     private var file: URL { directory.appendingPathComponent("network-history.json") }
 
     public init(directory: String) {
         self.directory = URL(fileURLWithPath: directory)
-        do { try restoreHistory() }
-        catch { problem = RouterProblem.storage.rawValue }
+        do {
+            try restoreHistory()
+            // Development monitors never poll. Only a missing enrollment
+            // warrants sign-in instructions before the first reading.
+            let marker = self.directory.appendingPathComponent(RouterSetup.marker)
+            _ = try FileManager.default.attributesOfItem(atPath: marker.path)
+        } catch CocoaError.fileReadNoSuchFile {
+            problem = HomeNetwork.signedOut.problem
+        } catch { problem = RouterProblem.storage.rawValue }
     }
 
     private var historyLoaded = false

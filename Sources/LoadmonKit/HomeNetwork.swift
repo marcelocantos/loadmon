@@ -122,6 +122,7 @@ public struct HomeNetwork: Codable, Sendable {
         self.problem = problem
         self.devices = devices
     }
+    public static let connecting = HomeNetwork(problem: "Connecting to the router…")
     public static let signedOut = HomeNetwork(problem: "Not signed in to the router")
 }
 

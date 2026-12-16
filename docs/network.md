@@ -164,7 +164,9 @@ The running binaries stay on the previous sources until the next install.
 
 GET /v1/network/devices returns a summary per device. Add ?detail= with
 the row id to expand that device's addresses and recent sightings. Times
-are Unix seconds. A problem means the sample is historical. A non-null
+are Unix seconds. A problem means the sample is historical. During startup
+an enrolled monitor shows “Connecting to the router…” with its saved
+reading until the first poll finishes. A non-null
 since means present at the last good sample. “Since” marks the first poll
 after an observed absence within two polling intervals. “Online by” means
 the start is unknown, including for older checkpoints. Presence survives
