@@ -534,10 +534,24 @@ func sparseLevelsStillRevealGrowth(cadence: Int) throws {
     }
     record(60, pressure: 1)
     record(1260, pressure: 4, slept: true)
-    #expect(detector.pressure(at: 1260).memory == .ok)
-    #expect(detector.pressure(at: 1260).cpu != .busy)
+    // The public sample summary still follows 0.14.0. An incident needs awake evidence.
+    #expect(detector.pressure(at: 1260).memory == .critical)
+    #expect(detector.pressure(at: 1260).cpu == .busy)
+    func judge(_ at: Int64, seconds: Double) {
+        var batch = FoldBatch(minute: at)
+        batch.liveKinds = ["svc:vm": "svc"]
+        batch.detection = ["svc:vm": WorkloadFold(cpuNs: UInt64(seconds * 1e9), memBytes: held)]
+        batch.ruleMinutes = [RuleMinuteRow(rule: 0, cpuMs: Int64(seconds * 1000), writtenKB: 0, memMBSeconds: 0)]
+        detector.fold(now: Double(at), seconds: seconds, batch: batch) { _, _, _ in [] }
+    }
+    judge(1260, seconds: 2)
+    #expect(detector.openIncidents().isEmpty)
     for t in stride(from: Int64(1262), through: 1320, by: 2) { record(t, pressure: 4) }
-    #expect(detector.pressure(at: 1320).memory == .critical)
+    judge(1320, seconds: 60)
+    #expect(detector.openIncidents().map(\.rule) == [.memPressure])
+    for t in stride(from: Int64(1322), through: 1560, by: 2) { record(t, pressure: 4) }
+    judge(1560, seconds: 240)
+    #expect(detector.openIncidents().contains { $0.rule == .cpuContention })
 }
 
 @Test func restartingWithinAWriterWindowDoesNotEraseMeasuredWrites() throws {

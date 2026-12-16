@@ -441,7 +441,7 @@ public enum Rules {
     public static let profiled: Set<RuleName> = [.diskWriter, .cpuContention, .cpuRunaway, .memGrowth]
 
     public static func evaluate(_ input: RuleInput) -> Evaluation {
-        let system = systemState(input)
+        let system = systemState(input, incidentWindows: true)
         let r = input.rules
         let now = input.clock
         var findings: [Finding] = []
@@ -843,7 +843,7 @@ public enum Rules {
     }
 
     /// Section 9.1, from the stored-resolution samples.
-    public static func systemState(_ input: RuleInput) -> SystemState {
+    public static func systemState(_ input: RuleInput, incidentWindows: Bool = false) -> SystemState {
         let r = input.rules
         let now = input.now
         var state = SystemState()
@@ -853,11 +853,13 @@ public enum Rules {
         state.memPressure = last.memPressure
         state.swapBytes = last.swapBytes
 
-        // A window counts only when the samples reach back to its start.
+        // The public pressure summary is the 0.14.0 reading, even at restart.
+        // Only an incident requires the window to have passed on the awake clock.
+        func time(_ point: SysPoint) -> Double { incidentWindows ? point.activeTime : point.ts }
         func window(_ seconds: Double) -> ArraySlice<SysPoint>? {
-            let end = last.activeTime + (now - last.ts)
-            guard let first = input.samples.first, first.activeTime <= end - seconds + 1.5 * input.tickSeconds else { return nil }
-            let start = input.samples.firstIndex { $0.activeTime > end - seconds } ?? input.samples.count
+            let end = incidentWindows ? last.activeTime + (now - last.ts) : now
+            guard let first = input.samples.first, time(first) <= end - seconds + 1.5 * input.tickSeconds else { return nil }
+            let start = input.samples.firstIndex { time($0) > end - seconds } ?? input.samples.count
             let slice = input.samples[start...]
             return slice.isEmpty ? nil : slice
         }
