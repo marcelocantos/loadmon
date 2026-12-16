@@ -892,3 +892,127 @@ func aLateWriterOpensAtObservationAndRefreshesTheSameIncident(seconds: Double) t
         "disk_writer": ["opened@3#4", "resolve@12#4", "reopened@13#4"]
     ])
 }
+
+/// Put a burst in the final tick of a fully sampled minute. After its agent
+/// exits, the child is eligible for all four rules. Set the CPU thresholds
+/// to 5% of one busy minute so the same burst fits in one five-second tick.
+@Test(arguments: [99, 100, 101])
+func counterDetectionIsMonotonicInLateness(percent: Int) throws {
+    let cores = Double(ProcessInfo.processInfo.processorCount) / 20
+    let cpu = UInt64(ProcessInfo.processInfo.processorCount * 3 * percent) * 10_000_000
+    let written = UInt64(400 * percent / 100) << 20
+    let config = """
+    {"sen_path":"","profiles":{"enabled":false},"locations":{"enabled":false},
+     "dev":{"force_disk_state":"low","force_memory_state":"ok"},
+     "rules":{"cpu_busy_seconds":60,"cpu_contention":{"share":0.05},
+              "cpu_runaway":{"seconds":60,"cores":\(cores)},
+              "orphan":{"idle_seconds":60,"min_cores":\(cores)},
+              "disk_writer":{"seconds":60,"min_gib":0.390625,"written_gib":1000}}}
+    """
+    func read(_ gap: Int) throws -> [RuleName: Evidence] {
+        let rig = try SleepMachine(config: config)
+        defer { rig.close() }
+        rig.busy = 100
+        rig.kernel.spawn(41, parent: 1, name: "codex")
+        rig.kernel.spawn(rig.pid, parent: 41, name: "worker")
+        rig.boot(bytes: small)
+        rig.kernel.exitAndReap(41)
+        // The driver went away before the first fold. Its idle window
+        // completes in this tick, including the open minute's first 55 s.
+        for _ in 0..<23 { rig.tick(mono: 5, wall: 5, bytes: small) }
+        rig.wrote(written)
+        rig.kernel.burn(rig.pid, cpu)
+        rig.tick(mono: Double(gap), wall: Double(gap), bytes: small)
+        let rows = rig.daemon.detector.openIncidents().filter { $0.workload == rig.key }
+        return Dictionary(uniqueKeysWithValues: rows.map { ($0.rule, $0.evidence) })
+    }
+    let baseline = try read(5)
+    let rules: Set<RuleName> = [.diskWriter, .cpuRunaway, .cpuContention, .orphan]
+    try #require(Set(baseline.keys) == (percent < 100 ? [] : rules))
+    var seed: UInt64 = 0xC0FFEE
+    var gaps = Set([6, 59, 60, 61])
+    for band in 0..<4 {
+        for _ in 0..<4 {
+            seed = seed &* 6364136223846793005 &+ 1
+            gaps.insert(6 + 60 * band + Int((seed >> 32) % 54))
+        }
+    }
+    for gap in gaps.sorted() {
+        let delayed = try read(gap)
+        let context = "\(percent)% of threshold, \(gap)s gap"
+        #expect(Set(delayed.keys) == Set(baseline.keys), "\(context)")
+        for (rule, evidence) in delayed {
+            let counter = rule == .diskWriter ? "written_bytes" : "cpu_seconds"
+            let expected = rule == .diskWriter ? Double(written) : Double(cpu) / 1e9
+            #expect(evidence.numbers[counter] == expected, "\(context), \(rule)")
+            #expect(evidence.window == Double(gap), "\(context), \(rule)")
+            #expect(evidence.finding.contains("Sampling was late"), "\(context), \(rule)")
+        }
+    }
+}
+
+/// Production volume clause, including the last second before the next
+/// minute, the hour boundary and a slow write across two hours.
+@Test func aWriterReportsTheWholeDeltaAtAnyPhaseOfTheHour() throws {
+    for gib in [19, 20, 23, 25] {
+        let amount = UInt64(gib) << 30
+        for gap in [5, 6, 359, 3599, 3600, 3601, 7200] {
+            let rig = try SleepMachine(config: """
+            {"sen_path":"","profiles":{"enabled":false},"locations":{"enabled":false},
+             "dev":{"force_memory_state":"ok"}}
+            """)
+            defer { rig.close() }
+            rig.boot(bytes: small)
+            // Close the punctual burst on a minute boundary. Start delayed
+            // sweeps just after a fold, as in the 359 and 3599 second reports.
+            for _ in 0..<(gap == 5 ? 11 : 12) { rig.tick(mono: 5, wall: 5, bytes: small) }
+            rig.wrote(amount)
+            rig.freeBytes -= 10 << 30
+            rig.tick(mono: Double(gap), wall: Double(gap), bytes: small)
+            let writer = rig.incidents(.diskWriter).first
+            let context = "\(gib) GiB, \(gap)s gap"
+            #expect((writer != nil) == (gib >= 20), "\(context)")
+            if let writer {
+                #expect(writer.evidence.numbers["written_bytes"] == Double(amount), "\(context)")
+                if gap > 5 { #expect(writer.evidence.window == Double(gap), "\(context)") }
+            }
+        }
+    }
+}
+
+@Test func fourHoursOfOneCoreAreReportedAsATotal() throws {
+    let rig = try SleepMachine(config: """
+    {"sen_path":"","profiles":{"enabled":false},"locations":{"enabled":false},"dev":{"force_memory_state":"ok"}}
+    """)
+    defer { rig.close() }
+    rig.boot(bytes: small)
+    rig.kernel.burn(rig.pid, 14_400_000_000_000)
+    rig.tick(mono: 14400, wall: 14400, bytes: small)
+    let rows = rig.daemon.detector.openIncidents()
+    #expect(rows.map(\.rule) == [.cpuRunaway])
+    let evidence = try #require(rows.first?.evidence)
+    #expect(evidence.numbers["cpu_seconds"] == 14400)
+    #expect(evidence.numbers["cpu_cores"] == 1)
+    #expect(evidence.finding.contains("240 awake minutes"))
+    #expect(!evidence.finding.contains("without a break"))
+}
+
+@Test func theMinuteCanQualifyWhenNeitherLateDeltaDoes() throws {
+    let rig = try SleepMachine(config: """
+    {"sen_path":"","profiles":{"enabled":false},"locations":{"enabled":false},
+     "dev":{"force_disk_state":"ok","force_memory_state":"ok"}}
+    """)
+    defer { rig.close() }
+    rig.boot(bytes: small)
+    rig.tick(mono: 5, wall: 5, bytes: small)
+    rig.wrote(10 << 30)
+    rig.freeBytes -= 5 << 30
+    rig.tick(mono: 25, wall: 25, bytes: small)
+    #expect(rig.incidents(.diskWriter).isEmpty)
+    rig.wrote(20 << 30)
+    rig.freeBytes -= 5 << 30
+    rig.tick(mono: 30, wall: 30, bytes: small)
+    let writer = try #require(rig.incidents(.diskWriter).first)
+    #expect(writer.evidence.numbers["written_bytes"] == Double(20 << 30))
+    #expect(writer.evidence.window == RuleConfig().diskWriterSeconds)
+}

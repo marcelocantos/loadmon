@@ -955,9 +955,12 @@ public final class Daemon: @unchecked Sendable {
 
         let rules = configFile.config.rules
         let shortest = min(rules.diskWriterSeconds, rules.cpuBusySeconds, rules.runawaySeconds, rules.orphanIdleSeconds)
-        let late = ledgerSeconds > min(Double(foldSeconds), shortest) ? result.map(LateSample.init) : nil
+        // Incident evidence includes every delayed tick. Keep the health summary
+        // for substantial delays so ordinary scheduling jitter cannot replace it.
+        let reportDelay = ledgerSeconds > min(Double(foldSeconds), shortest)
+        let late = ledgerSeconds > tickSeconds || reportDelay ? result.map(LateSample.init) : nil
         stateLock.lock()
-        if var summary = late {
+        if reportDelay, var summary = late {
             summary.loads = [:]
             published.lastLateSample = summary
         }
@@ -1002,7 +1005,7 @@ public final class Daemon: @unchecked Sendable {
         // Judge a measured interval once. Its interpolated minutes still belong in the
         // ledger, but must not announce or clear the same incident before the reading.
         var findings: [Finding] = []
-        if let late, ledgerSeconds > shortest, ledgerSeconds > tickSeconds {
+        if let late, ledgerSeconds > tickSeconds {
             let drop = volume.flatMap { end in startVolume.map { Ledger.rise($0, from: end.freeBytes) } }
             var percent: Double?
             if let startCPU, let ledgerCPU, ledgerCPU.total != startCPU.total {

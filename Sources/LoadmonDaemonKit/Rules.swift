@@ -196,7 +196,7 @@ public struct RuleInput: Sendable {
     /// The clock durations use. It advances only by sampled seconds. Callers that do not track
     /// coverage leave it equal to `now`, which is what a fully sampled machine's clock is.
     public var clock: Double
-    /// A positive-only evaluation of a single sweep longer than a rule window.
+    /// Positive-only evaluation of the full delta between two late readings.
     var counterInterval: (cpu: Double?, drop: UInt64?)?
 
     public init(now: Double, samples: [SysPoint], folds: [FoldPoint], kinds: [String: String],
@@ -445,11 +445,12 @@ public enum Rules {
     /// Describe what a late sweep measured before appending any profile explanation.
     private static func lateFinding(_ finding: Finding, point: FoldPoint, cpu: Double?, rules: RuleConfig) -> Finding? {
         let seconds = point.seconds
-        guard seconds > finding.evidence.window, let key = finding.workload,
+        guard seconds > 0, let key = finding.workload,
               let load = point.workloads[key]?.value else { return nil }
         var result = finding
         let minutes = seconds / 60
-        let duration = minutes == minutes.rounded() ? "\(Int(minutes)) awake minutes" : "\(Int(seconds.rounded(.up))) awake seconds"
+        let duration = minutes == 1 ? "1 awake minute" : minutes == minutes.rounded()
+            ? "\(Int(minutes)) awake minutes" : "\(Int(seconds.rounded(.up))) awake seconds"
         let span = "somewhere in the last \(duration)"
         let description: String
         switch finding.rule {
@@ -718,7 +719,15 @@ public enum Rules {
             if case let .observed(busyNs) = sum(key, busyFolds, r.cpuBusySeconds, \.cpuNs),
                case let .observed(total) = busyTotal {
                 let busy = input.counterInterval.map { ($0.cpu ?? 0) >= r.cpuBusyPercent } ?? (system.cpu == .busy)
-                if busy, total > 0, Double(busyNs) >= r.contentionShare * Double(total) {
+                // Compare the delta with one window at the observed host load.
+                // Letting the required CPU seconds grow with a delay hides the
+                // same burst. The reported share is still the measured fraction
+                // of the entire sweep. Scoped totals are direct process deltas.
+                var windowNs = Double(total)
+                if input.counterInterval != nil, !scoped, let latest, latest.seconds > 0 {
+                    windowNs = Double(total) / latest.seconds * r.cpuBusySeconds
+                }
+                if busy, total > 0, Double(busyNs) >= r.contentionShare * windowNs {
                     let share = Double(busyNs) / Double(total)
                     let cores = Double(busyNs) / 1e9 / r.cpuBusySeconds
                     emit(Finding(
@@ -738,7 +747,8 @@ public enum Rules {
             // cpu_runaway: at least `cores` in every sampled fold of the window. An unobserved fold is not a zero.
             let runFolds = fresh(folds(r.runawaySeconds))
             let runObserved = !runFolds.isEmpty && runFolds.allSatisfy { reading(key, $0).value?.complete == true }
-            let runaway = runObserved && covered(runFolds, r.runawaySeconds) && runFolds.allSatisfy { fold in
+            let enoughHistory = input.counterInterval != nil || covered(runFolds, r.runawaySeconds)
+            let runaway = runObserved && enoughHistory && runFolds.allSatisfy { fold in
                 guard let ns = reading(key, fold).value?.cpuNs else { return false }
                 return rate(ns, fold) >= r.runawayCores
             }
@@ -824,7 +834,9 @@ public enum Rules {
                 let shareTotal = writtenTotal.value
                 // The share clause needs a whole window of history and a material amount: half of a few
                 // minutes' attributed writes is not what fills a disk.
-                let shareFires = system.disk != .ok && (shareTotal ?? 0) > 0 && covered(writerFolds, r.diskWriterSeconds)
+                let hasWindow = input.counterInterval == nil ? covered(writerFolds, r.diskWriterSeconds)
+                    : now >= r.diskWriterSeconds - windowEdgeSlop
+                let shareFires = system.disk != .ok && (shareTotal ?? 0) > 0 && hasWindow
                     && shareTotal != nil && Double(wrote) >= r.diskWriterShare * Double(shareTotal ?? 0)
                     && Double(wrote) >= r.diskWriterMinGiB * gib
                 let volumeFires = Double(wrote) >= r.diskWriterWrittenGiB * gib && freeDrop >= r.diskWriterFreeDropGiB * gib

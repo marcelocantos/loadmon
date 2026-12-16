@@ -84,6 +84,9 @@ public final class Detector: @unchecked Sendable {
     private var tickSettleRemaining: Double = 0
     /// Sampled time. Idle, cooldown and unattributed duration use this, not the wall clock.
     private var coveredNow: Double = 0
+    // Awake time already sampled in the still-open minute. A late reading can
+    // finish a driver or disk history window before that minute closes.
+    private var unfoldedSeconds: Double = 0
     /// When a driver became idle or gone, on `coveredNow`.
     private var idleCovered: [String: Double] = [:]
     private var goneCovered: [String: Double] = [:]
@@ -247,6 +250,7 @@ public final class Detector: @unchecked Sendable {
         labelOffset = Double(sample.ts) - point.ts
         if let awake, let prior = samples.last { point.awakeAt = prior.activeTime + awake }
         samples.append(point)
+        unfoldedSeconds += awake ?? 0
         if point.diskMeasured { diskReadAt = point.ts }
         let horizon = point.ts - keep
         if let first = samples.first, first.ts < horizon {
@@ -377,10 +381,24 @@ public final class Detector: @unchecked Sendable {
 
     /// One measured counter interval, with no assumed distribution inside it. Reuse
     /// the fold rules for shares, thresholds, scope, driver state and profile limits.
-    /// Only a positive verdict for a shorter counter window can escape this pass.
+    /// Only positive counter verdicts escape this pass. A short interval can
+    /// contain enough work for a whole window even before its minute closes.
     func counterFindings(_ interval: LateSample, cpu: Double?, freeDrop: UInt64?, processes: [LiveProcess] = []) -> [Finding] {
         configFile.reload()
         let config = configFile.config
+        // Avoid project lookups and a disk forecast for ordinary jitter. Even
+        // the smallest applicable threshold must be reachable by one workload.
+        let rules = config.rules
+        let writeFloor = min(rules.diskWriterMinGiB, rules.diskWriterWrittenGiB) * Rules.gib
+        var cpuFloor = min(rules.runawayCores * rules.runawaySeconds, rules.orphanMinCores * rules.orphanIdleSeconds)
+        if let cpu, cpu >= rules.cpuBusyPercent {
+            // Scoped shares compare directly against the other measured workloads.
+            let busyCores = config.scope.only.isEmpty ? Double(ncpu) * rules.cpuBusyPercent / 100 : 0
+            cpuFloor = min(cpuFloor, rules.contentionShare * rules.cpuBusySeconds * busyCores)
+        }
+        guard interval.loads.values.contains(where: {
+            Double($0.writtenBytes) >= writeFloor || Double($0.cpuNs) / 1e9 >= cpuFloor
+        }) else { return [] }
         var directories: [String: [String: Int]] = [:]
         if config.profiles.enabled {
             for p in processes where !p.cwd.isEmpty && config.scope.includes(p.workload) {
@@ -393,7 +411,7 @@ public final class Detector: @unchecked Sendable {
         defer { lock.unlock() }
         guard let last = samples.last else { return [] }
         let views = profileViews(projectOf, keys: interval.loads.keys, directories: directories, config: config.profiles)
-        let end = coveredNow + seconds
+        let end = coveredNow + unfoldedSeconds
         let systemNs = UInt64((cpu ?? 0) / 100 * Double(ncpu) * seconds * 1e9)
         let point = FoldPoint(ts: end, seconds: seconds, systemCPUNs: systemNs, workloads: interval.loads)
         // A fresh T3 poll can supersede the last fold, including after restart.
@@ -468,6 +486,7 @@ public final class Detector: @unchecked Sendable {
         let freeze = settleRemaining > 0
         settleRemaining = max(0, settleRemaining - sampled)
         coveredNow += sampled
+        unfoldedSeconds = max(0, unfoldedSeconds - sampled)
         var point = FoldPoint(ts: coveredNow, seconds: sampled, systemCPUNs: systemCPUNs,
                               workloads: batch.detection, unobserved: batch.unobserved)
         point.resumed = resumed
