@@ -844,7 +844,12 @@ space has already fallen at least 30 GiB within those 5 minutes and it
 projects a sooner full disk: the hour's line lags a burst (19 Nov, 189 GiB in
 8 minutes, about 1,400 GiB an hour, read as 88 GiB an hour), and a single
 step of a few GiB projects a fast line the next minutes do not follow. Both
-are configurable (`rules.disk_burst`: `seconds`, `min_gib`).
+are configurable (`rules.disk_burst`: `seconds`, `min_gib`, and, when a short
+burst should not be read as a full disk, `sustain_seconds` and
+`projected_min_gib`). `rules.disk.low_hours_to_full` and
+`critical_hours_to_full` are the 24 h and 3 h lines (defaults unchanged).
+`rules.disk.downgrade_after_seconds` is the folds' hold. A level says why, as
+`basis` `time_to_full` or `free_floor`, on `/v1/pressure` and on the disk hint.
 
 The hour's line is also held to sustained evidence (🎯T76): a release build
 writes for an hour, projects "full in 22 hours" for that hour, and has never
@@ -1153,7 +1158,7 @@ updates them each tick.
 ```json
 {"level": "busy", "cpu": {"state": "busy", "percent": 91.0},
  "memory": {"state": "ok", "percent": 64.2, "pressure": 1, "swap_bytes": 35548000000},
- "disk": {"state": "ok", "probe": "fresh", "reading_age_seconds": 4.0,
+ "disk": {"state": "ok", "probe": "fresh", "reading_age_seconds": 4.0, "basis": null,
           "free_bytes": 312000000000, "hours_to_full": null,
           "fill_bytes_per_hour": -2100000000, "projection_seconds": 3600,
           "burst": {"fill_bytes_per_hour": 0, "hours_to_full": null, "fell_bytes": 0,
@@ -1172,6 +1177,8 @@ rate is not positive. Both come from the samples loaded from `sys_5s` at start,
 so a restart does not blank them. `burst` is the same
 over the burst window, with `fell_bytes`, how far free space fell in it;
 `projection` names the line the level used (`hour` or `burst`, section 9.1).
+`basis` is `time_to_full` or `free_floor` when the level is `low` or `critical`,
+and null when it is `ok`, so a reader can tell filling fast from nearly full.
 A caller projecting for itself should take the sooner of the two.
 
 `probe` says whether the volume probe is answering: `fresh`, `stale` once it
@@ -1956,7 +1963,8 @@ good configuration and is reported on `/health` as `config=bad`.
     "cpu_busy_seconds": 300,
     "disk_low_gib": 60,
     "disk_critical_gib": 25,
-    "disk_burst": {"seconds": 300, "min_gib": 30},
+    "disk": {"low_hours_to_full": 24, "critical_hours_to_full": 3, "downgrade_after_seconds": 1800},
+    "disk_burst": {"seconds": 300, "min_gib": 30, "sustain_seconds": 0, "projected_min_gib": 0},
     "orphan": {"idle_seconds": 600, "min_cores": 0.25, "min_gib": 2},
     "cpu_contention": {"share": 0.5},
     "cpu_runaway": {"cores": 2, "seconds": 7200},

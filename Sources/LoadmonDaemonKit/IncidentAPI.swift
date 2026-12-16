@@ -23,6 +23,7 @@ extension DaemonAPI {
             "disk": ["state": state.diskReport, "free_bytes": NSNumber(value: state.freeBytes),
                      "probe": state.diskProbe.rawValue,
                      "reading_age_seconds": state.diskReadingAgeSeconds.map { $0 as Any } ?? NSNull(),
+                     "basis": state.diskBasis?.rawValue ?? NSNull(),
                      "hours_to_full": state.hoursToFull.map { $0 as Any } ?? NSNull(),
                      "fill_bytes_per_hour": state.fillBytesPerHour.map { $0 as Any } ?? NSNull(),
                      "raw_fill_bytes_per_hour": state.rawFillBytesPerHour.map { $0 as Any } ?? NSNull(),

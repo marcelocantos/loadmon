@@ -98,8 +98,12 @@ public final class Detector: @unchecked Sendable {
     /// The disk level at the last evaluation; a change is a hint to Sentinel.
     private var diskLevel: SystemState.Disk?
     /// How long the forecast alone (floors and projections) has read `ok`, in watched time, if
-    /// it does. A level that clears is held until this reaches `diskClearSeconds` (🎯T76).
+    /// it does. A level that clears is held until this reaches `diskClearSeconds` (🎯T76), which
+    /// `rules.disk.downgrade_after_seconds` sets (🎯T94).
     private var diskClear: DiskClear?
+    /// How long a burst has looked critical, and why the held level was raised (🎯T94).
+    private var burstSustain: DiskClear?
+    private var diskBasis: SystemState.DiskBasis?
     /// When the disk probe last answered. The samples forget a reading after two hours; the
     /// probe's age must not.
     private var diskReadAt: Double?
@@ -229,10 +233,13 @@ public final class Detector: @unchecked Sendable {
         let state = Rules.systemState(RuleInput(now: minute, samples: samples, folds: [], kinds: [:], drivers: [:],
                                                 ncpu: ncpu, ramBytes: ramBytes, tickSeconds: tickSeconds,
                                                 rules: rules, dev: dev,
-                                                previousDisk: diskLevel, diskClear: diskClear, diskReadAt: diskReadAt))
+                                                previousDisk: diskLevel, diskClear: diskClear, diskReadAt: diskReadAt,
+                                                burstSustain: burstSustain, previousBasis: diskBasis))
         guard state.diskWatched else { return }
         diskLevel = state.disk
         diskClear = state.diskClear
+        burstSustain = state.burstSustain
+        diskBasis = state.diskBasis
     }
 
     /// The history is what 0.14.0 kept, by the clock: every sample older than the longest
@@ -423,7 +430,8 @@ public final class Detector: @unchecked Sendable {
                               drivers: drivers, ncpu: ncpu, ramBytes: ramBytes, tickSeconds: tickSeconds,
                               rules: config.rules, scope: config.scope, dev: config.dev,
                               profiles: views, profileConfig: config.profiles,
-                              previousDisk: diskLevel, diskClear: diskClear, diskReadAt: diskReadAt, clock: end)
+                              previousDisk: diskLevel, diskClear: diskClear, diskReadAt: diskReadAt,
+                              burstSustain: burstSustain, previousBasis: diskBasis, clock: end)
         input.counterInterval = (cpu, freeDrop)
         return Rules.evaluate(input).findings
     }
@@ -572,7 +580,7 @@ public final class Detector: @unchecked Sendable {
                               scope: config.scope, dev: config.dev, levelSince: levelSince,
                               profiles: views, profileConfig: pc, alerts: alerts,
                               previousDisk: diskLevel, diskClear: diskClear, diskReadAt: diskReadAt,
-                              clock: coveredNow)
+                              burstSustain: burstSustain, previousBasis: diskBasis, clock: coveredNow)
         var evaluation = Rules.evaluate(input)
         if !batch.pendingCounters.isEmpty {
             evaluation.findings.removeAll { batch.pendingCounters.contains($0.pair) }
@@ -612,13 +620,17 @@ public final class Detector: @unchecked Sendable {
         // through: no change, no hint, and the hold does not move.
         if evaluation.system.diskWatched {
             if let previous = diskLevel, previous != evaluation.system.disk {
-                toSentinel.append(SentinelHint(kind: .diskLevel, id: evaluation.system.disk.rawValue))
+                var hint = SentinelHint(kind: .diskLevel, id: evaluation.system.disk.rawValue)
+                hint.basis = evaluation.system.diskBasis?.rawValue
+                toSentinel.append(hint)
                 if evaluation.system.disk == .critical || (evaluation.system.disk == .low && previous == .ok) {
                     worse = evaluation.system.disk
                 }
             }
             diskLevel = evaluation.system.disk
             diskClear = evaluation.system.diskClear
+            burstSustain = evaluation.system.burstSustain
+            diskBasis = evaluation.system.diskBasis
         }
         system = evaluation.system
         if evaluation.system.level == .ok {
@@ -873,7 +885,7 @@ public final class Detector: @unchecked Sendable {
         guard let last = samples.last else { return system }
         let input = RuleInput(now: last.ts, samples: samples, folds: [], kinds: [:], drivers: [:], ncpu: ncpu,
                               ramBytes: ramBytes, tickSeconds: tickSeconds, rules: config.rules, dev: config.dev,
-                              asked: now - labelOffset, diskReadAt: diskReadAt)
+                              asked: now - labelOffset, diskReadAt: diskReadAt, burstSustain: burstSustain)
         return Rules.systemState(input)
     }
 
