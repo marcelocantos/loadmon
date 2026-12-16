@@ -25,14 +25,27 @@ struct NetworkHistory: Codable {
     var records = [String: Record]()
     var sampled: Double?
     var baseline: Double?
+    var mesh: MeshDirectory?
     private var latest: [Attachment]?
     private var expiry = Double.infinity
-    private enum CodingKeys: CodingKey { case records, sampled, baseline }
+    private enum CodingKeys: CodingKey { case records, sampled, baseline, mesh }
 
     func applying(_ devices: [Attachment], at now: Double, choices: NetworkChoices,
-                  persist: (Data) throws -> Void) throws -> Self {
+                  directory: MeshDirectory? = nil, persist: (Data) throws -> Void) throws -> Self {
         var next = self
-        if next.observe(devices, at: now, choices: choices) {
+        if var directory {
+            // Keep labels for a recently visited node even if it is now off.
+            let recent = records.values.flatMap {
+                [$0.address.latest.unit] + $0.address.visits.map(\.attachment.unit)
+            }
+            for id in Set(recent).sorted() where directory.names[id] == nil &&
+                directory.names.count < MeshDirectory.capacity {
+                directory.names[id] = mesh?.names[id]
+            }
+            if directory.base == nil { directory.base = mesh?.base }
+            next.mesh = directory
+        }
+        if next.observe(devices, at: now, choices: choices) || next.mesh != mesh {
             guard next.records.count <= Self.capacity else { throw RouterProblem.storage }
             try persist(JSONEncoder().encode(next))
         }
@@ -73,7 +86,7 @@ struct NetworkHistory: Codable {
             if !online.contains(mac) {
                 if record.address.since != nil { record.address.last = previous ?? record.address.last }
                 record.address.since = nil
-                if choices.labels[mac] == nil && choices.groups[mac] == nil {
+                if choices.labels[mac] == nil && choices.groups[mac] == nil && choices.metadata?[mac] == nil {
                     let until = record.address.last + Self.retention
                     if now >= until { records.removeValue(forKey: mac); continue }
                     expiry = min(expiry, until)
@@ -163,8 +176,10 @@ struct NetworkHistory: Codable {
                 else { free.append(candidate) }
             }
             let labels = Set(free.compactMap { choices.labels[$0.address.id] })
-            if free.count > 1 && labels.count <= 1 && canJoin(free, name: name) { groups.append(free) }
-            else { groups.append(contentsOf: free.map { [$0] }) }
+            let annotations = Set(free.compactMap { choices.metadata?[$0.address.id] })
+            if free.count > 1 && labels.count <= 1 && annotations.count <= 1 && canJoin(free, name: name) {
+                groups.append(free)
+            } else { groups.append(contentsOf: free.map { [$0] }) }
         }
 
         var devices = [HomeDevice]()
@@ -212,6 +227,8 @@ struct NetworkHistory: Codable {
             }
             var device = HomeDevice(name: name, addresses: addresses, evidence: evidence, possible: possible.sorted(),
                                     isNew: first != baseline && now - first < Self.day)
+            let owner = addresses.lazy.compactMap { choices.metadata?[$0.id] }.first
+            device.profile = DeviceProfile(latest, owner: owner, meshNode: mesh?.names[current.id] != nil)
             device.newAddress = fresh
             if let detail {
                 device.members = addresses.map(\.id)
@@ -231,13 +248,21 @@ struct NetworkHistory: Codable {
         }
         let stale = sampled.map { now - $0 > 2 * HomeNetwork.interval || now < $0 } ?? false
         var result = HomeNetwork(sampled: sampled, problem: problem ?? (stale ? "Router data is stale" : nil), devices: devices)
-        result.units = choices.units
+        result.units = mesh?.names ?? [:]
+        result.base = mesh?.base
+        result.units.merge(choices.units) { _, owner in owner }
         let units = Set(records.values.map { $0.address.latest.unit })
         for device in devices {
             for address in device.addresses where units.contains(address.id) && result.units[address.id] == nil && device.name != "Unnamed device" {
                 result.units[address.id] = device.name
             }
         }
+        let missing = devices.contains { device in
+            guard device.online, let address = device.addresses.first else { return false }
+            return !address.latest.unit.isEmpty && result.units[address.latest.unit] == nil
+        }
+        if missing { result.meshProblem = "Some node names are unavailable. Showing address endings." }
+        else if mesh?.incomplete == true { result.meshProblem = "Could not refresh all mesh details. Showing known names." }
         return result
     }
 }

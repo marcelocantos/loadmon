@@ -23,12 +23,18 @@ enum RouterProblem: String, Error {
 enum RouterCall: String {
     case login = "SOAPLogin"
     case devices = "GetAttachDevice2"
+    case satellites = "GetAllSatellites"
+    case base = "GetInfo"
+    case lan = "LANInfo"
+
+    var method: String { self == .lan ? "GetInfo" : rawValue }
 
     func request(url: URL, session: String, password: String, cookie: String?) -> URLRequest {
-        let service = "urn:NETGEAR-ROUTER:service:" + (self == .login ? "DeviceConfig:1" : "DeviceInfo:1")
+        let service = "urn:NETGEAR-ROUTER:service:" +
+            (self == .login ? "DeviceConfig:1" : self == .lan ? "LANConfigSecurity:1" : "DeviceInfo:1")
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
-        request.setValue(service + "#" + rawValue, forHTTPHeaderField: "SOAPAction")
+        request.setValue(service + "#" + method, forHTTPHeaderField: "SOAPAction")
         request.setValue("multipart/form-data", forHTTPHeaderField: "Content-Type")
         var parameters = ""
         switch self {
@@ -36,14 +42,14 @@ enum RouterCall: String {
             let escaped = password.replacingOccurrences(of: "&", with: "&amp;")
                 .replacingOccurrences(of: "<", with: "&lt;").replacingOccurrences(of: ">", with: "&gt;")
             parameters = "<Username>admin</Username><Password>\(escaped)</Password>"
-        case .devices:
+        case .devices, .satellites, .base, .lan:
             request.setValue(cookie, forHTTPHeaderField: "Cookie")
         }
         request.httpBody = Data("""
             <?xml version="1.0" encoding="utf-8"?>
             <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">
             <s:Header><SessionID>\(session)</SessionID></s:Header>
-            <s:Body><m:\(rawValue) xmlns:m="\(service)">\(parameters)</m:\(rawValue)></s:Body>
+            <s:Body><m:\(method) xmlns:m="\(service)">\(parameters)</m:\(method)></s:Body>
             </s:Envelope>
             """.utf8)
         return request
@@ -55,7 +61,7 @@ struct RouterResponse {
     var cookie: String?
     var body: Data
 
-    func parse(_ call: RouterCall) throws -> [Attachment] {
+    func payload(_ call: RouterCall) throws -> XMLNode {
         guard body.count <= Self.maxBytes else { throw RouterProblem.invalid }
         guard status != 401 && status != 403 else { throw RouterProblem.refused }
         if (500...599).contains(status) { throw RouterProblem.unavailable }
@@ -69,6 +75,11 @@ struct RouterResponse {
         if code == 503 { throw RouterProblem.unavailable }
         if code == 401 || code == 403 || (call == .login && code != 0) { throw RouterProblem.refused }
         guard code == 0 else { throw RouterProblem.invalid }
+        return payload
+    }
+
+    func parse(_ call: RouterCall) throws -> [Attachment] {
+        let payload = try payload(call)
         if call == .login { return [] }
         guard let list = payload.child("GetAttachDevice2Response")?.child("NewAttachDevice") else {
             throw RouterProblem.invalid
@@ -103,7 +114,7 @@ struct RouterResponse {
     }
 }
 
-private extension XMLNode {
+extension XMLNode {
     func child(_ name: String) -> XMLNode? {
         children?.first { $0.kind == .element && $0.localName == name }
     }
@@ -192,6 +203,24 @@ final class Orbi {
             try await login()
             return try await fetch()
         }
+    }
+
+    // Optional topology reads use the established session only. A failure here
+    // cannot trigger another login or discard a successful device reading.
+    func meshDirectory() async -> MeshDirectory {
+        var result = MeshDirectory()
+        guard let cookie else { result.incomplete = true; return result }
+        for call in [RouterCall.satellites, .base, .lan] {
+            do {
+                let request = call.request(url: url, session: session, password: "", cookie: cookie)
+                let reply = try await send(request)
+                try result.read(reply, call: call)
+            } catch {
+                result.incomplete = true
+            }
+        }
+        result.resolveBase()
+        return result
     }
 
     private func fetch() async throws -> [Attachment] {

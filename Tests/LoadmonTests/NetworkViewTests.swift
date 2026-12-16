@@ -20,7 +20,9 @@ import Testing
             addresses.append(NetworkAddress(latest: row, first: at, last: online && i == 1 ? now : at,
                                             since: online && i == 1 ? at : nil))
         }
-        return HomeDevice(name: name, addresses: addresses, isNew: n == 3)
+        var result = HomeDevice(name: name, addresses: addresses, isNew: n == 3)
+        if let row = addresses.first { result.profile = DeviceProfile(row.latest) }
+        return result
     }
     var report = HomeNetwork(sampled: now, devices: [
         device(String(repeating: "Long phone name ", count: 8), 9, "a", "5 GHz", "866", count: 15),
@@ -32,7 +34,38 @@ import Testing
     ])
     report.devices[0].newAddress = true
     report.units = ["a": "Study", "b": "Kitchen", "c": "Upstairs"]
-    let view = NetworkList(network: report, expanded: .constant(nil)).frame(width: Panel.width - Panel.padding * 2)
+    let path = ProcessInfo.processInfo.environment["LOADMON_NETWORK_PNG"]
+    try render(report, mode: .none, path: path)
+    report.base = "a"
+    report.devices[1].members = [report.devices[1].id]
+    try render(report, mode: .node, path: path.map { $0 + "-edit.png" }, editing: report.devices[1].id)
+    try render(report, mode: .flavour, path: path.map { $0 + "-flavour.png" })
+}
+
+// Explicit local opt-in. A normal test or gate never reads the owner's inventory.
+@MainActor @Test(.enabled(if: ProcessInfo.processInfo.environment["LOADMON_LOCAL_PICTURES"] != nil))
+func networkLocalPictures() throws {
+    guard let prefix = ProcessInfo.processInfo.environment["LOADMON_LOCAL_PICTURES"] else { return }
+    let data = try #require(DaemonClient.data("/v1/network/devices"))
+    var report = try JSONDecoder().decode(HomeNetwork.self, from: data)
+    try #require(report.problem == nil && !report.devices.isEmpty)
+    for i in report.devices.indices where report.devices[i].profile == nil {
+        // The pre-upgrade daemon includes models only when a row is expanded.
+        let id = report.devices[i].id
+        let detail = try #require(DaemonClient.data("/v1/network/devices?detail=" + id))
+        let full = try JSONDecoder().decode(HomeNetwork.self, from: detail)
+        let row = try #require(full.devices.first { $0.id == id }?.addresses.first?.latest)
+        report.devices[i].profile = DeviceProfile(row)
+    }
+    for mode in [NetworkGrouping.node, .flavour] {
+        try render(report, mode: mode, path: prefix + (mode == .node ? "-node.png" : "-flavour.png"))
+    }
+}
+
+@MainActor private func render(_ report: HomeNetwork, mode: NetworkGrouping, path: String?, editing: String? = nil) throws {
+    let view = NetworkList(network: report, edit: editing == nil ? nil : { _ in },
+                           expanded: .constant(editing), grouping: .constant(mode))
+        .frame(width: Panel.width - Panel.padding * 2)
         .padding(Panel.padding).background(Color(nsColor: .windowBackgroundColor)).environment(\.colorScheme, .light)
     let host = NSHostingView(rootView: view)
     host.frame = NSRect(origin: .zero, size: host.fittingSize)
@@ -44,9 +77,9 @@ import Testing
     let rep = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
     host.cacheDisplay(in: host.bounds, to: rep)
     #expect(host.bounds.width == Panel.width)
-    #expect(host.bounds.height < Panel.base)
-    if let path = ProcessInfo.processInfo.environment["LOADMON_NETWORK_PNG"] {
+    if mode == .none { #expect(host.bounds.height < Panel.base) }
+    if let path {
         let png = try #require(rep.representation(using: .png, properties: [:]))
-        try png.write(to: URL(fileURLWithPath: path))
+        try NetworkFile.write(png, to: URL(fileURLWithPath: path))
     }
 }

@@ -11,12 +11,13 @@ struct NetworkTab: View {
     @State private var changeError: String?
     @State private var revision = 0
     @State private var expanded: String?
+    @AppStorage("network.grouping") private var grouping = NetworkGrouping.none
 
     var body: some View {
         VStack(alignment: .leading) {
             if let changeError { Text(changeError).foregroundStyle(.red) }
             if let network {
-                NetworkList(network: network, edit: endpoint == .local ? update : nil, expanded: $expanded)
+                NetworkList(network: network, edit: endpoint == .local ? update : nil, expanded: $expanded, grouping: $grouping)
             } else {
                 Text("Reading network…").foregroundStyle(.secondary)
             }
@@ -60,6 +61,8 @@ struct NetworkList: View {
     let network: HomeNetwork
     var edit: (((inout NetworkChoices) -> Void) -> Void)?
     @Binding var expanded: String?
+    var grouping: Binding<NetworkGrouping> = .constant(.none)
+    @State private var metadata = DeviceEdits()
     @State private var label = ""
     @State private var unitLabel = ""
 
@@ -81,27 +84,57 @@ struct NetworkList: View {
                 }
             }
             if let sampled = network.sampled {
-                let online = network.devices.filter(\.online)
-                let week: Double = 7 * 86400
-                let recent = network.devices.filter { !$0.online && sampled - ($0.addresses.first?.last ?? 0) < week }
-                let older = network.devices.filter { !$0.online && sampled - ($0.addresses.first?.last ?? 0) >= week }
                 HStack {
-                    Text(network.problem == nil ? "Online now · \(online.count)" : "At last reading · \(online.count)")
-                        .font(.headline)
+                    Picker("Group by", selection: grouping) {
+                        ForEach(NetworkGrouping.allCases, id: \.self) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }.pickerStyle(.segmented).fixedSize()
                     Spacer()
                     if network.problem == nil { Text("Updated \(time(sampled))").foregroundStyle(.secondary) }
                 }
-                rows(online)
-                if !recent.isEmpty {
-                    Text("Seen this week · \(recent.count)").font(.headline).padding(.top, 6)
-                    rows(recent)
+                if let problem = network.meshProblem {
+                    Text(verbatim: problem).font(.callout).foregroundStyle(.orange)
                 }
-                if !older.isEmpty {
-                    DisclosureGroup("Older devices · \(older.count)") { rows(older) }.padding(.top, 6)
+                ForEach(network.groups(by: grouping.wrappedValue)) { group in
+                    if grouping.wrappedValue != .none {
+                        HStack {
+                            Text(verbatim: group.title).lineLimit(2)
+                            Spacer()
+                            if group.devices.allSatisfy(\.online) && network.problem == nil {
+                                Text("\(group.devices.count) online now").monospacedDigit().foregroundStyle(.secondary)
+                            } else {
+                                Text("\(group.devices.count) total").monospacedDigit().foregroundStyle(.secondary)
+                            }
+                        }
+                        .font(.headline).padding(.horizontal, 8).padding(.vertical, 5)
+                        .background(.secondary.opacity(0.09), in: RoundedRectangle(cornerRadius: 6))
+                    }
+                    section(group.devices, sampled: sampled)
                 }
             }
         }
         .padding(.vertical, 4)
+    }
+
+    @ViewBuilder
+    private func section(_ devices: [HomeDevice], sampled: Double) -> some View {
+        let online = devices.filter(\.online)
+        let week: Double = 7 * 86400
+        let recent = devices.filter { !$0.online && sampled - ($0.addresses.first?.last ?? 0) < week }
+        let older = devices.filter { !$0.online && sampled - ($0.addresses.first?.last ?? 0) >= week }
+        if grouping.wrappedValue == .none || (!online.isEmpty && (network.problem != nil || online.count < devices.count)) {
+            Text(network.problem == nil ? "Online now · \(online.count)" : "At last reading · \(online.count)")
+                .font(.headline)
+        }
+        rows(online)
+        if !recent.isEmpty {
+            Text("Seen this week · \(recent.count)").font(.headline).padding(.top, 6)
+            rows(recent)
+        }
+        if !older.isEmpty {
+            DisclosureGroup("Older devices · \(older.count)") { rows(older) }.padding(.top, 6)
+        }
     }
 
     private func rows(_ devices: [HomeDevice]) -> some View {
@@ -116,6 +149,7 @@ struct NetworkList: View {
         Button {
             expanded = expanded == device.id ? nil : device.id
             label = device.name
+            metadata = device.profile?.owner ?? DeviceEdits()
             unitLabel = network.units[address.latest.unit] ?? ""
         } label: {
             HStack(spacing: 9) {
@@ -136,7 +170,7 @@ struct NetworkList: View {
                             Text("New address today").fixedSize().font(.caption.bold()).foregroundStyle(Color.accentColor)
                         }
                     }
-                    Text(verbatim: description(address.latest)).lineLimit(2).foregroundStyle(.secondary).font(.callout)
+                    Text(verbatim: description(address.latest, profile: device.profile)).lineLimit(2).foregroundStyle(.secondary).font(.callout)
                     if let possible = device.possible.first {
                         Text("Probably the same as …\(possible.suffix(5)) · Review").foregroundStyle(.orange)
                     }
@@ -160,10 +194,14 @@ struct NetworkList: View {
         }
     }
 
-    private func description(_ device: LoadmonKit.Attachment) -> String {
+    private func description(_ device: LoadmonKit.Attachment, profile: DeviceProfile?) -> String {
         var parts = [String]()
-        if !device.unit.isEmpty { parts.append(network.units[device.unit] ?? "Orbi …\(device.unit.suffix(5))") }
-        if !device.connection.isEmpty { parts.append(device.connection) }
+        if let profile {
+            let source = profile.owner?.flavour != nil ? "" : profile.flavour == .other ? " (unclassified)" : " (inferred)"
+            parts.append(profile.flavour.rawValue + source)
+        }
+        parts.append(network.nodeName(device.unit))
+        if !device.connection.isEmpty { parts.append(device.connectionLabel) }
         if !device.rate.isEmpty && device.rate != "0" {
             parts.append(Int(device.rate) == nil ? device.rate : "\(device.rate) Mb/s")
         }
@@ -172,14 +210,44 @@ struct NetworkList: View {
         return parts.isEmpty ? "Link details unavailable" : parts.joined(separator: " · ")
     }
 
+    @ViewBuilder
+    private func facts(_ device: HomeDevice, latest: LoadmonKit.Attachment) -> some View {
+        let owner = device.profile?.owner
+        let model = owner?.model ?? ""
+        let manufacturer = device.profile?.manufacturer.map {
+            $0 + (owner?.manufacturer.isEmpty == false ? "" : " (inferred)")
+        }
+        let description = [manufacturer, model.isEmpty ? nil : model,
+                           latest.model.isEmpty ? nil : latest.model + " (reported)",
+                           latest.access.isEmpty ? nil : latest.access].compactMap { $0 }.joined(separator: " · ")
+        if !description.isEmpty {
+            Text(verbatim: description).lineLimit(3).foregroundStyle(.secondary)
+        }
+        if let first = device.firstSeen {
+            Text("First seen \(Date(timeIntervalSince1970: first).formatted(date: .abbreviated, time: .shortened))")
+                .foregroundStyle(.secondary)
+        }
+        if let notes = owner?.notes, !notes.isEmpty, edit == nil {
+            Text(verbatim: notes).lineLimit(8)
+        }
+        let visits = device.addresses.flatMap(\.visits).sorted { $0.at > $1.at }.prefix(4)
+        if visits.count > 1 {
+            Text("Recent connections").fontWeight(.medium)
+            ForEach(Array(visits.enumerated()), id: \.offset) { _, visit in
+                HStack {
+                    Text(time(visit.at)).monospacedDigit().foregroundStyle(.secondary)
+                    Text(verbatim: network.nodeName(visit.attachment.unit)).lineLimit(2)
+                    Text(verbatim: visit.attachment.connectionLabel).lineLimit(1).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
     private func detail(_ device: HomeDevice, latest: LoadmonKit.Attachment) -> some View {
         let addresses = device.addresses.map(\.id)
         return VStack(alignment: .leading, spacing: 7) {
             Text(device.evidence).font(.callout)
-            if !latest.model.isEmpty || !latest.access.isEmpty {
-                Text(verbatim: [latest.model, latest.access].filter { !$0.isEmpty }.joined(separator: " · ")).lineLimit(2)
-                    .font(.caption).foregroundStyle(.secondary)
-            }
+            facts(device, latest: latest)
             if let edit {
                 HStack {
                     TextField("Device name", text: $label)
@@ -193,6 +261,21 @@ struct NetworkList: View {
                             }
                         }
                     }.fixedSize()
+                }
+                HStack {
+                    Picker("Flavour", selection: $metadata.flavour) {
+                        Text("Automatic").tag(DeviceFlavour?.none)
+                        ForEach(DeviceFlavour.allCases, id: \.self) { flavour in
+                            Text(flavour.rawValue).tag(Optional(flavour))
+                        }
+                    }.fixedSize()
+                    TextField("Manufacturer", text: $metadata.manufacturer)
+                    TextField("Model", text: $metadata.model)
+                }
+                HStack(spacing: 12) {
+                    TextField("Notes", text: $metadata.notes, axis: .vertical).lineLimit(1...4)
+                    Button("Save details") { edit { $0.apply(metadata, to: addresses) } }
+                        .fixedSize().disabled(metadata == (device.profile?.owner ?? DeviceEdits()))
                 }
                 if !device.possible.isEmpty {
                     ForEach(network.devices.filter { other in
@@ -214,6 +297,7 @@ struct NetworkList: View {
                             edit { $0.units[latest.unit] = value.isEmpty ? nil : String(value.prefix(64)) }
                         }
                     }
+                    .onChange(of: latest.unit) { _, unit in unitLabel = network.units[unit] ?? "" }
                 }
             }
             ForEach(device.addresses) { address in

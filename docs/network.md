@@ -5,16 +5,16 @@
 The reader targets the Orbi SOAP 3.x family with login method 2.0.
 The reference is [pyNetgear's router](https://github.com/matmaul/pynetgear/blob/main/pynetgear/router.py)
 and its [service definitions](https://github.com/matmaul/pynetgear/blob/main/pynetgear/const.py).
-The exact fields returned by a particular firmware need a signed-in check.
-The reader makes only the first two calls in this table, via HTTPS on
-port 443 at /soap/server_sa/. It never starts a configuration session.
+The reader makes the following calls via HTTPS on port 443 at
+/soap/server_sa/. It never starts a configuration session.
 
 | Service and method | Sign-in | Result |
 | --- | --- | --- |
 | DeviceConfig:1 SOAPLogin | Starts one | Username and Password in the encrypted SOAP body. Success must include Set-Cookie. The SOAP SessionID is a client identifier. The cookie authenticates subsequent requests, stays in memory and is renewed on expiry. |
 | DeviceInfo:1 GetAttachDevice2 | Required | NewAttachDevice contains a Device element per attached client. |
-| DeviceInfo:1 GetAttachDevice | Required | Legacy count and @-separated rows with index, IPv4, name, MAC and sometimes connection type, rate, signal and access. Less information for a mesh. |
-| DeviceInfo:1 GetAllSatellites | Required | CurrentSatellites describes mesh nodes, not individual clients. |
+| DeviceInfo:1 GetAllSatellites | Required | CurrentSatellites gives satellite names, addresses and parents. |
+| DeviceInfo:1 GetInfo | Same session | DeviceName or model identifies the base. |
+| LANConfigSecurity:1 GetInfo | Same session | NewLANMACAddress identifies the base on the LAN. |
 
 Name is the router's label, MAC the observed interface address, IP the
 current lease. ConnectionType may include a Wi-Fi band or say wired.
@@ -25,6 +25,45 @@ DeviceType is a classification code and DeviceModel an optional model.
 These calls give neither per-device byte totals nor a trustworthy
 physical identifier or join time. "Since" starts at the first consecutive
 sample. History starts when Loadmon begins collecting.
+
+### Nodes, flavours and corrections
+
+The attachment address (ConnAPMAC) is independent of the list of client
+addresses. Loadmon matches it to the satellite directory and the base
+LAN address. The reader also accepts the single upstream parent outside
+the satellite set when no LAN address is available. It never assumes
+that every unknown address is the base. The directory refreshes every
+five minutes in the existing session. An unavailable directory leaves
+the inventory readable, with previous names or address endings and a
+warning. Open a device to see the last four connections. A change of
+node starts a new visit.
+
+Use **Group by** to choose Mesh node, Flavour or None. This preference
+stays in the app on this Mac. Expand a row and use **Name unit** to
+override a router label for every device on that node. Clear the field
+and save to restore the router label. The base retains its role marker.
+
+**Save details** stores the selected flavour, manufacturer, model and
+notes against the observed addresses of the device. Automatic restores
+flavour inference. Empty manufacturer and model fields restore automatic
+values. The original reported model remains visible. The first sighting
+and the connection are observations. Edits never change the router.
+
+Flavour rules use model, descriptive type and whole words from the
+device name. Numeric icon IDs vary by firmware and are ignored. For
+globally assigned addresses, a bundled subset of the
+[IEEE MA-L registry](https://standards-oui.ieee.org/oui/oui.csv) supplies
+interface manufacturers. Private addresses never get a prefix lookup.
+Product names can still suggest a maker. Only specialised manufacturers
+suggest a flavour on their own. Solar, energy and smart-home equipment
+belong to IoT. Unrecognised devices stay in Other. Inferences are marked.
+No address, name or lookup leaves the Mac.
+
+To regenerate the compiled prefix table from the public registry, run
+
+```sh
+uv run --no-project scripts/generate-network-vendors.py < oui.csv > Sources/LoadmonKit/NetworkVendors.swift
+```
 
 ## Setup and recovery
 
@@ -144,7 +183,7 @@ independent local facts in network-choices.json.
 The history retains first and last sighting, four recent visits per
 address, and a 64-bit window of changes. A concurrent same-name sighting
 also stays recorded beyond the window while the name remains unchanged.
-Unnamed, unjoined offline addresses expire after 30 days. The inventory
+Offline addresses without names, joins or owner metadata expire after 30 days. The inventory
 holds at most 2,048 addresses, evicting the oldest unprotected offline
 entries first. If only protected or active entries remain, storage fails
 visibly. Signal, rate, ordering and elapsed time alone do not cause a

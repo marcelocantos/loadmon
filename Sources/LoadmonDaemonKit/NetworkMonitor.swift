@@ -23,6 +23,7 @@ public final class NetworkMonitor {
     private var generation: Data?
     private var reader: Orbi?
     private var refused = false
+    private var refreshMeshAt = Date.distantPast
 
     // A failed read must never be followed by overwriting a recoverable history.
     private func restoreHistory() throws {
@@ -39,7 +40,8 @@ public final class NetworkMonitor {
         Task.detached(priority: .utility) { [self] in
             while !Task.isCancelled {
                 let next = ContinuousClock.now + .seconds(HomeNetwork.interval)
-                await poll(gateway: RouterSetup.gateway, observe: RouterTLS.observe) { enrollment in
+                await poll(gateway: RouterSetup.gateway, observe: RouterTLS.observe,
+                           mesh: { await $0.meshDirectory() }) { enrollment in
                     try RouterSetup.reader(directory: directory, enrollment: enrollment)
                 }
                 do { try await Task.sleep(until: next, clock: .continuous) } catch { return }
@@ -48,6 +50,7 @@ public final class NetworkMonitor {
     }
 
     func poll(gateway: () throws -> String, observe: (String) async throws -> Data,
+              mesh: ((Orbi) async -> MeshDirectory)? = nil,
               open: (RouterEnrollment) throws -> Orbi?) async {
         do {
             if !historyLoaded { try restoreHistory() }
@@ -57,6 +60,7 @@ public final class NetworkMonitor {
             if generation != marker {
                 reader = nil
                 generation = marker
+                refreshMeshAt = .distantPast
                 refused = false
             }
             let enrollment = try marker.map { try JSONDecoder().decode(RouterEnrollment.self, from: $0) }
@@ -74,11 +78,14 @@ public final class NetworkMonitor {
             if reader == nil { reader = try open(enrollment) }
             guard let reader else { throw RouterProblem.credentials }
             let devices = try await reader.devices()
+            let directoryUpdate = Date() >= refreshMeshAt ? await mesh?(reader) : nil
             let current = lock.withLock { history }
             let choices = try NetworkChoices.read(in: directory)
-            let next = try current.applying(devices, at: Date().timeIntervalSince1970, choices: choices) {
+            let next = try current.applying(devices, at: Date().timeIntervalSince1970, choices: choices,
+                                            directory: directoryUpdate) {
                 try NetworkFile.write($0, to: file)
             }
+            if directoryUpdate != nil { refreshMeshAt = Date().addingTimeInterval(MeshDirectory.refreshInterval) }
             lock.withLock {
                 history = next
                 problem = nil

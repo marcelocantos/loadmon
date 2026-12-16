@@ -80,6 +80,8 @@ public struct NetworkAddress: Codable, Identifiable, Sendable {
 public struct HomeDevice: Codable, Identifiable, Sendable {
     public let id: String
     public let addressCount: Int
+    public var firstSeen: Double?
+    public var profile: DeviceProfile?
     public var newAddress = false
     /// Populated only for editing, when a row is expanded.
     public var members: [String]?
@@ -95,6 +97,7 @@ public struct HomeDevice: Codable, Identifiable, Sendable {
                 possible: [String] = [], isNew: Bool = false) {
         id = addresses.min { ($0.first, $0.id) < ($1.first, $1.id) }?.id ?? ""
         addressCount = addresses.count
+        firstSeen = addresses.map(\.first).min()
         self.name = name
         self.addresses = addresses
         self.evidence = evidence
@@ -108,6 +111,8 @@ public struct HomeNetwork: Codable, Sendable {
     public var sampled: Double?
     public var problem: String?
     public var devices: [HomeDevice]
+    public var base: String?
+    public var meshProblem: String?
     public var units: [String: String] = [:]
     public init(sampled: Double? = nil, problem: String? = nil, devices: [HomeDevice] = []) {
         self.sampled = sampled
@@ -123,6 +128,14 @@ public struct NetworkChoices: Codable {
     public var groups: [String: String] = [:]
     public var separated: [String: Set<String>] = [:]
     public var labels: [String: String] = [:]
+    public private(set) var metadata: [String: DeviceEdits]?
+
+    public mutating func apply(_ changes: DeviceEdits, to addresses: [String]) {
+        var value = changes
+        value.tidy()
+        if metadata == nil { metadata = [:] }
+        for id in addresses { metadata?[id] = value == DeviceEdits() ? nil : value }
+    }
     public var units: [String: String] = [:]
 
     public init() {}
