@@ -30,6 +30,8 @@ app: build
 	scripts/sign.sh com.marcelocantos.loadmond .build/Loadmon.app/Contents/MacOS/.loadmond.tmp; \
 	mv -f .build/Loadmon.app/Contents/MacOS/.loadmond.tmp .build/Loadmon.app/Contents/MacOS/loadmond; \
 	cp -f Info.plist .build/Loadmon.app/Contents/Info.plist; \
+	mkdir -p .build/Loadmon.app/Contents/Resources; \
+	cp LICENSE NOTICE .build/Loadmon.app/Contents/Resources/; \
 	cp -f launchd/com.marcelocantos.loadmon.probe.plist .build/Loadmon.app/Contents/Library/LaunchDaemons/com.marcelocantos.loadmon.probe.plist; \
 	scripts/sign.sh com.marcelocantos.loadmon .build/Loadmon.app
 

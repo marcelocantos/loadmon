@@ -63,6 +63,8 @@ Every process belongs to one workload: whatever drives it. The daemon reads thre
 
 ## Incidents
 
+Sleep pauses incident timers. An unreadable workload keeps its last incident state until there is another observation. When a reading arrives late, Loadmon checks the entire measured write or CPU total as well as the usual rolling window. If the total triggers a finding, the incident gives the awake interval and explains that the exact timing is unknown.
+
 Each minute the daemon checks every workload against six rules: an orphan (its agent is idle or gone but its processes still use CPU or memory), CPU contention, a CPU runaway, memory pressure, memory growth, and a disk writer while the disk is low. `memory` is checked on every sample, not at the minute: one process (or one workload's processes together) past half of physical memory, memory pressure of level 2, or swap growing by 4 GiB opens an incident naming the heaviest process and storing that process's arguments. `unattributed` fires when the machine stays busy and no workload explains it. A rule that fires opens an incident, which resolves once its rule has been clear for five minutes or the workload ends. A disk-writer finding also names up to three directories that grew in the last hour and are linked to the workload, each with its confidence: `direct` when one of its processes holds a file open for writing there, `cwd` when a process's working directory (or the repository holding it) contains the directory and no other such workload wrote more.
 
 Loadmon only publishes incidents. It messages no one, and never kills a process or deletes a file. Sentinel is the first-line responder: it decides who is told and what is done. When an incident opens, changes severity or closes, or the disk level changes, Loadmon runs `sen event --source loadmon --kind <kind> --id <id>` as a hint, with a 2-second timeout and no retry; Sentinel then reads the facts from `/v1/overview`. `sen_path` in `config.json` in the data directory names the binary (default `~/.local/bin/sen`); the file also holds the thresholds (docs/design.md section 18 lists them).
@@ -98,6 +100,10 @@ The popover can show another Mac's own load: its graph, history and Culprits, ag
 ```
 
 The daemon keeps an `ssh -N -L` forward to that Mac's loopback API (batch mode, so the SSH key must already work), restarting it after 5 s and backing off to 5 minutes. A picker in the popover header then switches between "This Mac" and each peer; the menu-bar meters stay this Mac's. `GET /v1/peers` lists each peer's state and forwarded port, and `loadmonctl --host <peer> <command>` asks that Mac (`selfcheck` and `me` refuse it).
+
+## Network
+
+The Network tab groups sightings by device as addresses change. Loadmon’s hardened daemon holds the router sign-in. See [setup and recovery](docs/network.md) for supported equipment and privacy details.
 
 ## Process history
 
@@ -307,7 +313,7 @@ sudo rm /Library/LaunchDaemons/com.marcelocantos.loadmond.plist "/Library/Applic
 
 ## Licence
 
-Apache 2.0. See [LICENSE](LICENSE).
+Apache 2.0. See [LICENSE](LICENSE) and [third-party notices](NOTICE).
 
 ### Executable evidence for maintenance tools
 
