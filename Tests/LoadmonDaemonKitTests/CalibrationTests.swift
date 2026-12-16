@@ -242,7 +242,7 @@ final class SubtreeSource: ProcessSource {
     // sh starts the burn in the background and exits at once; the burn is re-parented to launchd.
     let shell = Process()
     shell.executableURL = URL(fileURLWithPath: "/bin/sh")
-    shell.arguments = ["-c", "\"$0\" --cpu 1 --seconds 2 --hold 2 >/dev/null & echo $!", Burn.binary().path]
+    shell.arguments = ["-c", "\"$0\" --cpu 1 --seconds 4 --hold 12 >/dev/null & echo $!", Burn.binary().path]
     var environment = ProcessInfo.processInfo.environment
     environment["LOADMON_OWNER"] = "test:cal"
     shell.environment = environment
@@ -260,9 +260,16 @@ final class SubtreeSource: ProcessSource {
     let first = try #require(ledger.tick(now: Date().timeIntervalSince1970, elapsed: 1, source: source))
     #expect(first.processes.first { $0.id.pid == pid }?.workload == "owner:test:cal")
     #expect(probe.list()?.first { $0.pid == pid }?.ppid == 1)
-    Thread.sleep(forTimeInterval: 1)
-    let second = try #require(ledger.tick(now: Date().timeIntervalSince1970, elapsed: 1, source: source))
-    let row = second.processes.first { $0.id.pid == pid }
+    // One second of wall time is not one second of CPU when the machine is busy (the gate
+    // ran this at load 305 and saw 0). Keep sampling until the burn has been scheduled.
+    let deadline = Date().addingTimeInterval(12)
+    var row: LiveProcess?
+    while Date() < deadline {
+        Thread.sleep(forTimeInterval: 0.25)
+        let tick = try #require(ledger.tick(now: Date().timeIntervalSince1970, elapsed: 0.25, source: source))
+        row = tick.processes.first { $0.id.pid == pid }
+        if (row?.usage.cpuNs ?? 0) > 0 { break }
+    }
     #expect(row?.workload == "owner:test:cal")
     #expect((row?.usage.cpuNs ?? 0) > 0)
 }

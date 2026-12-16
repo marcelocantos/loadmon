@@ -259,13 +259,24 @@ private let threadKey = "t3:00000000-0000-4000-8000-000000000001"
 
 @Test func argumentListReadsOneLiveProcess() throws {
     let process = Process()
-    process.executableURL = URL(fileURLWithPath: "/bin/sleep")
-    process.arguments = ["120", "loadmon-t9-argv-marker"]
+    // bash keeps the extra words and sleeps. /bin/sleep rejects a non-numeric word, prints
+    // its usage and exits, so a runner that is late (the gate at load 305) reads a dead pid.
+    process.executableURL = URL(fileURLWithPath: "/bin/bash")
+    process.arguments = ["-c", "sleep 30", "loadmon-t9-argv-marker", "120"]
     try process.run()
     defer { process.terminate() }
-    let read = KernelProbe.argumentList(pid: process.processIdentifier)
-    #expect(read?.arguments.count == 3)
+    let deadline = Date().addingTimeInterval(5)
+    var read: ProcessArguments?
+    while Date() < deadline {
+        if let got = KernelProbe.argumentList(pid: process.processIdentifier),
+           got.arguments.contains("loadmon-t9-argv-marker") {
+            read = got
+            break
+        }
+        Thread.sleep(forTimeInterval: 0.05)
+    }
     #expect(read?.arguments.contains("120") == true)
     #expect(read?.arguments.contains("loadmon-t9-argv-marker") == true)
     #expect(read?.truncated == false)
+    #expect((read?.arguments.count ?? 0) >= 4)
 }
