@@ -24,6 +24,7 @@ public struct DaemonAPI {
     public var diskKeeper: DiskTreeKeeper?
     /// SSH forwards to other Macs' APIs (🎯T49). Nil lists no peers.
     public var peers: PeerTunnels?
+    public var network: NetworkMonitor?
 
     public init(daemon: Daemon, disk: @escaping () -> OccupancyView?) {
         self.daemon = daemon
@@ -79,6 +80,12 @@ public struct DaemonAPI {
             return status(query: query, snap: snap, now: now)
         case "/v1/pressure":
             return pressure(now: now)
+        case "/v1/network/devices":
+            let value = network?.snapshot(now: now) ?? .signedOut
+            guard let data = try? JSONEncoder().encode(value) else {
+                return APIReply(status: 500, contentType: "text/plain", body: Data("Invalid network data".utf8))
+            }
+            return APIReply(status: 200, contentType: "application/json", body: data)
         case "/v1/peers":
             return LoadmonAPI.jsonOK(["peers": (peers?.states() ?? []).map { $0.json() }])
         case "/v1/directories", "/v1/directories/growth", "/v1/directories/problems":
@@ -265,6 +272,7 @@ public struct DaemonAPI {
                 "/v1/resolve?pid=|thread=",
                 "/v1/coverage?window=",
                 "/v1/pressure",
+                "/v1/network/devices",
                 "/v1/peers",
                 "/v1/incidents?state=open|all&workload=&limit=",
                 "/v1/incidents/{id}",

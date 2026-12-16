@@ -322,6 +322,17 @@ private func burn(_ arguments: [String], environment: [String: String], in direc
 }
 
 @Test(.enabled(if: enabled), .timeLimit(.minutes(6)))
+func journeyNetworkSignedOutLeavesTheMonitorRunning() throws {
+    let journey = try Journey(config: ["locations": ["enabled": false]])
+    defer { journey.stop() }
+    try journey.start()
+    let report = try #require(journey.object("/v1/network/devices"))
+    #expect(report["problem"] as? String == "Not signed in to the router")
+    #expect((report["devices"] as? [Any])?.isEmpty == true)
+    #expect(journey.get("/health")?.hasPrefix("ok ") == true)
+}
+
+@Test(.enabled(if: enabled), .timeLimit(.minutes(6)))
 func journeyRejectsOutOfRangeTimestampsAndKeepsServing() async throws {
     let journey = try Journey(config: ["locations": ["enabled": false]])
     defer { journey.stop() }
