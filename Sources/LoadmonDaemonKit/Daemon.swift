@@ -321,10 +321,10 @@ public final class Daemon: @unchecked Sendable {
             },
             locationAlerts: { locations.alerts() },
             t3: t3,
-            persistTimed: { incidents, events, timing in
+            persistTimed: { incidents, events, timing, fold in
                 dbQueue.async {
                     do {
-                        try database.saveIncidents(incidents, events: events, timing: timing)
+                        try database.saveIncidents(incidents, events: events, timing: timing, fold: fold)
                     } catch {
                         fputs("loadmon: incidents: \(error)\n", stderr)
                     }
@@ -334,6 +334,7 @@ public final class Daemon: @unchecked Sendable {
         if let saved = database.meta("incident_timing") {
             do {
                 detector.restoreTiming(try JSONDecoder().decode(Detector.Timing.self, from: Data(saved.utf8)))
+                detector.restoreFolds(try database.incidentFolds())
             } catch {
                 fputs("loadmon: cannot restore incident timers: \(error)\n", stderr)
             }

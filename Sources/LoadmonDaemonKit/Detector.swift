@@ -20,7 +20,7 @@ public final class Detector: @unchecked Sendable {
     private let ncpu: Int
     private let ramBytes: UInt64
     private let hints: SentinelEvents
-    private let persist: ([Incident], [IncidentEvent], Timing) -> Void
+    private let persist: ([Incident], [IncidentEvent], Timing, FoldPoint?) -> Void
 
     /// Durations and their common origin travel with the incident transaction.
     public struct Timing: Codable, Sendable {
@@ -31,11 +31,14 @@ public final class Detector: @unchecked Sendable {
         let gone: [String: Double]
         let tickSettle: Double
         let foldSettle: Double
+        let oldestFold: Double?
+        let resumed: Bool
     }
 
     private var timing: Timing {
         Timing(book: book.progress, covered: coveredNow, levelSince: levelSince,
-               idle: idleCovered, gone: goneCovered, tickSettle: tickSettleRemaining, foldSettle: settleRemaining)
+               idle: idleCovered, gone: goneCovered, tickSettle: tickSettleRemaining,
+               foldSettle: settleRemaining, oldestFold: folds.first?.ts, resumed: resumed)
     }
 
     func restoreTiming(_ timing: Timing) {
@@ -46,7 +49,13 @@ public final class Detector: @unchecked Sendable {
         goneCovered = timing.gone
         tickSettleRemaining = timing.tickSettle
         settleRemaining = timing.foldSettle
+        resumed = timing.resumed
     }
+
+    func restoreFolds(_ history: [FoldPoint]) {
+        folds = history.filter { $0.ts <= coveredNow }
+    }
+
     private let lock = NSLock()
     /// Driver state for `t3` workloads, from T3's own state database (🎯T31).
     private let t3: T3Store
@@ -160,7 +169,7 @@ public final class Detector: @unchecked Sendable {
                 persistRuns: @escaping ([ProjectRun]) -> Void = { _ in },
                 locationAlerts: @escaping @Sendable () -> [RetainedAlert] = { [] },
                 t3: T3Store? = nil,
-                persistTimed: (([Incident], [IncidentEvent], Timing) -> Void)? = nil,
+                persistTimed: (([Incident], [IncidentEvent], Timing, FoldPoint?) -> Void)? = nil,
                 persist: @escaping ([Incident], [IncidentEvent]) -> Void = { _, _ in }) {
         self.t3 = t3 ?? T3Store(directory: configFile.config.t3State)
         self.configFile = configFile
@@ -169,7 +178,7 @@ public final class Detector: @unchecked Sendable {
         self.ncpu = ncpu
         self.ramBytes = ramBytes
         self.tickSeconds = tickSeconds
-        self.persist = persistTimed ?? { rows, events, _ in persist(rows, events) }
+        self.persist = persistTimed ?? { rows, events, _, _ in persist(rows, events) }
         hints = SentinelEvents(home: home)
         book = IncidentBook(open: stored.open, lastResolved: stored.lastResolved, nextID: stored.nextID)
         self.resolver = resolver ?? ProjectResolver(home: home)
@@ -295,7 +304,7 @@ public final class Detector: @unchecked Sendable {
         lock.unlock()
         if !step.changed.isEmpty || !checkpoint.book.clearing.isEmpty || hadCooldown
             || !accept || sampleGap {
-            persist(step.changed, step.events, checkpoint)
+            persist(step.changed, step.events, checkpoint, nil)
         }
         guard !step.changed.isEmpty else { return }
         hints.send(SentinelHint.hints(for: step.events), senPath: senPath)
@@ -505,7 +514,7 @@ public final class Detector: @unchecked Sendable {
         let checkpoint = timing
         lock.unlock()
 
-        persist(step.changed, step.events, checkpoint)
+        persist(step.changed, step.events, checkpoint, point)
         hints.send(SentinelHint.hints(for: step.events) + toSentinel, senPath: config.senPath)
         if let worse { worseCall?(worse) }
         if !profileStep.completed.isEmpty { persistRuns(profileStep.completed) }

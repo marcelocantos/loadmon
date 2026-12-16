@@ -99,7 +99,7 @@ public struct SysPoint: Equatable, Sendable {
 
 /// One workload over one fold. The numbers are what was read. They are never a stand-in for
 /// "we did not look": that is `Sampled.unobserved`.
-public struct WorkloadFold: Equatable, Sendable {
+public struct WorkloadFold: Codable, Equatable, Sendable {
     public var cpuNs: UInt64 = 0
     public var memBytes: UInt64 = 0
     public var writtenBytes: UInt64 = 0
@@ -132,8 +132,10 @@ public enum Sampled<Value: Equatable & Sendable>: Equatable, Sendable {
     }
 }
 
+extension Sampled: Codable where Value: Codable {}
+
 /// Every workload's load over one fold, and the whole machine's CPU over the same ticks.
-public struct FoldPoint: Equatable, Sendable {
+public struct FoldPoint: Codable, Equatable, Sendable {
     /// End of the fold.
     public var ts: Double
     /// Width of the bucket on the same timeline as ts.

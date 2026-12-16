@@ -935,8 +935,28 @@ public final class Database: @unchecked Sendable {
 
     private static let incidentColumns = "id, workload, rule, severity, state, opened, resolved, clear_since, evidence"
 
+    /// Only the detector's bounded rolling window. The reporting tables omit small
+    /// workloads, round counters and cannot distinguish an unread minute from a zero.
+    func incidentFolds() throws -> [FoldPoint] {
+        writeLock.lock()
+        defer { writeLock.unlock() }
+        var history: [FoldPoint] = []
+        try writer.run("SELECT value FROM meta WHERE key GLOB 'incident_fold:*' ORDER BY key") { row in
+            guard let data = NSData(base64Encoded: row.text(0), options: []) else { throw CocoaError(.fileReadCorruptFile) }
+            let json = try data.decompressed(using: .lzfse)
+            history.append(try JSONDecoder().decode(FoldPoint.self, from: json as Data))
+        }
+        return history
+    }
+
+    /// Nonnegative sampled times have the same order as their unsigned bit patterns.
+    private func foldKey(_ seconds: Double) -> String {
+        String(format: "incident_fold:%016llx", seconds.bitPattern)
+    }
+
     /// Incidents and their events, in one transaction.
-    public func saveIncidents(_ incidents: [Incident], events: [IncidentEvent], timing: Detector.Timing? = nil) throws {
+    public func saveIncidents(_ incidents: [Incident], events: [IncidentEvent], timing: Detector.Timing? = nil,
+                              fold: FoldPoint? = nil) throws {
         guard !incidents.isEmpty || !events.isEmpty || timing != nil else { return }
         writeLock.lock()
         defer { writeLock.unlock() }
@@ -944,6 +964,13 @@ public final class Database: @unchecked Sendable {
             if let timing {
                 let value = String(decoding: try JSONEncoder().encode(timing), as: UTF8.self)
                 try writer.run("INSERT OR REPLACE INTO meta (key, value) VALUES ('incident_timing', ?)", [.text(value)])
+                // Append one compressed bucket per fold. Never rewrite a whole window on a tick.
+                if let fold, let oldest = timing.oldestFold {
+                    let bytes = try (JSONEncoder().encode(fold) as NSData).compressed(using: .lzfse)
+                    try writer.run("DELETE FROM meta WHERE key GLOB 'incident_fold:*' AND key < ?", [.text(foldKey(oldest))])
+                    try writer.run("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                                   [.text(foldKey(fold.ts)), .text(bytes.base64EncodedString())])
+                }
             }
             for i in incidents {
                 func time(_ value: Double?) -> SQLValue { value.map { .integer(Int64($0.rounded(.down))) } ?? .null }

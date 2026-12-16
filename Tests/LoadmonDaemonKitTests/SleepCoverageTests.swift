@@ -537,3 +537,21 @@ func sparseLevelsStillRevealGrowth(cadence: Int) throws {
     for t in stride(from: Int64(1262), through: 1320, by: 2) { record(t, pressure: 4) }
     #expect(detector.pressure(at: 1320).memory == .critical)
 }
+
+@Test func restartingWithinAWriterWindowDoesNotEraseMeasuredWrites() throws {
+    let rig = try SleepMachine(config: """
+    {"sen_path":"","profiles":{"enabled":false},"locations":{"enabled":false},
+     "dev":{"force_disk_state":"low","force_memory_state":"ok"},
+     "rules":{"disk_writer":{"seconds":120,"min_gib":0.05,"written_gib":1000,"free_drop_gib":1000}}}
+    """)
+    defer { rig.close() }
+    rig.boot(bytes: small)
+    rig.wrote(400 << 20)
+    rig.minute(bytes: small)
+    rig.adjustWall(3600)
+    try rig.restart()
+    rig.minute(bytes: small)
+    let writer = try #require(rig.incidents(.diskWriter).first)
+    #expect(writer.evidence.numbers["written_bytes"] == Double(400 << 20))
+    #expect(writer.opened == rig.start + 3720)
+}
