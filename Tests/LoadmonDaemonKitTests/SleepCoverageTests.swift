@@ -841,3 +841,54 @@ func aLateWriterOpensAtObservationAndRefreshesTheSameIncident(seconds: Double) t
         #expect(open.contains { $0.rule == .cpuRunaway && $0.id > expired.id } == (minute >= 2))
     }
 }
+
+/// Replay through Detector.fold, including the driver and incident book. Shorter
+/// windows allow every rule to recur within the release's one-hour cooldown.
+@Test func fourFullyObservedRulesMatchTheRelease() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("loadmon-parity-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let path = root.appendingPathComponent("config.json")
+    try """
+    {"sen_path":"","profiles":{"enabled":false},"locations":{"enabled":false},
+     "dev":{"force_disk_state":"low"},
+     "rules":{"mem_growth":{"seconds":180},"cpu_runaway":{"seconds":180},
+              "disk_writer":{"seconds":180},"orphan":{"idle_seconds":120}}}
+    """.write(to: path, atomically: true, encoding: .utf8)
+    let start: Int64 = 1_800_000_000
+    var events: [String: [String]] = [:]
+    let detector = Detector(configFile: ConfigFile(path: path.path, development: true, home: root.path),
+                            development: true, home: root.path, ncpu: 16, ramBytes: 128 << 30,
+                            tickSeconds: 5, stored: ([], [], 1), persist: { rows, changes in
+        for event in changes {
+            guard let row = rows.first(where: { $0.id == event.incidentID }) else {
+                Issue.record("Event without a changed incident")
+                continue
+            }
+            let minute = (Int64(event.ts) - start) / 60
+            events[row.rule.rawValue, default: []].append("\(event.kind.rawValue)@\(minute)#\(row.id)")
+        }
+    })
+    for minute in 1...16 {
+        let end = start + Int64(minute * 60)
+        for t in stride(from: end - 55, through: end, by: 5) {
+            detector.record(SysSample(ts: t, cpu: 20, gpu: 0, net: 0, diskIO: 0, mem: 50, memPressure: 1,
+                                      swapBytes: 0, diskFreeBytes: 40 << 30, diskUsed: 90, netBytes: 0, diskBytes: 0))
+        }
+        let busy = minute <= 4 || minute >= 13
+        let level = busy ? [12, 16, 21, 24][(minute - 1) % 4] : 1
+        var batch = FoldBatch(minute: end - 60)
+        batch.liveKinds = ["agent:worker": "agent"]
+        batch.detection = ["agent:worker": WorkloadFold(cpuNs: busy ? 180_000_000_000 : 0,
+                                                       memBytes: UInt64(level) << 30,
+                                                       writtenBytes: busy ? 1 << 30 : 0, procs: 1)]
+        detector.fold(now: Double(end), seconds: 60, batch: batch) { _, _, _ in [] }
+    }
+    // Captured on v0.14.0 (f166931). Include the id to distinguish reopen from a new alert.
+    #expect(events == [
+        "orphan": ["opened@3#1", "resolve@11#1", "reopened@13#1"],
+        "cpu_runaway": ["opened@3#2", "resolve@10#2", "reopened@15#2"],
+        "mem_growth": ["opened@3#3", "resolve@10#3", "reopened@14#3"],
+        "disk_writer": ["opened@3#4", "resolve@12#4", "reopened@13#4"]
+    ])
+}
