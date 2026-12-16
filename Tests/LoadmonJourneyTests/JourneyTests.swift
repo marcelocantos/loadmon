@@ -452,7 +452,8 @@ func journeyADiskLevelChangeHintsSentinel() throws {
     let forced = "low"
     object["dev"] = ["force_disk_state": forced, "force_memory_state": "ok"]
     try JSONSerialization.data(withJSONObject: object).write(to: path)
-    #expect(waitUntil(20) { journey.hints.contains("disk.level \(forced)") }, "no disk hint: \(journey.stubText)")
+    // The hint is sent on the next fold, which can be almost a minute away.
+    #expect(waitUntil(70) { journey.hints.contains("disk.level \(forced)") }, "no disk hint: \(journey.stubText)")
     Thread.sleep(forTimeInterval: 12)
     #expect(journey.hints.filter { $0.hasPrefix("disk.level") } == ["disk.level \(forced)"], "\(journey.hints)")
 }
