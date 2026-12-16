@@ -502,3 +502,38 @@ func sparseLevelsStillRevealGrowth(cadence: Int) throws {
         #expect((again.id == id) == (age <= 120))
     }
 }
+
+@Test func anAwakeWriterWindowSpansASleepWithoutLosingItsFirstMinute() throws {
+    let rig = try SleepMachine(config: """
+    {"sen_path":"","profiles":{"enabled":false},"locations":{"enabled":false},
+     "dev":{"force_disk_state":"low","force_memory_state":"ok"},
+     "rules":{"disk_writer":{"seconds":120,"min_gib":0.05,"written_gib":1000,"free_drop_gib":1000}}}
+    """)
+    defer { rig.close() }
+    rig.boot(bytes: small)
+    rig.wrote(400 << 20)
+    rig.minute(bytes: small)
+    #expect(rig.incidents(.diskWriter).isEmpty)
+    rig.tick(mono: 60, wall: 1260, bytes: small)
+    let writer = try #require(rig.incidents(.diskWriter).first)
+    #expect(writer.evidence.numbers["written_bytes"] == Double(400 << 20))
+    #expect(writer.opened == rig.start + 1320)
+}
+
+@Test func twoSecondsOnWakeCannotEstablishSustainedPressure() throws {
+    let rig = try SleepMachine(config: #"{"sen_path":"","profiles":{"enabled":false},"locations":{"enabled":false}}"#)
+    defer { rig.close() }
+    let detector = rig.daemon.detector
+    func record(_ at: Int64, pressure: Int, slept: Bool = false) {
+        detector.record(SysSample(ts: at, cpu: pressure > 1 ? 99 : 1, gpu: 0, net: 0, diskIO: 0, mem: 50,
+                                  memPressure: pressure, swapBytes: 0, diskFreeBytes: 300 << 30, diskUsed: 20,
+                                  netBytes: 0, diskBytes: 0), awake: 2)
+        detector.observeMemory([], awake: 2, slept: slept)
+    }
+    record(60, pressure: 1)
+    record(1260, pressure: 4, slept: true)
+    #expect(detector.pressure(at: 1260).memory == .ok)
+    #expect(detector.pressure(at: 1260).cpu != .busy)
+    for t in stride(from: Int64(1262), through: 1320, by: 2) { record(t, pressure: 4) }
+    #expect(detector.pressure(at: 1320).memory == .critical)
+}

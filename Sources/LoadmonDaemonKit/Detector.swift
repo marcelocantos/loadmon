@@ -56,6 +56,7 @@ public final class Detector: @unchecked Sendable {
     private var labelOffset = 0.0
     private var samples: [SysPoint] = []
     private var folds: [FoldPoint] = []
+    private var resumed = false
     private var levelSince: Double?
     private var system = SystemState()
     private var loaded = Set<String>()
@@ -116,7 +117,7 @@ public final class Detector: @unchecked Sendable {
     /// Each workload's writes over the folds of the last `window` seconds. Called under `lock`.
     func writtenOver(_ window: Double, now: Double) -> [String: UInt64] {
         var out: [String: UInt64] = [:]
-        for fold in folds where fold.ts - fold.seconds >= now - labelOffset - window - 0.5 {
+        for fold in folds where fold.ts - fold.seconds >= coveredNow - window - 0.5 {
             for (key, load) in fold.workloads {
                 guard let bytes = load.value?.writtenBytes else { continue }
                 out[key, default: 0] &+= bytes
@@ -222,13 +223,14 @@ public final class Detector: @unchecked Sendable {
     /// on these samples, so keeping more (a reading from before a sleep, the last one a dead
     /// probe gave) is a level or a covered window the release did not have (🎯T76, the seventh
     /// review).
-    public func record(_ sample: SysSample, at boundary: Double? = nil) {
-        let point = SysPoint(ts: boundary ?? Double(sample.ts), cpu: sample.cpu, mem: sample.mem, memPressure: sample.memPressure,
+    public func record(_ sample: SysSample, at boundary: Double? = nil, awake: Double? = nil) {
+        var point = SysPoint(ts: boundary ?? Double(sample.ts), cpu: sample.cpu, mem: sample.mem, memPressure: sample.memPressure,
                              swapBytes: sample.swapBytes, diskFreeBytes: sample.diskFreeBytes,
                              diskMeasured: sample.diskMeasured)
         let keep = configFile.config.rules.longestWindow + 2 * Double(configFile.config.foldSeconds)
         lock.lock()
         labelOffset = Double(sample.ts) - point.ts
+        if let awake, let prior = samples.last { point.awakeAt = prior.activeTime + awake }
         samples.append(point)
         if point.diskMeasured { diskReadAt = point.ts }
         let horizon = point.ts - keep
@@ -257,7 +259,7 @@ public final class Detector: @unchecked Sendable {
         let asleep = awake.map { max(0, wallDelta - $0) }
         let sampleGap = slept ?? asleep.map { $0 > 1 } ?? (wallDelta > Detector.foldGapFactor * Double(config.foldSeconds))
         if sampleGap {
-            folds.removeAll(keepingCapacity: true)
+            resumed = true
             tickSettleRemaining = Detector.clearSettleSeconds
             settleRemaining = Detector.clearSettleSeconds
         }
@@ -334,16 +336,13 @@ public final class Detector: @unchecked Sendable {
         // gap: the machine was asleep, so the monotonic clock did not move. A late tick moves
         // that clock through every minute it spans, and those minutes are not gaps. Whether a
         // system-sample timestamp happens to fall inside the wall-clock minute does not decide.
-        let hole = sampled <= 0
-        guard !hole else {
+        guard sampled > 0 else {
             lock.lock()
             settleRemaining = Detector.clearSettleSeconds
-            folds.removeAll(keepingCapacity: true)
+            resumed = true
             lock.unlock()
             return
         }
-        let point = FoldPoint(ts: now, seconds: seconds, systemCPUNs: systemCPUNs, workloads: batch.detection,
-                              covered: sampled, unobserved: batch.unobserved)
         // Projects (section 24.1). Resolving reads the disk, so it happens before the lock.
         var projectOf: [String: String] = [:]
         if config.profiles.enabled {
@@ -360,10 +359,13 @@ public final class Detector: @unchecked Sendable {
         // The minute that finishes the settle is still frozen: clears start on the sample after it.
         let freeze = settleRemaining > 0
         settleRemaining = max(0, settleRemaining - sampled)
-        let counted = sampled
-        coveredNow += counted
+        coveredNow += sampled
+        var point = FoldPoint(ts: coveredNow, seconds: sampled, systemCPUNs: systemCPUNs,
+                              workloads: batch.detection, unobserved: batch.unobserved)
+        point.resumed = resumed
+        resumed = false
         folds.append(point)
-        let horizon = now - config.rules.longestWindow - 2 * seconds
+        let horizon = coveredNow - config.rules.longestWindow - 2 * seconds
         if let first = folds.first, first.ts < horizon { folds.removeFirst(folds.prefix { $0.ts < horizon }.count) }
         let live = Set(batch.liveKinds.keys)
 
@@ -417,8 +419,8 @@ public final class Detector: @unchecked Sendable {
             sum.procs += load.procs
             activity[project] = sum
         }
-        for (key, project) in projectOf { lastProject[key] = (project, now) }
-        lastProject = lastProject.filter { now - $0.value.seen < Detector.lastProjectSeconds }
+        for (key, project) in projectOf { lastProject[key] = (project, coveredNow) }
+        lastProject = lastProject.filter { coveredNow - $0.value.seen < Detector.lastProjectSeconds }
         for (key, load) in batch.detection where projectOf[key] == nil {
             guard let project = lastProject[key]?.project, pc.enabled else { continue }
             var sum = activity[project] ?? WorkloadFold()
@@ -429,14 +431,14 @@ public final class Detector: @unchecked Sendable {
             activity[project] = sum
         }
         projectMembers = members
-        let profileStep = pc.enabled ? profiles.observe(now: now, seconds: counted, activity: activity, config: pc,
+        let profileStep = pc.enabled ? profiles.observe(now: now, seconds: sampled, activity: activity, config: pc,
                                                                  writeWindow: config.rules.diskWriterSeconds,
                                                                  unread: unreadProjects) : ProfileBook.Step()
         var views: [String: ProfileView] = [:]
         for (key, project) in projectOf {
             views[key] = ProfileView(project: project, members: members[project] ?? [key],
                                      envelope: profiles.envelope(project, config: pc),
-                                     runSeconds: profiles.phase(project).run.map { now - $0.started })
+                                     runSeconds: profiles.phase(project).run?.sampledSeconds)
         }
         let locationAlerts = self.locationAlerts()
         let alerts = (pc.enabled ? profiles.alerts.values.sorted { $0.project < $1.project } : []) + locationAlerts
@@ -455,7 +457,7 @@ public final class Detector: @unchecked Sendable {
         // Only a tick judges the one-sample rule. A fold with no verdict would otherwise
         // reset its clear every minute. Memory still explains pressure to unattributed.
         let foldRules = Set(RuleName.allCases).subtracting([.memory])
-        linkDirectories(&evaluation, batch: batch, now: now, window: config.rules.diskWriterSeconds)
+        linkDirectories(&evaluation, batch: batch, now: label ?? now, window: config.rules.diskWriterSeconds)
         // A project incident stands while its alert does, and clears when the alert is gone.
         let alertKeys = Set(alerts.map(\.key))
         var projectKeys = alertKeys
@@ -487,7 +489,7 @@ public final class Detector: @unchecked Sendable {
         }
         loaded = evaluation.loaded
         var step = book.step(now: label ?? now, evaluation: evaluation, live: live.union(projectKeys), rules: config.rules,
-                             only: foldRules, sampled: freeze ? 0 : counted, acceptClears: !freeze, covered: counted)
+                             only: foldRules, sampled: freeze ? 0 : sampled, acceptClears: !freeze, covered: sampled)
 
         // Evidence: the heaviest processes, for incidents that opened or whose evidence was refreshed.
         for index in step.changed.indices where step.changed[index].isOpen {

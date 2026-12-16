@@ -73,6 +73,9 @@ public enum DriverState: Equatable, Sendable {
 /// One stored-resolution system sample.
 public struct SysPoint: Equatable, Sendable {
     public var ts: Double
+    /// Position in the awake history. The released disk forecast uses ts independently.
+    var awakeAt: Double?
+    var activeTime: Double { awakeAt ?? ts }
     public var cpu: Double
     public var mem: Double
     public var memPressure: Int
@@ -133,7 +136,7 @@ public enum Sampled<Value: Equatable & Sendable>: Equatable, Sendable {
 public struct FoldPoint: Equatable, Sendable {
     /// End of the fold.
     public var ts: Double
-    /// Wall span of the fold bucket. Window placement uses this. It is not sampled time.
+    /// Width of the bucket on the same timeline as ts.
     public var seconds: Double
     /// Seconds inside the bucket that were actually sampled. A two-second wake is about two.
     public var covered: Double
@@ -142,6 +145,8 @@ public struct FoldPoint: Equatable, Sendable {
 
     /// A fold that covers a sleep or a minute with no sample. It is not a memory baseline.
     public var gap: Bool
+    /// Counter totals survive a sleep. A rise in a level across it is ambiguous.
+    var resumed = false
 
     public init(ts: Double, seconds: Double, systemCPUNs: UInt64, workloads: [String: WorkloadFold],
                 covered: Double? = nil, gap: Bool = false, unobserved: Set<String> = []) {
@@ -436,8 +441,7 @@ public enum Rules {
     public static func evaluate(_ input: RuleInput) -> Evaluation {
         let system = systemState(input)
         let r = input.rules
-        let now = input.now
-        let clock = input.clock
+        let now = input.clock
         var findings: [Finding] = []
         var clears = Set<PairKey>()
         var holds = Set<PairKey>()
@@ -545,7 +549,8 @@ public enum Rules {
             guard let latest, let mem = memSample(key, latest) else { return nil }
             return (key, mem)
         }.max { $0.1 == $1.1 ? $0.0 > $1.0 : $0.1 < $1.1 }?.0
-        let freeDrop = freeFall(input.samples, since: now - r.diskWriterSeconds)
+        let awakeEnd = input.samples.last.map { $0.activeTime + (input.now - $0.ts) } ?? input.now
+        let freeDrop = freeFall(input.samples, since: awakeEnd - r.diskWriterSeconds)
 
         // Profiles (section 24.3): a burst inside its project's envelope stays quiet, unless the
         // disk is below the floor.
@@ -627,10 +632,12 @@ public enum Rules {
             clears.insert(finding.pair)
         }
 
+        let growthWindow = fresh(folds(r.memGrowthSeconds))
+        let growthFolds = growthWindow.lastIndex(where: { $0.resumed }).map { growthWindow[$0...] } ?? growthWindow
         for key in keys {
             guard let latestFold = latest, !latestFold.gap, latestFold.covered > 0,
                   let measured = reading(key, latestFold).value, measured.complete else { continue }
-            // orphan. Idle is sampled time (`clock`), and a workload we could not read is not idle at zero.
+            // orphan. Idle is sampled time, and a workload we could not read is not idle at zero.
             let idleFolds = folds(r.orphanIdleSeconds)
             let orphanPair = PairKey(workload: key, rule: .orphan)
             if case let .observed(ns) = sum(key, idleFolds, r.orphanIdleSeconds, \.cpuNs),
@@ -643,8 +650,8 @@ public enum Rules {
                 } else {
                     clears.insert(orphanPair)
                 }
-                if orphanLoad, let driver = input.drivers[key], let since = driver.since, clock - since >= r.orphanIdleSeconds {
-                    let idleFor = clock - since
+                if orphanLoad, let driver = input.drivers[key], let since = driver.since, now - since >= r.orphanIdleSeconds {
+                    let idleFor = now - since
                     let what = driver.name == "gone" ? "The agent that started this workload has exited" : "The thread has been idle for \(Format.duration(idleFor))"
                     findings.append(Finding(
                         workload: key, rule: .orphan, severity: .warn,
@@ -718,14 +725,16 @@ public enum Rules {
 
             // mem_growth. The first and last folds of the window must both have a real sample,
             // and a start of 0 is not growth. A missing fold is skipped, not read as 0.
-            let growthFolds = fresh(folds(r.memGrowthSeconds))
             let series = growthFolds.map { memSample(key, $0) }
             let growthPair = PairKey(workload: key, rule: .memGrowth)
             // At sparse cadences the first bucket can be past the level hold, yet a
             // real reading sits exactly on its left boundary. Use that endpoint only.
-            let start = series.first.flatMap { $0 } ?? input.folds.last(where: {
-                abs($0.ts - (now - r.memGrowthSeconds)) <= Rules.windowEdgeSlop
-            }).flatMap { memSample(key, $0) }
+            let start = series.first.flatMap { $0 } ?? growthFolds.first.flatMap { first in
+                guard !first.resumed else { return nil }
+                return input.folds.last(where: {
+                    abs($0.ts - (now - r.memGrowthSeconds)) <= Rules.windowEdgeSlop
+                }).flatMap { memSample(key, $0) }
+            }
             if let first = start, let last = series.last ?? nil, first > 0,
                covered(growthFolds, r.memGrowthSeconds) {
                 var steady = true
@@ -804,12 +813,12 @@ public enum Rules {
         // unattributed: the machine is under pressure and no workload explains it. A burst a
         // profile judged normal counts as explained.
         let unattributedPair = PairKey(workload: nil, rule: .unattributed)
-        if !scoped, findings.isEmpty, quiet.isEmpty, system.level != .ok, let since = input.levelSince, clock - since >= r.unattributedSeconds {
+        if !scoped, findings.isEmpty, quiet.isEmpty, system.level != .ok, let since = input.levelSince, now - since >= r.unattributedSeconds {
             findings.append(Finding(
                 workload: nil, rule: .unattributed, severity: .info,
                 evidence: Evidence(
                     window: r.unattributedSeconds,
-                    finding: "The machine has been \(system.level.rawValue) for \(Format.duration(clock - since)) and no workload rule explains it.",
+                    finding: "The machine has been \(system.level.rawValue) for \(Format.duration(now - since)) and no workload rule explains it.",
                     numbers: ["cpu_percent": system.cpuPercent, "mem_percent": system.memPercent,
                               "free_bytes": Double(system.freeBytes)]
                 )
@@ -844,8 +853,9 @@ public enum Rules {
 
         // A window counts only when the samples reach back to its start.
         func window(_ seconds: Double) -> ArraySlice<SysPoint>? {
-            guard let first = input.samples.first, first.ts <= now - seconds + 1.5 * input.tickSeconds else { return nil }
-            let start = input.samples.firstIndex { $0.ts > now - seconds } ?? input.samples.count
+            let end = last.activeTime + (now - last.ts)
+            guard let first = input.samples.first, first.activeTime <= end - seconds + 1.5 * input.tickSeconds else { return nil }
+            let start = input.samples.firstIndex { $0.activeTime > end - seconds } ?? input.samples.count
             let slice = input.samples[start...]
             return slice.isEmpty ? nil : slice
         }
@@ -957,7 +967,7 @@ public enum Rules {
 
     /// How far free space fell from the start of the window to now (0 when it rose).
     static func freeFall(_ samples: [SysPoint], since: Double) -> Double {
-        let points = samples.filter { $0.ts >= since && $0.diskMeasured }
+        let points = samples.filter { $0.activeTime >= since && $0.diskMeasured }
         guard let first = points.first, let last = points.last else { return 0 }
         return max(0, Double(first.diskFreeBytes) - Double(last.diskFreeBytes))
     }

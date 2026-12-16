@@ -965,7 +965,7 @@ public final class Daemon: @unchecked Sendable {
         // A sample whose probe failed is stored too, marked, with the last reading carried
         // forward: the row keeps its CPU and memory, and the graphs their line (🎯T76).
         appendCapture(sample.capturePayload(), to: systemCapture)
-        detector.record(sample, at: Double(Int64(boundary)))
+        detector.record(sample, at: Double(Int64(boundary)), awake: seconds)
         // Before the fold: a runaway opens on this sample, not at the next minute. While the
         // process list is blocked there is no process to name, so the rule waits for the next list.
         if let result {

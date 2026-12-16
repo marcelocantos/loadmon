@@ -128,6 +128,7 @@ public struct RunState: Equatable, Sendable {
     public var peakMemBytes: UInt64 = 0
     /// Sampled seconds below the busy line. Wall time that was not sampled does not count.
     public var quiet: Double = 0
+    public var sampledSeconds: Double = 0
     public var before: SizeSlot = .unavailable
 
     public var sizeBefore: UInt64? { before.bytes }
@@ -317,6 +318,7 @@ public struct ProfileBook: Sendable {
             var ended = phase.ended
             var current = phase.run
             if var run = current {
+                run.sampledSeconds += seconds
                 // Only the run's own writes count toward its peak hour.
                 let hour = slices.filter { $0.ts > run.started }.reduce(0) { $0 &+ $1.written }
                 run.writtenBytes &+= load.writtenBytes
@@ -343,7 +345,7 @@ public struct ProfileBook: Sendable {
                     }
                 }
             } else if busy {
-                var run = RunState(started: now - seconds, lastActive: now)
+                var run = RunState(started: now - seconds, lastActive: now, sampledSeconds: seconds)
                 run.writtenBytes = load.writtenBytes
                 run.peakWrittenHourBytes = load.writtenBytes
                 run.peakCores = cores
