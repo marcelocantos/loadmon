@@ -17,6 +17,8 @@ private final class SleepMachine {
     private var mono: UInt64 = 0
     private var reading: SystemReading
     private var booted = false
+    var freeBytes: UInt64 = 400 << 30
+    var busy: UInt32 = 10
 
     init(config: String) throws {
         root = FileManager.default.temporaryDirectory.appendingPathComponent("loadmon-sleep-\(UUID().uuidString)")
@@ -55,9 +57,9 @@ private final class SleepMachine {
         wall += jump
         reading.mono = mono
         reading.continuous = (reading.continuous ?? 0) + UInt64(jump * 1e9)
-        reading.cpuBusy += 10
+        reading.cpuBusy += busy
         reading.cpuTotal += 100
-        let disk = VolumeSpace(freeBytes: 400 << 30, totalBytes: 500 << 30, usedPercent: 20)
+        let disk = VolumeSpace(freeBytes: freeBytes, totalBytes: 500 << 30, usedPercent: 20)
         daemon.tick(reading: reading, now: wall, source: kernel) { _ in disk }
         booted = true
     }
@@ -331,13 +333,17 @@ private func machine(_ extra: String = "") throws -> SleepMachine {
     // The machine was awake the whole time, so the monotonic clock moved with the wall clock.
     // Before the fix the closed minutes had no system-sample timestamp, were marked gaps, and
     // the rule ignored the writes: the same schedules opened [] instead of ["1 disk_writer"].
-    let rig = try writerMachine()
-    defer { rig.close() }
-    rig.boot(bytes: 1 << 20)
-    rig.wrote(burst)
-    rig.tick(mono: 125, wall: 125, bytes: 1 << 20)
-    for _ in 0..<16 { rig.tick(mono: 5, wall: 5, bytes: 1 << 20) }
-    #expect(rig.incidentIDs() == punctual)
+    for late in [125.0, 300, 3600] {
+        let rig = try writerMachine()
+        defer { rig.close() }
+        rig.boot(bytes: 1 << 20)
+        rig.wrote(burst)
+        rig.tick(mono: late, wall: late, bytes: 1 << 20)
+        #expect(rig.incidentIDs() == punctual, "late by \(late) seconds")
+        try checkWriterReport(rig, amount: burst, interval: late, at: rig.start + late)
+        for _ in 0..<16 { rig.tick(mono: 5, wall: 5, bytes: 1 << 20) }
+        #expect(rig.incidentIDs() == punctual)
+    }
 
     // A few dozen awake-but-irregular schedules. Sleep (wall ahead of the monotonic clock)
     // is not one of them: that is the other clock.
@@ -671,4 +677,114 @@ func generatedAwakeIncidentHistories(shard: Int) throws {
             }
         }
     }
+}
+
+private func checkWriterReport(_ rig: SleepMachine, amount: UInt64, interval: Double, at now: Double) throws {
+    let api = DaemonAPI(daemon: rig.daemon, disk: { nil })
+    let response = api.reply(method: "GET", target: "/v1/incidents?state=open&workload=\(rig.key)", now: now)
+    let body = try #require(JSONSerialization.jsonObject(with: response.body) as? [String: Any])
+    let rows = try #require(body["incidents"] as? [[String: Any]])
+    let writers = rows.filter { $0["rule"] as? String == "disk_writer" }
+    #expect(writers.count == 1)
+    let evidence = try #require(writers.first?["evidence"] as? [String: Any])
+    let numbers = try #require(evidence["numbers"] as? [String: Double])
+    #expect(numbers["written_bytes"] == Double(amount))
+    #expect(evidence["window"] as? Double == interval)
+    #expect((evidence["finding"] as? String)?.contains("awake") == true)
+    let processes = try #require(evidence["processes"] as? [[String: Any]])
+    #expect(processes.first?["written_bytes"] as? UInt64 == amount)
+    #expect(rig.daemon.detector.openIncidents().allSatisfy { $0.rule != .unattributed })
+}
+
+@Test(arguments: [300.0, 3600.0])
+func aLateWriterOpensAtObservationAndRefreshesTheSameIncident(seconds: Double) throws {
+    let rig = try writerMachine()
+    defer { rig.close() }
+    rig.boot(bytes: small)
+    let burst: UInt64 = 400 << 20
+    rig.wrote(burst)
+    rig.tick(mono: seconds, wall: seconds, bytes: small)
+    let first = try #require(rig.incidents(.diskWriter).first)
+    #expect(first.opened == rig.start + seconds)
+    rig.wrote(3 * burst)
+    rig.tick(mono: seconds, wall: seconds + 1200, bytes: small)
+    #expect(rig.incidents(.diskWriter).map(\.id) == [first.id])
+    try checkWriterReport(rig, amount: 2 * burst, interval: seconds, at: rig.start + 2 * seconds + 1200)
+    try rig.restart()
+    #expect(rig.daemon.database.incidents(openOnly: false, workload: nil, limit: 20).map(\.id) == [first.id])
+}
+
+@Test func productionWriterThresholdSurvivesATwoHourTick() throws {
+    for late in [false, true] {
+        let rig = try SleepMachine(config: """
+        {"sen_path":"","profiles":{"enabled":false},"locations":{"enabled":false},"dev":{"force_memory_state":"ok"}}
+        """)
+        defer { rig.close() }
+        rig.boot(bytes: small)
+        rig.minute(bytes: small)
+        let burst: UInt64 = 20 << 30
+        rig.wrote(burst)
+        rig.freeBytes -= 10 << 30
+        let elapsed = late ? 7200.0 : 60
+        rig.tick(mono: elapsed, wall: elapsed, bytes: small)
+        #expect(rig.incidents(.diskWriter).count == 1, "late=\(late)")
+        if late { try checkWriterReport(rig, amount: burst, interval: elapsed, at: rig.start + 7260) }
+    }
+}
+
+@Test func aLateCpuTotalNamesTheWorkloadWithoutClaimingContinuousUse() throws {
+    let rig = try SleepMachine(config: """
+    {"sen_path":"","profiles":{"enabled":false},"locations":{"enabled":false},
+     "dev":{"force_memory_state":"ok"},"rules":{"cpu_busy_seconds":60,
+     "cpu_runaway":{"cores":2,"seconds":60}}}
+    """)
+    defer { rig.close() }
+    rig.boot(bytes: small)
+    rig.kernel.burn(rig.pid, 120_000_000_000)
+    rig.tick(mono: 300, wall: 300, bytes: small)
+    let runaway = try #require(rig.incidents(.cpuRunaway).first)
+    #expect(runaway.evidence.numbers["cpu_seconds"] == 120)
+    #expect(runaway.evidence.window == 300)
+    #expect(!runaway.evidence.finding.contains("without a break"))
+    #expect(rig.incidents(.cpuContention).isEmpty)
+    rig.busy = 100
+    rig.kernel.burn(rig.pid, UInt64(ProcessInfo.processInfo.processorCount) * 200_000_000_000)
+    rig.tick(mono: 300, wall: 300, bytes: small)
+    let contention = try #require(rig.incidents(.cpuContention).first)
+    #expect(contention.evidence.window == 300)
+    #expect(contention.evidence.finding.contains("awake"))
+}
+
+@Test func lateCpuTimeCanIdentifyAnIdleOrphan() throws {
+    let rig = try SleepMachine(config: """
+    {"sen_path":"","profiles":{"enabled":false},"locations":{"enabled":false},
+     "dev":{"force_memory_state":"ok"},"rules":{"orphan":{"idle_seconds":60,"min_cores":1}}}
+    """)
+    defer { rig.close() }
+    rig.boot(bytes: small)
+    rig.minute(bytes: small)
+    var batch = FoldBatch(minute: Int64(rig.start))
+    batch.liveKinds = [rig.key: "agent"]
+    batch.detection = [rig.key: WorkloadFold()]
+    rig.daemon.detector.fold(now: rig.start + 60, seconds: 60, batch: batch) { _, _, _ in [] }
+    rig.kernel.burn(rig.pid, 60_000_000_000)
+    rig.tick(mono: 300, wall: 300, bytes: small)
+    let orphan = try #require(rig.incidents(.orphan).first)
+    #expect(orphan.evidence.numbers["cpu_seconds"] == 60)
+    #expect(orphan.evidence.window == 300)
+}
+
+@Test func lateTotalsRefreshAPunctualWriterWithoutAnotherAlert() throws {
+    let rig = try writerMachine()
+    defer { rig.close() }
+    rig.boot(bytes: small)
+    let burst: UInt64 = 400 << 20
+    rig.wrote(burst)
+    for _ in 0..<12 { rig.tick(mono: 5, wall: 5, bytes: small) }
+    let first = try #require(rig.incidents(.diskWriter).first)
+    rig.wrote(2 * burst)
+    rig.tick(mono: 3600, wall: 3600, bytes: small)
+    #expect(rig.incidents(.diskWriter).map(\.id) == [first.id])
+    #expect(rig.incidents(.diskWriter).first?.opened == first.opened)
+    try checkWriterReport(rig, amount: burst, interval: 3600, at: rig.start + 3660)
 }

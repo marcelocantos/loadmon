@@ -40,6 +40,7 @@ public struct SystemTick: Equatable, Sendable {
 struct LateSample: Sendable {
     let observedAt: Double
     let awakeSeconds: Double
+    var loads: [String: WorkloadFold] = [:]
     var written: UInt64 = 0
     var cpuNs: UInt64 = 0
     var writer: (key: String, value: UInt64)?
@@ -49,7 +50,6 @@ struct LateSample: Sendable {
     init(_ tick: LedgerTick) {
         observedAt = tick.ts
         awakeSeconds = tick.elapsed
-        var loads: [String: WorkloadFold] = [:]
         for process in tick.processes where process.measured {
             let usage = process.usage
             let key = process.workload
@@ -59,6 +59,7 @@ struct LateSample: Sendable {
             load.memBytes &+= usage.memBytes
             loads[key] = load
         }
+        for key in tick.unread { loads[key]?.complete = false }
         for (key, load) in loads {
             written &+= load.writtenBytes
             cpuNs &+= load.cpuNs
@@ -195,6 +196,9 @@ public final class Daemon: @unchecked Sendable {
     /// The reading's clock at the last tick the ledger took; it differs from `previous` after
     /// ticks the process list was blocked for.
     private var ledgerMono: UInt64?
+    // Match the free-space and CPU deltas to the same two successful process sweeps.
+    private var ledgerVolume: UInt64?
+    private var ledgerCPU: (busy: UInt32, total: UInt32)?
     /// The last free-space reading and usage, carried into samples whose probe failed.
     private var lastVolumeReading: VolumeSpace?
     /// Bounds the process reads (🎯T31). The sampler thread alone uses it.
@@ -806,7 +810,10 @@ public final class Daemon: @unchecked Sendable {
                 origin = reading.continuous.map { ($0, now) }
                 previous = reading
                 ledgerMono = reading.mono
-                if reading.cpuMeasured { previousCPU = (reading.cpuBusy, reading.cpuTotal) }
+                if reading.cpuMeasured {
+                    previousCPU = (reading.cpuBusy, reading.cpuTotal)
+                    ledgerCPU = previousCPU
+                }
             }
             return
         }
@@ -870,6 +877,8 @@ public final class Daemon: @unchecked Sendable {
             if snap.at > 0 { netByPid = snap.rows.mapValues { $0.rx &+ $0.tx } }
         }
 
+        let startVolume = ledgerVolume
+        let startCPU = ledgerCPU
         var result: LedgerTick?
         if case .listed(let gathered) = listing {
             ledgerLock.lock()
@@ -884,6 +893,8 @@ public final class Daemon: @unchecked Sendable {
                                 memBytes: UInt64(memory.usedPercent / 100 * ram), elapsed: seconds, minuteAt: boundary)
             ledgerLock.unlock()
             ledgerMono = reading.mono
+            ledgerVolume = volume?.freeBytes
+            ledgerCPU = reading.cpuMeasured ? (reading.cpuBusy, reading.cpuTotal) : nil
             if gathered.misses > 0 {
                 fputs("loadmon: \(gathered.misses) process facts were read under the ledger lock\n", stderr)
             }
@@ -939,10 +950,14 @@ public final class Daemon: @unchecked Sendable {
             processes = (byID, loads, ranked, tree.snapshot())
         }
 
-        let late = ledgerSeconds > min(Double(foldSeconds), configFile.config.rules.diskWriterSeconds)
-            ? result.map(LateSample.init) : nil
+        let rules = configFile.config.rules
+        let shortest = min(rules.diskWriterSeconds, rules.cpuBusySeconds, rules.runawaySeconds, rules.orphanIdleSeconds)
+        let late = ledgerSeconds > min(Double(foldSeconds), shortest) ? result.map(LateSample.init) : nil
         stateLock.lock()
-        if let late { published.lastLateSample = late }
+        if var summary = late {
+            summary.loads = [:]
+            published.lastLateSample = summary
+        }
         published.tick = systemTick
         published.tickAt = now
         // While the process list is blocked, the process figures are the last ones read.
@@ -981,7 +996,25 @@ public final class Daemon: @unchecked Sendable {
             }
             detector.observeMemory(snapshots, unread: result.unread, awake: seconds, slept: slept)
         }
-        foldIfDue(now: boundary, labelOffset: (now - boundary).rounded())
+        // Judge a measured interval once. Its interpolated minutes still belong in the
+        // ledger, but must not announce or clear the same incident before the reading.
+        var findings: [Finding] = []
+        if let late, ledgerSeconds > shortest, ledgerSeconds > tickSeconds {
+            let drop = volume.flatMap { end in startVolume.map { Ledger.rise($0, from: end.freeBytes) } }
+            var percent: Double?
+            if let startCPU, let ledgerCPU, ledgerCPU.total != startCPU.total {
+                percent = clamp(100 * Double(ledgerCPU.busy &- startCPU.busy) / Double(ledgerCPU.total &- startCPU.total))
+            }
+            findings = detector.counterFindings(late, cpu: percent, freeDrop: drop)
+        }
+        foldIfDue(now: boundary, labelOffset: (now - boundary).rounded(), pending: Set(findings.map(\.pair)))
+        if !findings.isEmpty, let result {
+            detector.reportCounters(findings, tick: result)
+            let count = detector.openCount
+            stateLock.lock()
+            published.incidentsOpen = count
+            stateLock.unlock()
+        }
     }
 
     /// This tick's process reads, gathered outside the ledger lock and waited for a bounded time.
@@ -1029,7 +1062,7 @@ public final class Daemon: @unchecked Sendable {
         return loads
     }
 
-    private func foldIfDue(now: Double, labelOffset: Double) {
+    private func foldIfDue(now: Double, labelOffset: Double, pending: Set<PairKey>) {
         let minute = Int64(now) / foldSeconds * foldSeconds
         guard let first = currentMinute else {
             currentMinute = minute
@@ -1043,10 +1076,11 @@ public final class Daemon: @unchecked Sendable {
             let end = current + foldSeconds
             syncHistoryRoots()
             ledgerLock.lock()
-            let batch = ledger.fold(minute: current + Int64(labelOffset), until: Double(end),
+            var batch = ledger.fold(minute: current + Int64(labelOffset), until: Double(end),
                                     historyRoots: configFile.config.executableHistoryRoots)
             ledgerLock.unlock()
             appendCapture(batch.capturePayload(), to: workloadCapture)
+            batch.pendingCounters = pending
             runDetector(now: Double(end) + labelOffset, boundary: Double(end), seconds: Double(foldSeconds), batch: batch)
             foldCount += 1
             current = end

@@ -151,6 +151,7 @@ public final class Detector: @unchecked Sendable {
     /// what it is walking and what it will walk next, so a fold does not queue a walk twice.
     private enum Walker { case idle, walking(String, then: [String]) }
     private var walker = Walker.idle
+    private var lastViews: [String: ProfileView] = [:]
     private var projectMembers: [String: [String]] = [:]
     /// Each workload's project when last seen live, kept for an hour: a workload whose processes
     /// all ended within one fold still has that fold's load counted toward its project's run.
@@ -333,6 +334,94 @@ public final class Detector: @unchecked Sendable {
         }
     }
 
+    /// One measured counter interval, with no assumed distribution inside it. Reuse
+    /// the fold rules for shares, thresholds, scope, driver state and profile limits.
+    /// Only a positive verdict for a shorter counter window can escape this pass.
+    func counterFindings(_ interval: LateSample, cpu: Double?, freeDrop: UInt64?) -> [Finding] {
+        let config = configFile.config
+        let seconds = interval.awakeSeconds
+        lock.lock()
+        defer { lock.unlock() }
+        guard let last = samples.last else { return [] }
+        let end = coveredNow + seconds
+        let systemNs = UInt64((cpu ?? 0) / 100 * Double(ncpu) * seconds * 1e9)
+        let point = FoldPoint(ts: end, seconds: seconds, systemCPUNs: systemNs, workloads: interval.loads)
+        // A fresh T3 poll can supersede the last fold, including after restart.
+        var drivers = idleCovered.filter { threads[$0.key]?.thread?.running == false }
+            .mapValues { DriverState.idle(since: $0) }
+        for (key, since) in goneCovered { drivers[key] = .gone(since: since) }
+        var input = RuleInput(now: last.ts, samples: samples, folds: [point], kinds: interval.loads.mapValues { _ in "" },
+                              drivers: drivers, ncpu: ncpu, ramBytes: ramBytes, tickSeconds: tickSeconds,
+                              rules: config.rules, scope: config.scope, dev: config.dev,
+                              profiles: lastViews, profileConfig: config.profiles,
+                              previousDisk: diskLevel, diskClear: diskClear, diskReadAt: diskReadAt, clock: end)
+        input.counterInterval = (cpu, freeDrop)
+        return Rules.evaluate(input).findings.compactMap { finding in
+            guard seconds > finding.evidence.window, let key = finding.workload,
+                  let load = interval.loads[key] else { return nil }
+            var result = finding
+            let minutes = seconds / 60
+            let duration = minutes == minutes.rounded() ? "\(Int(minutes)) awake minutes" : "\(Int(seconds.rounded(.up))) awake seconds"
+            let span = "somewhere in the last \(duration)"
+            let description: String
+            switch finding.rule {
+            case .diskWriter:
+                description = "This workload wrote \(Format.bytes(load.writtenBytes)) \(span)."
+            case .cpuContention, .cpuRunaway, .orphan:
+                let used = Double(load.cpuNs) / 1e9
+                // A large memory level alone belongs to the normal orphan rule.
+                if finding.rule == .orphan && used < config.rules.orphanMinCores * config.rules.orphanIdleSeconds {
+                    return nil
+                }
+                let subject = finding.rule == .orphan ? "This idle driver's workload" : "This workload"
+                description = "\(subject) used \(String(format: "%.1f", used)) CPU seconds \(span)."
+                result.evidence.numbers["cpu_seconds"] = used
+                result.evidence.numbers["cpu_cores"] = used / seconds
+                if let cpu { result.evidence.numbers["system_cpu_percent"] = cpu }
+            default:
+                return nil
+            }
+            result.evidence.numbers["rule_window_seconds"] = finding.evidence.window
+            result.evidence.numbers["awake_seconds"] = seconds
+            result.evidence.window = seconds
+            result.evidence.finding = description + " Sampling was late, so the timing within that interval is unknown."
+            return result
+        }
+    }
+
+    /// Counter deltas belong to the processes read at the end of the interval. A
+    /// historical query would prorate them again and may have expired the first hour.
+    func reportCounters(_ findings: [Finding], tick: LedgerTick) {
+        let config = configFile.config
+        lock.lock()
+        let evaluation = Evaluation(system: system, findings: findings, clears: [], loaded: [])
+        // The folds already advanced the clocks. This is evidence only.
+        let live = Set(book.open.keys.compactMap(\.workload))
+        var step = book.step(now: tick.ts, evaluation: evaluation, live: live, rules: config.rules,
+                             sampled: 0, acceptClears: false)
+        let processes = Dictionary(grouping: tick.processes.filter(\.measured), by: \.workload)
+        for index in step.changed.indices {
+            let incident = step.changed[index]
+            guard let key = incident.workload else { continue }
+            let rows = (processes[key] ?? []).map { p in
+                EvidenceProcess(id: p.id.key.text, pid: p.id.pid, name: TextSafety.clean(p.name),
+                                cpuCores: Double(p.usage.cpuNs &+ p.usage.reapedNs) / 1e9 / tick.elapsed,
+                                memBytes: p.usage.memBytes, writtenBytes: p.usage.writtenBytes,
+                                cwd: TextSafety.clean(p.cwd))
+            }.sorted { a, b in
+                if incident.rule == .diskWriter { return a.writtenBytes > b.writtenBytes }
+                return a.cpuCores > b.cpuCores
+            }
+            let top = Array(rows.prefix(Detector.evidenceProcesses))
+            step.changed[index].processes = top
+            book.setProcesses(incident.id, top)
+        }
+        let checkpoint = timing
+        lock.unlock()
+        persist(step.changed, step.events, checkpoint, nil)
+        hints.send(SentinelHint.hints(for: step.events), senPath: config.senPath)
+    }
+
     /// One fold: evaluate, step the incidents, hint Sentinel about what changed.
     /// `processes` gives a workload's heaviest processes over a window by a dimension.
     public func fold(now: Double, seconds: Double, batch: FoldBatch, label: Double? = nil,
@@ -449,6 +538,7 @@ public final class Detector: @unchecked Sendable {
                                      envelope: profiles.envelope(project, config: pc),
                                      runSeconds: profiles.phase(project).run?.sampledSeconds)
         }
+        lastViews = views
         let locationAlerts = self.locationAlerts()
         let alerts = (pc.enabled ? profiles.alerts.values.sorted { $0.project < $1.project } : []) + locationAlerts
 
@@ -459,7 +549,22 @@ public final class Detector: @unchecked Sendable {
                               previousDisk: diskLevel, diskClear: diskClear, diskReadAt: diskReadAt,
                               clock: coveredNow)
         var evaluation = Rules.evaluate(input)
-        if memoryExplainsPressure {
+        if !batch.pendingCounters.isEmpty {
+            evaluation.findings.removeAll { batch.pendingCounters.contains($0.pair) }
+            evaluation.clears.subtract(batch.pendingCounters)
+            evaluation.holds.subtract(batch.pendingCounters)
+        }
+        // A measured cause remains an explanation through its clear period. Do
+        // not issue a second "unexplained" alert on the next punctual minute.
+        let explained = book.open.keys.contains { pair in
+            switch pair.rule {
+            case .diskWriter: return evaluation.system.disk != .ok
+            case .cpuContention, .cpuRunaway: return evaluation.system.cpu == .busy
+            case .orphan: return evaluation.system.cpu == .busy || evaluation.system.memory != .ok
+            default: return false
+            }
+        }
+        if memoryExplainsPressure || !batch.pendingCounters.isEmpty || explained {
             evaluation.findings.removeAll { $0.rule == .unattributed }
             evaluation.clears.insert(PairKey(workload: nil, rule: .unattributed))
         }

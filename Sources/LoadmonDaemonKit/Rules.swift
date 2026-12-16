@@ -196,6 +196,8 @@ public struct RuleInput: Sendable {
     /// The clock durations use. It advances only by sampled seconds. Callers that do not track
     /// coverage leave it equal to `now`, which is what a fully sampled machine's clock is.
     public var clock: Double
+    /// A positive-only evaluation of a single sweep longer than a rule window.
+    var counterInterval: (cpu: Double?, drop: UInt64?)?
 
     public init(now: Double, samples: [SysPoint], folds: [FoldPoint], kinds: [String: String],
                 drivers: [String: DriverState], ncpu: Int, ramBytes: UInt64, tickSeconds: Double,
@@ -459,6 +461,7 @@ public enum Rules {
         // `total` scaled by the fraction of `fold` inside the window. A fold wholly inside
         // contributes all of it, so an aligned window is unchanged.
         func weighted(_ total: UInt64, _ fold: FoldPoint, from: Double) -> UInt64 {
+            if input.counterInterval != nil { return total }
             let inside = overlap(fold, from: from)
             guard inside > 0, fold.seconds > 0 else { return 0 }
             if inside >= fold.seconds { return total }
@@ -511,7 +514,7 @@ public enum Rules {
             return saw ? .observed(total) : .unobserved
         }
         func rate(_ ns: UInt64, _ fold: FoldPoint) -> Double {
-            let denom = fold.covered > 0 ? fold.covered : fold.seconds
+            let denom = input.counterInterval != nil ? r.runawaySeconds : fold.covered > 0 ? fold.covered : fold.seconds
             guard denom > 0 else { return 0 }
             return Double(ns) / 1e9 / denom
         }
@@ -552,7 +555,8 @@ public enum Rules {
             return (key, mem)
         }.max { $0.1 == $1.1 ? $0.0 > $1.0 : $0.1 < $1.1 }?.0
         let awakeEnd = input.samples.last.map { $0.activeTime + (input.now - $0.ts) } ?? input.now
-        let freeDrop = freeFall(input.samples, since: awakeEnd - r.diskWriterSeconds)
+        let freeDrop = input.counterInterval.map { Double($0.drop ?? 0) }
+            ?? freeFall(input.samples, since: awakeEnd - r.diskWriterSeconds)
 
         // Profiles (section 24.3): a burst inside its project's envelope stays quiet, unless the
         // disk is below the floor.
@@ -670,7 +674,8 @@ public enum Rules {
             let contentionPair = PairKey(workload: key, rule: .cpuContention)
             if case let .observed(busyNs) = sum(key, busyFolds, r.cpuBusySeconds, \.cpuNs),
                case let .observed(total) = busyTotal {
-                if system.cpu == .busy, total > 0, Double(busyNs) >= r.contentionShare * Double(total) {
+                let busy = input.counterInterval.map { ($0.cpu ?? 0) >= r.cpuBusyPercent } ?? (system.cpu == .busy)
+                if busy, total > 0, Double(busyNs) >= r.contentionShare * Double(total) {
                     let share = Double(busyNs) / Double(total)
                     let cores = Double(busyNs) / 1e9 / r.cpuBusySeconds
                     emit(Finding(

@@ -457,6 +457,8 @@ public struct FoldBatch: Sendable {
     public var workloadsEnded: [(id: Int64, at: Int64)] = []
     /// Every workload that was measured this fold, including a small one. Not stored.
     public var detection: [String: WorkloadFold] = [:]
+    /// Full measured totals being reported at the closing tick, outside the minute slices.
+    var pendingCounters: Set<PairKey> = []
     /// Live workloads this fold could not read. Not a zero, and not an exit.
     public var unobserved: Set<String> = []
     /// Sampled seconds in the minute. Negative until the fold measures them; tests that build a
