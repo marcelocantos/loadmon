@@ -50,7 +50,9 @@ values. The original reported model remains visible. The first sighting
 and the connection are observations. Edits never change the router.
 
 Flavour rules use model, descriptive type and whole words from the
-device name. Numeric icon IDs vary by firmware and are ignored. For
+device name, including words separated by case changes or digits. Brother's
+default BRW and BRN names require exactly twelve hexadecimal digits after
+the prefix. Numeric icon IDs vary by firmware and are ignored. For
 globally assigned addresses, a bundled subset of the
 [IEEE MA-L registry](https://standards-oui.ieee.org/oui/oui.csv) supplies
 interface manufacturers. Private addresses never get a prefix lookup.
@@ -163,7 +165,11 @@ The running binaries stay on the previous sources until the next install.
 GET /v1/network/devices returns a summary per device. Add ?detail= with
 the row id to expand that device's addresses and recent sightings. Times
 are Unix seconds. A problem means the sample is historical. A non-null
-since means present at the last good sample. The baseline is unmarked.
+since means present at the last good sample. “Since” marks the first poll
+after an observed absence within two polling intervals. “Online by” means
+the start is unknown, including for older checkpoints. Presence survives
+restarts until a poll sees the address absent. Loadmon cannot detect a
+disconnect and reconnect between polls or while stopped. The baseline is unmarked.
 Later arrivals and newly inferred addresses are marked for 24 hours.
 
 The reader accepts at most 512 devices and 4 MiB per response. It limits

@@ -107,6 +107,12 @@ private func meshReply(_ payload: String) -> RouterResponse {
 
 @Test func meshFlavoursUseEvidenceWithoutGuessingPrivateVendors() {
     let cases: [(String, String, String, DeviceFlavour)] = [
+        ("TaylorsLaptop", "", "24", .laptop), ("Office9Laptop12", "", "", .laptop),
+        ("USBPrinter", "", "", .printer), ("BRW001122AABBCC", "", "", .printer),
+        ("brn001122aabbcc", "", "", .printer), ("BRW123", "", "", .other),
+        ("BRN001122AABBCZ", "", "", .other), ("Mac", "", "", .other),
+        ("WiFi Kit", "", "", .iot), ("Solar-WiFi", "", "", .iot), ("GoodWe-123456", "", "", .iot),
+        ("OfficeMacBookPro16", "", "", .laptop), ("PS5", "", "", .console),
         ("Study", "Mac mini", "24", .desktop), ("Laptop-01", "", "", .laptop),
         ("Sam", "Galaxy S26", "24", .phone), ("Ann", "iPad Pro", "", .tablet),
         ("Fitness", "Apple Watch", "", .wearable), ("Screen", "Chromecast", "", .media),
@@ -123,6 +129,13 @@ private func meshReply(_ payload: String) -> RouterResponse {
         #expect(profile.owner == nil)
         if expected == .other { #expect(profile.manufacturer == nil) }
     }
+    let printer = LoadmonKit.Attachment(mac: "02:00:00:00:00:01", name: "BRN112233445566")
+    #expect(DeviceProfile(printer).manufacturer == "Brother")
+    var owner = DeviceEdits()
+    owner.flavour = .other
+    owner.manufacturer = "Custom"
+    #expect(DeviceProfile(printer, owner: owner).flavour == .other)
+    #expect(DeviceProfile(printer, owner: owner).manufacturer == "Custom")
     let module = DeviceProfile(.init(mac: "00:27:02:00:00:01", name: "Module"))
     #expect(module.manufacturer == "SolarEdge" && module.flavour == .iot)
     let mixed = DeviceProfile(.init(mac: "00:03:93:00:00:01", name: "Pat"))

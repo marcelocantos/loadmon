@@ -39,7 +39,11 @@ public struct DeviceProfile: Codable, Sendable {
         let model = override.isEmpty ? row.model : override
         let supplied = owner?.manufacturer ?? ""
         let product = Self.words(model + " " + row.name)
-        let maker = Self.brands.first { !$0.0.isDisjoint(with: product) }?.1
+        // Brother's factory hostnames encode the interface and its 12 hex digits.
+        let name = row.name.uppercased()
+        let brotherPrinter = (name.hasPrefix("BRW") || name.hasPrefix("BRN")) &&
+            name.count == 15 && name.dropFirst(3).allSatisfy { $0.isASCII && $0.isHexDigit }
+        let maker = brotherPrinter ? "Brother" : Self.brands.first { !$0.0.isDisjoint(with: product) }?.1
         manufacturer = supplied.isEmpty ? (maker ?? vendor) : supplied
         if let chosen = owner?.flavour { flavour = chosen; return }
         if meshNode { flavour = .network; return }
@@ -53,6 +57,7 @@ public struct DeviceProfile: Codable, Sendable {
                 return
             }
         }
+        if brotherPrinter { flavour = .printer; return }
         switch manufacturer?.lowercased() {
         case "synology", "qnap": flavour = .server
         case "roku": flavour = .media
@@ -66,14 +71,34 @@ public struct DeviceProfile: Codable, Sendable {
     }
 
     private static func words(_ text: String) -> Set<String> {
-        let parts = text.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
-        var result = Set(parts)
-        for (a, b) in zip(parts, parts.dropFirst()) { result.insert(a + b) }
-        for word in parts {
-            let stem = word.prefix(while: \.isLetter)
-            if stem.count >= 3 && word.dropFirst(stem.count).first?.isNumber == true {
-                result.insert(String(stem))
+        let parts = text.split { !$0.isLetter && !$0.isNumber }
+        // Keep intact product names (iPhone, PS5) alongside their component
+        // words. A capital before a lowercase letter can end an acronym (USBPrinter).
+        var result = Set<String>()
+        var previousPart = ""
+        var previousWord = ""
+        func add(_ word: Substring) {
+            let lower = word.lowercased()
+            result.insert(lower)
+            result.insert(previousWord + lower)
+            previousWord = lower
+        }
+        for part in parts {
+            let whole = part.lowercased()
+            result.insert(whole)
+            result.insert(previousPart + whole)
+            previousPart = whole
+            var start = part.startIndex
+            for i in part.indices.dropFirst() {
+                let before = part[part.index(before: i)], current = part[i]
+                let next = part.index(after: i)
+                if before.isNumber != current.isNumber ||
+                    (current.isUppercase && (before.isLowercase || (next < part.endIndex && part[next].isLowercase))) {
+                    add(part[start..<i])
+                    start = i
+                }
             }
+            add(part[start...])
         }
         return result
     }

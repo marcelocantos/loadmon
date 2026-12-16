@@ -86,6 +86,7 @@ struct NetworkHistory: Codable {
             if !online.contains(mac) {
                 if record.address.since != nil { record.address.last = previous ?? record.address.last }
                 record.address.since = nil
+                record.address.observedArrival = nil
                 if choices.labels[mac] == nil && choices.groups[mac] == nil && choices.metadata?[mac] == nil {
                     let until = record.address.last + Self.retention
                     if now >= until { records.removeValue(forKey: mac); continue }
@@ -97,10 +98,16 @@ struct NetworkHistory: Codable {
         }
         for device in devices {
             var record = records[device.mac] ?? Record(address: NetworkAddress(
-                latest: device, first: now, last: now, since: now))
+                latest: device, first: now, last: now, since: nil))
             let last = record.address.latest
-            if !continuous || record.address.since == nil { record.address.since = now }
-            if record.address.since == now || last.unit != device.unit || last.connection != device.connection ||
+            // The disk timestamp can be hours behind the most recent poll. Only
+            // an observed absence ends a visit, even across process restarts.
+            let arriving = record.address.since.map { $0 > now } ?? true
+            if arriving {
+                record.address.since = now
+                record.address.observedArrival = continuous
+            }
+            if arriving || last.unit != device.unit || last.connection != device.connection ||
                 last.name != device.name || last.ip != device.ip || last.ssid != device.ssid {
                 record.address.visits.append(.init(at: now, attachment: device))
                 record.address.visits = Array(record.address.visits.suffix(Self.visitLimit))

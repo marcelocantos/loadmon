@@ -71,6 +71,11 @@ struct NetworkList: View {
         return date.formatted(date: Calendar.current.isDateInToday(date) ? .omitted : .abbreviated, time: .shortened)
     }
 
+    func presenceLabel(_ address: NetworkAddress) -> String {
+        guard let since = address.since else { return time(address.last) }
+        return (address.observedArrival == true ? "Since " : "Online by ") + time(since)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if let problem = network.problem {
@@ -177,7 +182,7 @@ struct NetworkList: View {
                 }
                 Spacer(minLength: 4)
                 VStack(alignment: .trailing, spacing: 3) {
-                    Text(address.since.map { "Since " + time($0) } ?? time(address.last))
+                    Text(presenceLabel(address)).multilineTextAlignment(.trailing)
                     Text(verbatim: address.latest.ip.isEmpty ? "…\(address.id.suffix(5))" : address.latest.ip)
                         .monospacedDigit().font(.caption).foregroundStyle(.secondary)
                 }

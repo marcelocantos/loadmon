@@ -56,6 +56,9 @@ public struct NetworkAddress: Codable, Identifiable, Sendable {
     public var first: Double
     public var last: Double
     public var since: Double?
+    /// True only for a transition from absent to present between timely polls.
+    /// Earlier history files have no such evidence.
+    public var observedArrival: Bool?
     /// Start of each distinct attachment. Radio rate changes alone don't cause a move.
     public var visits: [Visit] = []
 

@@ -43,6 +43,37 @@ import Testing
     }
 }
 
+@Test func networkPresenceSurvivesRestartFromQuietCheckpoint() throws {
+    let row = LoadmonKit.Attachment(mac: "02:00:00:00:00:01", name: "Desk")
+    var history = NetworkHistory()
+    var checkpoint = Data()
+    func sample(_ rows: [LoadmonKit.Attachment], _ time: Double) throws {
+        history = try history.applying(rows, at: time, choices: NetworkChoices()) { checkpoint = $0 }
+    }
+    try sample([row], 1000)
+    for time in stride(from: 1060.0, through: 1600.0, by: HomeNetwork.interval) {
+        try sample([row], time)
+    }
+    // No changes for ten minutes. Disk has the last change, not the last poll.
+    history = try JSONDecoder().decode(NetworkHistory.self, from: checkpoint)
+    #expect(history.sampled == 1000)
+    try sample([row], 1660)
+    #expect(history.records[row.mac]?.address.since == 1000)
+    #expect(history.records[row.mac]?.address.observedArrival == false)
+    #expect(history.records[row.mac]?.address.visits.count == 1)
+    try sample([], 1720)
+    #expect(history.records[row.mac]?.address.since == nil)
+    try sample([row], 1780)
+    history = try JSONDecoder().decode(NetworkHistory.self, from: checkpoint)
+    try sample([row], 2440)
+    #expect(history.records[row.mac]?.address.since == 1780)
+    #expect(history.records[row.mac]?.address.observedArrival == true)
+    #expect(history.records[row.mac]?.address.visits.count == 2)
+    try sample([], 2500)
+    try sample([row], 3100)
+    #expect(history.records[row.mac]?.address.observedArrival == false)
+}
+
 @Test func networkIdentityEvidenceAndCorrections() throws {
     var history = NetworkHistory()
     func phoneAt(_ mac: String) -> LoadmonKit.Attachment {

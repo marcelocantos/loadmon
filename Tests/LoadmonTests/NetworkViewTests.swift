@@ -7,6 +7,19 @@ import LoadmonKit
 import SwiftUI
 import Testing
 
+@MainActor @Test func networkPresenceLabelsRequireEvidence() {
+    let list = NetworkList(network: HomeNetwork(), expanded: .constant(nil))
+    var address = NetworkAddress(latest: .init(mac: "02:00:00:00:00:01", name: "Desk"),
+                                 first: 1000, last: 2000, since: 1500)
+    #expect(list.presenceLabel(address).hasPrefix("Online by ")) // legacy checkpoint
+    address.observedArrival = false
+    #expect(list.presenceLabel(address).hasPrefix("Online by "))
+    address.observedArrival = true
+    #expect(list.presenceLabel(address).hasPrefix("Since "))
+    address.since = nil
+    #expect(!list.presenceLabel(address).hasPrefix("Since "))
+}
+
 @MainActor @Test func networkViewRendersAtPopoverWidth() throws {
     let now = Date().timeIntervalSince1970
     func device(_ name: String, _ n: Int, _ unit: String, _ link: String, _ rate: String,
