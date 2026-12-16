@@ -81,24 +81,36 @@ struct MinuteAcc {
     var netBytes: UInt64 = 0
     var procs = 0
     var memMBSeconds = 0.0
-    private var points: [(point: RingPoint, procs: Int, peak: Int64)] = []
+    /// Seconds of the ticks drained into this slice.
+    var covered = 0.0
+    /// A tick in the slice had a real reading.
+    var observed = false
+    /// A tick in the slice could not be read.
+    var unobserved = false
+    private var points: [(point: RingPoint, procs: Int, peak: Int64, observed: Bool)] = []
 
     var isEmpty: Bool { points.isEmpty }
 
     mutating func add(_ usage: TickUsage, elapsed: Double, at: Double, procs: Int = 0) {
         let cores = elapsed > 0 ? Double(usage.cpuNs &+ usage.reapedNs) / (elapsed * 1e9) : 0
-        points.append((RingPoint(ts: at, elapsed: elapsed, usage: usage), procs, Int64((cores * 1000).rounded())))
+        points.append((RingPoint(ts: at, elapsed: elapsed, usage: usage), procs, Int64((cores * 1000).rounded()), true))
+    }
+
+    /// A listed process whose counters could not be read. It occupies the interval and contributes no numbers.
+    mutating func markUnobserved(elapsed: Double, at: Double) {
+        guard elapsed > 0 else { return }
+        points.append((RingPoint(ts: at, elapsed: elapsed, usage: TickUsage()), 0, 0, false))
     }
 
     /// Drain only the part before the fold's end. Keep the exact counter remainder
     /// for later folds, including when one tick spans several whole minutes.
     mutating func take(until: Double) -> MinuteAcc {
         var out = MinuteAcc()
-        var remaining: [(point: RingPoint, procs: Int, peak: Int64)] = []
-        for (point, procs, peak) in points {
+        var remaining: [(point: RingPoint, procs: Int, peak: Int64, observed: Bool)] = []
+        for (point, procs, peak, observed) in points {
             let fraction = intervalFraction(end: point.ts, elapsed: point.elapsed, from: -.infinity, to: until)
             let before = point.usage.scaled(by: fraction)
-            if fraction > 0 { out.include(before, elapsed: point.elapsed * fraction, procs: procs, peak: peak) }
+            if fraction > 0 { out.include(before, elapsed: point.elapsed * fraction, procs: procs, peak: peak, observed: observed) }
             if fraction < 1 {
                 var after = point.usage
                 after.cpuNs -= before.cpuNs
@@ -107,14 +119,20 @@ struct MinuteAcc {
                 after.writtenBytes -= before.writtenBytes
                 after.gpuNs -= before.gpuNs
                 after.netBytes -= before.netBytes
-                remaining.append((RingPoint(ts: point.ts, elapsed: point.elapsed * (1 - fraction), usage: after), procs, peak))
+                remaining.append((RingPoint(ts: point.ts, elapsed: point.elapsed * (1 - fraction), usage: after), procs, peak, observed))
             }
         }
         points = remaining
         return out
     }
 
-    private mutating func include(_ usage: TickUsage, elapsed: Double, procs: Int, peak: Int64) {
+    private mutating func include(_ usage: TickUsage, elapsed: Double, procs: Int, peak: Int64, observed pointObserved: Bool) {
+        covered += elapsed
+        if !pointObserved {
+            unobserved = true
+            return
+        }
+        observed = true
         cpuNs &+= usage.cpuNs
         reapedNs &+= usage.reapedNs
         readBytes &+= usage.readBytes
@@ -183,6 +201,8 @@ final class Entry {
     var generation: FileGeneration?
 
     var measured = false
+    /// This tick's counters could not be read. The process is still listed.
+    var usageUnread = false
     var ownTotal: UInt64 = 0
     var childTotal: UInt64 = 0
     var readTotal: UInt64 = 0
@@ -337,6 +357,8 @@ public struct LedgerTick: Sendable {
     public var processes: [LiveProcess]
     public var measuredCPUNs: UInt64
     public var unmeasured: Int
+    /// False when a process that had been readable could not be read this tick. It is still here.
+    public var readingsComplete = true
 }
 
 /// Rows a minute fold hands to the database.
@@ -406,8 +428,13 @@ public struct FoldBatch: Sendable {
     public var ruleMinutes: [RuleMinuteRow] = []
     public var workloadsSeen: [(id: Int64, at: Int64)] = []
     public var workloadsEnded: [(id: Int64, at: Int64)] = []
-    /// Every workload that moved or held memory this fold, for the rules (section 9). Not stored.
+    /// Every workload that was measured this fold, including a small one. Not stored.
     public var detection: [String: WorkloadFold] = [:]
+    /// Live workloads this fold could not read. Not a zero, and not an exit.
+    public var unobserved: Set<String> = []
+    /// Sampled seconds in the minute. Negative until the fold measures them; tests that build a
+    /// batch by hand leave it negative and the detector treats the fold as fully sampled.
+    public var covered: Double = -1
     /// Live workloads and their kinds.
     public var liveKinds: [String: String] = [:]
     /// The working directories of the live processes of each live workload, with how many
@@ -589,6 +616,7 @@ public final class Ledger {
             let id = ProcID(pid: proc.pid, startUs: proc.startUs)
             guard let entry = entries[id] else { continue }
             entry.ticksSeen += 1
+            entry.usageUnread = false
             var usage = TickUsage()
             let first = !entry.measured
             if let reading = source.usage(proc.pid) {
@@ -612,9 +640,14 @@ public final class Ledger {
                 entry.writtenTotal = reading.writtenBytes
                 usage.memBytes = reading.footprint
             } else if entry.measured {
-                // A readable zombie is still listed. A failed read can mean that even a
-                // listed zombie was reaped between the listing and this read.
-                failed.append(id)
+                // A zombie whose counters can no longer be read was reaped between the listing
+                // and this read: its CPU belongs to its parent. A live process that cannot be
+                // read (a VM during a dark wake) is still here.
+                if entry.zombie {
+                    failed.append(id)
+                } else {
+                    entry.usageUnread = true
+                }
                 continue
             }
             if let total = gpu[proc.pid] {
@@ -711,9 +744,23 @@ public final class Ledger {
         out.reserveCapacity(entries.count)
         var measuredCPU: UInt64 = 0
         var unmeasured = 0
+        var readingsComplete = true
         for proc in listed {
             let id = ProcID(pid: proc.pid, startUs: proc.startUs)
             guard let entry = entries[id] else { continue }
+            if entry.usageUnread {
+                readingsComplete = false
+                unmeasured += 1
+                workloads[entry.workload]?.minute.markUnobserved(elapsed: elapsed, at: now)
+                let parentPid = entry.parent.flatMap { entries[$0] != nil ? $0.pid : nil } ?? 0
+                out.append(LiveProcess(
+                    id: id, parentPid: parentPid, parent: entry.parent, uid: entry.uid,
+                    name: entry.presentationName, exe: entry.facts.exe, cwd: entry.facts.cwd,
+                    workload: entry.workload, measured: false, firstSeen: entry.firstSeen,
+                    usage: TickUsage(), jobRoot: entry.jobRoot
+                ))
+                continue
+            }
             let usage = entry.usage
             entry.minute.add(usage, elapsed: elapsed, at: now)
             if entry.measured {
@@ -766,12 +813,14 @@ public final class Ledger {
         }
         trimRings(now: now)
         previousTick = now
-        return LedgerTick(ts: now, elapsed: elapsed, processes: out, measuredCPUNs: measuredCPU, unmeasured: unmeasured)
+        return LedgerTick(ts: now, elapsed: elapsed, processes: out, measuredCPUNs: measuredCPU,
+                          unmeasured: unmeasured, readingsComplete: readingsComplete)
     }
 
     /// Closes the minute: notable processes get a row, exited ones are written as ended.
     public func fold(minute: Int64, until: Double = .infinity, historyRoots: [String] = []) -> FoldBatch {
         var batch = FoldBatch(minute: minute)
+        batch.covered = 0
         self.historyRoots = historyRoots
         generations.resetBudget()
         batch.ended = pendingEnded
@@ -815,9 +864,13 @@ public final class Ledger {
         for state in workloads.values.sorted(by: { $0.ref.key < $1.ref.key }) {
             let acc = state.minute.take(until: until)
             if state.live > 0 { batch.liveKinds[state.ref.key] = state.ref.kind }
-            if acc.cpuNs >= LedgerLimits.detectionCPUNs || acc.memMax >= LedgerLimits.detectionMemBytes || acc.writtenBytes > 0 {
+            // A measured 20 MiB is observed and small. Leaving it out makes it look unobserved,
+            // and an open incident then never clears and never alerts again.
+            if acc.observed {
                 batch.detection[state.ref.key] = WorkloadFold(cpuNs: acc.cpuNs, memBytes: acc.memMax,
                                                               writtenBytes: acc.writtenBytes, procs: acc.procs)
+            } else if state.live > 0 || acc.unobserved {
+                batch.unobserved.insert(state.ref.key)
             }
             if notable(state, acc) {
                 let id = workloadID(state, batch: &batch)
@@ -861,6 +914,7 @@ public final class Ledger {
         }
         for rule in ruleMinute.keys.sorted() {
             let acc = ruleMinute[rule]!.take(until: until)
+            if rule == 0 { batch.covered = acc.covered }
             batch.ruleMinutes.append(RuleMinuteRow(
                 rule: rule,
                 cpuMs: Int64((acc.cpuNs &+ acc.reapedNs) / 1_000_000),

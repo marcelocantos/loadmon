@@ -188,6 +188,7 @@ public struct DaemonAPI {
             "config_ok": snap.configError == nil,
             "config_error": snap.configError.map { $0 as Any } ?? NSNull(),
             "sentinel_hints": ["sent": snap.hintsSent, "dropped": snap.hintsDropped],
+            "health_pipe": snap.healthPipe,
             "census": ["scanning": census?.scanning ?? false,
                        "measured_at": census?.measuredAt.map { $0 as Any } ?? NSNull()] as [String: Any],
         ]

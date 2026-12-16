@@ -126,6 +126,10 @@ public struct IncidentBook: Sendable {
     /// Covered seconds the clear condition has held. Wall time across a sleep is not covered.
     /// Absent until a step is told how much of it was sampled.
     private var clearCovered: [PairKey: Double] = [:]
+    /// Sampled seconds since the book started counting them. Cooldown is measured on this, not the wall.
+    private var coveredNow: Double = 0
+    /// `coveredNow` when the pair last resolved, on the sampled path.
+    private var resolvedAtCovered: [PairKey: Double] = [:]
 
     public init(open: [Incident] = [], lastResolved: [Incident] = [], nextID: Int64 = 1) {
         for incident in open where incident.isOpen { self.open[incident.pair] = incident }
@@ -145,12 +149,17 @@ public struct IncidentBook: Sendable {
     /// in it has ended. `only` limits the step to those rules, so a sample that knows about
     /// one rule does not reset the clear timers of the others.
     ///
-    /// `sampled` is how many seconds of this step were actually sampled. When it is set, the
+    /// `sampled` is how many seconds of this step count toward a clear. When it is set, the
     /// clear timer counts that, not the wall clock, so a sleep between steps does not resolve
-    /// an incident. `acceptClears` is false across a sleep and for the settle that follows:
+    /// an incident. The first sample of a clear starts the timer and does not itself count:
+    /// the clear has not been held for that interval yet. `covered` is sampled time that passes
+    /// even when clears are frozen, and it is what cooldown uses. It defaults to `sampled`.
+    /// `acceptClears` is false across a sleep and for the settle that follows:
     /// a clear does not start, and one already running does not resolve.
     public mutating func step(now: Double, evaluation: Evaluation, live: Set<String>, rules: RuleConfig,
-                             only: Set<RuleName>? = nil, sampled: Double? = nil, acceptClears: Bool = true) -> IncidentStep {
+                             only: Set<RuleName>? = nil, sampled: Double? = nil, acceptClears: Bool = true,
+                             covered: Double? = nil) -> IncidentStep {
+        if sampled != nil { coveredNow += covered ?? (acceptClears ? sampled ?? 0 : 0) }
         var out = IncidentStep()
         var touched = Set<PairKey>()
         for finding in evaluation.findings {
@@ -161,7 +170,7 @@ public struct IncidentBook: Sendable {
             if let existing = open[pair] {
                 incident = existing
             } else if var previous = lastResolved[pair], let resolved = previous.resolved,
-                      now - resolved <= rules.cooldownSeconds {
+                      withinCooldown(now: now, resolved: resolved, pair: pair, rules: rules, sampled: sampled != nil) {
                 // Reopen within the cooldown: the same incident, so a flapping rule keeps one id.
                 previous.state = .open
                 previous.resolved = nil
@@ -208,23 +217,26 @@ public struct IncidentBook: Sendable {
                         continue
                     }
                     if evaluation.clears.contains(pair) {
-                        var covered = clearCovered[pair]
-                        if covered == nil {
-                            if let since = incident.clearSince {
-                                let wall = max(0, now - since)
-                                // A stored timer that already spans a hole is the hole, not coverage.
-                                covered = wall > max(sampled, 1) * 3 ? 0 : wall
-                            } else {
-                                covered = 0
-                            }
+                        if incident.clearSince == nil {
+                            // The condition became true at this sample. The interval that ended
+                            // here was not yet clear, so it does not count. A fully sampled
+                            // machine then resolves on the same later sample the wall clock would.
+                            clearCovered[pair] = 0
+                            incident.clearSince = now
+                            open[pair] = incident
+                            out.changed.append(incident)
+                            continue
                         }
-                        let started = incident.clearSince == nil
-                        let total = (covered ?? 0) + sampled
+                        var covered = clearCovered[pair] ?? 0
+                        if let since = incident.clearSince, clearCovered[pair] == nil {
+                            let wall = max(0, now - since)
+                            covered = wall > max(sampled, 1) * 3 ? 0 : wall
+                        }
+                        let total = covered + sampled
                         clearCovered[pair] = total
                         incident.clearSince = now - total
                         guard total >= rules.clearAfterSeconds else {
                             open[pair] = incident
-                            if started { out.changed.append(incident) }
                             continue
                         }
                     } else {
@@ -259,11 +271,20 @@ public struct IncidentBook: Sendable {
                                             detail: ["why": .string(ended ? "workload ended" : "cleared")]))
             open.removeValue(forKey: pair)
             clearCovered.removeValue(forKey: pair)
+            if sampled != nil { resolvedAtCovered[pair] = coveredNow }
             lastResolved[pair] = incident
             out.changed.append(incident)
         }
         out.changed.sort { $0.id < $1.id }
         return out
+    }
+
+    /// Cooldown on the sampled path is covered time since the resolve. The wall path keeps the clock.
+    private func withinCooldown(now: Double, resolved: Double, pair: PairKey, rules: RuleConfig, sampled: Bool) -> Bool {
+        if sampled, let mark = resolvedAtCovered[pair] {
+            return coveredNow - mark <= rules.cooldownSeconds
+        }
+        return now - resolved <= rules.cooldownSeconds
     }
 
     /// Replaces the evidence processes of an open incident (the daemon fills them after a step).

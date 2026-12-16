@@ -64,7 +64,8 @@ private func rules(_ evaluation: Evaluation, _ key: String?) -> [RuleName] {
     // Holding 2 GiB counts as load too; dropping both clears.
     let memory = folds(10) { _ in [thread: WorkloadFold(memBytes: 3 * gib)] }
     #expect(rules(Rules.evaluate(input(folds: memory, kinds: kinds, drivers: [thread: .idle(since: now - 700)])), thread) == [.orphan])
-    let quiet = Rules.evaluate(input(folds: folds(10) { _ in [:] }, kinds: kinds, drivers: [thread: .idle(since: now - 700)]))
+    // Observed at zero. A fold that simply lacks the workload is unobserved, and does not clear.
+    let quiet = Rules.evaluate(input(folds: folds(10) { _ in [thread: WorkloadFold(), session: WorkloadFold()] }, kinds: kinds, drivers: [thread: .idle(since: now - 700)]))
     #expect(quiet.clears.contains(PairKey(workload: thread, rule: .orphan)))
 }
 

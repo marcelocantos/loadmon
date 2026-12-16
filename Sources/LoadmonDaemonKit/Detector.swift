@@ -36,9 +36,13 @@ public final class Detector: @unchecked Sendable {
     private var threads: [String: (thread: T3Thread?, polledAt: Double, idleSince: Double?)] = [:]
     private var polling = Set<String>()
     private var tickSeconds: Double
-    /// End of the previous fold, and until when a gap still freezes clears.
-    private var lastFoldAt: Double?
-    private var clearFrozenUntil: Double = 0
+    /// Sampled seconds still required after a gap before a clear may start or resolve.
+    private var settleRemaining: Double = 0
+    /// Sampled time. Idle, cooldown and unattributed duration use this, not the wall clock.
+    private var coveredNow: Double = 0
+    /// When a driver became idle or gone, on `coveredNow`.
+    private var idleCovered: [String: Double] = [:]
+    private var goneCovered: [String: Double] = [:]
     /// Processes from the latest sample, for the memory rule. Empty until the first tick that has one.
     private var memoryProcesses: [MemoryProcess] = []
     /// Arguments already read for the open offender. A failed read is tried once more.
@@ -86,7 +90,10 @@ public final class Detector: @unchecked Sendable {
     func writtenOver(_ window: Double, now: Double) -> [String: UInt64] {
         var out: [String: UInt64] = [:]
         for fold in folds where fold.ts - fold.seconds >= now - window - 0.5 {
-            for (key, load) in fold.workloads { out[key, default: 0] &+= load.writtenBytes }
+            for (key, load) in fold.workloads {
+                guard let bytes = load.value?.writtenBytes else { continue }
+                out[key, default: 0] &+= bytes
+            }
         }
         return out
     }
@@ -204,21 +211,33 @@ public final class Detector: @unchecked Sendable {
 
     /// The memory rule, on this sample. Opens or refreshes one incident within the sample that
     /// crossed, and reads the offender's arguments once while that pid is in the sample.
-    public func observeMemory(_ processes: [MemoryProcess]) {
+    public func observeMemory(_ processes: [MemoryProcess], complete: Bool = true) {
         let config = configFile.config
         lock.lock()
+        guard complete else {
+            // A process we could not read is not a zero footprint, and it has not exited.
+            lock.unlock()
+            return
+        }
         memoryProcesses = processes
         guard let now = samples.last?.ts else {
             lock.unlock()
             return
         }
+        let previous = samples.dropLast().last?.ts
+        // The same gap the fold uses. A minute between samples is one fold, not a sleep.
+        let sampleGap = previous.map { now - $0 > Detector.foldGapFactor * Double(config.foldSeconds) } ?? false
+        if sampleGap { settleRemaining = Detector.clearSettleSeconds }
+        let tickCovered = sampleGap ? 0 : previous.map { min(max(0, now - $0), tickSeconds * Detector.foldGapFactor) } ?? 0
+        let accept = !sampleGap && settleRemaining <= 0
         let outcome = memoryRule(rules: config.rules, scope: config.scope, dev: config.dev)
         var evaluation = Evaluation(system: system, findings: [], clears: [], loaded: [])
         mergeMemory(outcome, into: &evaluation)
         var only: Set<RuleName> = [.memory]
         if outcome.finding != nil { only.insert(.unattributed) }
         var step = book.step(now: now, evaluation: evaluation, live: Set(processes.map(\.workload)),
-                             rules: config.rules, only: only)
+                             rules: config.rules, only: only, sampled: accept ? tickCovered : 0,
+                             acceptClears: accept, covered: 0)
         if let offender = outcome.offender {
             let args = arguments(for: offender)
             let row = EvidenceProcess(
@@ -268,13 +287,24 @@ public final class Detector: @unchecked Sendable {
         configFile.reload()
         let config = configFile.config
         let systemCPUNs = UInt64(max(0, batch.ruleMinutes.first { $0.rule == 0 }?.cpuMs ?? 0)) * 1_000_000
-        let interval = Double(config.foldSeconds)
+        let sampled = batch.covered >= 0 ? batch.covered : seconds
+        // A minute with no sample is the gap. The minute that holds the wake's reading is not a
+        // gap: the empty minutes already closed behind it are. A fold the caller filled in is a
+        // sample even when its clock jumped; the jump is not a second copy of the gap.
         let unsampled = !samples.isEmpty && !samples.contains { now - seconds < $0.ts && $0.ts <= now }
-        let hole = unsampled || lastFoldAt.map { now - $0 > Detector.foldGapFactor * interval } ?? false
-        if hole { clearFrozenUntil = now + Detector.clearSettleSeconds }
-        let freeze = hole || now < clearFrozenUntil
-        let point = FoldPoint(ts: now, seconds: seconds, systemCPUNs: systemCPUNs, workloads: batch.detection, gap: hole)
-        lastFoldAt = now
+        let hole = sampled <= 0 || unsampled
+        // The minute that finishes the settle is still frozen: clears start on the sample after it.
+        let finishing = !hole && settleRemaining > 0
+        if hole {
+            settleRemaining = Detector.clearSettleSeconds
+        } else if finishing {
+            settleRemaining = max(0, settleRemaining - sampled)
+        }
+        let freeze = hole || finishing
+        let counted = hole ? 0.0 : sampled
+        coveredNow += counted
+        let point = FoldPoint(ts: now, seconds: seconds, systemCPUNs: systemCPUNs, workloads: batch.detection,
+                              covered: hole ? 0 : sampled, gap: hole, unobserved: batch.unobserved)
         // Projects (section 24.1). Resolving reads the disk, so it happens before the lock.
         var projectOf: [String: String] = [:]
         if config.profiles.enabled {
@@ -302,13 +332,36 @@ public final class Detector: @unchecked Sendable {
             else if reading.gone != nil { goneSince.removeValue(forKey: key) }
         }
         goneSince = goneSince.filter { live.contains($0.key) }
+        // Rules see idle and gone on the covered clock. A sleep does not make a thread idle.
+        for key in Array(drivers.keys) {
+            switch drivers[key] {
+            case .idle:
+                if idleCovered[key] == nil { idleCovered[key] = coveredNow }
+                goneCovered[key] = nil
+                drivers[key] = .idle(since: idleCovered[key] ?? coveredNow)
+            case .gone:
+                if goneCovered[key] == nil { goneCovered[key] = coveredNow }
+                idleCovered[key] = nil
+                drivers[key] = .gone(since: goneCovered[key] ?? coveredNow)
+            default:
+                idleCovered[key] = nil
+                goneCovered[key] = nil
+            }
+        }
+        idleCovered = idleCovered.filter { live.contains($0.key) }
+        goneCovered = goneCovered.filter { live.contains($0.key) }
 
         // Profiles: this fold's load by project, then each workload's view of its project.
         let pc = config.profiles
         var activity: [String: WorkloadFold] = [:]
+        var unreadProjects = Set<String>()
         var members: [String: [String]] = [:]
         for (key, project) in projectOf.sorted(by: { $0.key < $1.key }) {
             members[project, default: []].append(key)
+            if batch.unobserved.contains(key), batch.detection[key] == nil {
+                unreadProjects.insert(project)
+                continue
+            }
             guard let load = batch.detection[key] else { continue }
             var sum = activity[project] ?? WorkloadFold()
             sum.cpuNs &+= load.cpuNs
@@ -329,8 +382,9 @@ public final class Detector: @unchecked Sendable {
             activity[project] = sum
         }
         projectMembers = members
-        let profileStep = pc.enabled ? profiles.observe(now: now, seconds: seconds, activity: activity, config: pc,
-                                                                 writeWindow: config.rules.diskWriterSeconds) : ProfileBook.Step()
+        let profileStep = pc.enabled ? profiles.observe(now: now, seconds: counted, activity: activity, config: pc,
+                                                                 writeWindow: config.rules.diskWriterSeconds,
+                                                                 unread: unreadProjects) : ProfileBook.Step()
         var views: [String: ProfileView] = [:]
         for (key, project) in projectOf {
             views[key] = ProfileView(project: project, members: members[project] ?? [key],
@@ -344,10 +398,14 @@ public final class Detector: @unchecked Sendable {
                               ncpu: ncpu, ramBytes: ramBytes, tickSeconds: tickSeconds, rules: config.rules,
                               scope: config.scope, dev: config.dev, levelSince: levelSince,
                               profiles: views, profileConfig: pc, alerts: alerts,
-                              previousDisk: diskLevel, diskClear: diskClear, diskReadAt: diskReadAt)
+                              previousDisk: diskLevel, diskClear: diskClear, diskReadAt: diskReadAt,
+                              clock: coveredNow)
         var evaluation = Rules.evaluate(input)
         let memory = memoryRule(rules: config.rules, scope: config.scope, dev: config.dev)
         mergeMemory(memory, into: &evaluation)
+        // The tick path owns the memory incident's clear. Counting it again here would
+        // add the minute on top of the samples that already made it up.
+        evaluation.clears = evaluation.clears.filter { $0.rule != .memory }
         linkDirectories(&evaluation, batch: batch, now: now, window: config.rules.diskWriterSeconds)
         // A project incident stands while its alert does, and clears when the alert is gone.
         let alertKeys = Set(alerts.map(\.key))
@@ -376,11 +434,11 @@ public final class Detector: @unchecked Sendable {
         if evaluation.system.level == .ok {
             levelSince = nil
         } else if levelSince == nil {
-            levelSince = now
+            levelSince = coveredNow
         }
         loaded = evaluation.loaded
         var step = book.step(now: now, evaluation: evaluation, live: live.union(projectKeys), rules: config.rules,
-                             sampled: freeze ? 0 : seconds, acceptClears: !freeze)
+                             sampled: freeze ? 0 : counted, acceptClears: !freeze, covered: counted)
 
         // Evidence: the heaviest processes, for incidents that opened or whose evidence was refreshed.
         for index in step.changed.indices where step.changed[index].isOpen {

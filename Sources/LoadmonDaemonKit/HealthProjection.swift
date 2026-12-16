@@ -49,12 +49,27 @@ public final class HealthProjection: @unchecked Sendable {
     public init(daemon: Daemon) throws {
         self.daemon = daemon
         let dir = URL(fileURLWithPath: daemon.options.dataDirectory).appendingPathComponent("health-pipe")
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false,
-                                                attributes: [.posixPermissions: 0o700])
         var directoryInfo = stat()
-        guard lstat(dir.path, &directoryInfo) == 0,
-              directoryInfo.st_mode & S_IFMT == S_IFDIR, directoryInfo.st_uid == geteuid(),
+        if lstat(dir.path, &directoryInfo) != 0 {
+            guard errno == ENOENT else {
+                daemon.noteHealthPipe("failed: cannot inspect health pipe directory")
+                throw Failure("cannot inspect health pipe directory")
+            }
+            do {
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,
+                                                        attributes: [.posixPermissions: 0o700])
+            } catch {
+                daemon.noteHealthPipe("failed: \(error)")
+                throw error
+            }
+            guard lstat(dir.path, &directoryInfo) == 0 else {
+                daemon.noteHealthPipe("failed: health pipe directory was not created")
+                throw Failure("health pipe directory was not created")
+            }
+        }
+        guard directoryInfo.st_mode & S_IFMT == S_IFDIR, directoryInfo.st_uid == geteuid(),
               directoryInfo.st_mode & 0o077 == 0 else {
+            daemon.noteHealthPipe("failed: health pipe directory must be private to the Loadmon user")
             throw Failure("health pipe directory must be private to the Loadmon user")
         }
         // The enclosing Loadmon writer lease ensures no other publisher owns this socket.
@@ -80,13 +95,17 @@ public final class HealthProjection: @unchecked Sendable {
         master = handle
         timer = DispatchSource.makeTimerSource(queue: queue)
         listener.stateUpdateHandler = { state in
-            if case .failed(let error) = state { fputs("loadmon: health pipe listener: \(error)\n", stderr) }
+            if case .failed(let error) = state {
+                fputs("loadmon: health pipe listener: \(error)\n", stderr)
+                daemon.noteHealthPipe("failed: \(error)")
+            }
         }
         listener.newConnectionHandler = { [weak self] in self?.accept($0) }
         listener.start(queue: queue)
         timer.setEventHandler { [weak self] in self?.publish() }
         timer.schedule(deadline: .now(), repeating: .seconds(1), leeway: .milliseconds(100))
         timer.resume()
+        daemon.noteHealthPipe("ok")
     }
 
     deinit { sqlpipe_master_free(master) }

@@ -94,7 +94,8 @@ public struct SysPoint: Equatable, Sendable {
     }
 }
 
-/// One workload over one fold.
+/// One workload over one fold. The numbers are what was read. They are never a stand-in for
+/// "we did not look": that is `Sampled.unobserved`.
 public struct WorkloadFold: Equatable, Sendable {
     public var cpuNs: UInt64 = 0
     public var memBytes: UInt64 = 0
@@ -109,22 +110,41 @@ public struct WorkloadFold: Equatable, Sendable {
     }
 }
 
+/// A quantity the sampler either read or did not. Zero is a reading. Absence is not zero,
+/// and a small reading is not absence. A rule has to match on this before it can use a number.
+public enum Sampled<Value: Equatable & Sendable>: Equatable, Sendable {
+    case observed(Value)
+    case unobserved
+
+    public var value: Value? {
+        if case let .observed(value) = self { return value }
+        return nil
+    }
+}
+
 /// Every workload's load over one fold, and the whole machine's CPU over the same ticks.
 public struct FoldPoint: Equatable, Sendable {
     /// End of the fold.
     public var ts: Double
+    /// Wall span of the fold bucket. Window placement uses this. It is not sampled time.
     public var seconds: Double
+    /// Seconds inside the bucket that were actually sampled. A two-second wake is about two.
+    public var covered: Double
     public var systemCPUNs: UInt64
-    public var workloads: [String: WorkloadFold]
+    public var workloads: [String: Sampled<WorkloadFold>]
 
     /// A fold that covers a sleep or a minute with no sample. It is not a memory baseline.
     public var gap: Bool
 
-    public init(ts: Double, seconds: Double, systemCPUNs: UInt64, workloads: [String: WorkloadFold], gap: Bool = false) {
+    public init(ts: Double, seconds: Double, systemCPUNs: UInt64, workloads: [String: WorkloadFold],
+                covered: Double? = nil, gap: Bool = false, unobserved: Set<String> = []) {
         self.ts = ts
         self.seconds = seconds
+        self.covered = covered ?? seconds
         self.systemCPUNs = systemCPUNs
-        self.workloads = workloads
+        var mapped: [String: Sampled<WorkloadFold>] = workloads.mapValues { .observed($0) }
+        for key in unobserved { mapped[key] = .unobserved }
+        self.workloads = mapped
         self.gap = gap
     }
 }
@@ -159,6 +179,9 @@ public struct RuleInput: Sendable {
     public var asked: Double?
     /// When the disk probe last answered, for its age once that reading has left the samples.
     public var diskReadAt: Double?
+    /// The clock durations use. It advances only by sampled seconds. Callers that do not track
+    /// coverage leave it equal to `now`, which is what a fully sampled machine's clock is.
+    public var clock: Double
 
     public init(now: Double, samples: [SysPoint], folds: [FoldPoint], kinds: [String: String],
                 drivers: [String: DriverState], ncpu: Int, ramBytes: UInt64, tickSeconds: Double,
@@ -166,11 +189,12 @@ public struct RuleInput: Sendable {
                 levelSince: Double? = nil, profiles: [String: ProfileView] = [:],
                 profileConfig: ProfileConfig = ProfileConfig(), alerts: [RetainedAlert] = [],
                 previousDisk: SystemState.Disk? = nil, diskClear: DiskClear? = nil, asked: Double? = nil,
-                diskReadAt: Double? = nil) {
+                diskReadAt: Double? = nil, clock: Double? = nil) {
         self.previousDisk = previousDisk
         self.diskClear = diskClear
         self.asked = asked
         self.diskReadAt = diskReadAt
+        self.clock = clock ?? now
         self.now = now
         self.samples = samples
         self.folds = folds
@@ -404,6 +428,7 @@ public enum Rules {
         let system = systemState(input)
         let r = input.rules
         let now = input.now
+        let clock = input.clock
         var findings: [Finding] = []
         var clears = Set<PairKey>()
         var loaded = Set<String>()
@@ -429,40 +454,77 @@ public enum Rules {
             let start = input.folds.firstIndex { overlap($0, from: from) > 0 } ?? input.folds.count
             return input.folds[start...]
         }
+        /// Folds after the latest gap. Nothing before it is a baseline, and the gap itself is not a sample.
+        func fresh(_ window: ArraySlice<FoldPoint>) -> ArraySlice<FoldPoint> {
+            guard let cut = window.lastIndex(where: { $0.gap || $0.covered <= 0 }) else { return window }
+            return window[window.index(after: cut)...]
+        }
+        /// Sampled seconds of `window` inside the last `seconds`, not the wall span of its buckets.
+        /// A minute that holds one two-second observation contributes those two seconds.
         func covered(_ window: ArraySlice<FoldPoint>, _ seconds: Double) -> Bool {
+            let live = fresh(window)
             let from = now - seconds
-            let span = window.reduce(0.0) { $0 + overlap($1, from: from) }
+            let span = live.reduce(0.0) { partial, fold in
+                let wall = overlap(fold, from: from)
+                guard wall > 0 else { return partial }
+                let fraction = fold.seconds > 0 ? min(1, wall / fold.seconds) : 1
+                return partial + fold.covered * fraction
+            }
             return span >= seconds - Rules.windowEdgeSlop
         }
-        func cpuNs(_ key: String, _ window: ArraySlice<FoldPoint>, _ seconds: Double) -> UInt64 {
-            let from = now - seconds
-            return window.reduce(0) { $0 &+ weighted($1.workloads[key]?.cpuNs ?? 0, $1, from: from) }
+        /// Missing and unobserved are one fact. The caller decides what to do; there is no zero to read.
+        func reading(_ key: String, _ fold: FoldPoint) -> Sampled<WorkloadFold> {
+            fold.workloads[key] ?? .unobserved
         }
-        func written(_ key: String, _ window: ArraySlice<FoldPoint>, _ seconds: Double) -> UInt64 {
+        func sum(_ key: String, _ window: ArraySlice<FoldPoint>, _ seconds: Double, _ pick: (WorkloadFold) -> UInt64) -> Sampled<UInt64> {
+            let live = fresh(window)
+            guard !live.isEmpty else { return .unobserved }
             let from = now - seconds
-            return window.reduce(0) { $0 &+ weighted($1.workloads[key]?.writtenBytes ?? 0, $1, from: from) }
+            var total: UInt64 = 0
+            for fold in live {
+                switch reading(key, fold) {
+                case .unobserved: return .unobserved
+                case let .observed(load): total &+= weighted(pick(load), fold, from: from)
+                }
+            }
+            return .observed(total)
+        }
+        func rate(_ ns: UInt64, _ fold: FoldPoint) -> Double {
+            let denom = fold.covered > 0 ? fold.covered : fold.seconds
+            guard denom > 0 else { return 0 }
+            return Double(ns) / 1e9 / denom
         }
         func systemCPU(_ window: ArraySlice<FoldPoint>, _ seconds: Double) -> UInt64 {
             let from = now - seconds
-            return window.reduce(0) { $0 &+ weighted($1.systemCPUNs, $1, from: from) }
+            return fresh(window).reduce(0) { $0 &+ weighted($1.systemCPUNs, $1, from: from) }
         }
         let latest = input.folds.last
-        func memNow(_ key: String) -> UInt64 { latest?.workloads[key]?.memBytes ?? 0 }
-        // A workload absent from a fold was not sampled. Zero would clear a steady
-        // footprint and, once that fold is the oldest in the window, reopen it as
-        // growth from 0 (the 16 Dec 2026 dark-wake incidents).
         func memSample(_ key: String, _ fold: FoldPoint) -> UInt64? {
-            guard !fold.gap else { return nil }
-            return fold.workloads[key]?.memBytes
+            guard !fold.gap, fold.covered > 0 else { return nil }
+            return reading(key, fold).value?.memBytes
+        }
+
+        func combined(_ members: [String], _ window: ArraySlice<FoldPoint>, _ seconds: Double, _ pick: (WorkloadFold) -> UInt64) -> Sampled<UInt64> {
+            var total: UInt64 = 0
+            var any = false
+            for member in members {
+                switch sum(member, window, seconds, pick) {
+                case .unobserved: return .unobserved
+                case let .observed(value):
+                    any = true
+                    total &+= value
+                }
+            }
+            return any ? .observed(total) : .unobserved
         }
 
         // Shares compare against the in-scope workloads when scope.only is set (section 18).
         let busyFolds = folds(r.cpuBusySeconds)
-        let busyTotal: UInt64 = scoped
-            ? keys.reduce(0) { $0 &+ cpuNs($1, busyFolds, r.cpuBusySeconds) }
-            : systemCPU(busyFolds, r.cpuBusySeconds)
+        let busyTotal: Sampled<UInt64> = scoped
+            ? combined(keys, busyFolds, r.cpuBusySeconds, \.cpuNs)
+            : .observed(systemCPU(busyFolds, r.cpuBusySeconds))
         let writerFolds = folds(r.diskWriterSeconds)
-        let writtenTotal: UInt64 = keys.reduce(0) { $0 &+ written($1, writerFolds, r.diskWriterSeconds) }
+        let writtenTotal = combined(keys, writerFolds, r.diskWriterSeconds, \.writtenBytes)
         let largest = keys.compactMap { key -> (String, UInt64)? in
             guard let latest, let mem = memSample(key, latest) else { return nil }
             return (key, mem)
@@ -496,19 +558,32 @@ public enum Rules {
             switch finding.rule {
             case .diskWriter:
                 // The envelope's write peak is over windows as long as this rule's.
-                let wrote = members.reduce(UInt64(0)) { $0 &+ written($1, writerFolds, r.diskWriterSeconds) }
+                guard let wrote = combined(members, writerFolds, r.diskWriterSeconds, \.writtenBytes).value else {
+                    findings.append(finding)
+                    return
+                }
                 checks.append(("written_bytes", Double(wrote), Double(envelope.peakWrittenHourBytes) * pc.margin))
             case .cpuContention:
-                let ns = members.reduce(UInt64(0)) { $0 &+ cpuNs($1, busyFolds, r.cpuBusySeconds) }
+                guard let ns = combined(members, busyFolds, r.cpuBusySeconds, \.cpuNs).value else {
+                    findings.append(finding)
+                    return
+                }
                 checks.append(("cores", Double(ns) / 1e9 / r.cpuBusySeconds, envelope.peakCores * pc.margin))
             case .cpuRunaway:
                 let runFolds = folds(r.runawaySeconds)
-                let ns = members.reduce(UInt64(0)) { $0 &+ cpuNs($1, runFolds, r.runawaySeconds) }
+                guard let ns = combined(members, runFolds, r.runawaySeconds, \.cpuNs).value else {
+                    findings.append(finding)
+                    return
+                }
                 checks.append(("cores", Double(ns) / 1e9 / r.runawaySeconds, envelope.peakCores * pc.margin))
                 checks.append(("run_seconds", view.runSeconds ?? r.runawaySeconds, envelope.longestSeconds * pc.margin))
             case .memGrowth:
-                let mem = members.reduce(UInt64(0)) { $0 &+ memNow($1) }
-                checks.append(("mem_bytes", Double(mem), Double(envelope.peakMemBytes) * pc.margin))
+                let memories = members.compactMap { member in latest.flatMap { memSample(member, $0) } }
+                guard memories.count == members.count else {
+                    findings.append(finding)
+                    return
+                }
+                checks.append(("mem_bytes", Double(memories.reduce(0, +)), Double(envelope.peakMemBytes) * pc.margin))
             default:
                 break
             }
@@ -537,51 +612,58 @@ public enum Rules {
         }
 
         for key in keys {
-            // orphan
+            // orphan. Idle is sampled time (`clock`), and a workload we could not read is not idle at zero.
             let idleFolds = folds(r.orphanIdleSeconds)
-            let idleCores = Double(cpuNs(key, idleFolds, r.orphanIdleSeconds)) / 1e9 / r.orphanIdleSeconds
-            let mem = memNow(key)
-            let orphanLoad = idleCores >= r.orphanMinCores || Double(mem) >= r.orphanMinGiB * gib
             let orphanPair = PairKey(workload: key, rule: .orphan)
-            if orphanLoad { loaded.insert(key) } else { clears.insert(orphanPair) }
-            if orphanLoad, let driver = input.drivers[key], let since = driver.since, now - since >= r.orphanIdleSeconds {
-                let what = driver.name == "gone" ? "The agent that started this workload has exited" : "The thread has been idle for \(Format.duration(now - since))"
-                findings.append(Finding(
-                    workload: key, rule: .orphan, severity: .warn,
-                    evidence: Evidence(
-                        window: r.orphanIdleSeconds,
-                        finding: "\(what) but its processes still use \(Format.cores(idleCores)) cores and \(Format.bytes(mem)).",
-                        numbers: ["cpu_cores": idleCores, "mem_bytes": Double(mem), "driver_idle_seconds": now - since]
-                    )
-                ))
+            if case let .observed(ns) = sum(key, idleFolds, r.orphanIdleSeconds, \.cpuNs),
+               let mem = latest.flatMap({ memSample(key, $0) }) {
+                let idleCores = Double(ns) / 1e9 / r.orphanIdleSeconds
+                let orphanLoad = idleCores >= r.orphanMinCores || Double(mem) >= r.orphanMinGiB * gib
+                if orphanLoad { loaded.insert(key) } else { clears.insert(orphanPair) }
+                if orphanLoad, let driver = input.drivers[key], let since = driver.since, clock - since >= r.orphanIdleSeconds {
+                    let idleFor = clock - since
+                    let what = driver.name == "gone" ? "The agent that started this workload has exited" : "The thread has been idle for \(Format.duration(idleFor))"
+                    findings.append(Finding(
+                        workload: key, rule: .orphan, severity: .warn,
+                        evidence: Evidence(
+                            window: r.orphanIdleSeconds,
+                            finding: "\(what) but its processes still use \(Format.cores(idleCores)) cores and \(Format.bytes(mem)).",
+                            numbers: ["cpu_cores": idleCores, "mem_bytes": Double(mem), "driver_idle_seconds": idleFor]
+                        )
+                    ))
+                }
             }
 
             // cpu_contention
-            let busyNs = cpuNs(key, busyFolds, r.cpuBusySeconds)
             let contentionPair = PairKey(workload: key, rule: .cpuContention)
-            if system.cpu == .busy, busyTotal > 0, Double(busyNs) >= r.contentionShare * Double(busyTotal) {
-                let share = Double(busyNs) / Double(busyTotal)
-                let cores = Double(busyNs) / 1e9 / r.cpuBusySeconds
-                emit(Finding(
-                    workload: key, rule: .cpuContention, severity: .warn,
-                    evidence: Evidence(
-                        window: r.cpuBusySeconds,
-                        finding: String(format: "The machine has been at %.0f%% CPU for %@ and this workload is using %.0f%% of it (%@ cores).",
-                                        system.cpuPercent, Format.duration(r.cpuBusySeconds), 100 * share, Format.cores(cores)),
-                        numbers: ["cpu_cores": cores, "share": share, "system_cpu_percent": system.cpuPercent]
-                    )
-                ))
-            } else {
-                clears.insert(contentionPair)
+            if case let .observed(busyNs) = sum(key, busyFolds, r.cpuBusySeconds, \.cpuNs),
+               case let .observed(total) = busyTotal {
+                if system.cpu == .busy, total > 0, Double(busyNs) >= r.contentionShare * Double(total) {
+                    let share = Double(busyNs) / Double(total)
+                    let cores = Double(busyNs) / 1e9 / r.cpuBusySeconds
+                    emit(Finding(
+                        workload: key, rule: .cpuContention, severity: .warn,
+                        evidence: Evidence(
+                            window: r.cpuBusySeconds,
+                            finding: String(format: "The machine has been at %.0f%% CPU for %@ and this workload is using %.0f%% of it (%@ cores).",
+                                            system.cpuPercent, Format.duration(r.cpuBusySeconds), 100 * share, Format.cores(cores)),
+                            numbers: ["cpu_cores": cores, "share": share, "system_cpu_percent": system.cpuPercent]
+                        )
+                    ))
+                } else {
+                    clears.insert(contentionPair)
+                }
             }
 
-            // cpu_runaway: at least `cores` in every fold of the window.
-            let runFolds = folds(r.runawaySeconds)
-            let runaway = covered(runFolds, r.runawaySeconds) && !runFolds.isEmpty && runFolds.allSatisfy { fold in
-                Double(fold.workloads[key]?.cpuNs ?? 0) / 1e9 / fold.seconds >= r.runawayCores
+            // cpu_runaway: at least `cores` in every sampled fold of the window. An unobserved fold is not a zero.
+            let runFolds = fresh(folds(r.runawaySeconds))
+            let runObserved = !runFolds.isEmpty && runFolds.allSatisfy { reading(key, $0).value != nil }
+            let runaway = runObserved && covered(runFolds, r.runawaySeconds) && runFolds.allSatisfy { fold in
+                guard let ns = reading(key, fold).value?.cpuNs else { return false }
+                return rate(ns, fold) >= r.runawayCores
             }
             if runaway {
-                let cores = Double(cpuNs(key, runFolds, r.runawaySeconds)) / 1e9 / r.runawaySeconds
+                let cores = Double(sum(key, runFolds, r.runawaySeconds, \.cpuNs).value ?? 0) / 1e9 / r.runawaySeconds
                 emit(Finding(
                     workload: key, rule: .cpuRunaway, severity: .warn,
                     evidence: Evidence(
@@ -590,7 +672,7 @@ public enum Rules {
                         numbers: ["cpu_cores": cores]
                     )
                 ))
-            } else {
+            } else if runObserved {
                 clears.insert(PairKey(workload: key, rule: .cpuRunaway))
             }
 
@@ -613,7 +695,7 @@ public enum Rules {
 
             // mem_growth. The first and last folds of the window must both have a real sample,
             // and a start of 0 is not growth. A missing fold is skipped, not read as 0.
-            let growthFolds = folds(r.memGrowthSeconds)
+            let growthFolds = fresh(folds(r.memGrowthSeconds))
             let series = growthFolds.map { memSample(key, $0) }
             let growthPair = PairKey(workload: key, rule: .memGrowth)
             if let first = series.first ?? nil, let last = series.last ?? nil, first > 0,
@@ -644,28 +726,31 @@ public enum Rules {
             let fell = current.flatMap { now in earlier.map { Double(now) < (1 - r.memGrowthMaxDrop) * Double($0) } } ?? false
             if let current, Double(current) < r.memGrowthMinGiB * gib || fell { clears.insert(growthPair) }
 
-            // disk_writer
-            let wrote = written(key, writerFolds, r.diskWriterSeconds)
-            // The share clause needs a whole window of history and a material amount: half of a few
-            // minutes' attributed writes is not what fills a disk.
-            let shareFires = system.disk != .ok && writtenTotal > 0 && covered(writerFolds, r.diskWriterSeconds)
-                && Double(wrote) >= r.diskWriterShare * Double(writtenTotal) && Double(wrote) >= r.diskWriterMinGiB * gib
-            let volumeFires = Double(wrote) >= r.diskWriterWrittenGiB * gib && freeDrop >= r.diskWriterFreeDropGiB * gib
-            if (shareFires || volumeFires) && wrote > 0 {
-                let rate = system.hoursToFull.map { _ in freeDrop / (r.diskWriterSeconds / 3600) }
-                var text = "This workload wrote \(Format.bytes(wrote)) in the last \(Format.duration(r.diskWriterSeconds)); the disk has \(Format.bytes(system.freeBytes)) free"
-                if let rate, rate > 0 { text += " and is filling at \(Format.bytes(UInt64(rate))) per hour" }
-                emit(Finding(
-                    workload: key, rule: .diskWriter, severity: system.disk == .critical ? .critical : .warn,
-                    evidence: Evidence(
-                        window: r.diskWriterSeconds,
-                        finding: text + ".",
-                        numbers: ["written_bytes": Double(wrote), "free_bytes": Double(system.freeBytes),
-                                  "share": writtenTotal > 0 ? Double(wrote) / Double(writtenTotal) : 0]
-                    )
-                ))
-            } else {
-                clears.insert(PairKey(workload: key, rule: .diskWriter))
+            // disk_writer. Writes we did not read are not zero, so they neither name the workload nor clear it.
+            if case let .observed(wrote) = sum(key, writerFolds, r.diskWriterSeconds, \.writtenBytes) {
+                let shareTotal = writtenTotal.value
+                // The share clause needs a whole window of history and a material amount: half of a few
+                // minutes' attributed writes is not what fills a disk.
+                let shareFires = system.disk != .ok && (shareTotal ?? 0) > 0 && covered(writerFolds, r.diskWriterSeconds)
+                    && shareTotal != nil && Double(wrote) >= r.diskWriterShare * Double(shareTotal ?? 0)
+                    && Double(wrote) >= r.diskWriterMinGiB * gib
+                let volumeFires = Double(wrote) >= r.diskWriterWrittenGiB * gib && freeDrop >= r.diskWriterFreeDropGiB * gib
+                if (shareFires || volumeFires) && wrote > 0 {
+                    let fill = system.hoursToFull.map { _ in freeDrop / (r.diskWriterSeconds / 3600) }
+                    var text = "This workload wrote \(Format.bytes(wrote)) in the last \(Format.duration(r.diskWriterSeconds)); the disk has \(Format.bytes(system.freeBytes)) free"
+                    if let fill, fill > 0 { text += " and is filling at \(Format.bytes(UInt64(fill))) per hour" }
+                    emit(Finding(
+                        workload: key, rule: .diskWriter, severity: system.disk == .critical ? .critical : .warn,
+                        evidence: Evidence(
+                            window: r.diskWriterSeconds,
+                            finding: text + ".",
+                            numbers: ["written_bytes": Double(wrote), "free_bytes": Double(system.freeBytes),
+                                      "share": (shareTotal ?? 0) > 0 ? Double(wrote) / Double(shareTotal ?? 1) : 0]
+                        )
+                    ))
+                } else if shareTotal != nil || wrote == 0 {
+                    clears.insert(PairKey(workload: key, rule: .diskWriter))
+                }
             }
         }
 
@@ -685,12 +770,12 @@ public enum Rules {
         // unattributed: the machine is under pressure and no workload explains it. A burst a
         // profile judged normal counts as explained.
         let unattributedPair = PairKey(workload: nil, rule: .unattributed)
-        if !scoped, findings.isEmpty, quiet.isEmpty, system.level != .ok, let since = input.levelSince, now - since >= r.unattributedSeconds {
+        if !scoped, findings.isEmpty, quiet.isEmpty, system.level != .ok, let since = input.levelSince, clock - since >= r.unattributedSeconds {
             findings.append(Finding(
                 workload: nil, rule: .unattributed, severity: .info,
                 evidence: Evidence(
                     window: r.unattributedSeconds,
-                    finding: "The machine has been \(system.level.rawValue) for \(Format.duration(now - since)) and no workload rule explains it.",
+                    finding: "The machine has been \(system.level.rawValue) for \(Format.duration(clock - since)) and no workload rule explains it.",
                     numbers: ["cpu_percent": system.cpuPercent, "mem_percent": system.memPercent,
                               "free_bytes": Double(system.freeBytes)]
                 )

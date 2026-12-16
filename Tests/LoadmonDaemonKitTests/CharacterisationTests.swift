@@ -290,9 +290,8 @@ private func waitLabel(_ detector: Detector, _ key: String, _ want: String?, sec
     func batch(_ key: String, _ kind: String, minute: Double, cpu: Bool, agent: Bool) -> FoldBatch {
         var input = FoldBatch(minute: Int64(minute))
         input.liveKinds = [key: kind]
-        if cpu {
-            input.detection = [key: WorkloadFold(cpuNs: 180_000_000_000, memBytes: 0, writtenBytes: 0, procs: 1)]
-        }
+        // No CPU is a reading of zero. Leaving the workload out would be "not observed".
+        input.detection = [key: WorkloadFold(cpuNs: cpu ? 180_000_000_000 : 0, memBytes: 0, writtenBytes: 0, procs: 1)]
         if agent { input.agentLive = [key] }
         return input
     }
@@ -358,27 +357,29 @@ private func waitLabel(_ detector: Detector, _ key: String, _ want: String?, sec
     #expect(detector.driver(threadKey)?.link == link, "driver-t3-running-via-active-run")
     #expect(detector.driver(threadKey)?.title == nil, "driver-t3-running-via-active-run")
 
-    // Back to idle, then one cell each side of orphanIdleSeconds (600).
-    // idleSince is the wall clock at the poll, so the fold clock is that clock
-    // plus the offset. `polledIdle` is slightly after idleSince.
+    // Back to idle, then sampled minutes either side of orphanIdleSeconds (600).
+    // A wall jump is not idle time: only folds that were actually sampled count.
     setMode("idle")
     let afterRun = Date().timeIntervalSince1970
-    fold(threadKey, "t3", at: afterRun + 60)
+    let idleStart = afterRun + 60
+    fold(threadKey, "t3", at: idleStart)
     #expect(waitLabel(detector, threadKey, "idle") == "idle", "driver-t3-idle-before-600")
-    let polledIdle = Date().timeIntervalSince1970
     sink.reset()
-    fold(threadKey, "t3", at: polledIdle + 599)
+    for minute in 1...9 { fold(threadKey, "t3", at: idleStart + Double(minute) * 60) }
     #expect(driverLabel(detector, threadKey) == "idle", "driver-t3-idle-before-600")
     #expect(sink.events.isEmpty, "driver-t3-idle-before-600")
-    fold(threadKey, "t3", at: polledIdle + 600.5)
+    // Sampled minutes after idle began. The minute it is first noticed does not itself
+    // count: the clock starts then, as a wall-clock `since` did. Two more minutes cross 600s.
+    fold(threadKey, "t3", at: idleStart + 600)
+    fold(threadKey, "t3", at: idleStart + 660)
     let idleEvents = sink.events.map(\.kind)
     #expect(idleEvents == [.opened], "driver-t3-idle-after-600")
     #expect(openedFinding(threadKey)?.hasPrefix("The thread has been idle for ") == true, "driver-t3-idle-after-600")
     #expect(driverLabel(detector, threadKey) == "idle", "driver-t3-idle-after-600")
 
-    // claude: agentLive, not a poll. goneSince uses the fold clock, so 599 and
-    // 600 are exact. The first folds carry no CPU; the last one does, so the
-    // orphan window is 0.3 cores.
+    // claude: agentLive, not a poll. Gone time is sampled minutes, so nine minutes
+    // stay short of 600s and the tenth crosses it. The first folds carry no CPU;
+    // the last one does, so the orphan window is 0.3 cores.
     let claude = Detector(configFile: config, development: true, home: root.path, ncpu: 8, ramBytes: 16 * gib,
                           tickSeconds: 5, stored: ([], [], 1), persist: { sink.add($0, $1) })
     sink.reset()
@@ -390,9 +391,11 @@ private func waitLabel(_ detector: Detector, _ key: String, _ want: String?, sec
                 processes: { _, _, _ in [] })
     #expect(driverLabel(claude, claudeKey) == "gone", "driver-claude-agent-not-live")
     #expect(sink.events.isEmpty, "driver-claude-gone-before-600")
-    claude.fold(now: origin + 1 + 599, seconds: 60,
-                batch: batch(claudeKey, "claude", minute: origin, cpu: false, agent: false),
-                processes: { _, _, _ in [] })
+    for minute in 1...9 {
+        claude.fold(now: origin + 1 + Double(minute) * 60, seconds: 60,
+                    batch: batch(claudeKey, "claude", minute: origin, cpu: false, agent: false),
+                    processes: { _, _, _ in [] })
+    }
     #expect(driverLabel(claude, claudeKey) == "gone", "driver-claude-gone-before-600")
     #expect(sink.events.isEmpty, "driver-claude-gone-before-600")
     claude.fold(now: origin + 1 + 600, seconds: 60,
@@ -436,10 +439,11 @@ private func busyProject(seconds: Double = 60) -> WorkloadFold {
 
     // 599 seconds after the last busy fold the run is still active.
     // `runQuietSeconds` is 600.
-    let stay = book.observe(now: 1_060 + 599, seconds: 60, activity: [:], config: c)
+    // Quiet time is sampled seconds. 599s of them do not end a run; the next second does.
+    let stay = book.observe(now: 1_060 + 599, seconds: 599, activity: [:], config: c)
     #expect(book.active[repo] != nil, "profile-quiet-at-599")
     #expect(stay.measure.isEmpty, "profile-quiet-at-599")
-    let ended = book.observe(now: 1_060 + 600, seconds: 60, activity: [:], config: c)
+    let ended = book.observe(now: 1_060 + 600, seconds: 1, activity: [:], config: c)
     #expect(book.active[repo] == nil, "profile-quiet-at-600")
     #expect(book.settling[repo]?.ended == 1_060, "profile-quiet-at-600")
     #expect(ended.measure == [repo], "profile-quiet-at-600")
@@ -463,7 +467,7 @@ private func busyProject(seconds: Double = 60) -> WorkloadFold {
     var fresh = ProfileBook()
     _ = fresh.observe(now: 1_060, seconds: 60, activity: [repo: busy], config: c)
     _ = fresh.measured(repo, bytes: 70 * gib, startedAt: 1_061, config: c)
-    _ = fresh.observe(now: 1_060 + 600, seconds: 60, activity: [:], config: c)
+    _ = fresh.observe(now: 1_060 + 600, seconds: 600, activity: [:], config: c)
     _ = fresh.measured(repo, bytes: 71 * gib, startedAt: sizeAt, config: c)
     let again = fresh.observe(now: sizeAt + 901, seconds: 60, activity: [repo: busy], config: c)
     #expect(again.measure == [repo], "profile-reuse-at-901")
@@ -472,7 +476,7 @@ private func busyProject(seconds: Double = 60) -> WorkloadFold {
     // measured with bytes == nil completes the run and files no alert.
     var failed = ProfileBook()
     _ = failed.observe(now: 1_060, seconds: 60, activity: [repo: busy], config: c)
-    _ = failed.observe(now: 1_060 + 600, seconds: 60, activity: [:], config: c)
+    _ = failed.observe(now: 1_060 + 600, seconds: 600, activity: [:], config: c)
     let nilWalk = failed.measured(repo, bytes: nil, startedAt: 1_060 + 601, config: c)
     #expect(nilWalk.completed.count == 1, "profile-measured-nil")
     #expect(nilWalk.completed.first?.sizeBefore == nil, "profile-measured-nil")
@@ -490,7 +494,7 @@ private func busyProject(seconds: Double = 60) -> WorkloadFold {
         var book = ProfileBook()
         _ = book.observe(now: 2_000, seconds: 60, activity: [repo: busy], config: c)
         _ = book.measured(repo, bytes: 70 * gib, startedAt: 2_000, config: c)
-        _ = book.observe(now: 2_000 + 600, seconds: 60, activity: [:], config: c)
+        _ = book.observe(now: 2_000 + 600, seconds: 600, activity: [:], config: c)
         _ = book.measured(repo, bytes: 70 * gib + extra, startedAt: 2_000 + 601, config: c)
         return book.alerts[repo]
     }
@@ -507,7 +511,7 @@ private func busyProject(seconds: Double = 60) -> WorkloadFold {
     var standing = ProfileBook()
     _ = standing.observe(now: 3_000, seconds: 60, activity: [repo: busy], config: c)
     _ = standing.measured(repo, bytes: 70 * gib, startedAt: 3_000, config: c)
-    _ = standing.observe(now: 3_000 + 600, seconds: 60, activity: [:], config: c)
+    _ = standing.observe(now: 3_000 + 600, seconds: 600, activity: [:], config: c)
     let afterAt = 3_000 + 601.0
     _ = standing.measured(repo, bytes: 77 * gib, startedAt: afterAt, config: c)
     #expect(standing.alerts[repo]?.retainedBytes == Int64(7 * gib), "profile-alert-stands")
@@ -528,9 +532,9 @@ private func busyProject(seconds: Double = 60) -> WorkloadFold {
     // because the first measurement also fills the second run's size before.
     var back = ProfileBook()
     _ = back.observe(now: 4_000, seconds: 60, activity: [repo: busy], config: c)
-    _ = back.observe(now: 4_600, seconds: 60, activity: [:], config: c)
+    _ = back.observe(now: 4_600, seconds: 600, activity: [:], config: c)
     _ = back.observe(now: 4_660, seconds: 60, activity: [repo: busy], config: c)
-    _ = back.observe(now: 5_260, seconds: 60, activity: [:], config: c)
+    _ = back.observe(now: 5_260, seconds: 600, activity: [:], config: c)
     let first = back.measured(repo, bytes: 1 * gib, startedAt: 4_001, config: c)
     let second = back.measured(repo, bytes: 7 * gib, startedAt: 5_261, config: c)
     #expect(first.completed.map(\.ended) == [4_000], "profile-back-to-back")

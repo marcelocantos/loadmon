@@ -152,6 +152,7 @@ if !development || CommandLine.arguments.contains("--health-pipe") {
         healthProjection = try HealthProjection(daemon: daemon)
     } catch {
         fputs("loadmon: health projection unavailable: \(error)\n", stderr)
+        daemon.noteHealthPipe("failed: \(error)")
         healthProjection = nil
     }
 } else {

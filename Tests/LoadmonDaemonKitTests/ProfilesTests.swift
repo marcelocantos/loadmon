@@ -298,7 +298,7 @@ private func incidentEight(free: UInt64 = 278 * gib, fallingGiBPerHour: Double =
 private func run(_ book: inout ProfileBook, at t: Double, before: UInt64, after: UInt64, c: ProfileConfig) -> ProfileBook.Step {
     _ = book.observe(now: t, seconds: step, activity: [repo: busyFold()], config: c)
     _ = book.measured(repo, bytes: before, startedAt: t, config: c)
-    _ = book.observe(now: t + c.runQuietSeconds, seconds: step, activity: [:], config: c)
+    _ = book.observe(now: t + c.runQuietSeconds, seconds: c.runQuietSeconds, activity: [:], config: c)
     return book.measured(repo, bytes: after, startedAt: t + c.runQuietSeconds + 1, config: c)
 }
 
@@ -564,8 +564,8 @@ func aProjectWithAnUnreadableSubdirectoryHasUnknownSize() throws {
     // Killed while measuring the size after: the completed run is the same once the retry reports.
     let quiet = now + 2 * step + c.runQuietSeconds
     _ = reference.observe(now: now + 2 * step, seconds: step, activity: [repo: busyFold()], config: c)
-    #expect(reference.observe(now: quiet, seconds: step, activity: [:], config: c).measure == [repo])
-    #expect(killed.observe(now: quiet, seconds: step, activity: [:], config: c).measure == [repo])
+    #expect(reference.observe(now: quiet, seconds: c.runQuietSeconds, activity: [:], config: c).measure == [repo])
+    #expect(killed.observe(now: quiet, seconds: c.runQuietSeconds, activity: [:], config: c).measure == [repo])
     let done = reference.measured(repo, bytes: 72 * gib, startedAt: quiet + 1, config: c)
     #expect(killed.observe(now: quiet + step, seconds: step, activity: [:], config: c).measure == [repo])
     let late = killed.measured(repo, bytes: 72 * gib, startedAt: quiet + step + 1, config: c)

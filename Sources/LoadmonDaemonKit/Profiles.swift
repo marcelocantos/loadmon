@@ -126,6 +126,8 @@ public struct RunState: Equatable, Sendable {
     public var peakWrittenHourBytes: UInt64 = 0
     public var peakCores = 0.0
     public var peakMemBytes: UInt64 = 0
+    /// Sampled seconds below the busy line. Wall time that was not sampled does not count.
+    public var quiet: Double = 0
     public var before: SizeSlot = .unavailable
 
     public var sizeBefore: UInt64? { before.bytes }
@@ -296,10 +298,13 @@ public struct ProfileBook: Sendable {
     /// whether or not a walk for it is already under way.
     public mutating func observe(now: Double, seconds: Double, activity: [String: WorkloadFold],
                                  config: ProfileConfig, writeWindow: Double = ProfileBook.hourSeconds,
-                                 source: ProjectRun.Source = .live, measure: Bool = true) -> Step {
+                                 source: ProjectRun.Source = .live, measure: Bool = true,
+                                 unread: Set<String> = []) -> Step {
         var step = Step()
         let minWritten = config.runMinWrittenMiBPerMinute * ProfileConfig.mib * seconds / 60
         for project in Set(activity.keys).union(phases.keys).union(recent.keys).sorted() {
+            // A project we could not read is not an idle zero, and the gap is not quiet time.
+            if unread.contains(project), activity[project] == nil { continue }
             let load = activity[project] ?? WorkloadFold()
             let cores = Double(load.cpuNs) / 1e9 / max(1, seconds)
             var slices = recent[project] ?? []
@@ -318,9 +323,14 @@ public struct ProfileBook: Sendable {
                 run.peakWrittenHourBytes = max(run.peakWrittenHourBytes, hour)
                 run.peakCores = max(run.peakCores, cores)
                 run.peakMemBytes = max(run.peakMemBytes, load.memBytes)
-                if busy { run.lastActive = now }
+                if busy {
+                    run.lastActive = now
+                    run.quiet = 0
+                } else {
+                    run.quiet += seconds
+                }
                 current = run
-                if now - run.lastActive >= config.runQuietSeconds {
+                if run.quiet >= config.runQuietSeconds {
                     current = nil
                     let over = ProjectRun(project: project, source: source, started: run.started, ended: run.lastActive,
                                           writtenBytes: run.writtenBytes, peakWrittenHourBytes: run.peakWrittenHourBytes,

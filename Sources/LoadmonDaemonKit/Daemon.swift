@@ -65,6 +65,9 @@ public struct DaemonSnapshot: Sendable {
     public var rootProbe = false
     /// Whether the process list is blocked now, and the blocks that ended (🎯T31).
     public var processList = ProcessListHealth()
+    /// `ok` while the health projection is publishing, `off` when it is not in use, or
+    /// `failed: …` when it could not start or the listener stopped. HTTP keeps serving either way.
+    public var healthPipe = "off"
 }
 
 public struct DaemonOptions: Sendable {
@@ -416,6 +419,13 @@ public final class Daemon: @unchecked Sendable {
         stateLock.lock()
         defer { stateLock.unlock() }
         return published
+    }
+
+    /// Records whether the health projection is publishing. A failure stays on `/v1/health`.
+    public func noteHealthPipe(_ state: String) {
+        stateLock.lock()
+        published.healthPipe = state
+        stateLock.unlock()
     }
 
     /// The popover is open: keep the per-process network stream running.
@@ -908,7 +918,7 @@ public final class Daemon: @unchecked Sendable {
                 MemoryProcess(workload: process.workload, pid: process.id.pid, name: process.name,
                               memBytes: process.usage.memBytes, cwd: process.cwd, id: process.id.key.text)
             }
-            detector.observeMemory(snapshots)
+            detector.observeMemory(snapshots, complete: result.readingsComplete)
         }
         foldIfDue(now: now)
     }

@@ -1,0 +1,282 @@
+// Copyright 2026 Marcelo Cantos
+// SPDX-License-Identifier: Apache-2.0
+
+import Foundation
+@testable import LoadmonDaemonKit
+import Testing
+
+/// The 16 Dec 2026 sleep bug, driven through `Daemon.tick` the way the laptop wakes:
+/// the monotonic clock moves only while the machine is up, and the wall clock jumps.
+private final class SleepMachine {
+    let root: URL
+    let daemon: Daemon
+    let kernel = FakeKernel()
+    let pid: Int32 = 42
+    let start: Double = 1_800_000_000
+    private var wall: Double
+    private var mono: UInt64 = 0
+    private var reading: SystemReading
+    private var booted = false
+
+    init(config: String) throws {
+        root = FileManager.default.temporaryDirectory.appendingPathComponent("loadmon-sleep-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try config.write(to: root.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+        daemon = try Daemon(options: DaemonOptions(dataDirectory: root.path, home: root.path, development: true))
+        kernel.spawn(pid, parent: 1, name: "vm")
+        wall = start
+        reading = SystemReading(mono: 0, cpuBusy: 0, cpuTotal: 1_000, gpuDevice: 0, gpuTimeByPid: [:],
+                                diskReadTime: 0, diskWriteTime: 0, diskReadBytes: 0, diskWriteBytes: 0,
+                                diskDevice: "disk0", netRx: 0, netTx: 0, netIface: "en0", linkMbps: 1_000, wifi: false)
+    }
+
+    func close() {
+        daemon.stop()
+        try? FileManager.default.removeItem(at: root)
+    }
+
+    /// `mono` seconds is how long the machine was actually awake. `wall` is the clock jump,
+    /// including sleep. A dark wake passes a small `mono` and a large `wall`.
+    func tick(mono awake: Double, wall jump: Double, bytes: UInt64, readable: Bool = true) {
+        kernel.procs[pid]?.readable = readable
+        kernel.procs[pid]?.mem = bytes
+        mono += UInt64(awake * 1_000_000_000)
+        wall += jump
+        reading.mono = mono
+        reading.cpuBusy += 10
+        reading.cpuTotal += 100
+        let disk = VolumeSpace(freeBytes: 400 << 30, totalBytes: 500 << 30, usedPercent: 20)
+        daemon.tick(reading: reading, now: wall, source: kernel) { _ in disk }
+        booted = true
+    }
+
+    /// One fully sampled minute, wall and monotonic together.
+    func minute(bytes: UInt64) { tick(mono: 60, wall: 60, bytes: bytes) }
+
+    func incidents(_ rule: RuleName) -> [Incident] {
+        daemon.detector.openIncidents().filter { $0.rule == rule && $0.workload == key }
+    }
+
+    var key: String {
+        daemon.snapshot().processes.values.first { $0.id.pid == pid }?.workload ?? "svc:vm"
+    }
+
+    /// The first tick only baselines the sampler.
+    func boot(bytes: UInt64) {
+        guard !booted else { return }
+        tick(mono: 0, wall: 0, bytes: bytes)
+    }
+}
+
+private let gib = Double(1 << 30)
+private func bytes(_ value: Double) -> UInt64 { UInt64(value * gib) }
+private let held = bytes(24.6)
+private let small = bytes(0.020) // 20 MiB, under the ledger's 64 MiB reporting line.
+/// Above the reporting line, below every memory threshold: a real low reading.
+private let low = bytes(1)
+
+private func machine(_ extra: String = "") throws -> SleepMachine {
+    try SleepMachine(config: """
+    {"sen_path":"","profiles":{"enabled":false},"locations":{"enabled":false},\
+    "dev":{"force_memory_state":"warn"}\(extra)}
+    """)
+}
+
+/// Flat 24.6 GiB, asleep, one unreadable two-second wake. Nothing resolves or reopens,
+/// and nothing is reported as growth from 0.
+@Test func darkWakeDoesNotResolveOrReopenAFlatWorkload() throws {
+    let rig = try machine()
+    defer { rig.close() }
+    rig.boot(bytes: bytes(16))
+    // Thirty minutes of sampled rise, so both memory incidents open the way #36 and #40 did,
+    // then the footprint sits still.
+    for step in 0..<32 {
+        let footprint = 16 + (24.6 - 16) * Double(step) / 31
+        rig.minute(bytes: bytes(footprint))
+    }
+    let pressure = try #require(rig.incidents(.memPressure).first)
+    let growth = try #require(rig.incidents(.memGrowth).first)
+    #expect(growth.evidence.numbers["mem_start_bytes"] != 0)
+
+    // The owner's night: twenty minutes asleep, one two-second wake that cannot read the VM,
+    // then the same again with the VM readable and still at 24.6 GiB.
+    rig.tick(mono: 2, wall: 20 * 60, bytes: held, readable: false)
+    #expect(rig.daemon.detector.live(pressure.id)?.state == .open)
+    #expect(rig.daemon.detector.live(growth.id)?.state == .open)
+    #expect(rig.daemon.detector.live(pressure.id)?.resolved == nil)
+    #expect(rig.daemon.detector.live(growth.id)?.resolved == nil)
+
+    rig.tick(mono: 2, wall: 20 * 60, bytes: held, readable: true)
+    rig.tick(mono: 2, wall: 20 * 60, bytes: held, readable: false)
+    rig.tick(mono: 2, wall: 20 * 60, bytes: held, readable: true)
+    let pressureNow = rig.daemon.detector.live(pressure.id)
+    let growthNow = rig.daemon.detector.live(growth.id)
+    #expect(pressureNow?.state == .open)
+    #expect(growthNow?.state == .open)
+    #expect(pressureNow?.resolved == nil)
+    #expect(growthNow?.resolved == nil)
+    #expect(growthNow?.evidence.numbers["mem_start_bytes"] != 0)
+    #expect(rig.incidents(.memPressure).count == 1)
+    #expect(rig.incidents(.memGrowth).count == 1)
+}
+
+/// Five two-second low readings, twenty minutes apart: ten sampled seconds, not a five-minute clear.
+@Test func tenSampledSecondsDoNotSatisfyAFiveMinuteClear() throws {
+    let rig = try machine()
+    defer { rig.close() }
+    rig.boot(bytes: held)
+    for _ in 0..<3 { rig.minute(bytes: held) }
+    let pressure = try #require(rig.incidents(.memPressure).first)
+
+    // Drop, so the rule is clearing, then five dark wakes that each see the small footprint
+    // for two seconds. A sixth wake closes the fifth minute.
+    for _ in 0..<6 {
+        rig.tick(mono: 2, wall: 20 * 60, bytes: low)
+    }
+    let still = rig.daemon.detector.live(pressure.id)
+    #expect(still?.state == .open)
+    #expect(still?.resolved == nil)
+}
+
+/// An awake machine that measured 20 MiB can tell that from "not observed": the incidents
+/// resolve, and the return to 24.6 GiB alerts again.
+@Test func aMeasuredSmallWorkloadResolvesAndTheReboundAlerts() throws {
+    let rig = try machine()
+    defer { rig.close() }
+    rig.boot(bytes: bytes(16))
+    for step in 0..<32 {
+        rig.minute(bytes: bytes(16 + (24.6 - 16) * Double(step) / 31))
+    }
+    let pressure = try #require(rig.incidents(.memPressure).first)
+    let growth = try #require(rig.incidents(.memGrowth).first)
+    for _ in 0..<10 { rig.minute(bytes: small) }
+    #expect(rig.daemon.detector.live(pressure.id)?.state == .resolved)
+    #expect(rig.daemon.detector.live(growth.id)?.state == .resolved)
+
+    for _ in 0..<3 { rig.minute(bytes: held) }
+    #expect(rig.incidents(.memPressure).count == 1)
+    #expect(rig.daemon.detector.live(pressure.id)?.state == .open)
+    #expect(rig.incidents(.memGrowth).contains { $0.evidence.numbers["mem_start_bytes"] == 0 } == false)
+}
+
+/// The one-sample memory rule must not resolve across a twenty-minute gap on wall time.
+@Test func aMemoryIncidentDoesNotResolveAcrossAGap() throws {
+    let rig = try machine()
+    defer { rig.close() }
+    let huge = bytes(80) // Half of this machine's 128 GiB is 64; 80 crosses the one-sample rule.
+    rig.boot(bytes: huge)
+    rig.minute(bytes: huge)
+    rig.minute(bytes: huge)
+    let memory = try #require(rig.incidents(.memory).first)
+    // The footprint falls, so a clear starts, then the machine sleeps for twenty minutes.
+    rig.tick(mono: 5, wall: 5, bytes: small)
+    rig.tick(mono: 2, wall: 20 * 60, bytes: small)
+    let still = rig.daemon.detector.live(memory.id)
+    #expect(still?.state == .open)
+    #expect(still?.resolved == nil)
+}
+
+/// A rise that is only visible by comparing across a sleep is not growth, and not growth from 0.
+@Test func growthIsNotComputedAcrossASleep() throws {
+    let rig = try machine()
+    defer { rig.close() }
+    rig.boot(bytes: bytes(16))
+    for _ in 0..<32 { rig.minute(bytes: bytes(16)) }
+    #expect(rig.incidents(.memGrowth).isEmpty)
+    rig.tick(mono: 2, wall: 10 * 60, bytes: held)
+    rig.minute(bytes: held)
+    #expect(rig.incidents(.memGrowth).isEmpty)
+    #expect(rig.daemon.detector.openIncidents().allSatisfy { $0.evidence.numbers["mem_start_bytes"] != 0 })
+}
+
+@Test func aGapDoesNotClearRulesThatUsedToReadZero() throws {
+    let thread = "t3:00000000-0000-4000-8000-000000000001"
+    let now = 1_800_000_000.0
+    func points(_ count: Int, _ load: (Int) -> [String: WorkloadFold]) -> [FoldPoint] {
+        (0..<count).map { index in
+            FoldPoint(ts: now - Double(count - 1 - index) * 60, seconds: 60,
+                      systemCPUNs: UInt64(4 * 60 * 1e9), workloads: load(index))
+        }
+    }
+    var window = points(3) { _ in [thread: WorkloadFold(cpuNs: UInt64(3 * 60 * 1e9), memBytes: 3 * (1 << 30), writtenBytes: 2 * (1 << 30))] }
+    window.append(FoldPoint(ts: now + 60, seconds: 60, systemCPUNs: 0, workloads: [:], gap: true))
+    let kinds = [thread: "t3"]
+    let evaluation = Rules.evaluate(RuleInput(now: now + 60, samples: [], folds: window, kinds: kinds, drivers: [thread: .idle(since: now - 5_000)],
+                                              ncpu: 16, ramBytes: UInt64(128) << 30, tickSeconds: 5, rules: RuleConfig()))
+    for rule in [RuleName.cpuRunaway, .cpuContention, .diskWriter, .orphan] {
+        #expect(!evaluation.clears.contains(PairKey(workload: thread, rule: rule)), "\(rule) cleared on a gap")
+    }
+}
+
+/// Cooldown is sampled time. A sleep longer than the cooldown does not mint a new incident.
+@Test func cooldownDoesNotAdvanceWhileAsleep() throws {
+    let rig = try machine(#", "rules": {"clear_after_seconds": 60, "cooldown_seconds": 60}"#)
+    defer { rig.close() }
+    rig.boot(bytes: held)
+    rig.minute(bytes: held)
+    let pressure = try #require(rig.incidents(.memPressure).first)
+    // One sampled minute under the line resolves it (clear_after is 60). Then forty minutes
+    // asleep, and the footprint is back: the cooldown has not been sampled, so it is the same id.
+    // The clear starts on the first low minute and resolves on the next, 60 sampled seconds later.
+    rig.minute(bytes: low)
+    rig.minute(bytes: low)
+    #expect(rig.daemon.detector.live(pressure.id)?.state == .resolved)
+    rig.tick(mono: 2, wall: 40 * 60, bytes: held)
+    rig.minute(bytes: held)
+    let again = try #require(rig.incidents(.memPressure).first)
+    #expect(again.id == pressure.id)
+}
+
+@Test func healthPipeStartsTwiceAndAFailureIsOnTheHealthRoute() throws {
+    let rig = try machine()
+    defer { rig.close() }
+    let first = try HealthProjection(daemon: rig.daemon)
+    first.stop()
+    let second = try HealthProjection(daemon: rig.daemon)
+    second.stop()
+
+    let pipe = rig.root.appendingPathComponent("health-pipe")
+    try FileManager.default.removeItem(at: pipe)
+    FileManager.default.createFile(atPath: pipe.path, contents: Data("not a directory".utf8))
+    #expect(throws: Error.self) { _ = try HealthProjection(daemon: rig.daemon) }
+    let reply = DaemonAPI(daemon: rig.daemon, disk: { nil }).reply(method: "GET", target: "/v1/health", now: rig.start)
+    let body = try #require(JSONSerialization.jsonObject(with: reply.body) as? [String: Any])
+    let status = try #require(body["health_pipe"] as? String)
+    #expect(status.hasPrefix("failed"))
+}
+
+/// With every minute fully sampled, open, resolve and reopen land on the same minutes as the
+/// wall-clock book 0.14.0 used. `sampled: nil` is that book.
+@Test func fullCoverageMatchesWallClockIncidentTiming() throws {
+    let rules = RuleConfig()
+    let evidence = Evidence(window: 60, finding: "load", numbers: [:])
+    let openFinding = Finding(workload: "svc:vm", rule: .memPressure, severity: .warn, evidence: evidence)
+    let pair = PairKey(workload: "svc:vm", rule: .memPressure)
+    var covered = IncidentBook()
+    var wall = IncidentBook()
+    func fire(_ book: inout IncidentBook, at: Double, sampled: Double?) -> IncidentStep {
+        book.step(now: at, evaluation: Evaluation(system: SystemState(), findings: [openFinding], clears: [], loaded: []),
+                  live: ["svc:vm"], rules: rules, sampled: sampled, acceptClears: true)
+    }
+    func clear(_ book: inout IncidentBook, at: Double, sampled: Double?) -> IncidentStep {
+        book.step(now: at, evaluation: Evaluation(system: SystemState(), findings: [], clears: [pair], loaded: []),
+                  live: ["svc:vm"], rules: rules, sampled: sampled, acceptClears: true)
+    }
+    let openedCovered = fire(&covered, at: 0, sampled: 60)
+    let openedWall = fire(&wall, at: 0, sampled: nil)
+    #expect(openedCovered.events.map(\.kind) == openedWall.events.map(\.kind))
+    var resolvedAt: Double?
+    for minute in 1...8 {
+        let at = Double(minute) * 60
+        let left = clear(&covered, at: at, sampled: 60)
+        let right = clear(&wall, at: at, sampled: nil)
+        #expect(left.events.map(\.kind) == right.events.map(\.kind))
+        if left.events.contains(where: { $0.kind == .resolve }) { resolvedAt = at }
+    }
+    #expect(resolvedAt == 360) // Clear starts at the first low minute; 300s of full minutes later.
+    let reboundCovered = fire(&covered, at: 420, sampled: 60)
+    let reboundWall = fire(&wall, at: 420, sampled: nil)
+    #expect(reboundCovered.events.map(\.kind) == [.reopened])
+    #expect(reboundCovered.events.map(\.kind) == reboundWall.events.map(\.kind))
+    #expect(reboundCovered.events.first?.incidentID == reboundWall.events.first?.incidentID)
+}
