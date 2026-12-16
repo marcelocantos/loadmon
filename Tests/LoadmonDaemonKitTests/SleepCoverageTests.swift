@@ -383,3 +383,21 @@ private func machine(_ extra: String = "") throws -> SleepMachine {
         #expect(rig.daemon.detector.live(pressure.id)?.resolved == rig.start + 420 + jump)
     }
 }
+
+@Test(arguments: [2, 5, 10, 15, 30, 60])
+func fullyObservedMemoryKeepsReleaseTiming(cadence: Int) throws {
+    let rig = try machine()
+    defer { rig.close() }
+    let high = ProcessInfo.processInfo.physicalMemory
+    rig.boot(bytes: high)
+    let step = Double(cadence)
+    rig.tick(mono: step, wall: step, bytes: high)
+    let incident = try #require(rig.incidents(.memory).first)
+    #expect(incident.opened == rig.start + step)
+    for _ in 0..<(300 / cadence) { rig.tick(mono: step, wall: step, bytes: small) }
+    #expect(rig.daemon.detector.live(incident.id)?.clearSince == rig.start + 2 * step)
+    rig.tick(mono: step, wall: step, bytes: small)
+    #expect(rig.daemon.detector.live(incident.id)?.resolved == rig.start + 2 * step + 300)
+    rig.tick(mono: step, wall: step, bytes: high)
+    #expect(rig.incidents(.memory).first?.id == incident.id)
+}

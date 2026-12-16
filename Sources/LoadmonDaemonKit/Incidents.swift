@@ -128,6 +128,11 @@ public struct IncidentBook: Sendable {
     private var clearCovered: [PairKey: Double] = [:]
     /// Sampled seconds since the book started counting them. Cooldown is measured on this, not the wall.
     private var coveredNow: Double = 0
+    private var tickNow: Double = 0
+
+    private func clock(_ pair: PairKey) -> Double {
+        pair.rule == .memory ? tickNow : coveredNow
+    }
     /// `coveredNow` when the pair last resolved, on the sampled path.
     private var resolvedAtCovered: [PairKey: Double] = [:]
 
@@ -159,7 +164,11 @@ public struct IncidentBook: Sendable {
     public mutating func step(now: Double, evaluation: Evaluation, live: Set<String>, rules: RuleConfig,
                              only: Set<RuleName>? = nil, sampled: Double? = nil, acceptClears: Bool = true,
                              covered: Double? = nil) -> IncidentStep {
-        if sampled != nil { coveredNow += covered ?? (acceptClears ? sampled ?? 0 : 0) }
+        if let sampled {
+            let elapsed = covered ?? (acceptClears ? sampled : 0)
+            if only?.contains(.memory) != false { tickNow += elapsed }
+            if only == nil || only?.contains(.memory) == false { coveredNow += elapsed }
+        }
         var out = IncidentStep()
         var touched = Set<PairKey>()
         for finding in evaluation.findings {
@@ -271,7 +280,7 @@ public struct IncidentBook: Sendable {
                                             detail: ["why": .string(ended ? "workload ended" : "cleared")]))
             open.removeValue(forKey: pair)
             clearCovered.removeValue(forKey: pair)
-            if sampled != nil { resolvedAtCovered[pair] = coveredNow }
+            if sampled != nil { resolvedAtCovered[pair] = clock(pair) }
             lastResolved[pair] = incident
             out.changed.append(incident)
         }
@@ -282,7 +291,7 @@ public struct IncidentBook: Sendable {
     /// Cooldown on the sampled path is covered time since the resolve. The wall path keeps the clock.
     private func withinCooldown(now: Double, resolved: Double, pair: PairKey, rules: RuleConfig, sampled: Bool) -> Bool {
         if sampled, let mark = resolvedAtCovered[pair] {
-            return coveredNow - mark <= rules.cooldownSeconds
+            return clock(pair) - mark <= rules.cooldownSeconds
         }
         return now - resolved <= rules.cooldownSeconds
     }

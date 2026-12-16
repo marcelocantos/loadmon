@@ -39,13 +39,13 @@ public final class Detector: @unchecked Sendable {
     private var tickSeconds: Double
     /// Sampled seconds still required after a gap before a clear may start or resolve.
     private var settleRemaining: Double = 0
+    private var tickSettleRemaining: Double = 0
     /// Sampled time. Idle, cooldown and unattributed duration use this, not the wall clock.
     private var coveredNow: Double = 0
     /// When a driver became idle or gone, on `coveredNow`.
     private var idleCovered: [String: Double] = [:]
     private var goneCovered: [String: Double] = [:]
-    /// Processes from the latest sample, for the memory rule. Empty until the first tick that has one.
-    private var memoryProcesses: [MemoryProcess] = []
+    private var memoryExplainsPressure = false
     /// Arguments already read for the open offender. A failed read is tried once more.
     private var offenderArguments: (pid: Int32, value: ProcessArguments, reads: Int)?
     /// `KERN_PROCARGS2` for the one pid the memory rule names. Tests replace it.
@@ -224,7 +224,6 @@ public final class Detector: @unchecked Sendable {
             lock.unlock()
             return
         }
-        memoryProcesses = processes
         guard let now = samples.last?.ts else {
             lock.unlock()
             return
@@ -235,17 +234,23 @@ public final class Detector: @unchecked Sendable {
         // whole span, so it is not a gap. Without that clock, a long wall jump still is.
         let asleep = awake.map { max(0, wallDelta - $0) }
         let sampleGap = asleep.map { $0 > 1 } ?? (wallDelta > Detector.foldGapFactor * Double(config.foldSeconds))
-        if sampleGap { settleRemaining = Detector.clearSettleSeconds }
-        let tickCovered = sampleGap ? 0 : min(awake ?? wallDelta, tickSeconds * Detector.foldGapFactor)
-        let accept = !sampleGap && settleRemaining <= 0
-        let outcome = memoryRule(rules: config.rules, scope: config.scope, dev: config.dev)
+        if sampleGap {
+            tickSettleRemaining = Detector.clearSettleSeconds
+            settleRemaining = Detector.clearSettleSeconds
+        }
+        let tickCovered = awake ?? (sampleGap ? 0 : wallDelta)
+        let accept = tickSettleRemaining <= 0
+        tickSettleRemaining = max(0, tickSettleRemaining - tickCovered)
+        let outcome = Rules.memoryOutcome(samples: samples, processes: processes, ramBytes: ramBytes,
+                                          rules: config.rules, scope: config.scope, tickSeconds: tickSeconds, dev: config.dev)
+        memoryExplainsPressure = outcome.finding != nil
         var evaluation = Evaluation(system: system, findings: [], clears: [], loaded: [])
         mergeMemory(outcome, into: &evaluation)
         var only: Set<RuleName> = [.memory]
         if outcome.finding != nil { only.insert(.unattributed) }
         var step = book.step(now: now + labelOffset, evaluation: evaluation, live: Set(processes.map(\.workload)),
                              rules: config.rules, only: only, sampled: accept ? tickCovered : 0,
-                             acceptClears: accept, covered: 0)
+                             acceptClears: accept, covered: tickCovered)
         if let offender = outcome.offender {
             let args = arguments(for: offender)
             let row = EvidenceProcess(
@@ -409,11 +414,13 @@ public final class Detector: @unchecked Sendable {
                               previousDisk: diskLevel, diskClear: diskClear, diskReadAt: diskReadAt,
                               clock: coveredNow)
         var evaluation = Rules.evaluate(input)
-        let memory = memoryRule(rules: config.rules, scope: config.scope, dev: config.dev)
-        mergeMemory(memory, into: &evaluation)
-        // The tick path owns the memory incident's clear. Counting it again here would
-        // add the minute on top of the samples that already made it up.
-        evaluation.clears = evaluation.clears.filter { $0.rule != .memory }
+        if memoryExplainsPressure {
+            evaluation.findings.removeAll { $0.rule == .unattributed }
+            evaluation.clears.insert(PairKey(workload: nil, rule: .unattributed))
+        }
+        // Only a tick judges the one-sample rule. A fold with no verdict would otherwise
+        // reset its clear every minute. Memory still explains pressure to unattributed.
+        let foldRules = Set(RuleName.allCases).subtracting([.memory])
         linkDirectories(&evaluation, batch: batch, now: now, window: config.rules.diskWriterSeconds)
         // A project incident stands while its alert does, and clears when the alert is gone.
         let alertKeys = Set(alerts.map(\.key))
@@ -446,16 +453,13 @@ public final class Detector: @unchecked Sendable {
         }
         loaded = evaluation.loaded
         var step = book.step(now: label ?? now, evaluation: evaluation, live: live.union(projectKeys), rules: config.rules,
-                             sampled: freeze ? 0 : counted, acceptClears: !freeze, covered: counted)
+                             only: foldRules, sampled: freeze ? 0 : counted, acceptClears: !freeze, covered: counted)
 
         // Evidence: the heaviest processes, for incidents that opened or whose evidence was refreshed.
         for index in step.changed.indices where step.changed[index].isOpen {
             let incident = step.changed[index]
             guard let key = incident.workload else { continue }
-            var rows = processes(key, incident.rule.dimension, incident.evidence.window)
-            if incident.rule == .memory {
-                rows = keepingArguments(rows, prior: incident.processes, offender: memory.offender)
-            }
+            let rows = processes(key, incident.rule.dimension, incident.evidence.window)
             step.changed[index].processes = rows
             book.setProcesses(incident.id, rows)
         }
@@ -470,12 +474,6 @@ public final class Detector: @unchecked Sendable {
         if !profileStep.completed.isEmpty { persistRuns(profileStep.completed) }
         if let walk { startWalker(walk) }
         for key in toPoll { poll(key) }
-    }
-
-    /// Called under `lock`.
-    private func memoryRule(rules: RuleConfig, scope: ScopeConfig, dev: DevConfig) -> MemoryOutcome {
-        Rules.memoryOutcome(samples: samples, processes: memoryProcesses, ramBytes: ramBytes,
-                            rules: rules, scope: scope, tickSeconds: tickSeconds, dev: dev)
     }
 
     /// Puts the memory finding into a full evaluation, and clears `unattributed` while it fires
@@ -509,24 +507,6 @@ public final class Detector: @unchecked Sendable {
         let previous = offenderArguments?.pid == offender.pid ? offenderArguments?.reads ?? 0 : 0
         offenderArguments = (offender.pid, value, previous + 1)
         return value
-    }
-
-    /// The fold's heaviest-process list has no arguments. Keep the ones captured on the tick,
-    /// including an offender that has already exited and dropped out of the list.
-    private func keepingArguments(_ rows: [EvidenceProcess], prior: [EvidenceProcess], offender: MemoryProcess?) -> [EvidenceProcess] {
-        var merged = rows.map { row -> EvidenceProcess in
-            guard let saved = prior.first(where: { $0.pid == row.pid && !$0.argv.isEmpty }) else { return row }
-            var copy = row
-            copy.argv = saved.argv
-            copy.argvTruncated = saved.argvTruncated
-            return copy
-        }
-        for saved in prior.reversed() where !merged.contains(where: { $0.pid == saved.pid }) {
-            let keep = !saved.argv.isEmpty || saved.pid == offender?.pid
-            if keep { merged.insert(saved, at: 0) }
-        }
-        if merged.count > Detector.evidenceProcesses { merged = Array(merged.prefix(Detector.evidenceProcesses)) }
-        return merged
     }
 
     // MARK: Profiles (section 24)
