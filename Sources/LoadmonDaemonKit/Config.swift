@@ -126,6 +126,8 @@ public struct DaemonConfig: Equatable, Sendable {
     /// When true, a reopen within `cooldown_seconds` is hinted as `incident.reopened`.
     /// Off, it stays `incident.opened`, so a config with no new keys keeps today's argv.
     public var hintDistinctReopen = false
+    /// Nil when `notify` is absent: every lifecycle hint is sent. Set, the policy runs first.
+    public var notify: NotifyPolicy?
     public var profiles = ProfileConfig()
     public var locations = LocationConfig()
     public var executableHistoryRoots: [String] = []
@@ -176,6 +178,7 @@ public struct DaemonConfig: Equatable, Sendable {
         if let hints = try reader.object("hints") {
             if let distinct = try hints.bool("distinct_reopen") { config.hintDistinctReopen = distinct }
         }
+        if let notify = try reader.object("notify") { config.notify = try notifyPolicy(notify) }
         if let scope = try reader.object("scope") {
             config.scope.only = try scope.strings("only") ?? []
             config.scope.exempt = try scope.strings("exempt") ?? []
@@ -326,6 +329,42 @@ public struct DaemonConfig: Equatable, Sendable {
         return config
     }
 
+    /// `notify` applied before a hint is sent (🎯T91). Missing keys keep the policy's defaults,
+    /// which still announce every open and every close; the key's presence is what installs it.
+    static func notifyPolicy(_ reader: Reader) throws -> NotifyPolicy {
+        var policy = NotifyPolicy()
+        if let names = try reader.strings("on_resolve") {
+            var set = Set<Severity>()
+            for name in names {
+                guard let severity = Severity(rawValue: name) else { throw ConfigError.bad("notify.on_resolve") }
+                set.insert(severity)
+            }
+            policy.onResolve = set
+        }
+        try reader.number("reopen_same_situation_seconds", &policy.reopenSameSituationSeconds)
+        try reader.number("materiality", &policy.materiality)
+        if let ignore = try reader.bool("ignore_lost_baseline") { policy.ignoreLostBaseline = ignore }
+        if let rules = try reader.object("rules") {
+            for name in rules.keys {
+                guard let rule = RuleName(rawValue: name), let child = try rules.object(name) else {
+                    throw ConfigError.bad("notify.rules.\(name)")
+                }
+                var row = NotifyRule()
+                if let text = try child.string("min_severity") {
+                    guard let severity = Severity(rawValue: text) else {
+                        throw ConfigError.bad("notify.rules.\(name).min_severity")
+                    }
+                    row.minSeverity = severity
+                }
+                row.minCores = try child.optionalNumber("min_cores")
+                row.minGiB = try child.optionalNumber("min_gib")
+                row.orOpenSeconds = try child.optionalNumber("or_open_seconds")
+                policy.rules[rule] = row
+            }
+        }
+        return policy
+    }
+
     /// A guest id is the frame filename, so it stays a short hex token.
     static func guestMappings(_ list: [Any], home: String) throws -> [GuestVMConfig] {
         guard list.count <= 16 else { throw ConfigError.bad("guests") }
@@ -421,6 +460,14 @@ public struct DaemonConfig: Equatable, Sendable {
                   number.doubleValue.isFinite, number.doubleValue >= 0
             else { throw ConfigError.bad(name(key)) }
             into = number.doubleValue
+        }
+
+        /// Nil when the key is absent. Zero is a value.
+        func optionalNumber(_ key: String) throws -> Double? {
+            guard value(key) != nil else { return nil }
+            var number = 0.0
+            try self.number(key, &number)
+            return number
         }
     }
 }

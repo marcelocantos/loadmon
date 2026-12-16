@@ -1014,6 +1014,18 @@ sen event --source loadmon --kind <kind> --id <id>
   and the argv is unchanged. The incident stores the severity and evidence
   numbers of the last hint that was sent, and `/v1/incidents/{id}` exposes
   them as `last_hinted`: `{severity, numbers, ts}`. Null until the first hint.
+- `notify`, when present, runs before a hint is sent. `on_resolve` names the
+  severities whose close is announced. `reopen_same_situation_seconds` keeps a
+  reopened id quiet unless the severity has risen or the magnitude has grown by
+  `materiality` since `last_hinted`. A rise in severity always hints. Each rule
+  is judged on one magnitude: `disk_writer` written bytes, `disk_retained`
+  retained bytes, the memory rules `mem_bytes`, `mem_growth` the growth,
+  `orphan` the larger of cores/`min_cores` and GiB/`min_gib`, and the cpu rules
+  cores. `rules.cpu_contention` and `rules.cpu_runaway` may set `min_severity`.
+  `rules.orphan` may set `min_cores`, `min_gib` and `or_open_seconds`.
+  `ignore_lost_baseline` drops a `mem_growth` whose start is 0. A hint the
+  policy withholds is counted, and `/v1/health` reports it as
+  `sentinel_hints.suppressed`. With no `notify` key, none of this runs.
 - `disk.level` uses the levels of `/v1/pressure` (`ok`, `low`, `critical`),
   so the hint and the facts Sentinel then reads use the same words.
 - Fire and forget. A 2-second timeout, no retry, and no queue beyond 16
@@ -1026,7 +1038,8 @@ sen event --source loadmon --kind <kind> --id <id>
   A development run sends nothing unless its config names one.
   `hints.distinct_reopen` (default false) names a reopen `incident.reopened`
   instead of `incident.opened`.
-- `/v1/health` counts hints `sent` and `dropped` under `sentinel_hints`.
+- `/v1/health` counts hints `sent` and `dropped` under `sentinel_hints`, and
+  `suppressed` for hints `notify` withheld.
 
 ## 12. Actions
 
@@ -1188,7 +1201,7 @@ blocks that ended since the daemon started; `last_block_at` and
 `stale`, `empty`), `stale_reason`, `sample_age_seconds`, `last_write_at`,
 `writer`, `pid`, `started`, `installed`, `schema`, `level`,
 `incidents_open`, `config_ok`, `config_error`, `sentinel_hints` (`sent`,
-`dropped`), `census` (`scanning`, `measured_at`), and `process_list`.
+`dropped`, `suppressed`), `census` (`scanning`, `measured_at`), and `process_list`.
 `/health` stays as it is.
 
 ### 13.5 Workloads
@@ -1919,6 +1932,17 @@ good configuration and is reported on `/health` as `config=bad`.
   "t3_state": "~/.t3/userdata",
   "sen_path": "~/.local/bin/sen",
   "hints": {"distinct_reopen": false},
+  "notify": {
+    "on_resolve": ["critical"],
+    "reopen_same_situation_seconds": 86400,
+    "materiality": 1.5,
+    "ignore_lost_baseline": true,
+    "rules": {
+      "cpu_contention": {"min_severity": "critical"},
+      "cpu_runaway": {"min_severity": "critical"},
+      "orphan": {"min_cores": 2, "min_gib": 2, "or_open_seconds": 3600}
+    }
+  },
   "scope": {"only": [], "exempt": []},
   "attribution": {
     "agent_executables": ["claude", "codex", "grok"],
