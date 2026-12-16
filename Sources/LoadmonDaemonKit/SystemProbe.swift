@@ -10,6 +10,7 @@ import SystemConfiguration
 /// Whole-machine counters for one moment. Counters are cumulative; the caller takes deltas.
 public struct SystemReading: Sendable {
     public var mono: UInt64
+    var continuous: UInt64? = nil
     public var cpuBusy: UInt32
     public var cpuTotal: UInt32
     public var gpuDevice: Double
@@ -36,14 +37,14 @@ public final class SystemProbe {
         ncpu = max(1, ProcessInfo.processInfo.processorCount)
     }
 
-    /// Everything except the per-process sweep. The daemon measures processes itself.
-    public func readSystem() -> SystemReading {
+    /// Both raw clocks run at the same rate. Only uptime stops during machine sleep.
+    public func readSystem(clock: (clockid_t) -> UInt64 = clock_gettime_nsec_np) -> SystemReading {
         let cpu = readCPU()
         let gpu = readGPU()
         let disk = readDisk()
         let net = readNet()
         return SystemReading(
-            mono: clock_gettime_nsec_np(CLOCK_MONOTONIC),
+            mono: clock(CLOCK_UPTIME_RAW), continuous: clock(CLOCK_MONOTONIC_RAW),
             cpuBusy: cpu?.busy ?? 0,
             cpuTotal: cpu?.total ?? 0,
             gpuDevice: gpu.device,

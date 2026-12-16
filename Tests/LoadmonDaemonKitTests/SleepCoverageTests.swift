@@ -9,7 +9,7 @@ import Testing
 /// the monotonic clock moves only while the machine is up, and the wall clock jumps.
 private final class SleepMachine {
     let root: URL
-    let daemon: Daemon
+    var daemon: Daemon
     let kernel = FakeKernel()
     let pid: Int32 = 42
     let start: Double = 1_800_000_000
@@ -30,6 +30,15 @@ private final class SleepMachine {
                                 diskDevice: "disk0", netRx: 0, netTx: 0, netIface: "en0", linkMbps: 1_000, wifi: false)
     }
 
+    func restart() throws {
+        daemon.stop()
+        daemon = try Daemon(options: DaemonOptions(dataDirectory: root.path, home: root.path, development: true),
+                            startedAt: wall)
+        tick(mono: 0, wall: 0, bytes: small)
+    }
+
+    func adjustWall(_ delta: Double) { wall += delta }
+
     func close() {
         daemon.stop()
         try? FileManager.default.removeItem(at: root)
@@ -43,6 +52,7 @@ private final class SleepMachine {
         mono += UInt64(awake * 1_000_000_000)
         wall += jump
         reading.mono = mono
+        reading.continuous = (reading.continuous ?? 0) + UInt64(jump * 1e9)
         reading.cpuBusy += 10
         reading.cpuTotal += 100
         let disk = VolumeSpace(freeBytes: 400 << 30, totalBytes: 500 << 30, usedPercent: 20)
@@ -350,5 +360,26 @@ private func machine(_ extra: String = "") throws -> SleepMachine {
         for _ in 0..<16 { rig.tick(mono: 5, wall: 5, bytes: 1 << 20) }
         let ids = rig.incidentIDs()
         #expect(ids == punctual, "schedule \(n) opened \(ids), on time opened \(punctual)")
+    }
+}
+
+@Test func productionSampleUsesAwakeTime() {
+    let time = SystemProbe().readSystem { UInt64($0.rawValue) }
+    #expect(time.mono == UInt64(CLOCK_UPTIME_RAW.rawValue))
+    #expect(time.continuous == UInt64(CLOCK_MONOTONIC_RAW.rawValue))
+}
+
+@Test func wallCorrectionsDoNotMoveIncidentTime() throws {
+    for jump in [-600.0, 600.0] {
+        let rig = try machine()
+        defer { rig.close() }
+        rig.boot(bytes: held)
+        rig.minute(bytes: held)
+        let pressure = try #require(rig.incidents(.memPressure).first)
+        rig.adjustWall(jump)
+        rig.minute(bytes: small)
+        #expect(rig.daemon.detector.live(pressure.id)?.clearSince == rig.start + 120 + jump)
+        for _ in 0..<5 { rig.minute(bytes: small) }
+        #expect(rig.daemon.detector.live(pressure.id)?.resolved == rig.start + 420 + jump)
     }
 }

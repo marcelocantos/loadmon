@@ -545,8 +545,8 @@ public final class Ledger {
 
     /// The whole machine over this tick, for coverage's rule-0 row: CPU from the host counters
     /// (core-nanoseconds) and memory in use (bytes).
-    public func recordSystem(cpuNs: UInt64, memBytes: UInt64, elapsed: Double) {
-        guard let now = previousTick else { return }
+    public func recordSystem(cpuNs: UInt64, memBytes: UInt64, elapsed: Double, minuteAt: Double? = nil) {
+        guard let now = minuteAt ?? previousTick else { return }
         ruleMinute[0, default: MinuteAcc()].add(TickUsage(cpuNs: cpuNs, memBytes: memBytes), elapsed: elapsed, at: now)
     }
 
@@ -579,7 +579,8 @@ public final class Ledger {
         elapsed: Double,
         source: ProcessSource,
         gpu: [Int32: UInt64] = [:],
-        net: [Int32: UInt64]? = nil
+        net: [Int32: UInt64]? = nil,
+        minuteAt: Double? = nil
     ) -> LedgerTick? {
         // 1. List. Ascending start time, so a parent is recorded before its child.
         guard let snapshot = source.list() else { return nil }
@@ -769,7 +770,9 @@ public final class Ledger {
             if state.live == 0, state.endedAt == nil { state.endedAt = now }
         }
 
-        // Rings and minute totals.
+        // Process identities and history use calendar dates. Bucket boundaries must
+        // advance even when the system date moves backwards.
+        let boundary = minuteAt ?? now
         var out: [LiveProcess] = []
         out.reserveCapacity(entries.count)
         var measuredCPU: UInt64 = 0
@@ -781,7 +784,7 @@ public final class Ledger {
             if entry.usageUnread {
                 readingsComplete = false
                 unmeasured += 1
-                workloads[entry.workload]?.minute.markUnobserved(elapsed: elapsed, at: now)
+                workloads[entry.workload]?.minute.markUnobserved(elapsed: elapsed, at: boundary)
                 let parentPid = entry.parent.flatMap { entries[$0] != nil ? $0.pid : nil } ?? 0
                 out.append(LiveProcess(
                     id: id, parentPid: parentPid, parent: entry.parent, uid: entry.uid,
@@ -792,7 +795,7 @@ public final class Ledger {
                 continue
             }
             let usage = entry.usage
-            entry.minute.add(usage, elapsed: elapsed, at: now)
+            entry.minute.add(usage, elapsed: elapsed, at: boundary)
             if entry.measured {
                 measuredCPU &+= usage.cpuNs &+ usage.reapedNs
                 appendRing(id, point: RingPoint(ts: now, elapsed: elapsed, usage: usage))
@@ -806,7 +809,7 @@ public final class Ledger {
                     state.current.netBytes &+= usage.netBytes
                     state.current.procs += 1
                 }
-                ruleMinute[entry.workloadRef.rule, default: MinuteAcc()].add(usage, elapsed: elapsed, at: now)
+                ruleMinute[entry.workloadRef.rule, default: MinuteAcc()].add(usage, elapsed: elapsed, at: boundary)
             } else {
                 unmeasured += 1
             }
@@ -831,7 +834,7 @@ public final class Ledger {
             state.lastSeen = now
             state.minute.add(TickUsage(cpuNs: point.cpuNs, memBytes: point.memBytes, readBytes: point.readBytes,
                                        writtenBytes: point.writtenBytes, gpuNs: point.gpuNs, netBytes: point.netBytes),
-                             elapsed: elapsed, at: now, procs: point.procs)
+                             elapsed: elapsed, at: boundary, procs: point.procs)
             let moved = state.ring.last.map { last in
                 (last.memBytes > point.memBytes ? last.memBytes - point.memBytes : point.memBytes - last.memBytes)
                     >= LedgerLimits.ringMemStepBytes || last.procs != point.procs

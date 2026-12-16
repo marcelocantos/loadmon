@@ -27,6 +27,7 @@ public final class Detector: @unchecked Sendable {
     private let pollQueue = DispatchQueue(label: "com.marcelocantos.loadmon.t3poll", qos: .utility)
 
     private var book: IncidentBook
+    private var labelOffset = 0.0
     private var samples: [SysPoint] = []
     private var folds: [FoldPoint] = []
     private var levelSince: Double?
@@ -89,7 +90,7 @@ public final class Detector: @unchecked Sendable {
     /// Each workload's writes over the folds of the last `window` seconds. Called under `lock`.
     func writtenOver(_ window: Double, now: Double) -> [String: UInt64] {
         var out: [String: UInt64] = [:]
-        for fold in folds where fold.ts - fold.seconds >= now - window - 0.5 {
+        for fold in folds where fold.ts - fold.seconds >= now - labelOffset - window - 0.5 {
             for (key, load) in fold.workloads {
                 guard let bytes = load.value?.writtenBytes else { continue }
                 out[key, default: 0] &+= bytes
@@ -194,12 +195,13 @@ public final class Detector: @unchecked Sendable {
     /// on these samples, so keeping more (a reading from before a sleep, the last one a dead
     /// probe gave) is a level or a covered window the release did not have (🎯T76, the seventh
     /// review).
-    public func record(_ sample: SysSample) {
-        let point = SysPoint(ts: Double(sample.ts), cpu: sample.cpu, mem: sample.mem, memPressure: sample.memPressure,
+    public func record(_ sample: SysSample, at boundary: Double? = nil) {
+        let point = SysPoint(ts: boundary ?? Double(sample.ts), cpu: sample.cpu, mem: sample.mem, memPressure: sample.memPressure,
                              swapBytes: sample.swapBytes, diskFreeBytes: sample.diskFreeBytes,
                              diskMeasured: sample.diskMeasured)
         let keep = configFile.config.rules.longestWindow + 2 * Double(configFile.config.foldSeconds)
         lock.lock()
+        labelOffset = Double(sample.ts) - point.ts
         samples.append(point)
         if point.diskMeasured { diskReadAt = point.ts }
         let horizon = point.ts - keep
@@ -241,7 +243,7 @@ public final class Detector: @unchecked Sendable {
         mergeMemory(outcome, into: &evaluation)
         var only: Set<RuleName> = [.memory]
         if outcome.finding != nil { only.insert(.unattributed) }
-        var step = book.step(now: now, evaluation: evaluation, live: Set(processes.map(\.workload)),
+        var step = book.step(now: now + labelOffset, evaluation: evaluation, live: Set(processes.map(\.workload)),
                              rules: config.rules, only: only, sampled: accept ? tickCovered : 0,
                              acceptClears: accept, covered: 0)
         if let offender = outcome.offender {
@@ -288,7 +290,7 @@ public final class Detector: @unchecked Sendable {
 
     /// One fold: evaluate, step the incidents, hint Sentinel about what changed.
     /// `processes` gives a workload's heaviest processes over a window by a dimension.
-    public func fold(now: Double, seconds: Double, batch: FoldBatch,
+    public func fold(now: Double, seconds: Double, batch: FoldBatch, label: Double? = nil,
                      processes: (String, Dimension, Double) -> [EvidenceProcess]) {
         configFile.reload()
         let config = configFile.config
@@ -443,7 +445,7 @@ public final class Detector: @unchecked Sendable {
             levelSince = coveredNow
         }
         loaded = evaluation.loaded
-        var step = book.step(now: now, evaluation: evaluation, live: live.union(projectKeys), rules: config.rules,
+        var step = book.step(now: label ?? now, evaluation: evaluation, live: live.union(projectKeys), rules: config.rules,
                              sampled: freeze ? 0 : counted, acceptClears: !freeze, covered: counted)
 
         // Evidence: the heaviest processes, for incidents that opened or whose evidence was refreshed.
@@ -698,7 +700,7 @@ public final class Detector: @unchecked Sendable {
         guard let last = samples.last else { return system }
         let input = RuleInput(now: last.ts, samples: samples, folds: [], kinds: [:], drivers: [:], ncpu: ncpu,
                               ramBytes: ramBytes, tickSeconds: tickSeconds, rules: config.rules, dev: config.dev,
-                              asked: now, diskReadAt: diskReadAt)
+                              asked: now - labelOffset, diskReadAt: diskReadAt)
         return Rules.systemState(input)
     }
 

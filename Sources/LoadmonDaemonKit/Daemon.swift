@@ -145,6 +145,8 @@ public final class Daemon: @unchecked Sendable {
     private var graphCache: (at: Double, columns: Int, series: [String: [Double?]])?
     private let systemCapture: CaptureLog
     private let workloadCapture: CaptureLog
+    /// An epoch for monotonic bucket boundaries. Civil time is only a label.
+    private var origin: (raw: UInt64, date: Double)?
     private var foldCount = 0
     private var captureError: String?
     private var workloadIndexError: String?
@@ -759,15 +761,21 @@ public final class Daemon: @unchecked Sendable {
             let baseline = ledger.tick(now: now, elapsed: tickSeconds, source: gathered, gpu: reading.gpuTimeByPid, net: nil)
             ledgerLock.unlock()
             if baseline != nil {
+                origin = reading.continuous.map { ($0, now) }
                 previous = reading
                 ledgerMono = reading.mono
                 if reading.cpuMeasured { previousCPU = (reading.cpuBusy, reading.cpuTotal) }
             }
             return
         }
-        // Two clocks. `reading.mono` stops while the Mac sleeps; `now` is the wall clock.
-        // Awake time is the monotonic delta. Wall time beyond it is the gap. A late tick
-        // moves both clocks, so the whole span was awake.
+        // Continuous time includes sleep, uptime excludes it. Neither follows calendar
+        // adjustments. Older replay fixtures supply a continuous date directly.
+        let boundary: Double
+        if let raw = reading.continuous, let origin {
+            boundary = origin.date + Double(raw - origin.raw) / 1e9
+        } else {
+            boundary = now
+        }
         let wall = reading.mono > prior.mono ? reading.mono &- prior.mono : 0
         guard wall >= 200_000_000 else { return }
         let seconds = Double(wall) / 1e9
@@ -824,21 +832,21 @@ public final class Daemon: @unchecked Sendable {
         if case .listed(let gathered) = listing {
             ledgerLock.lock()
             guard let ticked = ledger.tick(now: now, elapsed: ledgerSeconds, source: gathered, gpu: reading.gpuTimeByPid,
-                                           net: netByPid) else {
+                                           net: netByPid, minuteAt: boundary) else {
                 ledgerLock.unlock()
                 return
             }
             result = ticked
             let ram = Double(ProcessInfo.processInfo.physicalMemory)
             ledger.recordSystem(cpuNs: UInt64(cpu / 100 * Double(system.ncpu) * seconds * 1e9),
-                                memBytes: UInt64(memory.usedPercent / 100 * ram), elapsed: seconds)
+                                memBytes: UInt64(memory.usedPercent / 100 * ram), elapsed: seconds, minuteAt: boundary)
             ledgerLock.unlock()
             ledgerMono = reading.mono
             if gathered.misses > 0 {
                 fputs("loadmon: \(gathered.misses) process facts were read under the ledger lock\n", stderr)
             }
         }
-        if currentMinute == nil { currentMinute = Int64(now - seconds) / foldSeconds * foldSeconds }
+        if currentMinute == nil { currentMinute = Int64(boundary - seconds) / foldSeconds * foldSeconds }
         previous = reading
         if reading.cpuMeasured { previousCPU = (reading.cpuBusy, reading.cpuTotal) }
 
@@ -913,7 +921,7 @@ public final class Daemon: @unchecked Sendable {
         // A sample whose probe failed is stored too, marked, with the last reading carried
         // forward: the row keeps its CPU and memory, and the graphs their line (🎯T76).
         appendCapture(sample.capturePayload(), to: systemCapture)
-        detector.record(sample)
+        detector.record(sample, at: Double(Int64(boundary)))
         // Before the fold: a runaway opens on this sample, not at the next minute. While the
         // process list is blocked there is no process to name, so the rule waits for the next list.
         if let result {
@@ -923,7 +931,7 @@ public final class Daemon: @unchecked Sendable {
             }
             detector.observeMemory(snapshots, complete: result.readingsComplete, awake: seconds)
         }
-        foldIfDue(now: now)
+        foldIfDue(now: boundary, labelOffset: (now - boundary).rounded())
     }
 
     /// This tick's process reads, gathered outside the ledger lock and waited for a bounded time.
@@ -971,7 +979,7 @@ public final class Daemon: @unchecked Sendable {
         return loads
     }
 
-    private func foldIfDue(now: Double) {
+    private func foldIfDue(now: Double, labelOffset: Double) {
         let minute = Int64(now) / foldSeconds * foldSeconds
         guard let first = currentMinute else {
             currentMinute = minute
@@ -985,11 +993,11 @@ public final class Daemon: @unchecked Sendable {
             let end = current + foldSeconds
             syncHistoryRoots()
             ledgerLock.lock()
-            let batch = ledger.fold(minute: current, until: Double(end),
+            let batch = ledger.fold(minute: current + Int64(labelOffset), until: Double(end),
                                     historyRoots: configFile.config.executableHistoryRoots)
             ledgerLock.unlock()
             appendCapture(batch.capturePayload(), to: workloadCapture)
-            runDetector(now: Double(end), seconds: Double(foldSeconds), batch: batch)
+            runDetector(now: Double(end) + labelOffset, boundary: Double(end), seconds: Double(foldSeconds), batch: batch)
             foldCount += 1
             current = end
         } while current < minute
@@ -1095,9 +1103,9 @@ public final class Daemon: @unchecked Sendable {
         return (until, runs, database.loadRuns(perProject: Int.max, source: .seed))
     }
 
-    private func runDetector(now: Double, seconds: Double, batch: FoldBatch) {
+    private func runDetector(now: Double, boundary: Double, seconds: Double, batch: FoldBatch) {
         detector.fold(
-            now: now, seconds: seconds, batch: batch,
+            now: boundary, seconds: seconds, batch: batch, label: now,
             processes: { [weak self] key, dimension, window in
                 self?.heaviest(workload: key, by: dimension, window: window, now: now) ?? []
             }
