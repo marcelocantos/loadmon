@@ -35,6 +35,40 @@ public struct SystemTick: Equatable, Sendable {
     var volumeBytes: UInt64 = 0
 }
 
+/// Counter deltas survive a late sweep, but the shape of a burst within it is unknown.
+/// Retain just the last such sample and its leaders, even after punctual sampling resumes.
+struct LateSample: Sendable {
+    let observedAt: Double
+    let awakeSeconds: Double
+    var written: UInt64 = 0
+    var cpuNs: UInt64 = 0
+    var writer: (key: String, value: UInt64)?
+    var busiest: (key: String, value: UInt64)?
+    var largest: (key: String, value: UInt64)?
+
+    init(_ tick: LedgerTick) {
+        observedAt = tick.ts
+        awakeSeconds = tick.elapsed
+        var loads: [String: WorkloadFold] = [:]
+        for process in tick.processes where process.measured {
+            let usage = process.usage
+            let key = process.workload
+            var load = loads[key] ?? WorkloadFold()
+            load.writtenBytes &+= usage.writtenBytes
+            load.cpuNs &+= usage.cpuNs &+ usage.reapedNs
+            load.memBytes &+= usage.memBytes
+            loads[key] = load
+        }
+        for (key, load) in loads {
+            written &+= load.writtenBytes
+            cpuNs &+= load.cpuNs
+            if load.writtenBytes > (writer?.value ?? 0) { writer = (key, load.writtenBytes) }
+            if load.cpuNs > (busiest?.value ?? 0) { busiest = (key, load.cpuNs) }
+            if !tick.unread.contains(key), load.memBytes > (largest?.value ?? 0) { largest = (key, load.memBytes) }
+        }
+    }
+}
+
 /// What API readers see. Replaced whole after each tick; never mutated.
 public struct DaemonSnapshot: Sendable {
     public var started: Double
@@ -68,6 +102,7 @@ public struct DaemonSnapshot: Sendable {
     /// `ok` while the health projection is publishing, `off` when it is not in use, or
     /// `failed: …` when it could not start or the listener stopped. HTTP keeps serving either way.
     public var healthPipe = "off"
+    var lastLateSample: LateSample?
 }
 
 public struct DaemonOptions: Sendable {
@@ -897,7 +932,10 @@ public final class Daemon: @unchecked Sendable {
             processes = (byID, loads, ranked, tree.snapshot())
         }
 
+        let late = ledgerSeconds > min(Double(foldSeconds), configFile.config.rules.diskWriterSeconds)
+            ? result.map(LateSample.init) : nil
         stateLock.lock()
+        if let late { published.lastLateSample = late }
         published.tick = systemTick
         published.tickAt = now
         // While the process list is blocked, the process figures are the last ones read.

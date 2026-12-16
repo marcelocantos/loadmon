@@ -721,10 +721,15 @@ public enum Rules {
             let growthFolds = fresh(folds(r.memGrowthSeconds))
             let series = growthFolds.map { memSample(key, $0) }
             let growthPair = PairKey(workload: key, rule: .memGrowth)
-            if let first = series.first ?? nil, let last = series.last ?? nil, first > 0,
+            // At sparse cadences the first bucket can be past the level hold, yet a
+            // real reading sits exactly on its left boundary. Use that endpoint only.
+            let start = series.first.flatMap { $0 } ?? input.folds.last(where: {
+                abs($0.ts - (now - r.memGrowthSeconds)) <= Rules.windowEdgeSlop
+            }).flatMap { memSample(key, $0) }
+            if let first = start, let last = series.last ?? nil, first > 0,
                covered(growthFolds, r.memGrowthSeconds) {
                 var steady = true
-                var prior: UInt64?
+                var prior: UInt64? = first
                 for sample in series {
                     guard let sample else { continue }
                     if let prior, Double(sample) < (1 - r.memGrowthMaxDrop) * Double(prior) {

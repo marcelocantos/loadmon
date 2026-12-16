@@ -166,6 +166,16 @@ public struct DaemonAPI {
         ])
     }
 
+    private func lateSampleJSON(_ sample: LateSample) -> [String: Any] {
+        [
+            "observed_at": sample.observedAt, "awake_seconds": sample.awakeSeconds,
+            "written_bytes": sample.written, "cpu_seconds": Double(sample.cpuNs) / 1e9,
+            "top_writer": sample.writer?.key as Any? ?? NSNull(), "top_writer_bytes": sample.writer?.value ?? 0,
+            "top_cpu": sample.busiest?.key as Any? ?? NSNull(), "top_cpu_seconds": Double(sample.busiest?.value ?? 0) / 1e9,
+            "top_memory": sample.largest?.key as Any? ?? NSNull(), "top_memory_bytes": sample.largest?.value as Any? ?? NSNull(),
+        ]
+    }
+
     /// `/v1/health`: the `/health` line's facts as JSON (🎯T7.5).
     func healthJSON(_ snap: DaemonSnapshot, now: Double) -> [String: Any] {
         let reason = DaemonAPI.staleReason(snap, now: now)
@@ -189,6 +199,7 @@ public struct DaemonAPI {
             "config_error": snap.configError.map { $0 as Any } ?? NSNull(),
             "sentinel_hints": ["sent": snap.hintsSent, "dropped": snap.hintsDropped],
             "health_pipe": snap.healthPipe,
+            "last_late_sample": snap.lastLateSample.map(lateSampleJSON) as Any? ?? NSNull(),
             "census": ["scanning": census?.scanning ?? false,
                        "measured_at": census?.measuredAt.map { $0 as Any } ?? NSNull()] as [String: Any],
         ]

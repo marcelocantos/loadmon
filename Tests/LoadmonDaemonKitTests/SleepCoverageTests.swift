@@ -428,3 +428,38 @@ func fullyObservedMemoryKeepsReleaseTiming(cadence: Int) throws {
     rig.minute(bytes: small)
     for id in ids { #expect(rig.daemon.detector.live(id)?.state == .resolved) }
 }
+
+@Test(arguments: [300.0, 3600.0])
+func aVeryLateSampleStillNamesTheWriterAndItsMeasuredBytes(interval: Double) throws {
+    let rig = try writerMachine()
+    defer { rig.close() }
+    rig.boot(bytes: small)
+    let burst: UInt64 = 400 << 20
+    rig.wrote(burst)
+    rig.tick(mono: interval, wall: interval + 1200, bytes: held)
+    rig.tick(mono: 5, wall: 5, bytes: held)
+    let response = DaemonAPI(daemon: rig.daemon, disk: { nil }).reply(method: "GET", target: "/v1/health", now: rig.start + interval + 1205)
+    let body = try #require(JSONSerialization.jsonObject(with: response.body) as? [String: Any])
+    let late = try #require(body["last_late_sample"] as? [String: Any])
+    #expect(late["awake_seconds"] as? Double == interval)
+    #expect(late["observed_at"] as? Double == rig.start + interval + 1200)
+    #expect(late["top_writer"] as? String == rig.key)
+    #expect(late["top_writer_bytes"] as? UInt64 == burst)
+    #expect(late["written_bytes"] as? UInt64 == burst)
+}
+
+@Test(arguments: [30, 90, 300])
+func sparseLevelsStillRevealGrowth(cadence: Int) throws {
+    let rig = try machine()
+    defer { rig.close() }
+    rig.boot(bytes: bytes(16))
+    let step = Double(cadence)
+    for t in stride(from: cadence, through: 3900, by: cadence) {
+        rig.tick(mono: step, wall: step, bytes: t <= 1800 ? bytes(16) : held)
+    }
+    let growth = try #require(rig.incidents(.memGrowth).first)
+    #expect(growth.evidence.numbers["mem_start_bytes"] == Double(bytes(16)))
+    for _ in 0..<7 { rig.tick(mono: step, wall: step, bytes: small) }
+    for _ in 0..<(360 / cadence) { rig.tick(mono: step, wall: step, bytes: small) }
+    #expect(rig.daemon.detector.live(growth.id)?.state == .resolved)
+}
