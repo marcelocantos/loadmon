@@ -35,8 +35,17 @@ if [ "${LAUNCHD_SKIP_LOAD:-}" != 1 ]; then
   chmod 755 "$new_bin"
   # A stable signature keeps loadmon-api's privacy grants across deploys (🎯T28).
   "$REPO/scripts/sign.sh" com.marcelocantos.loadmon-api "$new_bin"
-  if [ -f "$BIN" ]; then
-    cp -p "$BIN" "$BIN.previous"
+  check="$REPO/scripts/check-runtime.sh"
+  "$check" "$new_bin"
+  # A pre-hardening build has the same signing identity as the keychain reader.
+  if [ -L "$BIN.previous" ] || { [ -f "$BIN.previous" ] && ! "$check" "$BIN.previous"; }; then
+    rm -f "$BIN.previous"
+  fi
+  if [ -f "$BIN" ] && "$check" "$BIN"; then
+    trap 'rm -f "$new_bin" "$new_bin.previous"' EXIT HUP INT TERM
+    cp -p "$BIN" "$new_bin.previous"
+    "$check" "$new_bin.previous"
+    mv -f "$new_bin.previous" "$BIN.previous"
   fi
   mv "$new_bin" "$BIN"
 

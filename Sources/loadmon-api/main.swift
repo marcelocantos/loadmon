@@ -8,6 +8,15 @@ import LoadmonKit
 
 let version = "0.14.0"
 
+if CommandLine.arguments.dropFirst().first == "router" {
+    guard Array(CommandLine.arguments.dropFirst()) == ["router", "login"] else {
+        fputs("usage: pipe the password to loadmon-api router login\n", stderr)
+        exit(2)
+    }
+    Task { exit(await RouterSetup.login()) }
+    dispatchMain()
+}
+
 if CommandLine.arguments.contains("--version") {
     print(version)
     exit(0)
@@ -17,6 +26,9 @@ if CommandLine.arguments.contains("--help") || CommandLine.arguments.contains("-
         """
         loadmon-api \(version)
         usage: loadmon-api [--addr 127.0.0.1:\(LoadmonAPI.defaultPort)] [--data-dir DIR] [--no-disk-walk]
+
+        loadmon-api router login   read the router password from a pipe on stdin
+        GET /v1/network/devices    latest attached devices and recent history
 
         The Loadmon daemon. Samples CPU, GPU, network, disk I/O, memory and disk
         space, and every process the user can read, every five seconds. Writes
@@ -186,6 +198,7 @@ let peerTunnels = PeerTunnels(peers: { daemon.configFile.config.peers })
 var api = DaemonAPI(daemon: daemon, disk: { walking ? occupancy.view() : nil })
 api.diskKeeper = keeper
 api.peers = peerTunnels
+api.network = NetworkMonitor(directory: dataDirectory)
 let routes = api
 let server = LoadmonServer(request: { request in routes.reply(request) })
 let port: UInt16
@@ -196,6 +209,7 @@ do {
     exit(1)
 }
 daemon.start()
+if !development { routes.network?.start() }
 if walking, !development, walkRoot == nil {
     // Ask now, on probe threads, for the folders the census must read, so that no prompt
     // arrives mid-walk. Photos and Music libraries, other apps' containers and every volume

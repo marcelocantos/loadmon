@@ -31,6 +31,7 @@ scripts/sign.sh com.marcelocantos.loadmond "$stage/$name/loadmond"
 cp -R .build/Loadmon.app "$stage/$name/Loadmon.app"
 # A deploy may fall back to ad hoc; a release may not (🎯T28).
 for f in loadmon-api loadmonctl loadmond Loadmon.app; do
+  scripts/check-runtime.sh "$stage/$name/$f"
   if ! codesign --display --verbose=2 "$stage/$name/$f" 2>&1 | grep -qx "TeamIdentifier=N29CRQ669R"; then
     echo "$f is not signed with Canticode's Developer ID; not packaging it" >&2
     exit 1

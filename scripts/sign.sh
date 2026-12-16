@@ -23,16 +23,19 @@ if [ "$#" -ne 2 ]; then
 fi
 identifier="$1"
 target="$2"
+runtime="$(dirname "$0")/check-runtime.sh"
 
 sig="$(codesign --display --verbose=2 "$target" 2>&1 || true)"
 if codesign --verify --strict "$target" >/dev/null 2>&1 &&
-  printf '%s\n' "$sig" | grep -qx "Identifier=$identifier" &&
-  printf '%s\n' "$sig" | grep -qx "TeamIdentifier=$SIGN_TEAM"; then
+  printf '%s\n' "$sig" | grep -Fxq "Identifier=$identifier" &&
+  printf '%s\n' "$sig" | grep -Fxq "TeamIdentifier=$SIGN_TEAM" &&
+  printf '%s\n' "$sig" | grep -Fxq "Authority=$SIGN_IDENTITY" &&
+  "$runtime" "$target" >/dev/null 2>&1; then
   exit 0
 fi
 fail() {
   echo "scripts/sign.sh: cannot sign $target as $identifier: $1" >&2
-  if [ "${LOADMON_ALLOW_ADHOC:-}" = 1 ]; then
+  if [ "${LOADMON_ALLOW_ADHOC:-}" = 1 ] && [ "$identifier" != com.marcelocantos.loadmon-api ]; then
     echo "scripts/sign.sh: LOADMON_ALLOW_ADHOC=1: continuing ad hoc; macOS will ask for the" \
       "privacy grants again after this build" >&2
     exit 0
@@ -43,8 +46,8 @@ fail() {
 if ! security find-identity -v -p codesigning 2>/dev/null | grep -qF "\"$SIGN_IDENTITY\""; then
   fail "the identity \"$SIGN_IDENTITY\" is not in the keychain"
 fi
-if out="$(codesign --force --timestamp=none --sign "$SIGN_IDENTITY" \
-  --identifier "$identifier" "$target" 2>&1)"; then
+set -- --sign "$SIGN_IDENTITY" --identifier "$identifier"
+if out="$("$(dirname "$0")/sign-runtime.sh" "$target" "$@" 2>&1)"; then
   echo "signed $target as $identifier (team $SIGN_TEAM)"
 else
   fail "$out"

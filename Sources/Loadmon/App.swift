@@ -1109,6 +1109,7 @@ private enum BoardTab: Hashable {
     case culprits
     case processes
     case disk
+    case network
 }
 
 struct Dashboard: View {
@@ -1123,11 +1124,12 @@ struct Dashboard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             header
-            graph
+            if tab != .network { graph }
             Picker("Section", selection: $tab) {
                 Text("Culprits").tag(BoardTab.culprits)
                 Text("Processes").tag(BoardTab.processes)
                 Text("Disk use").tag(BoardTab.disk)
+                Text("Network").tag(BoardTab.network)
             }
             .pickerStyle(.segmented)
             .labelsHidden()
@@ -1147,6 +1149,8 @@ struct Dashboard: View {
                         processSection
                     case .disk:
                         diskSection
+                    case .network:
+                        NetworkTab(endpoint: model.endpoint).id(model.endpoint)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
