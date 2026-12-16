@@ -48,11 +48,62 @@ import Testing
     report.devices[0].newAddress = true
     report.units = ["a": "Study", "b": "Kitchen", "c": "Upstairs"]
     let path = ProcessInfo.processInfo.environment["LOADMON_NETWORK_PNG"]
-    try render(report, mode: .none, path: path)
+    let compact = try render(report, mode: .none, path: path)
+    #expect(compact.size.height < Panel.base)
     report.base = "a"
     report.devices[1].members = [report.devices[1].id]
     try render(report, mode: .node, path: path.map { $0 + "-edit.png" }, editing: report.devices[1].id)
     try render(report, mode: .flavour, path: path.map { $0 + "-flavour.png" })
+}
+
+@MainActor @Test func networkFlavourIconsInBothAppearances() throws {
+    let flavours = DeviceFlavour.allCases
+    let symbols = Set(flavours.map { FlavourIcon($0).symbol })
+    #expect(symbols.count == flavours.count)
+    for name in symbols.union(["house", "bolt.fill", "checkmark.circle.fill"]) {
+        #expect(NSImage(systemSymbolName: name, accessibilityDescription: nil) != nil, "\(name)")
+    }
+    var notesOnly = DeviceEdits()
+    notesOnly.notes = "By the desk"
+    let printer = DeviceProfile(.init(mac: "02:00:00:00:00:01", name: "Printer"), owner: notesOnly)
+    #expect(FlavourIcon(profile: printer).label == "Printer (inferred)")
+    for flavour in flavours {
+        var edits = DeviceEdits()
+        edits.flavour = flavour
+        let profile = DeviceProfile(.init(mac: "02:00:00:00:00:01", name: "Example"), owner: edits)
+        #expect(FlavourIcon(profile: profile).label == "\(flavour.rawValue) (set by you)")
+        let automatic = FlavourIcon(flavour, source: .automatic)
+        #expect(automatic.label == flavour.rawValue + (flavour == .other ? " (unclassified)" : " (inferred)"))
+    }
+    let grid = VStack(spacing: 0) {
+        ForEach(flavours, id: \.self) { flavour in
+            HStack(spacing: 0) {
+                FlavourIcon(flavour, source: .automatic)
+                FlavourIcon(flavour, source: .owner)
+                FlavourIcon(flavour)
+            }
+        }
+    }
+    for scheme in [ColorScheme.light, .dark] {
+        let path = ProcessInfo.processInfo.environment["LOADMON_NETWORK_PNG"].map { $0 + "-\(scheme).png" }
+        let image = try capture(grid, scheme: scheme, path: path)
+        // Each cell must contain a visible glyph, even with no checkmark.
+        let w = image.pixelsWide / 3, h = image.pixelsHigh / flavours.count
+        for row in flavours.indices {
+            for col in 0..<3 {
+                var darkest: CGFloat = 1, lightest: CGFloat = 0
+                for y in row * h..<(row + 1) * h {
+                    for x in col * w..<(col + 1) * w {
+                        if let colour = image.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) {
+                            darkest = min(darkest, colour.brightnessComponent)
+                            lightest = max(lightest, colour.brightnessComponent)
+                        }
+                    }
+                }
+                #expect(lightest - darkest > 0.25, "\(flavours[row]) \(scheme) column \(col)")
+            }
+        }
+    }
 }
 
 // Explicit local opt-in. A normal test or gate never reads the owner's inventory.
@@ -70,29 +121,41 @@ func networkLocalPictures() throws {
         let row = try #require(full.devices.first { $0.id == id }?.addresses.first?.latest)
         report.devices[i].profile = DeviceProfile(row)
     }
-    for mode in [NetworkGrouping.node, .flavour] {
-        try render(report, mode: mode, path: prefix + (mode == .node ? "-node.png" : "-flavour.png"))
+    for mode in NetworkGrouping.allCases {
+        let key = mode == .none ? "none" : mode == .node ? "node" : "flavour"
+        for scheme in [ColorScheme.light, .dark] {
+            let tone = scheme == .light ? "light" : "dark"
+            try render(report, mode: mode, path: "\(prefix)-\(key)-\(tone).png", scheme: scheme)
+        }
     }
 }
 
-@MainActor private func render(_ report: HomeNetwork, mode: NetworkGrouping, path: String?, editing: String? = nil) throws {
+@discardableResult
+@MainActor private func render(_ report: HomeNetwork, mode: NetworkGrouping, path: String?,
+                               editing: String? = nil, scheme: ColorScheme = .light) throws -> NSBitmapImageRep {
     let view = NetworkList(network: report, edit: editing == nil ? nil : { _ in },
                            expanded: .constant(editing), grouping: .constant(mode))
         .frame(width: Panel.width - Panel.padding * 2)
-        .padding(Panel.padding).background(Color(nsColor: .windowBackgroundColor)).environment(\.colorScheme, .light)
-    let host = NSHostingView(rootView: view)
+        .padding(Panel.padding)
+    let image = try capture(view, scheme: scheme, path: path)
+    #expect(image.size.width == Panel.width)
+    return image
+}
+
+@MainActor private func capture(_ view: some View, scheme: ColorScheme, path: String?) throws -> NSBitmapImageRep {
+    let host = NSHostingView(rootView: view.background(Color(nsColor: .windowBackgroundColor))
+        .environment(\.colorScheme, scheme))
     host.frame = NSRect(origin: .zero, size: host.fittingSize)
     let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
-    window.appearance = NSAppearance(named: .aqua)
+    window.appearance = NSAppearance(named: scheme == .light ? .aqua : .darkAqua)
     window.backgroundColor = .windowBackgroundColor
     window.contentView = host
     host.layoutSubtreeIfNeeded()
     let rep = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
     host.cacheDisplay(in: host.bounds, to: rep)
-    #expect(host.bounds.width == Panel.width)
-    if mode == .none { #expect(host.bounds.height < Panel.base) }
     if let path {
         let png = try #require(rep.representation(using: .png, properties: [:]))
         try NetworkFile.write(png, to: URL(fileURLWithPath: path))
     }
+    return rep
 }

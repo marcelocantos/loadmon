@@ -58,7 +58,10 @@ globally assigned addresses, a bundled subset of the
 interface manufacturers. Private addresses never get a prefix lookup.
 Product names can still suggest a maker. Only specialised manufacturers
 suggest a flavour on their own. Solar, energy and smart-home equipment
-belong to IoT. Unrecognised devices stay in Other. Inferences are marked.
+belong to IoT. Unrecognised devices stay in Other. The icon beside a name
+shows the flavour in every grouping. A subdued icon indicates an automatic
+classification. A checkmark indicates a flavour you chose, including Other.
+Hover over the icon or expand the row to read the flavour and its source.
 No address, name or lookup leaves the Mac.
 
 To regenerate the compiled prefix table from the public registry, run

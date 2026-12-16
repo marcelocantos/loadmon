@@ -57,6 +57,72 @@ struct NetworkTab: View {
     }
 }
 
+struct FlavourIcon: View {
+    let flavour: DeviceFlavour
+    enum Source { case heading, automatic, owner }
+    let source: Source
+
+    init(_ flavour: DeviceFlavour, source: Source = .heading) {
+        self.flavour = flavour
+        self.source = source
+    }
+
+    init(profile: DeviceProfile?) {
+        self.init(profile?.flavour ?? .other, source: profile?.owner?.flavour == nil ? .automatic : .owner)
+    }
+
+    var symbol: String {
+        switch flavour {
+        case .desktop: "desktopcomputer"
+        case .laptop: "laptopcomputer"
+        case .phone: "iphone"
+        case .tablet: "ipad.landscape"
+        case .wearable: "applewatch"
+        case .media: "play.tv"
+        case .audio: "hifispeaker"
+        case .console: "gamecontroller"
+        case .camera: "camera"
+        case .printer: "printer"
+        case .network: "wifi.router"
+        case .server: "server.rack"
+        case .iot:
+            if #available(macOS 15.1, *) { "bolt.house" } else { "house" }
+        case .car: "car"
+        case .other: "questionmark.circle"
+        }
+    }
+
+    var label: String {
+        switch source {
+        case .heading: flavour.rawValue
+        case .automatic: flavour.rawValue + (flavour == .other ? " (unclassified)" : " (inferred)")
+        case .owner: flavour.rawValue + " (set by you)"
+        }
+    }
+
+    var body: some View {
+        Image(systemName: symbol)
+            .font(.system(size: flavour == .other ? 14 : 17, weight: source == .owner ? .semibold : .regular))
+            .overlay {
+                if symbol == "house" {
+                    Image(systemName: "bolt.fill").font(.system(size: 8)).offset(y: 2)
+                }
+            }
+            .frame(width: 25, height: 24)
+            .foregroundStyle(source == .automatic || flavour == .other ? Color.secondary : Color.primary)
+            .overlay(alignment: .bottomTrailing) {
+                if source == .owner {
+                    Image(systemName: "checkmark.circle.fill").font(.system(size: 9).bold())
+                        .foregroundStyle(Color.accentColor).padding(1).background(.background, in: Circle())
+                        .offset(x: 3, y: 1)
+                }
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(Text(verbatim: label))
+            .help(flavour == .iot ? label + "\nSmart home and energy, including solar Wi-Fi modules" : label)
+    }
+}
+
 struct NetworkList: View {
     let network: HomeNetwork
     var edit: (((inout NetworkChoices) -> Void) -> Void)?
@@ -108,7 +174,11 @@ struct NetworkList: View {
                 ForEach(network.groups(by: grouping.wrappedValue)) { group in
                     if grouping.wrappedValue != .none {
                         HStack {
+                            if grouping.wrappedValue == .flavour {
+                                FlavourIcon(group.devices.first?.profile?.flavour ?? .other)
+                            }
                             Text(verbatim: group.title).lineLimit(2)
+                                .accessibilityHidden(grouping.wrappedValue == .flavour)
                             Spacer()
                             if group.devices.allSatisfy(\.online) && network.problem == nil {
                                 Text("\(group.devices.count) online now").monospacedDigit().foregroundStyle(.secondary)
@@ -166,6 +236,7 @@ struct NetworkList: View {
                     .font(.caption.bold()).frame(width: 10).foregroundStyle(.secondary)
                 Circle().fill(device.online && network.problem == nil ? Color.green : Color.secondary.opacity(0.4))
                     .frame(width: 7, height: 7)
+                FlavourIcon(profile: device.profile)
                 VStack(alignment: .leading, spacing: 3) {
                     HStack {
                         Text(verbatim: device.name).fontWeight(.semibold).lineLimit(2)
@@ -179,7 +250,7 @@ struct NetworkList: View {
                             Text("New address today").fixedSize().font(.caption.bold()).foregroundStyle(Color.accentColor)
                         }
                     }
-                    Text(verbatim: description(address.latest, profile: device.profile)).lineLimit(2).foregroundStyle(.secondary).font(.callout)
+                    Text(verbatim: description(address.latest)).lineLimit(2).foregroundStyle(.secondary).font(.callout)
                     if let possible = device.possible.first {
                         Text("Probably the same as …\(possible.suffix(5)) · Review").foregroundStyle(.orange)
                     }
@@ -203,20 +274,15 @@ struct NetworkList: View {
         }
     }
 
-    private func description(_ device: LoadmonKit.Attachment, profile: DeviceProfile?) -> String {
-        var parts = [String]()
-        if let profile {
-            let source = profile.owner?.flavour != nil ? "" : profile.flavour == .other ? " (unclassified)" : " (inferred)"
-            parts.append(profile.flavour.rawValue + source)
-        }
-        parts.append(network.nodeName(device.unit))
+    private func description(_ device: LoadmonKit.Attachment) -> String {
+        var parts = [network.nodeName(device.unit)]
         if !device.connection.isEmpty { parts.append(device.connectionLabel) }
         if !device.rate.isEmpty && device.rate != "0" {
             parts.append(Int(device.rate) == nil ? device.rate : "\(device.rate) Mb/s")
         }
         if let signal = device.signal, signal != 0 { parts.append("Signal \(signal)") }
         if device.access.lowercased().hasPrefix("block") { parts.append("Blocked") }
-        return parts.isEmpty ? "Link details unavailable" : parts.joined(separator: " · ")
+        return parts.joined(separator: " · ")
     }
 
     @ViewBuilder
@@ -226,7 +292,7 @@ struct NetworkList: View {
         let manufacturer = device.profile?.manufacturer.map {
             $0 + (owner?.manufacturer.isEmpty == false ? "" : " (inferred)")
         }
-        let description = [manufacturer, model.isEmpty ? nil : model,
+        let description = [FlavourIcon(profile: device.profile).label, manufacturer, model.isEmpty ? nil : model,
                            latest.model.isEmpty ? nil : latest.model + " (reported)",
                            latest.access.isEmpty ? nil : latest.access].compactMap { $0 }.joined(separator: " · ")
         if !description.isEmpty {
