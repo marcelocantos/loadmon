@@ -11,6 +11,9 @@ import Foundation
 public struct SentinelHint: Equatable, Sendable {
     public enum Kind: String, Sendable {
         case incidentOpened = "incident.opened"
+        /// A reopen within `cooldown_seconds`. Sent only when `hints.distinct_reopen` is set;
+        /// otherwise a reopen stays `incident.opened`, so a config with no new keys is unchanged.
+        case incidentReopened = "incident.reopened"
         case incidentChanged = "incident.changed"
         case incidentClosed = "incident.closed"
         case diskLevel = "disk.level"
@@ -26,13 +29,16 @@ public struct SentinelHint: Equatable, Sendable {
 
     /// The hints for one incident step: an incident that opened or reopened, changed severity,
     /// or resolved. A refresh of the evidence alone is not a hint; it happens every fold.
-    public static func hints(for events: [IncidentEvent]) -> [SentinelHint] {
+    /// `distinctReopen` is `hints.distinct_reopen`. Off, a reopen is `incident.opened`, the
+    /// argv a consumer sees today.
+    public static func hints(for events: [IncidentEvent], distinctReopen: Bool = false) -> [SentinelHint] {
         var out: [SentinelHint] = []
         var seen = Set<String>()
         for event in events {
             let kind: Kind
             switch event.kind {
-            case .opened, .reopened: kind = .incidentOpened
+            case .opened: kind = .incidentOpened
+            case .reopened: kind = distinctReopen ? .incidentReopened : .incidentOpened
             case .severity: kind = .incidentChanged
             case .resolve: kind = .incidentClosed
             }

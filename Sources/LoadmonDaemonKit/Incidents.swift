@@ -42,6 +42,19 @@ public struct IncidentEvent: Equatable, Sendable {
     }
 }
 
+/// Severity and evidence numbers at the last hint that was sent for an incident (🎯T90).
+public struct LastHinted: Equatable, Sendable {
+    public var severity: Severity
+    public var numbers: [String: Double]
+    public var ts: Double
+
+    public init(severity: Severity, numbers: [String: Double], ts: Double) {
+        self.severity = severity
+        self.numbers = numbers
+        self.ts = ts
+    }
+}
+
 public struct Incident: Equatable, Sendable {
     public var id: Int64
     public var workload: String?
@@ -55,6 +68,8 @@ public struct Incident: Equatable, Sendable {
     public var evidence: Evidence
     /// The heaviest processes when the evidence was taken; filled by the daemon.
     public var processes: [EvidenceProcess] = []
+    /// Set when a hint for this incident is sent. A suppressed hint does not move it.
+    public var lastHinted: LastHinted?
 
     /// The three phases `IncidentBook.step` writes. Open may be clearing
     /// (`clearSince` set) and has no `resolved`. Resolved has `resolved` set
@@ -344,5 +359,14 @@ public struct IncidentBook: Sendable {
     public mutating func setProcesses(_ id: Int64, _ processes: [EvidenceProcess]) {
         guard let pair = open.first(where: { $0.value.id == id })?.key else { return }
         open[pair]?.processes = processes
+    }
+
+    /// Records the severity and evidence of the last hint sent for an incident, open or resolved.
+    public mutating func setLastHinted(_ id: Int64, _ hinted: LastHinted) {
+        if let pair = open.first(where: { $0.value.id == id })?.key {
+            open[pair]?.lastHinted = hinted
+        } else if let pair = lastResolved.first(where: { $0.value.id == id })?.key {
+            lastResolved[pair]?.lastHinted = hinted
+        }
     }
 }

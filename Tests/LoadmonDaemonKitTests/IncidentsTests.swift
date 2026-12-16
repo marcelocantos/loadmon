@@ -150,3 +150,58 @@ private func kinds(_ step: IncidentStep) -> [EventKind] { step.events.map(\.kind
     events.send([SentinelHint(kind: .incidentClosed, id: "12")], senPath: "")
     #expect(events.counts.dropped == 2)
 }
+
+/// #40 and #36 each reopened overnight and were delivered as `incident.opened`. With no new
+/// config key that is still the argv. `hints.distinct_reopen` is what names them `incident.reopened`.
+@Test func aReopenStaysIncidentOpenedUntilTheConfigOptsIntoTheNewKind() throws {
+    let events = [
+        IncidentEvent(incidentID: 40, ts: t0, kind: .reopened),
+        IncidentEvent(incidentID: 36, ts: t0, kind: .reopened),
+    ]
+    #expect(SentinelHint.hints(for: events) == [
+        SentinelHint(kind: .incidentOpened, id: "40"),
+        SentinelHint(kind: .incidentOpened, id: "36"),
+    ])
+    #expect(SentinelHint.hints(for: events, distinctReopen: true) == [
+        SentinelHint(kind: .incidentReopened, id: "40"),
+        SentinelHint(kind: .incidentReopened, id: "36"),
+    ])
+    let plain = try DaemonConfig.parse(Data("{}".utf8), development: false, home: "/Users/x")
+    let opted = try DaemonConfig.parse(Data(#"{"hints": {"distinct_reopen": true}}"#.utf8), development: false, home: "/Users/x")
+    #expect(plain.hintDistinctReopen == false)
+    #expect(opted.hintDistinctReopen == true)
+}
+
+/// #43 reopened at about 67 GiB/h against 25 GiB/h when first hinted. The incident keeps that
+/// first hint so the change can be read off `/v1/incidents/{id}` without the consumer's own state.
+@Test func theLastHintRecordsSeverityEvidenceAndTime() throws {
+    let gib = 1024.0 * 1024 * 1024
+    let first = try #require(Incident(
+        id: 43, workload: key, rule: .diskWriter, severity: .warn, opened: t0,
+        evidence: Evidence(window: 3600, finding: "wrote 25 GiB/h", numbers: ["written_bytes": 25 * gib])))
+    let opened = HintGate.decide(
+        events: [IncidentEvent(incidentID: 43, ts: t0, kind: .opened, detail: ["severity": .string("warn")])],
+        incidents: [43: first], distinctReopen: false)
+    let hinted = try #require(opened.lastHinted[43])
+    #expect(hinted.severity == .warn)
+    #expect(hinted.numbers["written_bytes"] == 25 * gib)
+    #expect(hinted.ts == t0)
+    #expect(opened.hints == [SentinelHint(kind: .incidentOpened, id: "43")])
+
+    var again = first
+    again.lastHinted = hinted
+    again.evidence = Evidence(window: 3600, finding: "wrote 67 GiB/h", numbers: ["written_bytes": 67 * gib])
+    let body = IncidentJSON.incident(again, events: nil)
+    let last = try #require(body["last_hinted"] as? [String: Any])
+    #expect(last["severity"] as? String == "warn")
+    #expect((last["numbers"] as? [String: Double])?["written_bytes"] == 25 * gib)
+    #expect(last["ts"] as? Double == t0)
+
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("loadmon-hint-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let db = try Database(path: root.appendingPathComponent("loadmon.sqlite").path)
+    try db.saveIncidents([again], events: [])
+    let stored = try #require(db.storedIncident(43))
+    #expect(stored.lastHinted == hinted)
+}

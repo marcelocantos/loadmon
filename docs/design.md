@@ -1000,7 +1000,8 @@ sen event --source loadmon --kind <kind> --id <id>
 
 | Kind | Id | When |
 |---|---|---|
-| `incident.opened` | the incident id | an incident opens or reopens |
+| `incident.opened` | the incident id | an incident opens, or reopens when `hints.distinct_reopen` is not set |
+| `incident.reopened` | the incident id | a reopen within `cooldown_seconds`, only when `hints.distinct_reopen` is true. A consumer that does not handle the kind maps it to `incident.opened` |
 | `incident.changed` | the incident id | its severity changes |
 | `incident.closed` | the incident id | it resolves |
 | `disk.level` | `ok`, `low` or `critical` | the folds' disk level changes (section 9.1: the level with its 30-minute hold); the level at start is not a change |
@@ -1008,6 +1009,11 @@ sen event --source loadmon --kind <kind> --id <id>
 - A hint, not a message. It carries no incident content; Sentinel reads
   `/v1/overview` or `/v1/incidents/{id}` for the facts. A refresh of evidence
   alone is not a hint: it happens every fold.
+- `hints.distinct_reopen` (default false) is the only switch for
+  `incident.reopened`. With it unset, a reopen is still `incident.opened`
+  and the argv is unchanged. The incident stores the severity and evidence
+  numbers of the last hint that was sent, and `/v1/incidents/{id}` exposes
+  them as `last_hinted`: `{severity, numbers, ts}`. Null until the first hint.
 - `disk.level` uses the levels of `/v1/pressure` (`ok`, `low`, `critical`),
   so the hint and the facts Sentinel then reads use the same words.
 - Fire and forget. A 2-second timeout, no retry, and no queue beyond 16
@@ -1018,6 +1024,8 @@ sen event --source loadmon --kind <kind> --id <id>
   `PATH` and `USER`. Root never runs it.
 - `sen_path` (default `~/.local/bin/sen`; empty disables) names the binary.
   A development run sends nothing unless its config names one.
+  `hints.distinct_reopen` (default false) names a reopen `incident.reopened`
+  instead of `incident.opened`.
 - `/v1/health` counts hints `sent` and `dropped` under `sentinel_hints`.
 
 ## 12. Actions
@@ -1265,6 +1273,7 @@ writes is the kernel's accounting, observed but not proved here.
 {"id": 42, "workload": "t3:7506a10e-3d28-4a8b-9d57-e6599b2561d7", "rule": "orphan",
  "severity": "warn", "state": "open",
  "opened": 1794626000, "resolved": null,
+ "last_hinted": {"severity": "warn", "numbers": {"cpu_cores": 1.4, "mem_bytes": 6657199308}, "ts": 1794626000},
  "evidence": {"window": 600, "finding": "The thread has been idle for 25 min ...",
               "numbers": {"cpu_cores": 1.4, "mem_bytes": 6657199308, "driver_idle_seconds": 1500},
               "processes": [{"id": "<ProcessKey>", "pid": 5123, "name": "node", "cpu_cores": 1.1,
@@ -1272,6 +1281,8 @@ writes is the kernel's accounting, observed but not proved here.
  "events": [{"ts": 1794626000, "kind": "opened", "detail": {"severity": "warn"}}]}
 ```
 
+`last_hinted` is the severity and evidence numbers at the last hint that was
+sent for this id, and `ts` when that hint was sent. It is null until then.
 A `memory` incident's named process also has `argv` (its argument vector,
 each string bounded) and `argv_truncated`. Other rules' processes carry an
 empty `argv`. `state` is `open` or `resolved`. Event kinds: `opened`, `reopened`,
@@ -1907,6 +1918,7 @@ good configuration and is reported on `/health` as `config=bad`.
 {
   "t3_state": "~/.t3/userdata",
   "sen_path": "~/.local/bin/sen",
+  "hints": {"distinct_reopen": false},
   "scope": {"only": [], "exempt": []},
   "attribution": {
     "agent_executables": ["claude", "codex", "grok"],
