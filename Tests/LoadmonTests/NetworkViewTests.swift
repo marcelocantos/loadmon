@@ -30,8 +30,9 @@ import Testing
         device("Reading light", 15, "b", "2.4 GHz", "54", online: false),
         device("Travel laptop", 28, "c", "5 GHz", "433", online: false)
     ])
+    report.devices[0].newAddress = true
     report.units = ["a": "Study", "b": "Kitchen", "c": "Upstairs"]
-    let view = NetworkList(network: report).frame(width: Panel.width - Panel.padding * 2)
+    let view = NetworkList(network: report, expanded: .constant(nil)).frame(width: Panel.width - Panel.padding * 2)
         .padding(Panel.padding).background(Color(nsColor: .windowBackgroundColor)).environment(\.colorScheme, .light)
     let host = NSHostingView(rootView: view)
     host.frame = NSRect(origin: .zero, size: host.fittingSize)

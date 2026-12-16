@@ -35,7 +35,19 @@ public final class NetworkMonitor {
         Task.detached(priority: .utility) { [self] in
             while !Task.isCancelled {
                 let next = ContinuousClock.now + .seconds(HomeNetwork.interval)
-                await poll(open: RouterSetup.reader)
+                do {
+                    let host = try RouterSetup.gateway()
+                    let digest = try await RouterTLS.observe(host)
+                    try RouterWitness.record(host: host, digest: digest, at: Date().timeIntervalSince1970, in: directory)
+                    await poll {
+                        let data = try Data(contentsOf: self.directory.appendingPathComponent(RouterSetup.marker))
+                        let enrollment = try JSONDecoder().decode(RouterEnrollment.self, from: data)
+                        guard enrollment.host == host && enrollment.pin == digest else { throw RouterProblem.changed }
+                        return try RouterSetup.reader(directory: self.directory, enrollment: enrollment)
+                    }
+                } catch {
+                    lock.withLock { problem = (error as? RouterProblem ?? .storage).rawValue }
+                }
                 do { try await Task.sleep(until: next, clock: .continuous) } catch { return }
             }
         }
@@ -56,11 +68,11 @@ public final class NetworkMonitor {
                 return
             }
             let devices = try await reader.devices()
-            var next = lock.withLock { history }
-            next.observe(devices, at: Date().timeIntervalSince1970)
-            do {
-                try JSONEncoder().encode(next).write(to: file, options: .atomic)
-            } catch { throw RouterProblem.storage }
+            let current = lock.withLock { history }
+            let choices = try NetworkChoices.read(in: directory)
+            let next = try current.applying(devices, at: Date().timeIntervalSince1970, choices: choices) {
+                try NetworkFile.write($0, to: file)
+            }
             lock.withLock {
                 history = next
                 problem = nil
@@ -77,10 +89,21 @@ public final class NetworkMonitor {
         }
     }
 
-    func snapshot(now: Double) -> HomeNetwork {
+    func snapshot(now: Double, detail: String? = nil) -> HomeNetwork {
         let (history, problem) = lock.withLock { (self.history, self.problem) }
         do {
-            return history.view(choices: try NetworkChoices.read(in: directory), now: now, problem: problem)
+            var result = history.view(choices: try NetworkChoices.read(in: directory), now: now, problem: problem, detail: detail)
+            for i in result.devices.indices where result.devices[i].id != detail {
+                result.devices[i].addresses = Array(result.devices[i].addresses.prefix(1))
+                if var address = result.devices[i].addresses.first {
+                    address.latest.ssid = ""
+                    address.latest.model = ""
+                    address.latest.kind = ""
+                    result.devices[i].addresses = [address]
+                }
+                result.devices[i].possible = Array(result.devices[i].possible.prefix(1))
+            }
+            return result
         } catch {
             return HomeNetwork(sampled: history.sampled, problem: "Cannot read saved device corrections")
         }

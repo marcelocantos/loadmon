@@ -70,7 +70,9 @@ import Testing
     #expect(view().first?.name == "Office")
     choices = NetworkChoices()
     #expect(view().count == 15) // no transitive bridge around an overlap
-    #expect(view().first?.possible.count == 13) // exclude the other phone seen alongside it
+    let first = try #require(view().first)
+    let expanded = history.view(choices: choices, now: 960, detail: first.id)
+    #expect(expanded.devices.first?.possible.count == 13) // exclude the other phone seen alongside it
     #expect(view().filter(\.online).count == 2)
     history.observe([], at: 1020)
     #expect(view().allSatisfy { !$0.online })
@@ -99,7 +101,7 @@ import Testing
     #expect(monitor.snapshot(now: 0).problem == HomeNetwork.signedOut.problem)
     try Data("first".utf8).write(to: directory.appendingPathComponent(RouterSetup.marker))
     var calls = 0
-    let reader = try Orbi(host: "10.0.0.1", password: "sample") { _ in
+    let reader = try Orbi(host: "10.0.0.1", credential: { "sample" }) { _ in
         calls += 1
         if calls > 2 { throw RouterProblem.unreachable }
         let payload = calls == 1 ? "" : """
@@ -135,7 +137,7 @@ import Testing
     try Data([1]).write(to: marker)
     let monitor = NetworkMonitor(directory: directory.path)
     var attempts = 0
-    let rejected = try Orbi(host: "10.0.0.1", password: "dummy") { _ in
+    let rejected = try Orbi(host: "10.0.0.1", credential: { "dummy" }) { _ in
         attempts += 1
         return RouterResponse(status: 401, cookie: nil, body: Data())
     }
@@ -144,7 +146,10 @@ import Testing
     #expect(attempts == 1)
     #expect(monitor.snapshot(now: 0).problem == RouterProblem.refused.rawValue)
     try Data([2]).write(to: marker)
-    await monitor.poll { rejected }
+    await monitor.poll { try Orbi(host: "10.0.0.1", credential: { "new" }) { _ in
+        attempts += 1
+        return RouterResponse(status: 401, cookie: nil, body: Data())
+    } }
     #expect(attempts == 2)
 
     var history = NetworkHistory()
@@ -159,4 +164,126 @@ import Testing
     let view = history.view(choices: restored, now: 0)
     #expect(view.devices.map(\.name) == ["Desk", "Galaxy"])
     #expect(view.devices.allSatisfy { $0.possible.isEmpty })
+}
+
+
+private func handsets(_ name: String, count: Int = 3) -> [LoadmonKit.Attachment] {
+    (1...count).map { Attachment(mac: String(format: "02:00:00:00:00:%02X", $0), name: name) }
+}
+
+@Test func reviewH5GenericNamesAndOwnerJoins() throws {
+    for name in ["My iPhone", "Apple Watch", "TV", "Guest", "Z", "Samsung Galaxy S26"] {
+        var history = NetworkHistory()
+        for (i, row) in handsets(name).enumerated() { history.observe([row], at: Double(i)) }
+        #expect(history.view(choices: NetworkChoices(), now: 5).devices.count == 3)
+    }
+    let rows = handsets("Drew S26")
+    var history = NetworkHistory()
+    for (i, row) in rows.enumerated() { history.observe([row], at: Double(i)) }
+    var choices = NetworkChoices()
+    let inferred = try #require(history.view(choices: choices, now: 5).devices.first)
+    #expect(inferred.evidence.contains("New address"))
+    choices.join(rows.prefix(2).map(\.mac))
+    let split = history.view(choices: choices, now: 5).devices
+    #expect(split.count == 2)
+    #expect(split.first?.possible.isEmpty == false)
+}
+
+@Test func reviewM7CorrectionsAreIndependent() throws {
+    let rows = handsets("Drew S26", count: 4)
+    var history = NetworkHistory()
+    var choices = NetworkChoices()
+    var old = rows[0]
+    old.name = "Different"
+    history.observe([old], at: 0)
+    for (i, row) in rows.enumerated() { history.observe([row], at: Double(i + 1)) }
+    #expect(history.view(choices: choices, now: 6).devices.count == 1)
+    choices.separate(rows[0].mac, from: rows.prefix(2).map(\.mac))
+    let devices = history.view(choices: choices, now: 6).devices
+    #expect(devices.count == 2)
+    #expect(!devices.contains { $0.evidence == "Grouped by you" })
+}
+
+@Test func reviewH4YearOfHouseholdChanges() throws {
+    var history = NetworkHistory()
+    let household = handsets("Device", count: 20)
+    for day in 0..<365 {
+        var rows = household
+        for i in rows.indices {
+            rows[i].name = "Room \(i)"
+            rows[i].unit = "Unit \(day % 2)"
+        }
+        history.observe(rows, at: Double(day * 86400))
+    }
+    let disk = try JSONEncoder().encode(history).count
+    let wire = try JSONEncoder().encode(history.view(choices: NetworkChoices(), now: 364 * 86400)).count
+    print("year: disk \(disk), list \(wire)")
+    #expect(disk < 100_000)
+    #expect(wire < 20_000)
+    #expect(history.records.values.allSatisfy { $0.address.visits.count <= 4 })
+}
+
+
+@Test func reviewH4EveryMinuteForAYear() throws {
+    var history = NetworkHistory()
+    let choices = NetworkChoices()
+    let household = handsets("Device", count: 20)
+    var writes = 0
+    var peak = 0
+    var rows = household
+    let minutesPerDay = 24 * 60
+    let changeEvery = 6 * 60
+    for minute in 0..<(365 * minutesPerDay) {
+        if minute.isMultiple(of: changeEvery) {
+            for i in rows.indices {
+                rows[i].name = "Room \(i)"
+                rows[i].unit = "Unit \(minute / changeEvery % 2)"
+            }
+        }
+        history = try history.applying(rows, at: Double(minute * 60), choices: choices) { data in
+            writes += 1
+            peak = max(peak, data.count)
+        }
+    }
+    let sampled = try #require(history.sampled)
+    let list = history.view(choices: choices, now: sampled)
+    let wire = try JSONEncoder().encode(list).count
+    print("year: polls \(365 * minutesPerDay), writes \(writes), peak \(peak), list \(wire)")
+    #expect(peak < 100_000)
+    #expect(wire < 20_000)
+    #expect(writes == 365 * minutesPerDay / changeEvery)
+    #expect(list.devices.count == household.count)
+    #expect(list.devices.allSatisfy { $0.addresses.first?.last == sampled })
+    rows[0].signal = 42
+    history = try history.applying(rows.reversed(), at: sampled + 60, choices: choices) { _ in
+        Issue.record("Changing signal or order alone should not rewrite the inventory")
+    }
+    #expect(history.records[rows[0].mac]?.address.latest.signal == 42)
+}
+
+@Test func reviewH4ExpiryAndDetails() throws {
+    var history = NetworkHistory()
+    let rows = handsets("Drew S26", count: 4)
+    let choices = NetworkChoices()
+    for (i, row) in rows.enumerated() { history.observe([row], at: Double(i * 60)) }
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let file = directory.appendingPathComponent("network-history.json")
+    try NetworkFile.write(JSONEncoder().encode(history), to: file)
+    let mode = try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? Int
+    #expect(mode == 0o600)
+    let monitor = NetworkMonitor(directory: directory.path)
+    let summary = try #require(monitor.snapshot(now: 180).devices.first)
+    #expect(summary.addressCount == 4)
+    #expect(summary.addresses.count == 1)
+    let detail = try #require(monitor.snapshot(now: 180, detail: summary.id).devices.first)
+    #expect(detail.addresses.count == 4)
+    #expect(detail.addresses.allSatisfy { $0.visits.count == 1 })
+    var kept = choices
+    kept.rename([rows[0].mac], to: "Office")
+    kept.join([rows[1].mac, rows[2].mac])
+    history.observe([], at: 240, choices: kept)
+    history.observe([], at: 240 + NetworkHistory.retention, choices: kept)
+    #expect(Set(history.records.keys) == Set(rows.prefix(3).map(\.mac)))
 }

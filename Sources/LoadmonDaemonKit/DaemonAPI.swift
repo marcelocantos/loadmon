@@ -81,7 +81,10 @@ public struct DaemonAPI {
         case "/v1/pressure":
             return pressure(now: now)
         case "/v1/network/devices":
-            let value = network?.snapshot(now: now) ?? .signedOut
+            if let id = query["detail"], RouterResponse.address(id) != id {
+                return LoadmonAPI.badRequest("invalid device")
+            }
+            let value = network?.snapshot(now: now, detail: query["detail"]) ?? .signedOut
             guard let data = try? JSONEncoder().encode(value) else {
                 return APIReply(status: 500, contentType: "text/plain", body: Data("Invalid network data".utf8))
             }

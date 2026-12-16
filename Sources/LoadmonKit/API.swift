@@ -83,7 +83,10 @@ public enum LoadmonAPI {
 
     public static func bytes(_ reply: APIReply) -> Data {
         var head = "HTTP/1.1 \(reply.status) \(reason(reply.status))\r\n"
-        head += "Content-Type: \(reply.contentType)\r\n"
+        let type = reply.contentType
+        let charset = type.lowercased().contains("charset=") ? "" : "; charset=utf-8"
+        head += "Content-Type: \(type)\(charset)\r\n"
+        head += "X-Content-Type-Options: nosniff\r\n"
         head += "Content-Length: \(reply.body.count)\r\n"
         head += "Connection: close\r\n"
         head += "Cache-Control: no-store\r\n"
@@ -492,8 +495,8 @@ public struct HTTPRequest: Sendable {
 
 /// One loopback HTTP listener. Each connection is answered on its own queue item.
 /// Request safety (section 13.1 of docs/design.md) is enforced here, before the handler runs:
-/// the Host header must name this listener, and a POST must carry JSON, `X-Loadmon: 1`,
-/// no `Origin`, and at most 4 KiB of body.
+/// the Host header must name this listener. No route accepts Origin or a cross-site fetch.
+/// A POST must carry JSON, `X-Loadmon: 1` and at most 4 KiB of body.
 public final class LoadmonServer: @unchecked Sendable {
     public typealias Handler = (_ request: HTTPRequest) -> APIReply
     public static let bodyLimit = 4096
@@ -520,8 +523,11 @@ public final class LoadmonServer: @unchecked Sendable {
         guard host == "127.0.0.1:\(port)" || host == "localhost:\(port)" else {
             return refuse(403, "bad host")
         }
+        guard request.headers["origin"] == nil,
+              request.headers["sec-fetch-site"]?.lowercased() != "cross-site" else {
+            return refuse(403, "cross-origin request")
+        }
         guard request.method == "POST" else { return nil }
-        guard request.headers["origin"] == nil else { return refuse(403, "cross-origin request") }
         guard request.headers["x-loadmon"] == "1" else { return refuse(403, "missing X-Loadmon: 1") }
         let type = request.headers["content-type"]?.split(separator: ";").first.map {
             $0.trimmingCharacters(in: .whitespaces).lowercased()
@@ -710,7 +716,7 @@ public final class LoadmonServer: @unchecked Sendable {
             let name = header[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
             let value = header[header.index(after: colon)...].trimmingCharacters(in: .whitespaces)
             // A repeated Host or Content-Length is ambiguous; refuse it.
-            if headers[name] != nil, name == "host" || name == "content-length" { return .failure(badRequest) }
+            if headers[name] != nil, ["host", "content-length", "sec-fetch-site"].contains(name) { return .failure(badRequest) }
             headers[name] = value
         }
         if headers["transfer-encoding"] != nil {

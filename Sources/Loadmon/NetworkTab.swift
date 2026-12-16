@@ -10,20 +10,22 @@ struct NetworkTab: View {
     @State private var network: HomeNetwork?
     @State private var changeError: String?
     @State private var revision = 0
+    @State private var expanded: String?
 
     var body: some View {
         VStack(alignment: .leading) {
             if let changeError { Text(changeError).foregroundStyle(.red) }
             if let network {
-                NetworkList(network: network, edit: endpoint == .local ? update : nil)
+                NetworkList(network: network, edit: endpoint == .local ? update : nil, expanded: $expanded)
             } else {
                 Text("Reading network…").foregroundStyle(.secondary)
             }
         }
-        .task(id: revision) {
+        .task(id: "\(revision)/\(expanded ?? "")") {
             while !Task.isCancelled {
                 do {
-                    guard let request = endpoint.request("/v1/network/devices") else { throw URLError(.badURL) }
+                    let path = "/v1/network/devices" + (expanded.map { "?detail=" + $0 } ?? "")
+                    guard let request = endpoint.request(path) else { throw URLError(.badURL) }
                     let (data, response) = try await DaemonClient.session.data(for: request)
                     guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
                     let result = try JSONDecoder().decode(HomeNetwork.self, from: data)
@@ -57,7 +59,7 @@ struct NetworkTab: View {
 struct NetworkList: View {
     let network: HomeNetwork
     var edit: (((inout NetworkChoices) -> Void) -> Void)?
-    @State var expanded: String?
+    @Binding var expanded: String?
     @State private var label = ""
     @State private var unitLabel = ""
 
@@ -70,14 +72,19 @@ struct NetworkList: View {
         VStack(alignment: .leading, spacing: 8) {
             if let problem = network.problem {
                 Label(problem, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+                if problem == HomeNetwork.signedOut.problem {
+                    Text("On your home network, wait ten minutes, then pipe the password to loadmon-api router login.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
                 if let sampled = network.sampled {
                     Text("Last successful reading · \(time(sampled))").foregroundStyle(.secondary)
                 }
             }
             if let sampled = network.sampled {
                 let online = network.devices.filter(\.online)
-                let recent = network.devices.filter { !$0.online && sampled - $0.addresses[0].last < 7 * 86400 }
-                let older = network.devices.filter { !$0.online && sampled - $0.addresses[0].last >= 7 * 86400 }
+                let week: Double = 7 * 86400
+                let recent = network.devices.filter { !$0.online && sampled - ($0.addresses.first?.last ?? 0) < week }
+                let older = network.devices.filter { !$0.online && sampled - ($0.addresses.first?.last ?? 0) >= week }
                 HStack {
                     Text(network.problem == nil ? "Online now · \(online.count)" : "At last reading · \(online.count)")
                         .font(.headline)
@@ -99,44 +106,57 @@ struct NetworkList: View {
 
     private func rows(_ devices: [HomeDevice]) -> some View {
         ForEach(devices) { device in
-            let address = device.addresses[0]
-            Divider()
-            Button {
-                expanded = expanded == device.id ? nil : device.id
-                label = device.name
-                unitLabel = network.units[address.latest.unit] ?? ""
-            } label: {
-                HStack(spacing: 9) {
-                    Image(systemName: expanded == device.id ? "chevron.down" : "chevron.right")
-                        .font(.caption.bold()).frame(width: 10).foregroundStyle(.secondary)
-                    Circle().fill(device.online && network.problem == nil ? Color.green : Color.secondary.opacity(0.4))
-                        .frame(width: 7, height: 7)
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack {
-                            Text(device.name).fontWeight(.semibold)
-                            if device.isNew {
-                                Text("NEW").font(.caption2.bold()).foregroundStyle(Color.accentColor)
-                            }
-                            if device.addresses.count > 1 {
-                                Text("\(device.addresses.count) addresses").font(.caption).foregroundStyle(.secondary)
-                            }
+            if let address = device.addresses.first { row(device, address) }
+        }
+    }
+
+    @ViewBuilder
+    private func row(_ device: HomeDevice, _ address: NetworkAddress) -> some View {
+        Divider()
+        Button {
+            expanded = expanded == device.id ? nil : device.id
+            label = device.name
+            unitLabel = network.units[address.latest.unit] ?? ""
+        } label: {
+            HStack(spacing: 9) {
+                Image(systemName: expanded == device.id ? "chevron.down" : "chevron.right")
+                    .font(.caption.bold()).frame(width: 10).foregroundStyle(.secondary)
+                Circle().fill(device.online && network.problem == nil ? Color.green : Color.secondary.opacity(0.4))
+                    .frame(width: 7, height: 7)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack {
+                        Text(verbatim: device.name).fontWeight(.semibold).lineLimit(2)
+                        if device.isNew {
+                            Text("NEW").font(.caption2.bold()).foregroundStyle(Color.accentColor)
                         }
-                        Text(description(address.latest)).foregroundStyle(.secondary).font(.callout)
-                        if let possible = device.possible.first {
-                            Text("Probably the same as …\(possible.suffix(5)) · Review").foregroundStyle(.orange)
+                        if device.addressCount > 1 {
+                            Text("\(device.addressCount) addresses").font(.caption).foregroundStyle(.secondary)
+                        }
+                        if device.newAddress {
+                            Text("New address today").font(.caption.bold()).foregroundStyle(Color.accentColor)
                         }
                     }
-                    Spacer(minLength: 4)
-                    VStack(alignment: .trailing, spacing: 3) {
-                        Text(address.since.map { "Since " + time($0) } ?? time(address.last))
-                        Text(address.latest.ip.isEmpty ? "…\(address.id.suffix(5))" : address.latest.ip)
-                            .monospacedDigit().font(.caption).foregroundStyle(.secondary)
+                    Text(verbatim: description(address.latest)).lineLimit(2).foregroundStyle(.secondary).font(.callout)
+                    if let possible = device.possible.first {
+                        Text("Probably the same as …\(possible.suffix(5)) · Review").foregroundStyle(.orange)
                     }
                 }
-                .contentShape(Rectangle())
+                Spacer(minLength: 4)
+                VStack(alignment: .trailing, spacing: 3) {
+                    Text(address.since.map { "Since " + time($0) } ?? time(address.last))
+                    Text(verbatim: address.latest.ip.isEmpty ? "…\(address.id.suffix(5))" : address.latest.ip)
+                        .monospacedDigit().font(.caption).foregroundStyle(.secondary)
+                }
             }
-            .buttonStyle(.plain)
-            if expanded == device.id { detail(device) }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        if expanded == device.id {
+            if device.members != nil && device.addresses.count == device.addressCount {
+                detail(device, latest: address.latest)
+            } else if network.problem == nil {
+                Text("Reading addresses…").foregroundStyle(.secondary)
+            }
         }
     }
 
@@ -152,13 +172,12 @@ struct NetworkList: View {
         return parts.isEmpty ? "Link details unavailable" : parts.joined(separator: " · ")
     }
 
-    private func detail(_ device: HomeDevice) -> some View {
+    private func detail(_ device: HomeDevice, latest: LoadmonKit.Attachment) -> some View {
         let addresses = device.addresses.map(\.id)
-        let latest = device.addresses[0].latest
         return VStack(alignment: .leading, spacing: 7) {
             Text(device.evidence).font(.callout)
             if !latest.model.isEmpty || !latest.access.isEmpty {
-                Text([latest.model, latest.access].filter { !$0.isEmpty }.joined(separator: " · "))
+                Text(verbatim: [latest.model, latest.access].filter { !$0.isEmpty }.joined(separator: " · ")).lineLimit(2)
                     .font(.caption).foregroundStyle(.secondary)
             }
             if let edit {
@@ -167,28 +186,33 @@ struct NetworkList: View {
                     Button("Rename") { edit { $0.rename(addresses, to: label) } }
                     Menu("Join with…") {
                         ForEach(network.devices.filter { $0.id != device.id }) { other in
-                            Button("\(other.name) · …\(other.addresses[0].id.suffix(5))") {
-                                edit { $0.join(addresses + other.addresses.map(\.id)) }
+                            Button {
+                                edit { $0.join(addresses + (other.members ?? [])) }
+                            } label: {
+                                Text(verbatim: "\(other.name) · …\(other.id.suffix(5))").lineLimit(2)
                             }
                         }
                     }.fixedSize()
                 }
                 if !device.possible.isEmpty {
                     ForEach(network.devices.filter { other in
-                        other.addresses.contains { device.possible.contains($0.id) }
+                        other.members?.contains(where: { device.possible.contains($0) }) == true
                     }) { other in
-                        HStack {
-                            Text("\(other.name) · …\(other.addresses[0].id.suffix(5))")
+                        HStack(spacing: 20) {
+                            Text(verbatim: "\(other.name) · …\(other.id.suffix(5))").lineLimit(2)
                             Spacer()
-                            Button("Same device") { edit { $0.join(addresses + other.addresses.map(\.id)) } }
-                            Button("Keep separate") { edit { $0.keepApart(addresses, other.addresses.map(\.id)) } }
-                        }
+                            Button("Same device") { edit { $0.join(addresses + (other.members ?? [])) } }
+                            Button("Keep separate") { edit { $0.keepApart(addresses, other.members ?? []) } }
+                        }.lineLimit(nil).fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 if !latest.unit.isEmpty {
                     HStack {
                         TextField("Orbi location · …\(latest.unit.suffix(5))", text: $unitLabel)
-                        Button("Name unit") { edit { $0.units[latest.unit] = unitLabel.isEmpty ? nil : unitLabel } }
+                        Button("Name unit") {
+                            let value = unitLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+                            edit { $0.units[latest.unit] = value.isEmpty ? nil : String(value.prefix(64)) }
+                        }
                     }
                 }
             }

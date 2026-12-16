@@ -7,6 +7,9 @@ build:
 # is not a pass, so the gate sets LOADMON_JOURNEY itself; a bare `swift test` still skips them.
 test:
 	swift build
+	cp "$$(swift build --show-bin-path)/loadmon-api" .build/gate-loadmon-api
+	scripts/sign-runtime.sh .build/gate-loadmon-api --sign - --identifier com.marcelocantos.loadmon-api --entitlements launchd/Router.entitlements
+	scripts/check-runtime.sh .build/gate-loadmon-api
 	swift test --skip LoadmonJourneyTests
 	$(MAKE) journey
 

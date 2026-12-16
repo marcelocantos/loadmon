@@ -28,43 +28,84 @@ sample. History starts when Loadmon begins collecting.
 
 ## Setup and recovery
 
-On the trusted home network, pipe one UTF-8 password to the installed,
-signed `~/.local/bin/loadmon-api router login`. The command refuses
-arguments, terminal input and regular files. It uses the current private
-IPv4 gateway. The first successful login pins the leaf certificate and
-gateway together with the password in a local Keychain item. That first
-connection trusts the network. Later connections require the same pin.
-There is no trust change outside this client. A changed certificate stops
-collection. Verify a replacement independently before deliberately removing
-the old Loadmon router item in Keychain Access and enrolling again.
+Only the user LaunchAgent can collect. Development daemons never connect
+to the router or open Keychain. A router-capable installation needs a
+Developer ID provisioning profile authorising the application identifier
+and Keychain access group N29CRQ669R.com.marcelocantos.loadmon-api.
+Set LOADMON_ROUTER_PROFILE to its path for the first local install.
+The installer embeds the profile in a background-only app-like bundle
+and links the usual executable path to its command. Subsequent installs
+reuse that profile. Ordinary standalone builds still monitor the Mac.
+They cannot access this Keychain item. See [Apple TN3137](https://developer.apple.com/documentation/technotes/tn3137-on-mac-keychains).
 
-The daemon checks for a local generation marker once a minute. A fresh
-installation without that marker never queries Keychain. The command writes
-only a random identifier to the marker. If the password changes, pipe the
-replacement to the same command. A refused sign-in suspends further login
-attempts until setup succeeds again. Development daemons never poll.
+The gate signs a copy of the built daemon ad hoc using the same hardened
+runtime flags as the installer, then verifies the signature and runtime
+flag. This does not test the production identity, provisioning or Keychain.
+The installed program also checks its signature, runtime flag and access
+group before using Data Protection Keychain. The password item is local
+to this Mac, unsynchronised and available only when unlocked.
+
+### Establishing trust
+
+From startup the daemon observes the current private IPv4 gateway's
+leaf certificate once a minute, cancelling the TLS challenge without
+sending HTTP data. Before sign-in it needs the same address and SHA-256
+digest for at least ten minutes, at least six readings, no gaps over
+two minutes and a reading within two minutes. A different observation
+starts the period over. **A different device answering continuously
+since installation could still be trusted.** Consistency alone cannot
+establish physical ownership. Enrol only on the trusted home network.
+
+Pipe one UTF-8 password (at most 1,024 bytes including any final newline)
+to the installed `~/.local/bin/loadmon-api router login`. The command
+refuses arguments, terminals and regular files. It checks the current
+gateway and a fresh credential-free handshake, prints the address and
+fingerprint locally, then requires that exact certificate on the login
+connection. Subsequent requests check the gateway and pin again.
+No system trust setting changes. The enrollment file contains a generation
+identifier, address and digest. Only Keychain holds the password.
+Verify any replacement independently before removing the old Loadmon
+router item in Keychain Access and enrolling again.
+
+The daemon reads the password only for a login. Success leaves a cookie
+in memory. The command and daemon share a rolling three-attempt hourly
+limit across restarts, including successful logins. Failures delay another
+attempt for 5, 15, 30 and then 60 minutes. A refusal stops automatic attempts
+for that enrollment in the current daemon. Supply the corrected password
+through the same pipe. Router-specific lockout policies and attempts by
+other clients remain outside Loadmon's control.
 
 ## Reading the list
 
-GET /v1/network/devices returns the last successful sample (Unix seconds),
-devices and attachment points. A problem means the sample is historical.
-An address with a non-null since was present at that sample. Observation
-history begins here, without importing old app entries. The baseline is
-unmarked. New devices are marked for their first day. The list separates
-the last seven days from older devices.
+GET /v1/network/devices returns a summary per device. Add ?detail= with
+the row id to expand that device's addresses and recent sightings. Times
+are Unix seconds. A problem means the sample is historical. A non-null
+since means present at the last good sample. The baseline is unmarked.
+Later arrivals and newly inferred addresses are marked for 24 hours.
 
-An address identifies one interface even if the name changes. Local
-unicast addresses can rotate. Combine them only when the same distinctive
-name is the only name recorded for each, known models and device types
-agree, and no two appeared in the same sample. Location, band and IP can
-change. One contradiction breaks the inference for the whole name. A
-generic name or weaker match stays separate for review. Two indistinguishable
-phones with the same distinctive name that are never seen together can
-still look like one. The router cannot prove otherwise.
+The reader accepts at most 512 devices and 4 MiB per response. It limits
+names to 128 Unicode scalars and other fields to 64, removes control and
+format characters, collapses whitespace and validates addresses. An
+invalid inventory leaves the previous successful reading in place.
 
-Open a row to name a device or Orbi unit, join devices or separate an
-address. Explicit groups, separations and names take priority and live
-in network-choices.json. Only the local app edits this file. The daemon
-owns network-history.json, storing presence intervals, moves and the
-latest reading per address. Both files live in the Loadmon data directory.
-Neither the API nor corrections write to the router.
+A stable address survives renaming. Local unicast addresses can rotate.
+Matching current names with a distinctive word, compatible known models
+and types, and no concurrent sightings can form one inferred row. The
+detail explains that rule. Generic names and weaker matches stay separate.
+Two indistinguishable phones that never appear together can still look
+like one. Use Separate to correct the inference. An owner-made group
+never grows automatically. Join, separation and naming decisions are
+independent local facts in network-choices.json.
+
+The history retains first and last sighting, four recent visits per
+address, and a 64-bit window of changes. A concurrent same-name sighting
+also stays recorded beyond the window while the name remains unchanged.
+Unnamed, unjoined offline addresses expire after 30 days. The inventory
+holds at most 2,048 addresses, evicting the oldest unprotected offline
+entries first. If only protected or active entries remain, storage fails
+visibly. Signal, rate, ordering and elapsed time alone do not cause a
+history rewrite. Those live updates are in memory until a material change,
+so the first reading after restart can initially show an older checkpoint.
+Certificate observations and the sign-in budget are separate small files.
+All network state files are created owner-only. The API is read-only and
+corrections never change router settings.

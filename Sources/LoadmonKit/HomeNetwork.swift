@@ -3,6 +3,20 @@
 
 import Foundation
 
+/// Create the temporary inode owner-only before writing any user data.
+public enum NetworkFile {
+    public static func write(_ data: Data, to destination: URL) throws {
+        let temp = destination.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
+        let fd = open(temp.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, S_IRUSR | S_IWUSR)
+        guard fd >= 0 else { throw CocoaError(.fileWriteUnknown) }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { _ = unlink(temp.path) }
+        try handle.write(contentsOf: data)
+        try handle.close()
+        guard rename(temp.path, destination.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
+    }
+}
+
 public struct Attachment: Codable, Equatable, Sendable {
     public let mac: String
     public let isPrivate: Bool
@@ -64,7 +78,11 @@ public struct NetworkAddress: Codable, Identifiable, Sendable {
 }
 
 public struct HomeDevice: Codable, Identifiable, Sendable {
-    public var id: String { addresses.min { ($0.first, $0.id) < ($1.first, $1.id) }?.id ?? "" }
+    public let id: String
+    public let addressCount: Int
+    public var newAddress = false
+    /// Populated only for editing, when a row is expanded.
+    public var members: [String]?
     public var name: String
     /// Most recently seen first, one entry per address.
     public var addresses: [NetworkAddress]
@@ -75,6 +93,8 @@ public struct HomeDevice: Codable, Identifiable, Sendable {
 
     public init(name: String, addresses: [NetworkAddress], evidence: String = "",
                 possible: [String] = [], isNew: Bool = false) {
+        id = addresses.min { ($0.first, $0.id) < ($1.first, $1.id) }?.id ?? ""
+        addressCount = addresses.count
         self.name = name
         self.addresses = addresses
         self.evidence = evidence
@@ -101,6 +121,7 @@ public struct HomeNetwork: Codable, Sendable {
 /// No write endpoint, even on loopback. Each explicit group overrides inference.
 public struct NetworkChoices: Codable {
     public var groups: [String: String] = [:]
+    public var separated: [String: Set<String>] = [:]
     public var labels: [String: String] = [:]
     public var units: [String: String] = [:]
 
@@ -108,23 +129,29 @@ public struct NetworkChoices: Codable {
 
     public mutating func join(_ addresses: [String]) {
         let id = UUID().uuidString
-        for mac in addresses { groups[mac] = id }
+        for mac in addresses {
+            groups[mac] = id
+            separated[mac]?.subtract(addresses)
+            if separated[mac]?.isEmpty == true { separated.removeValue(forKey: mac) }
+        }
         if let label = addresses.compactMap({ labels[$0] }).first { rename(addresses, to: label) }
     }
 
     public mutating func keepApart(_ first: [String], _ second: [String]) {
-        join(first)
-        join(second)
+        for mac in first { separated[mac, default: []].formUnion(second) }
     }
 
     public mutating func separate(_ mac: String, from addresses: [String]) {
-        join(addresses.filter { $0 != mac })
-        groups[mac] = UUID().uuidString
+        if let previous = groups.removeValue(forKey: mac) {
+            let remaining = groups.filter { $0.value == previous }
+            if remaining.count == 1, let last = remaining.first { groups.removeValue(forKey: last.key) }
+        }
+        keepApart([mac], addresses.filter { $0 != mac })
         labels.removeValue(forKey: mac)
     }
 
     public mutating func rename(_ addresses: [String], to label: String) {
-        let value = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let value = String(label.trimmingCharacters(in: .whitespacesAndNewlines).prefix(128))
         for mac in addresses { labels[mac] = value.isEmpty ? nil : value }
     }
 
@@ -136,6 +163,6 @@ public struct NetworkChoices: Codable {
     }
 
     public func save(in directory: URL) throws {
-        try JSONEncoder().encode(self).write(to: directory.appendingPathComponent("network-choices.json"), options: .atomic)
+        try NetworkFile.write(JSONEncoder().encode(self), to: directory.appendingPathComponent("network-choices.json"))
     }
 }

@@ -9,10 +9,14 @@ import Security
 enum RouterProblem: String, Error {
     case refused = "Router sign-in refused. Check the password and sign in again."
     case unreachable = "Router unreachable"
+    case unavailable = "Router service temporarily unavailable"
     case changed = "Router certificate changed. Verify the router before reconnecting."
     case invalid = "Unexpected response from the router"
-    case credentials = "Router login unavailable. Check the signed installation and unlocked keychain."
+    case credentials = "Router login unavailable. Check the provisioned installation, unlocked keychain and password pipe."
     case gateway = "No private IPv4 router on this connection"
+    case waiting = "Router certificate not ready. Stay on the home network for ten minutes before signing in."
+    case challenge = "Router requested an unsupported authentication method"
+    case throttled = "Router sign-in paused after recent attempts"
     case storage = "Could not read or save local network history"
 }
 
@@ -52,15 +56,17 @@ struct RouterResponse {
     var body: Data
 
     func parse(_ call: RouterCall) throws -> [Attachment] {
+        guard body.count <= Self.maxBytes else { throw RouterProblem.invalid }
         guard status != 401 && status != 403 else { throw RouterProblem.refused }
-        guard status == 200 else { throw RouterProblem.unreachable }
+        if (500...599).contains(status) { throw RouterProblem.unavailable }
+        guard status == 200 else { throw RouterProblem.invalid }
         guard let xml = String(data: body, encoding: .utf8), !xml.contains("<!DOCTYPE"),
               let document = try? XMLDocument(xmlString: xml, options: [.nodeLoadExternalEntitiesNever]),
               let envelope = document.rootElement(), envelope.localName == "Envelope",
               let payload = envelope.child("Body"),
               let code = Int(payload.value("ResponseCode")) ?? Int(envelope.value("ResponseCode"))
         else { throw RouterProblem.invalid }
-        if code == 503 { throw RouterProblem.unreachable }
+        if code == 503 { throw RouterProblem.unavailable }
         if code == 401 || code == 403 || (call == .login && code != 0) { throw RouterProblem.refused }
         guard code == 0 else { throw RouterProblem.invalid }
         if call == .login { return [] }
@@ -70,10 +76,11 @@ struct RouterResponse {
         var rows = [Attachment]()
         var seen = Set<String>()
         for node in list.children ?? [] {
+            if node.kind == .comment { continue }
             if node.kind == .text && (node.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 continue
             }
-            guard node.localName == "Device", let mac = Self.address(node.value("MAC")),
+            guard rows.count < Self.maxDevices, node.localName == "Device", let mac = Self.address(node.value("MAC")),
                   seen.insert(mac).inserted else { throw RouterProblem.invalid }
             rows.append(Attachment(mac: mac, name: node.value("Name"), ip: node.value("IP"),
                                    connection: node.value("ConnectionType"), unit: Self.address(node.value("ConnAPMAC")) ?? "",
@@ -84,9 +91,12 @@ struct RouterResponse {
         return rows
     }
 
+    static let maxBytes = 4 * 1024 * 1024
+    static let maxDevices = 512
+
     static func address(_ text: String) -> String? {
         let parts = text.replacingOccurrences(of: "-", with: ":").split(separator: ":", omittingEmptySubsequences: false)
-        guard parts.count == 6, parts.allSatisfy({ $0.count == 2 && $0.allSatisfy(\.isHexDigit) }),
+        guard parts.count == 6, parts.allSatisfy({ $0.count == 2 && $0.allSatisfy { $0.isASCII && $0.isHexDigit } }),
               let first = UInt8(parts[0], radix: 16), first & 1 == 0,
               parts.contains(where: { $0 != "00" }) else { return nil }
         return parts.joined(separator: ":").uppercased()
@@ -99,8 +109,32 @@ private extension XMLNode {
     }
 
     func value(_ name: String) -> String {
-        let value = child(name)?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return ["unknown", "<unknown>", "&lt;unknown&gt;", "n/a", "--"].contains(value.lowercased()) ? "" : value
+        let limit = name == "Name" ? 128 : 64
+        var value = ""
+        var space = false
+        var inTag = false
+        // Bound scalars, too: a single grapheme can contain arbitrarily many marks.
+        for scalar in (child(name)?.stringValue ?? "").unicodeScalars {
+            if scalar == "<" { inTag = true }
+            if inTag {
+                if scalar == ">" { inTag = false }
+                continue
+            }
+            if scalar.properties.isWhitespace { space = !value.isEmpty; continue }
+            if [.control, .format].contains(scalar.properties.generalCategory) { continue }
+            if value.unicodeScalars.count + (space ? 2 : 1) > limit {
+                if ["IP", "MAC", "ConnAPMAC", "ResponseCode"].contains(name) { return "" }
+                break
+            }
+            if space { value.append(" "); space = false }
+            value.unicodeScalars.append(scalar)
+        }
+        if name == "IP" {
+            var v4 = in_addr()
+            var v6 = in6_addr()
+            if inet_pton(AF_INET, value, &v4) != 1 && inet_pton(AF_INET6, value, &v6) != 1 { return "" }
+        }
+        return ["unknown", "&lt;unknown&gt;", "n/a", "--"].contains(value.lowercased()) ? "" : value
     }
 }
 
@@ -108,29 +142,41 @@ private extension XMLNode {
 final class Orbi {
     typealias Send = (URLRequest) async throws -> RouterResponse
     private let url: URL
-    private let password: String
+    private let credential: () throws -> String
     private let send: Send
     private let session = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(20))
     private var cookie: String?
+    private let attempts: LoginBudget
 
-    init(host: String, password: String, send: @escaping Send) throws {
+    static func endpoint(_ host: String) throws -> URL {
         var ip = in_addr()
         guard inet_pton(AF_INET, host, &ip) == 1 else { throw RouterProblem.gateway }
         let bytes = ip.s_addr.bigEndian
         guard bytes >> 24 == 10 || bytes >> 20 == 0xac1 || bytes >> 16 == 0xc0a8,
               let url = URL(string: "https://\(host)/soap/server_sa/") else { throw RouterProblem.gateway }
-        self.url = url
-        self.password = password
+        return url
+    }
+
+    init(host: String, credential: @escaping () throws -> String, attempts: LoginBudget = LoginBudget(),
+         send: @escaping Send) throws {
+        url = try Self.endpoint(host)
+        self.credential = credential
+        self.attempts = attempts
         self.send = send
     }
 
     func login() async throws {
-        let reply = try await send(RouterCall.login.request(url: url, session: session, password: password, cookie: nil))
+        try attempts.reserve()
+        let request = try RouterCall.login.request(url: url, session: session, password: credential(), cookie: nil)
+        let reply = try await send(request)
         _ = try reply.parse(.login)
-        guard let header = reply.cookie, let field = header.components(separatedBy: ";").first,
-              let pair = field.firstIndex(of: "="), pair != field.startIndex, field.index(after: pair) < field.endIndex,
-              field.utf8.allSatisfy({ (33...126).contains($0) }) else { throw RouterProblem.invalid }
-        cookie = field
+        guard let header = reply.cookie else { throw RouterProblem.invalid }
+        let cookies = HTTPCookie.cookies(withResponseHeaderFields: ["Set-Cookie": header], for: url)
+        guard !cookies.isEmpty, cookies.allSatisfy({ !$0.value.isEmpty && $0.domain == url.host }) else {
+            throw RouterProblem.invalid
+        }
+        cookie = cookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+        try attempts.success()
     }
 
     func devices() async throws -> [Attachment] {
@@ -151,39 +197,72 @@ final class Orbi {
     }
 }
 
-struct RouterPin {
-    let host: String
-    var digest: Data?
+/// A fresh, serial delegate for each request. Certificate observation has
+/// no request body or cookies and cancels at the TLS challenge. Only a
+/// pre-existing matching digest can allow an HTTP request to proceed.
+final class RouterTLS: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let host: String
+    private let expected: Data?
+    private var observed: Data?
+    private var failure: RouterProblem?
+    private var body = Data()
+    private var continuation: CheckedContinuation<RouterResponse, Error>?
 
-    mutating func accept(host: String, certificate: Data) -> Bool {
-        guard host == self.host, !certificate.isEmpty else { return false }
-        let value = Data(SHA256.hash(data: certificate))
-        if let digest { return value == digest }
-        digest = value
-        return true
+    private init(host: String, expected: Data?) {
+        self.host = host
+        self.expected = expected
     }
-}
 
-final class RouterTLS: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-    private let lock = NSLock()
-    private var pin: RouterPin
-    private var rejected = false
-    var digest: Data? { lock.withLock { pin.digest } }
+    static func observe(_ host: String) async throws -> Data {
+        let transport = RouterTLS(host: host, expected: nil)
+        var request = URLRequest(url: try Orbi.endpoint(host))
+        request.httpMethod = "HEAD"
+        do { _ = try await transport.run(request) }
+        catch {
+            if let digest = transport.observed { return digest }
+            throw error
+        }
+        throw RouterProblem.invalid
+    }
 
-    init(host: String, digest: Data?) { pin = RouterPin(host: host, digest: digest) }
+    static func pinned(host: String, digest: Data) -> Orbi.Send {
+        { request in
+            guard !digest.isEmpty, request.url == (try Orbi.endpoint(host)),
+                  try RouterSetup.gateway() == host else { throw RouterProblem.changed }
+            return try await RouterTLS(host: host, expected: digest).run(request)
+        }
+    }
+
+    static func verdict(method: String, expected: Data?, presented: Data?) -> RouterProblem? {
+        guard method == NSURLAuthenticationMethodServerTrust else { return .challenge }
+        guard let expected, !expected.isEmpty, expected == presented else { return .changed }
+        return nil
+    }
+
+    private func handle(_ challenge: URLAuthenticationChallenge,
+                        _ completion: (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        let space = challenge.protectionSpace
+        if space.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+           space.host == host, space.protocol == "https", space.port == 443, let trust = space.serverTrust,
+           let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate], let leaf = chain.first {
+            observed = Data(SHA256.hash(data: SecCertificateCopyData(leaf) as Data))
+            if Self.verdict(method: space.authenticationMethod, expected: expected, presented: observed) == nil {
+                completion(.useCredential, URLCredential(trust: trust))
+                return
+            }
+        }
+        failure = Self.verdict(method: space.authenticationMethod, expected: expected, presented: nil)
+        completion(.cancelAuthenticationChallenge, nil)
+    }
 
     func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
                     completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
-        let space = challenge.protectionSpace
-        guard space.authenticationMethod == NSURLAuthenticationMethodServerTrust,
-              space.protocol == "https", space.port == 443, let trust = space.serverTrust,
-              let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate], let leaf = chain.first,
-              lock.withLock({ pin.accept(host: space.host, certificate: SecCertificateCopyData(leaf) as Data) }) else {
-            lock.withLock { rejected = true }
-            completionHandler(.cancelAuthenticationChallenge, nil)
-            return
-        }
-        completionHandler(.useCredential, URLCredential(trust: trust))
+        handle(challenge, completionHandler)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge,
+                    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        handle(challenge, completionHandler)
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
@@ -191,7 +270,27 @@ final class RouterTLS: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
         completionHandler(nil)
     }
 
-    func send(_ request: URLRequest) async throws -> RouterResponse {
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard data.count <= RouterResponse.maxBytes - body.count else {
+            failure = .invalid
+            dataTask.cancel()
+            return
+        }
+        body.append(data)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        defer { continuation = nil }
+        if let failure { continuation?.resume(throwing: failure); return }
+        guard error == nil, let http = task.response as? HTTPURLResponse else {
+            continuation?.resume(throwing: RouterProblem.unreachable)
+            return
+        }
+        continuation?.resume(returning: RouterResponse(status: http.statusCode,
+            cookie: http.value(forHTTPHeaderField: "Set-Cookie"), body: body))
+    }
+
+    private func run(_ request: URLRequest) async throws -> RouterResponse {
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil
         config.urlCredentialStorage = nil
@@ -200,18 +299,9 @@ final class RouterTLS: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
         config.timeoutIntervalForResource = 15
         let client = URLSession(configuration: config, delegate: self, delegateQueue: nil)
         defer { client.invalidateAndCancel() }
-        do {
-            let (bytes, response) = try await client.bytes(for: request)
-            guard let http = response as? HTTPURLResponse else { throw RouterProblem.invalid }
-            var data = Data()
-            // A household inventory, never a file download.
-            let maximum = 4 * 1024 * 1024
-            for try await byte in bytes {
-                guard data.count < maximum else { throw RouterProblem.invalid }
-                data.append(byte)
-            }
-            return RouterResponse(status: http.statusCode, cookie: http.value(forHTTPHeaderField: "Set-Cookie"), body: data)
-        } catch let problem as RouterProblem { throw problem }
-        catch { throw lock.withLock { rejected } ? RouterProblem.changed : RouterProblem.unreachable }
+        return try await withCheckedThrowingContinuation { result in
+            continuation = result
+            client.dataTask(with: request).resume()
+        }
     }
 }
