@@ -41,6 +41,12 @@ public final class Detector: @unchecked Sendable {
                foldSettle: settleRemaining, oldestFold: folds.first?.ts, resumed: resumed)
     }
 
+    /// The release stored no driver ages, settle, pending pressure or workload
+    /// folds. These start with the first observation, as on a release restart.
+    func importReleaseTiming(at now: Double) -> Timing? {
+        book.importReleaseDates(at: now, rules: configFile.config.rules) ? timing : nil
+    }
+
     func restoreTiming(_ timing: Timing) {
         book.restore(timing.book)
         coveredNow = timing.covered

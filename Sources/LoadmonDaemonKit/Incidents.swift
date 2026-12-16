@@ -156,7 +156,29 @@ public struct IncidentBook: Sendable {
         return result
     }
 
+    // A release database has dates but no sampled checkpoint. Convert once,
+    // before either clock starts. After migration a missing mark means expired,
+    // even if the wall clock is subsequently set back across the resolve.
+    private var needsReleaseDates = false
+
+    mutating func importReleaseDates(at now: Double, rules: RuleConfig) -> Bool {
+        guard needsReleaseDates else { return false }
+        needsReleaseDates = false
+        for (pair, row) in open {
+            if let since = row.clearSince {
+                clearCovered[pair] = min(rules.clearAfterSeconds, max(0, now - since))
+            }
+        }
+        for (pair, row) in lastResolved where open[pair] == nil {
+            guard let date = row.resolved else { continue }
+            let age = max(0, now - date)
+            if age <= rules.cooldownSeconds { resolvedAtCovered[pair] = clock(pair) - age }
+        }
+        return true
+    }
+
     mutating func restore(_ progress: Progress) {
+        needsReleaseDates = false
         for (pair, incident) in open where incident.clearSince != nil {
             clearCovered[pair] = progress.clearing[incident.id]
         }
@@ -173,6 +195,7 @@ public struct IncidentBook: Sendable {
         }
         let highest = (open + lastResolved).map(\.id).max() ?? 0
         self.nextID = max(nextID, highest + 1)
+        needsReleaseDates = !lastResolved.isEmpty || open.contains { $0.clearSince != nil }
     }
 
     public func incident(_ id: Int64) -> Incident? {
@@ -195,6 +218,8 @@ public struct IncidentBook: Sendable {
                              covered: Double? = nil) -> IncidentStep {
         if let sampled {
             let elapsed = covered ?? (acceptClears ? sampled : 0)
+            // Standalone books have no daemon startup date.
+            if needsReleaseDates { _ = importReleaseDates(at: now - elapsed, rules: rules) }
             if only?.contains(.memory) != false { tickNow += elapsed }
             if only == nil || only?.contains(.memory) == false { coveredNow += elapsed }
         }

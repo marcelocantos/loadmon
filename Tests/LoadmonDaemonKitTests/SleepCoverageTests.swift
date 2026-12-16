@@ -788,3 +788,56 @@ func aLateWriterOpensAtObservationAndRefreshesTheSameIncident(seconds: Double) t
     #expect(rig.incidents(.diskWriter).first?.opened == first.opened)
     try checkWriterReport(rig, amount: burst, interval: 3600, at: rig.start + 3660)
 }
+
+/// 0.14 stored wall dates for clearing and resolved incidents. It had no
+/// checkpoint for awake time, driver idle, settle or the per-workload window.
+@Test func upgradeImportsReleaseDatesAndStartsOnlyUnknownWindowsEmpty() throws {
+    let rig = try SleepMachine(config: """
+    {"sen_path":"","profiles":{"enabled":false},"locations":{"enabled":false},
+     "dev":{"force_memory_state":"warn","force_disk_state":"low"},
+     "rules":{"orphan":{"idle_seconds":120},"disk_writer":{"seconds":120},"cpu_runaway":{"seconds":120}}}
+    """)
+    defer { rig.close() }
+    let evidence = Evidence(window: 60, finding: "Before upgrade", numbers: [:])
+    let recent = try #require(Incident(id: 41, workload: "svc:large", rule: .memPressure, severity: .warn,
+                                      state: .resolved, opened: rig.start - 5000, resolved: rig.start - 3540,
+                                      evidence: evidence))
+    let clearing = try #require(Incident(id: 42, workload: "svc:tiny", rule: .memGrowth, severity: .warn,
+                                        opened: rig.start - 500, clearSince: rig.start - 240, evidence: evidence))
+    let expired = try #require(Incident(id: 43, workload: "svc:busy", rule: .cpuRunaway, severity: .warn,
+                                       state: .resolved, opened: rig.start - 5000, resolved: rig.start - 4000,
+                                       evidence: evidence))
+    try rig.daemon.database.saveIncidents([recent, clearing, expired], events: [])
+    #expect(rig.daemon.database.meta("incident_timing") == nil)
+    #expect(try rig.daemon.database.incidentFolds().isEmpty)
+    try rig.restart()
+    #expect(rig.daemon.database.meta("incident_timing") != nil)
+    // Restart before the first fold. A wall step must not revive the expired
+    // CPU cooldown or discard the four minutes of clear already held.
+    let shift = -1800.0
+    rig.adjustWall(shift)
+    try rig.restart()
+    let detector = rig.daemon.detector
+    for minute in 1...3 {
+        let end = Int64(rig.start + shift) + Int64(60 * minute)
+        detector.record(SysSample(ts: end, cpu: 20, gpu: 0, net: 0, diskIO: 0, mem: 50, memPressure: 1,
+                                  swapBytes: 0, diskFreeBytes: 40 << 30, diskUsed: 90, netBytes: 0, diskBytes: 0))
+        var batch = FoldBatch(minute: end - 60)
+        batch.liveKinds = ["svc:large":"svc", "svc:tiny":"svc", "agent:orphan":"agent", "svc:busy":"svc"]
+        batch.detection = [
+            "svc:large": WorkloadFold(memBytes: ProcessInfo.processInfo.physicalMemory / 4, procs: 1),
+            "svc:tiny": WorkloadFold(memBytes: small, procs: 1),
+            "agent:orphan": WorkloadFold(memBytes: 3 << 30, procs: 1),
+            "svc:busy": WorkloadFold(cpuNs: 180_000_000_000, memBytes: low, writtenBytes: 600 << 20, procs: 1)
+        ]
+        detector.fold(now: Double(end), seconds: 60, batch: batch) { _, _, _ in [] }
+        let open = detector.openIncidents()
+        if minute == 1 {
+            #expect(open.first { $0.rule == .memPressure }?.id == recent.id)
+            #expect(detector.live(clearing.id)?.resolved == Double(end))
+        }
+        #expect(open.contains { $0.rule == .orphan } == (minute == 3))
+        #expect(open.contains { $0.rule == .diskWriter } == (minute >= 2))
+        #expect(open.contains { $0.rule == .cpuRunaway && $0.id > expired.id } == (minute >= 2))
+    }
+}

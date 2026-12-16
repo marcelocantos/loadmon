@@ -342,6 +342,9 @@ public final class Daemon: @unchecked Sendable {
             } catch {
                 fputs("loadmon: cannot restore incident timers: \(error)\n", stderr)
             }
+        } else if let imported = detector.importReleaseTiming(at: now) {
+            // Pin the ages even if we stop again before the first sample.
+            try database.saveIncidents([], events: [], timing: imported)
         }
         published = DaemonSnapshot(
             started: now,
