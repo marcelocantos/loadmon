@@ -442,6 +442,40 @@ public enum Rules {
     /// `mem_pressure` and `memory` (the machine's own state) are never quieted.
     public static let profiled: Set<RuleName> = [.diskWriter, .cpuContention, .cpuRunaway, .memGrowth]
 
+    /// Describe what a late sweep measured before appending any profile explanation.
+    private static func lateFinding(_ finding: Finding, point: FoldPoint, cpu: Double?, rules: RuleConfig) -> Finding? {
+        let seconds = point.seconds
+        guard seconds > finding.evidence.window, let key = finding.workload,
+              let load = point.workloads[key]?.value else { return nil }
+        var result = finding
+        let minutes = seconds / 60
+        let duration = minutes == minutes.rounded() ? "\(Int(minutes)) awake minutes" : "\(Int(seconds.rounded(.up))) awake seconds"
+        let span = "somewhere in the last \(duration)"
+        let description: String
+        switch finding.rule {
+        case .diskWriter:
+            description = "This workload wrote \(Format.bytes(load.writtenBytes)) \(span)."
+        case .cpuContention, .cpuRunaway, .orphan:
+            let used = Double(load.cpuNs) / 1e9
+            // A large memory level alone belongs to the normal orphan rule.
+            if finding.rule == .orphan && used < rules.orphanMinCores * rules.orphanIdleSeconds {
+                return nil
+            }
+            let subject = finding.rule == .orphan ? "This idle driver's workload" : "This workload"
+            description = "\(subject) used \(String(format: "%.1f", used)) CPU seconds \(span)."
+            result.evidence.numbers["cpu_seconds"] = used
+            result.evidence.numbers["cpu_cores"] = used / seconds
+            if let cpu { result.evidence.numbers["system_cpu_percent"] = cpu }
+        default:
+            return nil
+        }
+        result.evidence.numbers["rule_window_seconds"] = finding.evidence.window
+        result.evidence.numbers["awake_seconds"] = seconds
+        result.evidence.window = seconds
+        result.evidence.finding = description + " Sampling was late, so the timing within that interval is unknown."
+        return result
+    }
+
     public static func evaluate(_ input: RuleInput) -> Evaluation {
         let system = systemState(input, incidentWindows: true)
         let r = input.rules
@@ -573,7 +607,12 @@ public enum Rules {
             floorReason = "the disk is critical"
         }
         var quiet: [Quiet] = []
-        func emit(_ finding: Finding) {
+        func emit(_ candidate: Finding) {
+            var finding = candidate
+            if let interval = input.counterInterval {
+                guard let latest, let measured = lateFinding(candidate, point: latest, cpu: interval.cpu, rules: r) else { return }
+                finding = measured
+            }
             guard pc.enabled, Rules.profiled.contains(finding.rule), let key = finding.workload,
                   let view = input.profiles[key], let envelope = view.envelope, envelope.runs >= pc.minRuns
             else {
@@ -622,8 +661,12 @@ public enum Rules {
                 out.evidence.numbers["profile_\(check.measure)_limit"] = check.limit
             }
             if let over = checks.first(where: { $0.value > $0.limit }) {
-                out.evidence.finding += " That is above project \(name)'s usual: \(Rules.describe(over.measure, over.value, window: r.diskWriterSeconds)) "
-                    + "against at most \(Rules.describe(over.measure, over.limit, window: r.diskWriterSeconds)) over its last \(envelope.runs) runs."
+                if input.counterInterval != nil {
+                    out.evidence.finding += " The total exceeds project \(name)'s usual allowance for a \(Format.duration(candidate.evidence.window)) window."
+                } else {
+                    out.evidence.finding += " That is above project \(name)'s usual: \(Rules.describe(over.measure, over.value, window: r.diskWriterSeconds)) "
+                        + "against at most \(Rules.describe(over.measure, over.limit, window: r.diskWriterSeconds)) over its last \(envelope.runs) runs."
+                }
                 findings.append(out)
                 return
             }
@@ -659,7 +702,7 @@ public enum Rules {
                 if orphanLoad, let driver = input.drivers[key], let since = driver.since, now - since >= r.orphanIdleSeconds {
                     let idleFor = now - since
                     let what = driver.name == "gone" ? "The agent that started this workload has exited" : "The thread has been idle for \(Format.duration(idleFor))"
-                    findings.append(Finding(
+                    emit(Finding(
                         workload: key, rule: .orphan, severity: .warn,
                         evidence: Evidence(
                             window: r.orphanIdleSeconds,
@@ -715,7 +758,7 @@ public enum Rules {
 
             // mem_pressure. No sample of this workload in the newest fold is not a reading of 0.
             let heldNow = latest.flatMap { memSample(key, $0) }
-            if let heldNow, system.memory != .ok, key == largest,
+            if input.counterInterval == nil, let heldNow, system.memory != .ok, key == largest,
                Double(heldNow) >= r.memPressureMinRAMShare * Double(input.ramBytes), heldNow > 0 {
                 findings.append(Finding(
                     workload: key, rule: .memPressure, severity: system.memory == .critical ? .critical : .warn,

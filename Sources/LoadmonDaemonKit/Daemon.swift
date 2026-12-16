@@ -1008,7 +1008,7 @@ public final class Daemon: @unchecked Sendable {
             if let startCPU, let ledgerCPU, ledgerCPU.total != startCPU.total {
                 percent = clamp(100 * Double(ledgerCPU.busy &- startCPU.busy) / Double(ledgerCPU.total &- startCPU.total))
             }
-            findings = detector.counterFindings(late, cpu: percent, freeDrop: drop)
+            findings = detector.counterFindings(late, cpu: percent, freeDrop: drop, processes: result?.processes ?? [])
         }
         foldIfDue(now: boundary, labelOffset: (now - boundary).rounded(), pending: Set(findings.map(\.pair)))
         if !findings.isEmpty, let result {

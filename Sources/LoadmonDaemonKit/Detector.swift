@@ -157,7 +157,6 @@ public final class Detector: @unchecked Sendable {
     /// what it is walking and what it will walk next, so a fold does not queue a walk twice.
     private enum Walker { case idle, walking(String, then: [String]) }
     private var walker = Walker.idle
-    private var lastViews: [String: ProfileView] = [:]
     private var projectMembers: [String: [String]] = [:]
     /// Each workload's project when last seen live, kept for an hour: a workload whose processes
     /// all ended within one fold still has that fold's load counted toward its project's run.
@@ -340,15 +339,60 @@ public final class Detector: @unchecked Sendable {
         }
     }
 
+    private func resolveProjects(_ directories: [String: [String: Int]], config: DaemonConfig) -> [String: String] {
+        // Projects (section 24.1). Resolving reads the disk, so it happens before the lock.
+        var projectOf: [String: String] = [:]
+        if config.profiles.enabled {
+            // Scope covers projects too: a test daemon must not walk the owner's repositories.
+            for (key, cwds) in directories {
+                if let project = resolver.project(of: cwds, within: Detector.projectLookupSeconds),
+                   config.scope.includes(ProjectKey.key(project)) {
+                    projectOf[key] = project
+                }
+            }
+        }
+        return projectOf
+    }
+
+    /// A window can still hold a writer's bytes after its process exits. Judge
+    /// them against the same project used to account for them. Never extend the
+    /// cache lifetime on a miss or override a newly observed directory.
+    private func profileViews(_ projects: [String: String], keys: [String: WorkloadFold].Keys,
+                              directories: [String: [String: Int]], config pc: ProfileConfig) -> [String: ProfileView] {
+        guard pc.enabled else { return [:] }
+        var projectOf = projects
+        for key in keys where directories[key] == nil {
+            projectOf[key] = lastProject[key]?.project
+        }
+        var members: [String: [String]] = [:]
+        for (key, project) in projectOf { members[project, default: []].append(key) }
+        var views: [String: ProfileView] = [:]
+        for (key, project) in projectOf {
+            views[key] = ProfileView(project: project, members: members[project] ?? [key],
+                                     envelope: profiles.envelope(project, config: pc),
+                                     runSeconds: profiles.phase(project).run?.sampledSeconds)
+        }
+        return views
+    }
+
     /// One measured counter interval, with no assumed distribution inside it. Reuse
     /// the fold rules for shares, thresholds, scope, driver state and profile limits.
     /// Only a positive verdict for a shorter counter window can escape this pass.
-    func counterFindings(_ interval: LateSample, cpu: Double?, freeDrop: UInt64?) -> [Finding] {
+    func counterFindings(_ interval: LateSample, cpu: Double?, freeDrop: UInt64?, processes: [LiveProcess] = []) -> [Finding] {
+        configFile.reload()
         let config = configFile.config
+        var directories: [String: [String: Int]] = [:]
+        if config.profiles.enabled {
+            for p in processes where !p.cwd.isEmpty && config.scope.includes(p.workload) {
+                directories[p.workload, default: [:]][p.cwd, default: 0] += 1
+            }
+        }
+        let projectOf = resolveProjects(directories, config: config)
         let seconds = interval.awakeSeconds
         lock.lock()
         defer { lock.unlock() }
         guard let last = samples.last else { return [] }
+        let views = profileViews(projectOf, keys: interval.loads.keys, directories: directories, config: config.profiles)
         let end = coveredNow + seconds
         let systemNs = UInt64((cpu ?? 0) / 100 * Double(ncpu) * seconds * 1e9)
         let point = FoldPoint(ts: end, seconds: seconds, systemCPUNs: systemNs, workloads: interval.loads)
@@ -359,40 +403,10 @@ public final class Detector: @unchecked Sendable {
         var input = RuleInput(now: last.ts, samples: samples, folds: [point], kinds: interval.loads.mapValues { _ in "" },
                               drivers: drivers, ncpu: ncpu, ramBytes: ramBytes, tickSeconds: tickSeconds,
                               rules: config.rules, scope: config.scope, dev: config.dev,
-                              profiles: lastViews, profileConfig: config.profiles,
+                              profiles: views, profileConfig: config.profiles,
                               previousDisk: diskLevel, diskClear: diskClear, diskReadAt: diskReadAt, clock: end)
         input.counterInterval = (cpu, freeDrop)
-        return Rules.evaluate(input).findings.compactMap { finding in
-            guard seconds > finding.evidence.window, let key = finding.workload,
-                  let load = interval.loads[key] else { return nil }
-            var result = finding
-            let minutes = seconds / 60
-            let duration = minutes == minutes.rounded() ? "\(Int(minutes)) awake minutes" : "\(Int(seconds.rounded(.up))) awake seconds"
-            let span = "somewhere in the last \(duration)"
-            let description: String
-            switch finding.rule {
-            case .diskWriter:
-                description = "This workload wrote \(Format.bytes(load.writtenBytes)) \(span)."
-            case .cpuContention, .cpuRunaway, .orphan:
-                let used = Double(load.cpuNs) / 1e9
-                // A large memory level alone belongs to the normal orphan rule.
-                if finding.rule == .orphan && used < config.rules.orphanMinCores * config.rules.orphanIdleSeconds {
-                    return nil
-                }
-                let subject = finding.rule == .orphan ? "This idle driver's workload" : "This workload"
-                description = "\(subject) used \(String(format: "%.1f", used)) CPU seconds \(span)."
-                result.evidence.numbers["cpu_seconds"] = used
-                result.evidence.numbers["cpu_cores"] = used / seconds
-                if let cpu { result.evidence.numbers["system_cpu_percent"] = cpu }
-            default:
-                return nil
-            }
-            result.evidence.numbers["rule_window_seconds"] = finding.evidence.window
-            result.evidence.numbers["awake_seconds"] = seconds
-            result.evidence.window = seconds
-            result.evidence.finding = description + " Sampling was late, so the timing within that interval is unknown."
-            return result
-        }
+        return Rules.evaluate(input).findings
     }
 
     /// Counter deltas belong to the processes read at the end of the interval. A
@@ -447,17 +461,7 @@ public final class Detector: @unchecked Sendable {
             lock.unlock()
             return
         }
-        // Projects (section 24.1). Resolving reads the disk, so it happens before the lock.
-        var projectOf: [String: String] = [:]
-        if config.profiles.enabled {
-            // Scope covers projects too: a test daemon must not walk the owner's repositories.
-            for (key, cwds) in batch.cwds {
-                if let project = resolver.project(of: cwds, within: Detector.projectLookupSeconds),
-                   config.scope.includes(ProjectKey.key(project)) {
-                    projectOf[key] = project
-                }
-            }
-        }
+        let projectOf = resolveProjects(batch.cwds, config: config)
 
         lock.lock()
         // The minute that finishes the settle is still frozen: clears start on the sample after it.
@@ -538,13 +542,7 @@ public final class Detector: @unchecked Sendable {
         let profileStep = pc.enabled ? profiles.observe(now: now, seconds: sampled, activity: activity, config: pc,
                                                                  writeWindow: config.rules.diskWriterSeconds,
                                                                  unread: unreadProjects) : ProfileBook.Step()
-        var views: [String: ProfileView] = [:]
-        for (key, project) in projectOf {
-            views[key] = ProfileView(project: project, members: members[project] ?? [key],
-                                     envelope: profiles.envelope(project, config: pc),
-                                     runSeconds: profiles.phase(project).run?.sampledSeconds)
-        }
-        lastViews = views
+        let views = profileViews(projectOf, keys: batch.detection.keys, directories: batch.cwds, config: pc)
         let locationAlerts = self.locationAlerts()
         let alerts = (pc.enabled ? profiles.alerts.values.sorted { $0.project < $1.project } : []) + locationAlerts
 

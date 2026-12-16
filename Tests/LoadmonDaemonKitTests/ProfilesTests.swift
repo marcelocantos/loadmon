@@ -661,3 +661,50 @@ func aProjectWithAnUnreadableSubdirectoryHasUnknownSize() throws {
     usleep(100_000)
     #expect(walks.lock.withLock { walks.count } == 1, "nothing owed once the size reported")
 }
+
+/// A writer can still be in the rule window after the process whose cwd
+/// identified the project exits. The same profile must explain both verdicts.
+@Test(arguments: ["low", "critical"])
+func aWriterKeepsItsProfileWithTheMeasuredBytes(disk: String) throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("loadmon-writer-\(UUID())")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let path = root.appendingPathComponent("config.json")
+    try """
+    {"dev":{"force_disk_state":"\(disk)","force_memory_state":"ok"},"sen_path":"",
+     "rules":{"disk_writer":{"seconds":20,"min_gib":0.05,"written_gib":1000}},
+     "profiles":{"min_runs":1,"margin":2,"floor_gib":0}}
+    """.write(to: path, atomically: true, encoding: .utf8)
+    let config = ConfigFile(path: path.path, development: true, home: root.path)
+    let amount = 400 * mib
+    let run = ProjectRun(project: repo, source: .seed, started: now - 500, ended: now - 400,
+                         writtenBytes: amount, peakWrittenHourBytes: amount, peakCores: 1, peakMemBytes: mib)
+    let detector = Detector(configFile: config, development: true, home: root.path, ncpu: 8,
+                            ramBytes: 64 * gib, tickSeconds: 1, stored: ([], [], 1), runs: [run],
+                            resolver: ProjectResolver(fs: FakeFS(entries: [repo: .directory]), home: "/Users/me"),
+                            measure: { _ in 0 })
+    func fold(_ second: Int, cwd: Bool, wrote: UInt64) {
+        let end = Int64(now) + Int64(second)
+        detector.record(SysSample(ts: end, cpu: 20, gpu: 0, net: 0, diskIO: 0, mem: 50, memPressure: 1,
+                                  swapBytes: 0, diskFreeBytes: 300 * gib, diskUsed: 90, netBytes: 0, diskBytes: 0))
+        var batch = FoldBatch(minute: end - 5)
+        batch.liveKinds = [thread: "t3"]
+        if cwd { batch.cwds = [thread: [repo: 1]] }
+        batch.detection = [thread: WorkloadFold(writtenBytes: wrote, procs: 1)]
+        detector.fold(now: Double(end), seconds: 5, batch: batch) { _, _, _ in [] }
+    }
+    for t in [5, 10, 15, 20] { fold(t, cwd: true, wrote: t == 20 ? amount : 0) }
+    var interval = LateSample(LedgerTick(ts: now + 320, elapsed: 300, processes: [], measuredCPUNs: 0, unmeasured: 0))
+    interval.loads[thread] = WorkloadFold(writtenBytes: amount, procs: 1)
+    let late = detector.counterFindings(interval, cpu: 20, freeDrop: 0).first { $0.rule == .diskWriter }
+    fold(25, cwd: false, wrote: 0)
+    let ordinary = detector.openIncidents().first { $0.rule == .diskWriter }
+    if disk == "critical" {
+        #expect(late?.evidence.finding.contains("its profile does not apply") == true)
+        #expect(late?.evidence.finding.contains("5 awake minutes") == true)
+        #expect(ordinary?.evidence.finding.contains("its profile does not apply") == true)
+    } else {
+        #expect(late == nil)
+        #expect(ordinary == nil)
+    }
+}
