@@ -249,11 +249,8 @@ struct Meters: Equatable {
             .map { "\($0.0) \(RateFormat.percent($0.1))" }
         parts.append("Memory \(memory.map { RateFormat.percent($0) } ?? "—")")
         parts.append("Internal storage \(internalUsed.map { RateFormat.percent($0) } ?? "—")")
-        if let externalUsed {
-            parts.append("\(externalName ?? "External") storage \(RateFormat.percent(externalUsed))")
-        } else {
-            parts.append("External storage —")
-        }
+        let external = externalUsed.map { RateFormat.percent($0) } ?? "—"
+        parts.append("External storage \(external)" + (externalName.map { " (\($0))" } ?? ""))
         return parts.joined(separator: ", ")
     }
 }

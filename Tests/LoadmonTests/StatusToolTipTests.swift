@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import AppKit
+import LoadmonKit
 @testable import Loadmon
 import Testing
 
@@ -63,7 +64,7 @@ private let externalColumns = 56...59
 
 @Test func statusSummaryNamesTheExternalVolumeOrSaysThereIsNone() {
     var meters = Meters(memory: 76, internalUsed: 85, externalUsed: 92, externalName: "Storage")
-    #expect(meters.summary.contains("Storage storage"))
+    #expect(meters.summary.hasSuffix("External storage \(RateFormat.percent(92)) (Storage)"))
     #expect(meters.summary.contains("Memory"))
     meters.externalUsed = nil
     meters.externalName = nil
