@@ -6,6 +6,11 @@ import Foundation
 /// Thresholds of the rules in section 9.2. Every window is in seconds.
 public struct RuleConfig: Equatable, Sendable {
     public var clearAfterSeconds: Double = 300
+    /// A rule that must stay clear longer than `clearAfterSeconds` before it resolves, by rule.
+    /// `rules.mem_pressure.clear_after_seconds` sets one: a flat footprint under flickering system
+    /// pressure is one situation, so the clear is sustained, not momentary.
+    public var clearAfterByRule: [RuleName: Double] = [:]
+    public func clearAfter(_ rule: RuleName) -> Double { clearAfterByRule[rule] ?? clearAfterSeconds }
     public var cooldownSeconds: Double = 3600
     public var cpuBusyPercent: Double = 85
     public var cpuBusySeconds: Double = 300
@@ -243,7 +248,13 @@ public struct DaemonConfig: Equatable, Sendable {
                 try o.number("cores", &r.runawayCores)
                 try o.number("seconds", &r.runawaySeconds)
             }
-            if let o = try rules.object("mem_pressure") { try o.number("min_ram_share", &r.memPressureMinRAMShare) }
+            if let o = try rules.object("mem_pressure") {
+                try o.number("min_ram_share", &r.memPressureMinRAMShare)
+                if let clear = try o.optionalNumber("clear_after_seconds") {
+                    guard clear >= 0 else { throw ConfigError.bad("rules.mem_pressure.clear_after_seconds") }
+                    r.clearAfterByRule[.memPressure] = clear
+                }
+            }
             if let o = try rules.object("mem_growth") {
                 try o.number("rise_gib", &r.memGrowthRiseGiB)
                 try o.number("seconds", &r.memGrowthSeconds)

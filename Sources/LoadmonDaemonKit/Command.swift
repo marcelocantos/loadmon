@@ -43,7 +43,9 @@ public enum CommandRunner {
         } catch {
             return CommandResult(status: -1, stdout: "", stderr: "\(error)", timedOut: false)
         }
-        if let input { inPipe.fileHandleForWriting.write(Data(input.utf8)) }
+        // A child that never reads its stdin (`sen event` ignores it) may be gone before this write.
+        // The throwing form reports the broken pipe; the old `write(_:)` raised an Objective-C exception.
+        if let input { try? inPipe.fileHandleForWriting.write(contentsOf: Data(input.utf8)) }
         try? inPipe.fileHandleForWriting.close()
         // Read output concurrently so a chatty child cannot block on a full pipe.
         var out = Data()

@@ -150,12 +150,21 @@ public struct IncidentBook: Sendable {
     }
     /// `coveredNow` when the pair last resolved, on the sampled path.
     private var resolvedAtCovered: [PairKey: Double] = [:]
+    /// The situation record: for each (rule, workload), the last hint that was sent about it, whatever
+    /// incident id it went out under. A new id for the same pair inherits it, so an id (and the cooldown
+    /// that mints new ones) is only a row; what a person was told about the situation lives here.
+    private var situations: [PairKey: LastHinted] = [:]
+    /// `clock(pair)` when that hint was sent. Its age is sampled seconds, never wall time.
+    private var hintedAtCovered: [PairKey: Double] = [:]
 
     /// Store elapsed time by incident id so a stale row can never supply another
     /// incident's clear or cooldown. The daemon is unobserved while it is down.
     struct Progress: Codable, Sendable {
         var clearing: [Int64: Double] = [:]
         var resolved: [Int64: Double] = [:]
+        /// Sampled seconds since each pair's last hint, by the id that carries it. Absent in stores
+        /// written before the situation record; their age comes from the hint's date once.
+        var hinted: [Int64: Double]?
     }
 
     var hasCooldown: Bool { !resolvedAtCovered.isEmpty }
@@ -168,6 +177,11 @@ public struct IncidentBook: Sendable {
         for (pair, mark) in resolvedAtCovered {
             if let id = lastResolved[pair]?.id { result.resolved[id] = clock(pair) - mark }
         }
+        var hinted: [Int64: Double] = [:]
+        for (pair, mark) in hintedAtCovered {
+            if let id = (open[pair] ?? lastResolved[pair])?.id { hinted[id] = clock(pair) - mark }
+        }
+        result.hinted = hinted
         return result
     }
 
@@ -181,13 +195,16 @@ public struct IncidentBook: Sendable {
         needsReleaseDates = false
         for (pair, row) in open {
             if let since = row.clearSince {
-                clearCovered[pair] = min(rules.clearAfterSeconds, max(0, now - since))
+                clearCovered[pair] = min(rules.clearAfter(pair.rule), max(0, now - since))
             }
         }
         for (pair, row) in lastResolved where open[pair] == nil {
             guard let date = row.resolved else { continue }
             let age = max(0, now - date)
             if age <= rules.cooldownSeconds { resolvedAtCovered[pair] = clock(pair) - age }
+        }
+        for (pair, hinted) in situations where hintedAtCovered[pair] == nil {
+            hintedAtCovered[pair] = clock(pair) - max(0, now - hinted.ts)
         }
         return true
     }
@@ -200,6 +217,13 @@ public struct IncidentBook: Sendable {
         for (pair, incident) in lastResolved {
             if let age = progress.resolved[incident.id] { resolvedAtCovered[pair] = clock(pair) - age }
         }
+        // A store from before the situation record has no hinted ages; the gate then falls back to the
+        // hint's own date, and from the next save the age is sampled.
+        let saved = progress.hinted
+        for (pair, _) in situations {
+            let id = (open[pair] ?? lastResolved[pair])?.id
+            if let id, let age = saved?[id] { hintedAtCovered[pair] = clock(pair) - age }
+        }
     }
 
     public init(open: [Incident] = [], lastResolved: [Incident] = [], nextID: Int64 = 1) {
@@ -210,7 +234,12 @@ public struct IncidentBook: Sendable {
         }
         let highest = (open + lastResolved).map(\.id).max() ?? 0
         self.nextID = max(nextID, highest + 1)
-        needsReleaseDates = !lastResolved.isEmpty || open.contains { $0.clearSince != nil }
+        for incident in open + lastResolved {
+            guard let hinted = incident.lastHinted else { continue }
+            if let have = situations[incident.pair], have.ts >= hinted.ts { continue }
+            situations[incident.pair] = hinted
+        }
+        needsReleaseDates = !lastResolved.isEmpty || open.contains { $0.clearSince != nil || $0.lastHinted != nil }
     }
 
     public func incident(_ id: Int64) -> Incident? {
@@ -265,6 +294,8 @@ public struct IncidentBook: Sendable {
                                                     severity: finding.severity, opened: now, evidence: finding.evidence)
                 else { preconditionFailure("opening an incident is a legal phase") }
                 incident = openedIncident
+                // Same pair, new id: the situation, and what was said about it, carry over.
+                incident.lastHinted = situations[pair]
                 nextID += 1
                 out.events.append(IncidentEvent(incidentID: incident.id, ts: now, kind: .opened,
                                                 detail: ["severity": .string(finding.severity.rawValue)]))
@@ -301,7 +332,7 @@ public struct IncidentBook: Sendable {
                         }
                         let total = (clearCovered[pair] ?? 0) + sampled
                         clearCovered[pair] = total
-                        guard total >= rules.clearAfterSeconds else {
+                        guard total >= rules.clearAfter(pair.rule) else {
                             open[pair] = incident
                             continue
                         }
@@ -318,7 +349,7 @@ public struct IncidentBook: Sendable {
                 } else if evaluation.clears.contains(pair) {
                     let since = incident.clearSince ?? now
                     incident.clearSince = since
-                    guard now - since >= rules.clearAfterSeconds else {
+                    guard now - since >= rules.clearAfter(pair.rule) else {
                         if since == now { open[pair] = incident; out.changed.append(incident) }
                         continue
                     }
@@ -361,12 +392,39 @@ public struct IncidentBook: Sendable {
         open[pair]?.processes = processes
     }
 
+    /// The hints one step sends, and the `last_hinted` each records. The book is the one place that
+    /// knows a situation's history, so the daemon asks here and never keeps its own.
+    mutating func decideHints(_ step: inout IncidentStep, distinctReopen: Bool, policy: NotifyPolicy?,
+                                     now: Double, rules: RuleConfig, detail: HintDetailMode = .off,
+                                     titles: [String: String] = [:]) -> HintDecision {
+        let incidents = Dictionary(step.changed.map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
+        var ages: [Int64: Double] = [:]
+        for incident in incidents.values {
+            if let mark = hintedAtCovered[incident.pair] { ages[incident.id] = clock(incident.pair) - mark }
+        }
+        let decision = HintGate.decide(events: step.events, incidents: incidents, distinctReopen: distinctReopen,
+                                       policy: policy, now: now, rules: rules, detail: detail, titles: titles,
+                                       hintAges: ages)
+        for (id, hinted) in decision.lastHinted {
+            setLastHinted(id, hinted)
+            if let index = step.changed.firstIndex(where: { $0.id == id }) { step.changed[index].lastHinted = hinted }
+        }
+        return decision
+    }
+
     /// Records the severity and evidence of the last hint sent for an incident, open or resolved.
     public mutating func setLastHinted(_ id: Int64, _ hinted: LastHinted) {
         if let pair = open.first(where: { $0.value.id == id })?.key {
             open[pair]?.lastHinted = hinted
+            noteHinted(pair, hinted)
         } else if let pair = lastResolved.first(where: { $0.value.id == id })?.key {
             lastResolved[pair]?.lastHinted = hinted
+            noteHinted(pair, hinted)
         }
+    }
+
+    private mutating func noteHinted(_ pair: PairKey, _ hinted: LastHinted) {
+        situations[pair] = hinted
+        hintedAtCovered[pair] = clock(pair)
     }
 }

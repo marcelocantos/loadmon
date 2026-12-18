@@ -151,6 +151,43 @@ private func machine(_ extra: String = "") throws -> SleepMachine {
     #expect(rig.incidents(.memGrowth).count == 1)
 }
 
+/// 16 Dec, the owner's own night, at the owner's own spacing: dark wakes at 02:36:24, 02:54:23,
+/// 06:35:06 and 06:50:17 (17:59, 3:40:43 and 15:11 apart), the VM flat at 24.6 GiB throughout and
+/// missing from some of them. #36 and #40 neither clear, resolve nor reopen, and no growth is
+/// reported from 0. After the last wake the machine is awake again: one fresh minute that happens
+/// to read the VM small is inside the settle and clears nothing.
+@Test func theOwnersFourDarkWakesNeitherClearNorResolveNorReopen() throws {
+    let rig = try machine()
+    defer { rig.close() }
+    rig.boot(bytes: bytes(16))
+    for step in 0..<32 { rig.minute(bytes: bytes(16 + (24.6 - 16) * Double(step) / 31)) }
+    let pressure = try #require(rig.incidents(.memPressure).first)
+    let growth = try #require(rig.incidents(.memGrowth).first)
+    let hour = 3600.0
+    let wakes: [(wall: Double, readable: Bool)] = [
+        (2 * hour + 36 * 60 + 24, false),
+        (17 * 60 + 59, true),
+        (3 * hour + 40 * 60 + 43, false),
+        (15 * 60 + 11, true),
+    ]
+    for wake in wakes {
+        rig.tick(mono: 2, wall: wake.wall, bytes: held, readable: wake.readable)
+        for id in [pressure.id, growth.id] {
+            let live = rig.daemon.detector.live(id)
+            #expect(live?.state == .open)
+            #expect(live?.resolved == nil)
+            #expect(live?.clearSince == nil)
+        }
+        #expect(rig.daemon.detector.openIncidents().allSatisfy { $0.evidence.numbers["mem_start_bytes"] != 0 })
+    }
+    // Awake again, and the VM reads small for one minute.
+    rig.minute(bytes: low)
+    #expect(rig.daemon.detector.live(pressure.id)?.state == .open)
+    #expect(rig.daemon.detector.live(growth.id)?.state == .open)
+    #expect(rig.incidents(.memPressure).map(\.id) == [pressure.id])
+    #expect(rig.incidents(.memGrowth).map(\.id) == [growth.id])
+}
+
 /// Five two-second low readings, twenty minutes apart: ten sampled seconds, not a five-minute clear.
 @Test func tenSampledSecondsDoNotSatisfyAFiveMinuteClear() throws {
     let rig = try machine()

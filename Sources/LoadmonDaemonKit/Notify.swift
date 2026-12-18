@@ -33,20 +33,22 @@ public struct NotifyPolicy: Equatable, Sendable {
     var ignoreLostBaseline = false
     var rules: [RuleName: NotifyRule] = [:]
 
-    func allows(_ event: IncidentEvent, incident: Incident, now: Double, rulesConfig: RuleConfig) -> Bool {
+    /// `hintAge` is sampled seconds since the situation's last hint. Absent, the hint's date stands in.
+    func allows(_ event: IncidentEvent, incident: Incident, now: Double, rulesConfig: RuleConfig,
+                hintAge: Double? = nil) -> Bool {
         if ignoreLostBaseline, Magnitude.lostBaseline(incident) { return false }
         if escalation(event, incident: incident) { return true }
         if let rule = rules[incident.rule], !rule.passes(incident, now: now) { return false }
         switch event.kind {
         case .resolve:
             return onResolve?.contains(incident.severity) ?? true
-        case .reopened:
+        case .opened, .reopened:
+            // A reopen keeps its id; a new id for the same (rule, workload) inherits the situation's
+            // last hint. Either way it is news only if the situation is new, expired or worse.
             guard reopenSameSituationSeconds > 0, let previous = incident.lastHinted else { return true }
-            let elapsed = DurationClock.elapsed(now: now, since: previous.ts)
+            let elapsed = hintAge ?? DurationClock.elapsed(now: now, since: previous.ts)
             guard elapsed < reopenSameSituationSeconds else { return true }
             return materiallyWorse(incident, than: previous, rulesConfig: rulesConfig)
-        case .opened:
-            return true
         case .severity:
             // A rise already returned. A drop is not materially worse, so it is not a hint.
             return false
@@ -55,7 +57,7 @@ public struct NotifyPolicy: Equatable, Sendable {
 
     /// A rise in severity. It hints even when the reopen window, the rule bar or materiality would not.
     func escalation(_ event: IncidentEvent, incident: Incident) -> Bool {
-        guard event.kind == .severity || event.kind == .reopened else { return false }
+        guard event.kind == .severity || event.kind == .reopened || event.kind == .opened else { return false }
         if event.kind == .severity, case let .string(from)? = event.detail["from"],
            let previous = Severity(rawValue: from), incident.severity > previous {
             return true
@@ -71,13 +73,20 @@ public struct NotifyPolicy: Equatable, Sendable {
               let then = Magnitude.of(incident.rule, numbers: previous.numbers, notify: rule, rules: rulesConfig)
         else { return false }
         if then <= 0 { return now > 0 }
-        return now >= then * materiality
+        // Memory rules are judged on the workload's footprint, and a footprint within this much of
+        // the last hint is the same situation however small `materiality` is.
+        let floor = Magnitude.footprintRules.contains(incident.rule) ? 1 + Magnitude.sameFootprint : 1
+        return now >= then * max(materiality, floor)
     }
 }
 
 /// The one number each rule is judged on (🎯T91).
 enum Magnitude {
     static let gib = 1024.0 * 1024.0 * 1024.0
+    /// Rules whose magnitude is the workload's memory footprint, and the band (±5%) inside which it
+    /// is the same footprint (item 3 of the 18 Dec feedback).
+    static let footprintRules: Set<RuleName> = [.memPressure, .memory]
+    static let sameFootprint = 0.05
 
     static func of(_ rule: RuleName, numbers: [String: Double], notify: NotifyRule?, rules: RuleConfig) -> Double? {
         switch rule {

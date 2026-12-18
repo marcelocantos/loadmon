@@ -16,11 +16,12 @@ enum HintGate {
     /// `policy` nil is a config with no `notify` key: every lifecycle hint is sent, as today.
     static func decide(events: [IncidentEvent], incidents: [Int64: Incident], distinctReopen: Bool,
                        policy: NotifyPolicy? = nil, now: Double = 0, rules: RuleConfig = RuleConfig(),
-                       detail: HintDetailMode = .off, titles: [String: String] = [:]) -> HintDecision {
+                       detail: HintDetailMode = .off, titles: [String: String] = [:],
+                       hintAges: [Int64: Double] = [:]) -> HintDecision {
         var decision: HintDecision
         if let policy {
             decision = filtered(events: events, incidents: incidents, distinctReopen: distinctReopen,
-                                policy: policy, now: now, rules: rules)
+                                policy: policy, now: now, rules: rules, hintAges: hintAges)
         } else {
             let hints = SentinelHint.hints(for: events, distinctReopen: distinctReopen)
             var last: [Int64: LastHinted] = [:]
@@ -46,12 +47,13 @@ enum HintGate {
     }
 
     private static func filtered(events: [IncidentEvent], incidents: [Int64: Incident], distinctReopen: Bool,
-                                 policy: NotifyPolicy, now: Double, rules: RuleConfig) -> HintDecision {
+                                 policy: NotifyPolicy, now: Double, rules: RuleConfig,
+                                 hintAges: [Int64: Double]) -> HintDecision {
         var decision = HintDecision()
         var seen = Set<String>()
         for event in events {
             guard let incident = incidents[event.incidentID] else { continue }
-            if !policy.allows(event, incident: incident, now: now, rulesConfig: rules) {
+            if !policy.allows(event, incident: incident, now: now, rulesConfig: rules, hintAge: hintAges[incident.id]) {
                 decision.suppressed += 1
                 continue
             }

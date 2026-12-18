@@ -672,16 +672,9 @@ public final class Detector: @unchecked Sendable {
     /// Records `last_hinted` for every incident hint this step sends, and counts the ones `notify` withholds.
     /// Call with `lock` held.
     private func hintIncidents(_ step: inout IncidentStep, config: DaemonConfig, now: Double) -> [SentinelHint] {
-        let incidents = Dictionary(step.changed.map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
-        let decision = HintGate.decide(events: step.events, incidents: incidents, distinctReopen: config.hintDistinctReopen,
-                                       policy: config.notify, now: now, rules: config.rules,
-                                       detail: config.hintDetail, titles: workloadTitles())
-        for (id, hinted) in decision.lastHinted {
-            book.setLastHinted(id, hinted)
-            if let index = step.changed.firstIndex(where: { $0.id == id }) {
-                step.changed[index].lastHinted = hinted
-            }
-        }
+        let decision = book.decideHints(&step, distinctReopen: config.hintDistinctReopen, policy: config.notify,
+                                        now: now, rules: config.rules, detail: config.hintDetail,
+                                        titles: workloadTitles())
         hints.noteSuppressed(decision.suppressed)
         return decision.hints
     }
