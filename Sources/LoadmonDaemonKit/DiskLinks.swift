@@ -64,9 +64,17 @@ public enum DiskLinks {
         return cwd
     }
 
+    /// A working directory this far or less above or below a growing directory ties a workload to
+    /// it. Further apart, it says only that the process works somewhere near.
+    public static let closeLevels = 2
+
     /// Each workload's working directories and their anchors, in tree form, from the working
-    /// directories its live processes were seen in.
-    public static func candidates(_ seen: [String: [String]], treeForm: (String) -> String, access: PathAccess)
+    /// directories its live processes were seen in. A working directory of `/` or `excluding` (the
+    /// home directory) names nothing: a desktop app's cwd is the home directory, and linking by
+    /// it tied the app to every plugin cache under `~` (17 and 18 Dec 2026). An anchor is kept only
+    /// when a repository was found; without one it would be the working directory again.
+    public static func candidates(_ seen: [String: [String]], treeForm: (String) -> String, access: PathAccess,
+                                  excluding: Set<String> = [])
         -> (cwds: [String: [String]], anchors: [String: [String]]) {
         var cwds: [String: [String]] = [:]
         var anchors: [String: [String]] = [:]
@@ -78,13 +86,33 @@ public enum DiskLinks {
             repositories[path] = found
             return found
         }
+        let vague = Set(excluding.map(treeForm)).union(["/"])
         for (key, list) in seen {
             for cwd in Set(list) where !cwd.isEmpty {
-                cwds[key, default: []].append(treeForm(cwd))
-                anchors[key, default: []].append(treeForm(anchor(cwd, isRepository: isRepository)))
+                let own = treeForm(cwd)
+                guard !vague.contains(own) else { continue }
+                cwds[key, default: []].append(own)
+                let found = anchor(cwd, isRepository: isRepository)
+                if found != cwd, !vague.contains(treeForm(found)) { anchors[key, default: []].append(treeForm(found)) }
             }
         }
         return (cwds, anchors)
+    }
+
+    /// How many directory levels `path` is below `directory`, nil when it is not inside it.
+    static func levels(_ path: String, below directory: String) -> Int? {
+        guard inside(path, directory) else { return nil }
+        if path == directory { return 0 }
+        let rest = path.dropFirst(directory == "/" ? 1 : directory.count + 1)
+        return rest.split(separator: "/").count
+    }
+
+    /// Whether a working directory is the growing directory, within `closeLevels` below it (the
+    /// process works in it or just under it), or within `closeLevels` above it.
+    static func close(_ cwd: String, to directory: String) -> Bool {
+        if let down = levels(cwd, below: directory), down <= closeLevels { return true }
+        if let up = levels(directory, below: cwd), up <= closeLevels { return true }
+        return false
     }
 
     static func inside(_ path: String, _ directory: String) -> Bool {
@@ -101,7 +129,7 @@ public enum DiskLinks {
             let keys = Set(cwds.keys).union(anchors.keys).union(writing.keys).sorted()
             for key in keys {
                 let direct = (writing[key] ?? []).contains { inside($0, dir.path) }
-                let byCwd = (cwds[key] ?? []).contains { inside($0, dir.path) }
+                let byCwd = (cwds[key] ?? []).contains { close($0, to: dir.path) }
                     || (anchors[key] ?? []).contains { inside(dir.path, $0) }
                 guard direct || byCwd else { continue }
                 let wrote = written[key] ?? 0
@@ -133,7 +161,7 @@ extension Detector {
         }
         guard !indices.isEmpty, let snapshot = growthSnapshot(now) else { return }
         let (cwds, anchors) = DiskLinks.candidates(batch.cwds.mapValues { Array($0.keys) }, treeForm: snapshot.treeForm,
-                                                   access: resolver.access)
+                                                   access: resolver.access, excluding: [home])
         // Open files are read only for the workloads a finding names: one `proc_pidinfo` per process.
         var writing: [String: [String]] = [:]
         for index in indices {

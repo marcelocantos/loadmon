@@ -490,6 +490,9 @@ public struct LedgerSeed: Sendable {
 }
 
 public enum LedgerLimits {
+    /// Faster than any volume on a Mac (the M4 Max's SSD reads about 7 GB/s): only a counter that
+    /// went wrong exceeds it. It exists to stop a wrapped counter, not to measure.
+    public static let maxBytesPerSecond = 1e12
     public static let pendingSeconds = 60.0
     public static let ringSeconds = 3600.0
     /// A live workload's `last_seen` is written at most this often (🎯T5).
@@ -657,15 +660,18 @@ public final class Ledger {
                     if entry.fresh, entry.ticksSeen == 1 {
                         usage.cpuNs = reading.ownNs
                         usage.reapedDelta = reading.childNs
-                        usage.readBytes = reading.readBytes
-                        usage.writtenBytes = reading.writtenBytes
+                        // A fresh process's lifetime counters are what it did since it started,
+                        // which cannot exceed what a volume does in the time since.
+                        let age = max(elapsed, 1)
+                        usage.readBytes = Ledger.plausibleBytes(reading.readBytes, over: age) ? reading.readBytes : 0
+                        usage.writtenBytes = Ledger.plausibleBytes(reading.writtenBytes, over: age) ? reading.writtenBytes : 0
                     }
                     entry.measured = true
                 } else {
                     usage.cpuNs = Ledger.rise(reading.ownNs, from: entry.ownTotal)
                     usage.reapedDelta = Ledger.rise(reading.childNs, from: entry.childTotal)
-                    usage.readBytes = Ledger.rise(reading.readBytes, from: entry.readTotal)
-                    usage.writtenBytes = Ledger.rise(reading.writtenBytes, from: entry.writtenTotal)
+                    usage.readBytes = Ledger.byteRise(reading.readBytes, from: entry.readTotal, elapsed: elapsed)
+                    usage.writtenBytes = Ledger.byteRise(reading.writtenBytes, from: entry.writtenTotal, elapsed: elapsed)
                 }
                 entry.ownTotal = reading.ownNs
                 entry.childTotal = reading.childNs
@@ -975,6 +981,20 @@ public final class Ledger {
 
     static func rise(_ now: UInt64, from before: UInt64) -> UInt64 {
         now >= before ? now - before : 0
+    }
+
+    /// The rise of a cumulative byte counter over `elapsed` seconds. A decrease is a reset (pid
+    /// reuse, exec), never a wrap; and a rise no disk could have written in the time is a counter
+    /// read back as unsigned after a reset, which stored a Chrome helper at 2^64 bytes written
+    /// (17 Dec 2026). Either gives 0: nothing is known to have been written.
+    static func byteRise(_ now: UInt64, from before: UInt64, elapsed: Double) -> UInt64 {
+        let step = rise(now, from: before)
+        return plausibleBytes(step, over: elapsed) ? step : 0
+    }
+
+    /// Whether `bytes` could have been written or read in `elapsed` seconds.
+    static func plausibleBytes(_ bytes: UInt64, over elapsed: Double) -> Bool {
+        Double(bytes) <= LedgerLimits.maxBytesPerSecond * max(elapsed, 1)
     }
 
     /// The process the kernel will hand `child` to: its last known kernel parent, if that

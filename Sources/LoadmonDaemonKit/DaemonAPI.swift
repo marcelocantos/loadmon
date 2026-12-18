@@ -200,6 +200,9 @@ public struct DaemonAPI {
             "sentinel_hints": ["sent": snap.hintsSent, "dropped": snap.hintsDropped, "suppressed": snap.hintsSuppressed],
             "health_pipe": snap.healthPipe,
             "last_late_sample": snap.lastLateSample.map(lateSampleJSON) as Any? ?? NSNull(),
+            "sample_gaps": daemon.database.sampleGaps(limit: 5).map {
+                ["ts": NSNumber(value: $0.ts), "seconds": $0.seconds] as [String: Any]
+            },
             "census": ["scanning": census?.scanning ?? false,
                        "measured_at": census?.measuredAt.map { $0 as Any } ?? NSNull()] as [String: Any],
         ]

@@ -225,6 +225,38 @@ targets:
     - T93
     origin: manual
     discovered: 2026-12-18
+  T101:
+    name: 'When the disk runs out, loadmon still says so: a hint at the free-space floor and at each halving, a writer named by absolute rate, a sampler that never waits, a store that can still commit'
+    status: identified
+    value: 0.0
+    cost: 0.0
+    acceptance:
+    - Free space falling 27 to 0.11 GiB at constant critical sends disk.level hints alarm-10, alarm-5, alarm-2.5 and so on down, one per halving, none repeated by a restart (DiskLevelTests)
+    - A workload, or one project's workloads together, that wrote half of the free space in the window is a disk_writer incident whatever its share of all writes
+    - Detector.record takes no lock a fold holds; a late tick leaves a sample_gap row; the disk-tree walker slows while fseventsd drops events
+    - A write that fails for want of space gives back a reserve and retries, and a failed incident step is kept and written in order
+    context: 'Item 2 of docs/feedback/2026-12-18-work-laptop.md. Class: the monitor goes quiet exactly when the resource it monitors is exhausted. Rule: send from memory before writing; set aside space for what must be written.'
+    tags:
+    - disk
+    - sentinel
+    - feedback-2026-12-18
+    origin: manual
+    discovered: 2026-12-18
+  T102:
+    name: A home-directory cwd links no growing directory, and a cumulative counter that decreases or wraps is a reset, never bytes written
+    status: identified
+    value: 0.0
+    cost: 0.0
+    acceptance:
+    - A disk_writer whose cwd is / or the home directory links only what it holds open; any other cwd links a growing directory only at most two levels away
+    - Ledger byte counters treat a decrease, or a rise no volume could write, as nothing written (DiskLevelTests); stored rows checked for wrapped values
+    context: Item 8 of docs/feedback/2026-12-18-work-laptop.md.
+    tags:
+    - disk
+    - accounting
+    - feedback-2026-12-18
+    origin: manual
+    discovered: 2026-12-18
   T11:
     name: A disk burst sets the disk level within minutes, and a worse level brings a fresh census
     status: achieved

@@ -18,7 +18,7 @@ import Testing
 @Test func replayStoredFreeSpaceThroughTheRules() throws {
     guard let path = ProcessInfo.processInfo.environment["LOADMON_REPLAY_CSV"] else { return }
     let gib = Double(1 << 30)
-    let rules = RuleConfig()
+    let rules = RuleConfig.released
     var samples: [SysPoint] = []
     for line in try String(contentsOfFile: path, encoding: .utf8).split(separator: "\n") {
         let parts = line.split(separator: "|")

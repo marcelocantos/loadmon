@@ -1126,6 +1126,39 @@ public final class Database: @unchecked Sendable {
                        [.text(key), .text(value)])
     }
 
+    // MARK: Sampler gaps (18 Dec 2026 feedback, item 2.3)
+
+    private static let gapKey = "sample_gap:"
+    static let gapsKept = 200
+
+    /// A late sample: the sampler's awake clock moved `seconds` between two ticks. Kept in `meta`,
+    /// not a table, so a database a rollback opens needs no schema step. The newest
+    /// `gapsKept` stay.
+    public func recordSampleGap(ts: Int64, seconds: Double) throws {
+        writeLock.lock()
+        defer { writeLock.unlock() }
+        try writer.run("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                       [.text(String(format: "%@%012lld", Database.gapKey, ts)), .text(String(format: "%.1f", seconds))])
+        try writer.run("""
+            DELETE FROM meta WHERE key GLOB 'sample_gap:*' AND key NOT IN
+              (SELECT key FROM meta WHERE key GLOB 'sample_gap:*' ORDER BY key DESC LIMIT ?)
+            """, [.integer(Int64(Database.gapsKept))])
+    }
+
+    /// The newest late samples, newest first: when each was noticed and how long it was late.
+    public func sampleGaps(limit: Int) -> [(ts: Int64, seconds: Double)] {
+        writeLock.lock()
+        defer { writeLock.unlock() }
+        var out: [(Int64, Double)] = []
+        try? writer.run("SELECT key, value FROM meta WHERE key GLOB 'sample_gap:*' ORDER BY key DESC LIMIT ?",
+                        [.integer(Int64(limit))]) { row in
+            if let ts = Int64(row.text(0).dropFirst(Database.gapKey.count)), let seconds = Double(row.text(1)) {
+                out.append((ts, seconds))
+            }
+        }
+        return out
+    }
+
     // MARK: Executable history coverage (🎯T50)
 
     private static let historyRootKey = "exe_history_root:"

@@ -186,6 +186,8 @@ public final class Daemon: @unchecked Sendable {
     private var origin: (raw: UInt64, date: Double)?
     private var foldCount = 0
     private var captureError: String?
+    /// Space to give back when the disk is full (`DiskReserve`).
+    let reserve: DiskReserve
     private var workloadIndexError: String?
     private var pendingHourlyAt: Int64?
     private var currentMinute: Int64?
@@ -279,6 +281,10 @@ public final class Daemon: @unchecked Sendable {
         let database = self.database
         let dbQueue = DispatchQueue(label: "com.marcelocantos.loadmon.db")
         self.dbQueue = dbQueue
+        let reserve = DiskReserve(directory: options.dataDirectory)
+        self.reserve = reserve
+        reserve.maintain(free: HostProbe.volume(options.home)?.freeBytes ?? 0)
+        let unsaved = UnsavedIncidents()
         let system = SystemProbe()
         self.system = system
         // Profiles (section 24): seeded once from the stored minutes, then learned live.
@@ -328,14 +334,43 @@ public final class Daemon: @unchecked Sendable {
             t3: t3,
             persistTimed: { incidents, events, timing, fold in
                 dbQueue.async {
-                    do {
-                        try database.saveIncidents(incidents, events: events, timing: timing, fold: fold)
-                    } catch {
-                        fputs("loadmon: incidents: \(error)\n", stderr)
+                    // What could not be committed stays queued, in order, and goes first with the
+                    // next step: "database or disk is full in COMMIT" lost the incident store's
+                    // record of the 17 Dec 2026 disk. A full disk gives back the reserve first.
+                    unsaved.add(incidents, events, timing, fold)
+                    unsaved.flush { rows, rowEvents, rowTiming, rowFold in
+                        while true {
+                            do {
+                                try database.saveIncidents(rows, events: rowEvents, timing: rowTiming, fold: rowFold)
+                                return true
+                            } catch {
+                                if DiskReserve.isFull(error), reserve.release() {
+                                    fputs("loadmon: disk full; released the reserve and retrying the incident store\n", stderr)
+                                    continue
+                                }
+                                fputs("loadmon: incidents: \(error)\n", stderr)
+                                return false
+                            }
+                        }
                     }
                 }
             }
         )
+        detector.diskAlarmFired = { tier, free in
+            let record = "{\"tier\":\(tier),\"free_bytes\":\(free),\"ts\":\(Int64(Date().timeIntervalSince1970))}"
+            dbQueue.async {
+                while true {
+                    do {
+                        try database.setMeta("disk_alarm", record)
+                        return
+                    } catch {
+                        if DiskReserve.isFull(error), reserve.release() { continue }
+                        fputs("loadmon: cannot record the disk alarm: \(error)\n", stderr)
+                        return
+                    }
+                }
+            }
+        }
         if let saved = database.meta("incident_timing") {
             do {
                 detector.restoreTiming(try JSONDecoder().decode(Detector.Timing.self, from: Data(saved.utf8)))
@@ -368,6 +403,7 @@ public final class Daemon: @unchecked Sendable {
             configError: configFile.error
         )
         volumeTotal = HostProbe.volume(options.home)?.totalBytes ?? 0
+        detector.setDiskCapacity(volumeTotal)
         let since = Int64(now - Defaults.graphSeconds)
         let recent = database.recentSamples(since: since)
         history = recent.map { sample in
@@ -837,6 +873,13 @@ public final class Daemon: @unchecked Sendable {
         let awakeNs = reading.mono > prior.mono ? reading.mono &- prior.mono : 0
         guard awakeNs >= 200_000_000 else { return }
         let seconds = Double(awakeNs) / 1e9
+        // A tick this late while awake is a starved sampler, not a sleep (the monotonic clock does
+        // not run asleep): leave a row, so a hole in `sys_5s` says why (item 2.3).
+        if seconds > 3 * tickSeconds {
+            let database = self.database
+            let at = Int64(now)
+            dbQueue.async { try? database.recordSampleGap(ts: at, seconds: seconds) }
+        }
         // The process reads run on their own thread, outside the ledger lock, and a tick waits
         // for them only so long (🎯T31). While they are blocked the system is still sampled.
         let listing = listProcesses(now: now, source: source)
@@ -875,7 +918,11 @@ public final class Daemon: @unchecked Sendable {
         }
         let memory = HostProbe.memory()
         let volume = readVolume(options.home)
-        if let volume { volumeTotal = volume.totalBytes }
+        if let volume {
+            volumeTotal = volume.totalBytes
+            detector.setDiskCapacity(volume.totalBytes)
+            reserve.maintain(free: volume.freeBytes)
+        }
         let carried = lastVolumeReading
         if let volume { lastVolumeReading = volume }
 
@@ -1114,6 +1161,19 @@ public final class Daemon: @unchecked Sendable {
         do {
             _ = try capture.append(payload)
         } catch {
+            // Out of space: give back the reserve and write again, so the samples of the hour the
+            // disk is full are not the ones missing.
+            if DiskReserve.isFull(error), reserve.release() {
+                fputs("loadmon: disk full; released the reserve and retrying the capture\n", stderr)
+                do {
+                    _ = try capture.append(payload)
+                    return
+                } catch {
+                    captureError = "capture append: \(error)"
+                    fputs("loadmon: \(captureError ?? "")\n", stderr)
+                    return
+                }
+            }
             captureError = "capture append: \(error)"
             fputs("loadmon: \(captureError ?? "")\n", stderr)
         }
@@ -1341,4 +1401,27 @@ public final class Daemon: @unchecked Sendable {
 func clamp(_ value: Double) -> Double {
     guard value.isFinite else { return 0 }
     return min(100, max(0, value))
+}
+
+
+/// Incident steps the store has not committed yet, oldest first, for `persistTimed`. Used only on
+/// the database queue.
+final class UnsavedIncidents: @unchecked Sendable {
+    typealias Step = (rows: [Incident], events: [IncidentEvent], timing: Detector.Timing?, fold: FoldPoint?)
+    private var steps: [Step] = []
+    /// Past this many steps the oldest are dropped: the store has been failing for hours.
+    static let limit = 256
+
+    func add(_ rows: [Incident], _ events: [IncidentEvent], _ timing: Detector.Timing?, _ fold: FoldPoint?) {
+        steps.append((rows, events, timing, fold))
+        if steps.count > Self.limit { steps.removeFirst(steps.count - Self.limit) }
+    }
+
+    /// Commits steps in order with `save`, stopping at the first that fails.
+    func flush(_ save: (_ rows: [Incident], _ events: [IncidentEvent], _ timing: Detector.Timing?, _ fold: FoldPoint?) -> Bool) {
+        while let first = steps.first {
+            guard save(first.rows, first.events, first.timing, first.fold) else { return }
+            steps.removeFirst()
+        }
+    }
 }

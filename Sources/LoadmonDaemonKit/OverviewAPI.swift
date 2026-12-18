@@ -118,6 +118,7 @@ extension DaemonAPI {
         let state = daemon.detector.pressure(at: now)
         out["state"] = state.diskReport
         out["probe"] = state.diskProbe.rawValue
+        out["basis"] = state.diskBasis?.rawValue ?? NSNull()
         out["reading_age_seconds"] = state.diskReadingAgeSeconds.map { $0 as Any } ?? NSNull()
         out["free_bytes"] = NSNumber(value: state.freeBytes)
         out["fill_bytes_per_hour"] = state.fillBytesPerHour.map { $0 as Any } ?? NSNull()
@@ -127,6 +128,9 @@ extension DaemonAPI {
         out["burst"] = ["fill_bytes_per_hour": state.burstFillBytesPerHour.map { $0 as Any } ?? NSNull(),
                         "hours_to_full": state.burstHoursToFull.map { $0 as Any } ?? NSNull(),
                         "fell_bytes": state.burstFellBytes,
+                        "window_seconds": state.burstSpanSeconds,
+                        "fall_bytes_per_hour": state.burstFallBytesPerHour.map { $0 as Any } ?? NSNull(),
+                        "confirmed": state.burstConfirmed,
                         "projection_seconds": state.burstSeconds] as [String: Any]
         out["projection"] = state.projection.rawValue
         if let accounting {

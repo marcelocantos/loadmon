@@ -112,6 +112,109 @@ level, or something it keeps for itself.
    from any sample on both sides changes no fold level, no hold and sends no
    hint.
 
+## What changed in the level, and what did not (18 Dec 2026)
+
+The owner's work-laptop feedback ([feedback/2026-12-18-work-laptop.md](feedback/2026-12-18-work-laptop.md))
+asked for the false criticals and the flaps to go, and for the one real
+exhaustion not to be silent. That moves the bar above for the **level**, on
+purpose and in the named places only. The **forecast** (`ReleasedForecast`:
+`fill_bytes_per_hour`, `hours_to_full`, the burst line, which line the level
+uses) is still 0.14.0's, exactly, and `DiskDifferentialTests` still holds it
+there.
+
+The class behind item 1 is *a level decided from one signal, without saying
+which and without persistence*. Every false critical on the laptop was the
+free-space floor crossed at 25 GiB with nothing filling; each flap was a
+reading either side of the line. The rule that closes it: **a level is the
+highest of its signals, it says whose it is, and a signal that is a threshold
+on a noisy reading carries its own hysteresis and its own confirmation.** All of
+it is replayed from the samples the detector already holds (`DiskFloor`,
+`DiskBurst` in `DiskLevel.swift`), so a published level and a fold's level agree
+and a restart loses nothing.
+
+- **`basis`** (`/v1/pressure` and `/v1/overview`, `disk.basis`): `time_to_full`
+  when the forecast sets the level (it wins a tie: a disk that is filling is the
+  news), `free_floor` when only a floor does, `null` when the level is `ok`.
+- **A floor has hysteresis.** It holds from the first sample under it until free
+  space has stayed `floor_margin_gib` (2, and at most a fifth of the floor) over
+  it for `floor_clear_seconds` (300) of sampled time. 24.2 → 25.0 GiB is one
+  critical, not a page and its retraction.
+- **A floor that suits the disk.** Unless the owner sets `disk_critical_gib` or
+  `disk_low_gib`, the floors are 3% and 10% of the volume's capacity, never above
+  25 and 60 GiB and never below 10 GiB: 13.8 and 46 GiB on a 460 GiB laptop. On a
+  2 TB Mac they are the 25 and 60 they always were.
+- **Time to full needs a real fall.** A forecast sets `critical` only once free
+  space has fallen by `critical_fall_gib` (10) or `critical_fall_share` (25%) of
+  what is free, whichever is less, over the last 15 minutes; short of that it
+  sets at most `low`. A finite download (10 GiB in 25 minutes, 15 Dec) is no
+  longer a page. **The cost, named:** a real fill of about 24 GiB an hour with 70
+  GiB free was `critical` at once under 0.14.0 and is `low` until it has fallen
+  10 GiB in 15 minutes or free space falls under the floor.
+- **A burst must hold.** The burst sets `critical` only after its condition held
+  at each of the last `disk_burst.min_samples` (12) samples; before that, at most
+  `low`. A real burst is `critical` a minute later than 0.14.0. The numbers it
+  reports are consistent: `burst.window_seconds` is the span `fell_bytes` was
+  taken over, `burst.fall_bytes_per_hour` the rate that implies, and
+  `burst.fill_bytes_per_hour` the line fitted through the same samples (they
+  differ when the readings are noisy; 11:45 on 18 Dec was 1.18 against 12.05
+  GB/h), and `burst.confirmed` says whether it has held.
+- **The folds' level drops from `critical` only after the lower level has held
+  `critical_downgrade_seconds` (600) of sampled time.** Hints and incidents follow
+  the folds; the published level follows the disk, as before.
+- **Thresholds are configuration:** `rules.disk.low_hours_to_full` (24) and
+  `critical_hours_to_full` (3).
+
+The class behind item 2 is *the monitor goes quiet exactly when the resource it
+monitors is exhausted*. The rule: **a fact about the monitored resource that
+cannot wait must be sent from memory before anything is written, and what must
+be written has space set aside for it.**
+
+- **The free-space alarm.** `rules.disk.alarm_free_gib` (10; 0 turns it off): one
+  hint when free space first falls under it, whatever the level, and one more at
+  each halving below (5, 2.5, 1.25, ...), sent from the sampler on the sample that
+  crossed. It is the existing `disk.level` kind with the id `alarm-<GiB>` (the
+  line crossed) where a level change has the level name; the argv is unchanged. A
+  tier re-arms once free space is a quarter above its line, and a restart replays
+  the tiers from the stored samples so it does not repeat them. The last alarm is
+  kept in `meta` (`disk_alarm`).
+- **The reserve.** A 16 MiB file of real blocks (`reserve.bin` in the data
+  directory) is deleted by the first write that fails for want of space (the
+  incident store, a capture append), which then retries; a failed incident step
+  stays queued, in order, and is written with the next. The reserve is made again
+  once the disk has 1 GiB free.
+- **disk_writer on an absolute rate.** On any non-`ok` disk, a workload that wrote
+  `disk_writer.free_share` (0.5) of the free space in the window, and at least
+  `min_gib`, is a writer whatever its share of all writes. A project's workloads
+  count together and the one that wrote most carries one finding (`workloads` and
+  `free_share` are in its numbers). Child workloads are grouped by project, not by
+  parent session: workload keys carry no parent, and a job created under a session
+  already shares its workload (`jobTag`).
+- **The sampler does not wait for a fold.** `Detector.record` takes only the
+  sampler's lock; the fold's lock is held while every rule is evaluated and the disk
+  tree's growth is read for the writer's linked directories. A tick more than three
+  intervals late while awake leaves a `sample_gap:<ts>` row in `meta` (listed under
+  `sample_gaps` in `/health`; not a table, so a rollback needs no schema step). While
+  fseventsd is dropping events the disk-tree workers' CPU share is divided by one
+  plus the drops in the last ten minutes, up to ten.
+
+Item 8 is two accounting bugs, not a class of level: a working directory of `/` or
+the home directory links nothing (`DiskLinks`), and one within two levels of a
+growing directory links it; a cumulative byte counter that decreases is a reset
+and one that rises faster than 1 TB/s is a wrapped read, both adding nothing
+(`Ledger.byteRise`). Stored rows on this Mac were checked: the largest
+`written_kb` in `proc_1m` is 7.5e7 (72 GiB in a minute), so none holds a wrapped
+value; readers sum these columns in SQL and are not guarded, so a row that already
+holds one (the laptop's Chrome helper of 17 Dec) still counts until it is
+corrected: `SELECT ts, proc_id, written_kb FROM proc_1m WHERE written_kb > 1<<40`.
+
+### The oracle with these changes
+
+`Reference014` and the generated differential tests hold the forecast to 0.14.0
+under `RuleConfig.released`, the setting at which every addition above is off: no
+floor margin or clear time, no downgrade delay, no burst confirmation, no fall
+requirement, no alarm, and the fixed 25 and 60 GiB floors. What the build adds is
+tested on its own in `DiskLevelTests`, with the owner's numbers.
+
 ## The oracle
 
 `Tests/LoadmonDaemonKitTests/Reference014.swift` is 0.14.0 copied out of the

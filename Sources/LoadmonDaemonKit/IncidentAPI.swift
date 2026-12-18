@@ -21,6 +21,7 @@ extension DaemonAPI {
                        "swap_allocated_bytes": daemon.snapshot().tick?.sample.swapAllocatedBytes
                            .map { NSNumber(value: $0) as Any } ?? NSNull()] as [String: Any],
             "disk": ["state": state.diskReport, "free_bytes": NSNumber(value: state.freeBytes),
+                     "floors": ["low_bytes": state.lowFloorBytes, "critical_bytes": state.criticalFloorBytes],
                      "probe": state.diskProbe.rawValue,
                      "reading_age_seconds": state.diskReadingAgeSeconds.map { $0 as Any } ?? NSNull(),
                      "basis": state.diskBasis?.rawValue ?? NSNull(),
@@ -30,6 +31,9 @@ extension DaemonAPI {
                      "burst": ["fill_bytes_per_hour": state.burstFillBytesPerHour.map { $0 as Any } ?? NSNull(),
                                "hours_to_full": state.burstHoursToFull.map { $0 as Any } ?? NSNull(),
                                "fell_bytes": state.burstFellBytes,
+                               "window_seconds": state.burstSpanSeconds,
+                               "fall_bytes_per_hour": state.burstFallBytesPerHour.map { $0 as Any } ?? NSNull(),
+                               "confirmed": state.burstConfirmed,
                                "projection_seconds": state.burstSeconds] as [String: Any],
                      "projection": state.projection.rawValue,
                      "projection_seconds": state.projectionSeconds] as [String: Any],

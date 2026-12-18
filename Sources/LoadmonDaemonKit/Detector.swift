@@ -16,7 +16,7 @@ public final class Detector: @unchecked Sendable {
 
     public let configFile: ConfigFile
     public let development: Bool
-    private let home: String
+    let home: String
     private let ncpu: Int
     private let ramBytes: UInt64
     let hints: SentinelEvents
@@ -68,8 +68,50 @@ public final class Detector: @unchecked Sendable {
     private let pollQueue = DispatchQueue(label: "com.marcelocantos.loadmon.t3poll", qos: .utility)
 
     private var book: IncidentBook
-    private var labelOffset = 0.0
-    private var samples: [SysPoint] = []
+    /// The sampler's own lock (item 2.3 of the 18 Dec 2026 feedback). `record` runs on the 5 s
+    /// sampler and takes only this, never `lock`: a fold holds `lock` while it evaluates every
+    /// rule and reads the disk tree for the growing directories, which took minutes under load,
+    /// and the sampler stood behind it. The rule: nothing the sampler calls waits on a fold.
+    private let sampleLock = NSLock()
+    private var _labelOffset = 0.0
+    private var _samples: [SysPoint] = []
+    private var _unfoldedSeconds: Double = 0
+    private var _diskReadAt: Double?
+    private var alarm = DiskAlarm()
+    private var _diskCapacity: UInt64 = 0
+    private var labelOffset: Double {
+        get { sampleLock.lock(); defer { sampleLock.unlock() }; return _labelOffset }
+    }
+    private var samples: [SysPoint] {
+        get { sampleLock.lock(); defer { sampleLock.unlock() }; return _samples }
+        set { sampleLock.lock(); defer { sampleLock.unlock() }; _samples = newValue }
+    }
+    private var unfoldedSeconds: Double {
+        get { sampleLock.lock(); defer { sampleLock.unlock() }; return _unfoldedSeconds }
+        set { sampleLock.lock(); defer { sampleLock.unlock() }; _unfoldedSeconds = newValue }
+    }
+    private var diskReadAt: Double? {
+        get { sampleLock.lock(); defer { sampleLock.unlock() }; return _diskReadAt }
+        set { sampleLock.lock(); defer { sampleLock.unlock() }; _diskReadAt = newValue }
+    }
+    private var diskCapacity: UInt64 {
+        get { sampleLock.lock(); defer { sampleLock.unlock() }; return _diskCapacity }
+    }
+
+    /// Holds the detector's lock for the length of `body`, as a fold that evaluates every rule
+    /// does. Tests use it to show the sampler does not wait.
+    func holdLockForTesting(seconds: Double, _ body: () -> Void) {
+        lock.lock()
+        defer { lock.unlock() }
+        body()
+    }
+
+    /// The volume's capacity, from the sampler's reading: the floors scale to it.
+    public func setDiskCapacity(_ bytes: UInt64) {
+        sampleLock.lock()
+        _diskCapacity = bytes
+        sampleLock.unlock()
+    }
     private var folds: [FoldPoint] = []
     private var resumed = false
     private var levelSince: Double?
@@ -86,7 +128,6 @@ public final class Detector: @unchecked Sendable {
     private var coveredNow: Double = 0
     // Awake time already sampled in the still-open minute. A late reading can
     // finish a driver or disk history window before that minute closes.
-    private var unfoldedSeconds: Double = 0
     /// When a driver became idle or gone, on `coveredNow`.
     private var idleCovered: [String: Double] = [:]
     private var goneCovered: [String: Double] = [:]
@@ -104,9 +145,9 @@ public final class Detector: @unchecked Sendable {
     /// How long a burst has looked critical, and why the held level was raised (🎯T94).
     private var burstSustain: DiskClear?
     private var diskBasis: SystemState.DiskBasis?
+    private var diskLower: DiskClear?
     /// When the disk probe last answered. The samples forget a reading after two hours; the
     /// probe's age must not.
-    private var diskReadAt: Double?
     /// Called, outside the lock, when the disk level rises to `low` or `critical`: the daemon
     /// starts a fresh census then, so the facts behind the alert are current (🎯T11).
     private var diskWorse: (@Sendable (SystemState.Disk) -> Void)?
@@ -212,6 +253,14 @@ public final class Detector: @unchecked Sendable {
         defer { lock.unlock() }
         samples = points
         diskReadAt = lastRead ?? points.last { $0.diskMeasured }?.ts
+        // The alarm's tier is worked out again from the history, so a restart in the middle of a
+        // fall does not repeat the hints already sent.
+        sampleLock.lock()
+        alarm = DiskAlarm()
+        for point in points where point.diskMeasured {
+            _ = alarm.advance(free: Double(point.diskFreeBytes), floorGiB: config.rules.diskAlarmFreeGiB)
+        }
+        sampleLock.unlock()
         // Only folds that fell while the sampler was running: one closed for a moment nobody
         // was watching changes nothing.
         let fold = Double(config.foldSeconds)
@@ -230,16 +279,20 @@ public final class Detector: @unchecked Sendable {
 
     /// One fold's disk verdict from the history alone. Call with `lock` held.
     private func foldDisk(at minute: Double, rules: RuleConfig, dev: DevConfig) {
-        let state = Rules.systemState(RuleInput(now: minute, samples: samples, folds: [], kinds: [:], drivers: [:],
-                                                ncpu: ncpu, ramBytes: ramBytes, tickSeconds: tickSeconds,
-                                                rules: rules, dev: dev,
-                                                previousDisk: diskLevel, diskClear: diskClear, diskReadAt: diskReadAt,
-                                                burstSustain: burstSustain, previousBasis: diskBasis))
+        var input = RuleInput(now: minute, samples: samples, folds: [], kinds: [:], drivers: [:],
+                              ncpu: ncpu, ramBytes: ramBytes, tickSeconds: tickSeconds,
+                              rules: rules, dev: dev,
+                              previousDisk: diskLevel, diskClear: diskClear, diskReadAt: diskReadAt,
+                              burstSustain: burstSustain, previousBasis: diskBasis)
+        input.diskLower = diskLower
+        input.diskCapacity = diskCapacity
+        let state = Rules.systemState(input)
         guard state.diskWatched else { return }
         diskLevel = state.disk
         diskClear = state.diskClear
         burstSustain = state.burstSustain
         diskBasis = state.diskBasis
+        diskLower = state.diskLower
     }
 
     /// The history is what 0.14.0 kept, by the clock: every sample older than the longest
@@ -253,18 +306,33 @@ public final class Detector: @unchecked Sendable {
                              swapBytes: sample.swapBytes, diskFreeBytes: sample.diskFreeBytes,
                              diskMeasured: sample.diskMeasured)
         let keep = configFile.config.rules.longestWindow + 2 * Double(configFile.config.foldSeconds)
-        lock.lock()
-        labelOffset = Double(sample.ts) - point.ts
-        if let awake, let prior = samples.last { point.awakeAt = prior.activeTime + awake }
-        samples.append(point)
-        unfoldedSeconds += awake ?? 0
-        if point.diskMeasured { diskReadAt = point.ts }
+        let rules = configFile.config.rules
+        sampleLock.lock()
+        _labelOffset = Double(sample.ts) - point.ts
+        if let awake, let prior = _samples.last { point.awakeAt = prior.activeTime + awake }
+        _samples.append(point)
+        _unfoldedSeconds += awake ?? 0
+        if point.diskMeasured { _diskReadAt = point.ts }
         let horizon = point.ts - keep
-        if let first = samples.first, first.ts < horizon {
-            samples.removeFirst(samples.prefix { $0.ts < horizon }.count)
+        if let first = _samples.first, first.ts < horizon {
+            _samples.removeFirst(_samples.prefix { $0.ts < horizon }.count)
         }
-        lock.unlock()
+        // Free space under the alarm floor hints at once, on the sample, whatever the level.
+        let tiers = point.diskMeasured ? alarm.advance(free: Double(point.diskFreeBytes), floorGiB: rules.diskAlarmFreeGiB) : []
+        sampleLock.unlock()
+        guard !tiers.isEmpty else { return }
+        let free = point.diskFreeBytes
+        for tier in tiers {
+            fputs("loadmon: disk alarm: \(Format.bytes(free)) free, under \(Format.bytes(UInt64(DiskAlarm.threshold(tier: tier, floorGiB: rules.diskAlarmFreeGiB))))\n", stderr)
+        }
+        let hints = tiers.map { DiskAlarm.hint(tier: $0, floorGiB: rules.diskAlarmFreeGiB) }
+        self.hints.send(hints, senPath: configFile.config.senPath)
+        diskAlarmFired?(tiers.last ?? 0, free)
     }
+
+    /// Called, outside every lock, when the alarm fires: the deepest tier and the free bytes. The
+    /// daemon records it and releases the reserve (`DiskReserve`) so the record can be written.
+    public var diskAlarmFired: (@Sendable (Int, UInt64) -> Void)?
 
     /// The memory rule, on this sample. Opens or refreshes one incident within the sample that
     /// crossed, and reads the offender's arguments once while that pid is in the sample.
@@ -432,6 +500,8 @@ public final class Detector: @unchecked Sendable {
                               profiles: views, profileConfig: config.profiles,
                               previousDisk: diskLevel, diskClear: diskClear, diskReadAt: diskReadAt,
                               burstSustain: burstSustain, previousBasis: diskBasis, clock: end)
+        input.diskLower = diskLower
+        input.diskCapacity = diskCapacity
         input.counterInterval = (cpu, freeDrop)
         return Rules.evaluate(input).findings
     }
@@ -496,7 +566,9 @@ public final class Detector: @unchecked Sendable {
         let freeze = settleRemaining > 0
         settleRemaining = max(0, settleRemaining - sampled)
         coveredNow += sampled
-        unfoldedSeconds = max(0, unfoldedSeconds - sampled)
+        sampleLock.lock()
+        _unfoldedSeconds = max(0, _unfoldedSeconds - sampled)
+        sampleLock.unlock()
         var point = FoldPoint(ts: coveredNow, seconds: sampled, systemCPUNs: systemCPUNs,
                               workloads: batch.detection, unobserved: batch.unobserved)
         point.resumed = resumed
@@ -575,12 +647,14 @@ public final class Detector: @unchecked Sendable {
         let locationAlerts = self.locationAlerts()
         let alerts = (pc.enabled ? profiles.alerts.values.sorted { $0.project < $1.project } : []) + locationAlerts
 
-        let input = RuleInput(now: now, samples: samples, folds: folds, kinds: batch.liveKinds, drivers: drivers,
+        var input = RuleInput(now: now, samples: samples, folds: folds, kinds: batch.liveKinds, drivers: drivers,
                               ncpu: ncpu, ramBytes: ramBytes, tickSeconds: tickSeconds, rules: config.rules,
                               scope: config.scope, dev: config.dev, levelSince: levelSince,
                               profiles: views, profileConfig: pc, alerts: alerts,
                               previousDisk: diskLevel, diskClear: diskClear, diskReadAt: diskReadAt,
                               burstSustain: burstSustain, previousBasis: diskBasis, clock: coveredNow)
+        input.diskLower = diskLower
+        input.diskCapacity = diskCapacity
         var evaluation = Rules.evaluate(input)
         if !batch.pendingCounters.isEmpty {
             evaluation.findings.removeAll { batch.pendingCounters.contains($0.pair) }
@@ -635,6 +709,7 @@ public final class Detector: @unchecked Sendable {
             diskClear = evaluation.system.diskClear
             burstSustain = evaluation.system.burstSustain
             diskBasis = evaluation.system.diskBasis
+            diskLower = evaluation.system.diskLower
         }
         system = evaluation.system
         if evaluation.system.level == .ok {
@@ -891,9 +966,10 @@ public final class Detector: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard let last = samples.last else { return system }
-        let input = RuleInput(now: last.ts, samples: samples, folds: [], kinds: [:], drivers: [:], ncpu: ncpu,
+        var input = RuleInput(now: last.ts, samples: samples, folds: [], kinds: [:], drivers: [:], ncpu: ncpu,
                               ramBytes: ramBytes, tickSeconds: tickSeconds, rules: config.rules, dev: config.dev,
                               asked: now - labelOffset, diskReadAt: diskReadAt, burstSustain: burstSustain)
+        input.diskCapacity = diskCapacity
         return Rules.systemState(input)
     }
 

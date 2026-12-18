@@ -1182,10 +1182,12 @@ updates them each tick.
 ```json
 {"level": "busy", "cpu": {"state": "busy", "percent": 91.0},
  "memory": {"state": "ok", "percent": 64.2, "pressure": 1, "swap_bytes": 35548000000},
- "disk": {"state": "ok", "probe": "fresh", "reading_age_seconds": 4.0, "basis": null,
+ "disk": {"state": "ok", "basis": null, "probe": "fresh", "reading_age_seconds": 4.0,
+          "floors": {"low_bytes": 60000000000, "critical_bytes": 25000000000},
           "free_bytes": 312000000000, "hours_to_full": null,
           "fill_bytes_per_hour": -2100000000, "projection_seconds": 3600,
           "burst": {"fill_bytes_per_hour": 0, "hours_to_full": null, "fell_bytes": 0,
+                    "window_seconds": 0, "fall_bytes_per_hour": null, "confirmed": true,
                     "projection_seconds": 300},
           "projection": "hour"},
  "advice": "Defer heavy work if you can: CPU has been above 85% for 5 minutes."}
@@ -1204,6 +1206,15 @@ over the burst window, with `fell_bytes`, how far free space fell in it;
 `basis` is `time_to_full` or `free_floor` when the level is `low` or `critical`,
 and null when it is `ok`, so a reader can tell filling fast from nearly full.
 A caller projecting for itself should take the sooner of the two.
+
+`basis` says which signal set a level that is not `ok`: `time_to_full` (the
+forecast; it wins a tie) or `free_floor` (only a floor did). `floors` are the
+bytes in force, scaled to the volume unless the owner set them. `burst.window_seconds`
+is the span `fell_bytes` was taken over, `fall_bytes_per_hour` the rate that implies
+(the fitted `fill_bytes_per_hour` differs when readings are noisy), and `confirmed`
+whether the burst has held for `rules.disk_burst.min_samples` samples, which it must
+before it can set `critical`. See [disk-forecast.md](disk-forecast.md) for the level's
+hysteresis, the alarm and the reserve.
 
 `probe` says whether the volume probe is answering: `fresh`, `stale` once it
 has not answered for 2 minutes of real time (`reading_age_seconds` says
@@ -1987,15 +1998,18 @@ good configuration and is reported on `/health` as `config=bad`.
     "cpu_busy_seconds": 300,
     "disk_low_gib": 60,
     "disk_critical_gib": 25,
-    "disk": {"low_hours_to_full": 24, "critical_hours_to_full": 3, "downgrade_after_seconds": 1800},
-    "disk_burst": {"seconds": 300, "min_gib": 30, "sustain_seconds": 0, "projected_min_gib": 0},
+    "disk": {"low_hours_to_full": 24, "critical_hours_to_full": 3, "downgrade_after_seconds": 1800,
+             "alarm_free_gib": 10, "floor_margin_gib": 2, "floor_clear_seconds": 300,
+             "critical_downgrade_seconds": 600, "critical_fall_gib": 10, "critical_fall_share": 0.25,
+             "critical_share": 0.03, "low_share": 0.10, "floor_min_gib": 10},
+    "disk_burst": {"seconds": 300, "min_gib": 30, "min_samples": 12, "sustain_seconds": 0, "projected_min_gib": 0},
     "orphan": {"idle_seconds": 600, "min_cores": 0.25, "min_gib": 2, "floor_cores": 0.25, "floor_gib": 2, "persist_seconds": 0},
     "cpu_contention": {"share": 0.5},
     "cpu_runaway": {"cores": 2, "seconds": 7200},
     "mem_pressure": {"min_ram_share": 0.10, "clear_after_seconds": 1800},
     "mem_growth": {"rise_gib": 8, "seconds": 1800, "min_gib": 16},
     "memory": {"ram_share": 0.5, "swap_growth_gib": 4},
-    "disk_writer": {"share": 0.5, "min_gib": 1, "written_gib": 20, "free_drop_gib": 10, "seconds": 3600},
+    "disk_writer": {"share": 0.5, "min_gib": 1, "written_gib": 20, "free_drop_gib": 10, "free_share": 0.5, "seconds": 3600},
     "unattributed_seconds": 900
   },
   "profiles": {

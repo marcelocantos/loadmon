@@ -539,6 +539,7 @@ public final class DiskTreeKeeper: @unchecked Sendable {
             // instead would be a census each time.
             stats.rootDrops += drops
             stats.kernelDrops += kernelDrops
+            dropStamps.append(now)
             repairFrom = min(repairFrom ?? dropFrom, dropFrom)
             if repairSince == nil { repairSince = now }
             if now - lastDropLog >= DiskTreeKeeper.dropLogSeconds {
@@ -678,6 +679,24 @@ public final class DiskTreeKeeper: @unchecked Sendable {
         return rest > 0 ? rest : 0
     }
 
+    /// How much slower the workers go while fseventsd is dropping events (18 Dec 2026 feedback,
+    /// item 2.3). A drop means the machine is writing faster than the stream can be read, and the
+    /// walker is the thing that was competing for it: each drop in the last `dropBackoffSeconds`
+    /// divides its CPU share a step further, up to `maxDropBackoff` times.
+    public static let dropBackoffSeconds = 600.0
+    public static let maxDropBackoff = 10.0
+
+    static func backoff(drops: Int) -> Double { min(maxDropBackoff, 1 + Double(max(0, drops))) }
+
+    private var dropStamps: [Double] = []
+
+    private func currentBackoff(now: Double) -> Double {
+        lock.lock()
+        defer { lock.unlock() }
+        dropStamps.removeAll { now - $0 > DiskTreeKeeper.dropBackoffSeconds }
+        return Self.backoff(drops: dropStamps.count)
+    }
+
     private func work(walks: Bool) {
         _ = setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, IOPOL_THROTTLE)
         while true {
@@ -700,7 +719,7 @@ public final class DiskTreeKeeper: @unchecked Sendable {
             // pass and the sleep together take c / workerCoreShare seconds.
             let cpu = Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) &- cpuBefore) / 1e9
             let wall = ProcessInfo.processInfo.systemUptime - wallBefore
-            let rest = Self.pause(afterCPU: cpu, wall: wall)
+            let rest = Self.pause(afterCPU: cpu, wall: wall, share: Self.workerCoreShare / currentBackoff(now: now))
             if rest > 0 { Thread.sleep(forTimeInterval: rest) }
         }
     }

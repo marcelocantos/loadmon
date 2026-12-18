@@ -51,6 +51,20 @@ if CommandLine.arguments.contains("--help") || CommandLine.arguments.contains("-
         hour, minute rows for eight days, hourly rows after that.
         /v1/directories/problems is the disk-use census of the Data volume.
         Before heavy work, check GET /v1/pressure (level ok, busy or critical).
+        The disk level (disk.state ok, low, critical) is the highest of its signals, and
+        disk.basis says whose: time_to_full (the forecast) or free_floor (a free-space
+        floor); null when ok. Defaults, all under config.json rules.disk: floors scale to
+        the volume (critical 3% of capacity, low 10%, never above 25 and 60 GiB nor below
+        10 GiB) unless rules.disk_critical_gib / disk_low_gib are set; a floor clears only
+        after free space stays 2 GiB above it for 300 s (floor_margin_gib,
+        floor_clear_seconds); low_hours_to_full 24, critical_hours_to_full 3; time to
+        full sets critical only after free space fell 10 GiB or 25% of free in 15 min
+        (critical_fall_gib, critical_fall_share); a burst needs 12 consecutive samples
+        (rules.disk_burst.min_samples); the folds' level, which drives hints, drops from
+        critical only after 600 s (critical_downgrade_seconds). alarm_free_gib (10) sends a
+        disk.level hint with id alarm-<GiB> when free space first falls under it and at
+        each halving below, whatever the level. disk_writer.free_share (0.5) names a
+        workload, or one project's workloads together, that wrote half the free space.
         /v1/culprits names what is straining the machine and ranks the workloads
         behind it. `at=<unix>` is the nearest sample in the last hour instead of the window.
         /v1/subtrees lists the heavy process subtrees over a window of at most an

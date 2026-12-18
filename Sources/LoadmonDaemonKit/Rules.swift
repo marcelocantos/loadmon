@@ -188,6 +188,11 @@ public struct RuleInput: Sendable {
     /// only once it has been set (🎯T76).
     public var previousDisk: SystemState.Disk?
     public var diskClear: DiskClear?
+    /// How long the forecast has put the level below `previousDisk`, in sampled seconds, while
+    /// that is `critical`: a drop from `critical` waits for `diskDowngradeSeconds`.
+    public var diskLower: DiskClear?
+    /// The volume's capacity in bytes, 0 when unknown: the floors scale to it.
+    public var diskCapacity: UInt64 = 0
     /// When a reader asked, if later than `now`. Everything is judged at `now`, as 0.14.0
     /// judged it; this is only how old the disk probe's last answer is to that reader.
     public var asked: Double?
@@ -296,6 +301,19 @@ public struct SystemState: Equatable, Sendable {
     var diskWatched = true
     /// The forecast's clear time after this evaluation, for the next one's hold.
     var diskClear: DiskClear?
+    /// How long a lower level has held against a `critical` one, after this evaluation.
+    var diskLower: DiskClear?
+    /// The floors in force, scaled to the volume's capacity unless the owner set them.
+    public var lowFloorBytes: Double = 0
+    public var criticalFloorBytes: Double = 0
+    /// Whether the burst has held at each of the last `diskBurstMinSamples` samples. Only a
+    /// confirmed burst can set `critical`.
+    public var burstConfirmed = true
+    /// The seconds the burst's `fell_bytes` was taken over (first to last sample in its window),
+    /// and the rate that implies. `burst.fill_bytes_per_hour` is the line fitted through the same
+    /// samples; the two differ when the readings are noisy and the level used the fitted one.
+    public var burstSpanSeconds: Double = 0
+    public var burstFallBytesPerHour: Double?
 
     public enum DiskProbe: String, Sendable { case fresh, stale, none }
 
@@ -862,9 +880,42 @@ public enum Rules {
                     && shareTotal != nil && Double(wrote) >= r.diskWriterShare * Double(shareTotal ?? 0)
                     && Double(wrote) >= r.diskWriterMinGiB * gib
                 let volumeFires = Double(wrote) >= r.diskWriterWrittenGiB * gib && freeDrop >= r.diskWriterFreeDropGiB * gib
-                if (shareFires || volumeFires) && wrote > 0 {
+                // An absolute rate against what is left, whatever the share (item 2.2 of the 18 Dec
+                // 2026 feedback): 24 GiB written in the hour onto a disk with 2 GiB free is a
+                // writer, though kernel and sibling writes made its share 0.17. A project's
+                // workloads count together, so a job split into short-lived workloads is one
+                // writer; the one that wrote most carries the finding.
+                var groupWrote = wrote
+                var groupSize = 1
+                var carries = true
+                let lowDisk = system.diskMeasured && system.disk != .ok && system.freeBytes > 0
+                if r.diskWriterFreeShare > 0, lowDisk {
+                    var members: [String] = [key]
+                    if let listed = input.profiles[key]?.members, !listed.isEmpty { members = listed }
+                    if members.count > 1, let total = combined(members, writerFolds, r.diskWriterSeconds, \.writtenBytes).value {
+                        groupWrote = max(wrote, total)
+                        groupSize = members.count
+                        var leader: (key: String, bytes: UInt64)?
+                        for member in members {
+                            guard let memberWrote = sum(member, writerFolds, r.diskWriterSeconds, \.writtenBytes).value else { continue }
+                            if let best = leader, best.bytes > memberWrote || (best.bytes == memberWrote && best.key < member) { continue }
+                            leader = (member, memberWrote)
+                        }
+                        carries = leader?.key == key
+                    }
+                }
+                let freeLimit = r.diskWriterFreeShare * Double(system.freeBytes)
+                let freeFires = r.diskWriterFreeShare > 0 && lowDisk && Double(groupWrote) >= freeLimit
+                    && Double(groupWrote) >= r.diskWriterMinGiB * gib
+                if freeFires, !carries, !shareFires, !volumeFires {
+                    // Another workload of the project carries this writer's finding.
+                    holds.insert(PairKey(workload: key, rule: .diskWriter))
+                } else if (shareFires || volumeFires || freeFires) && wrote > 0 {
+                    let wrote = (freeFires && !shareFires && !volumeFires) ? groupWrote : wrote
                     let fill = system.hoursToFull.map { _ in freeDrop / (r.diskWriterSeconds / 3600) }
-                    var text = "This workload wrote \(Format.bytes(wrote)) in the last \(Format.duration(r.diskWriterSeconds)); the disk has \(Format.bytes(system.freeBytes)) free"
+                    let freeShare: Double = system.freeBytes > 0 ? Double(wrote) / Double(system.freeBytes) : 0
+                    let subject = groupSize > 1 && wrote == groupWrote ? "This workload's project wrote" : "This workload wrote"
+                    var text = "\(subject) \(Format.bytes(wrote)) in the last \(Format.duration(r.diskWriterSeconds)); the disk has \(Format.bytes(system.freeBytes)) free"
                     if let fill, fill > 0 { text += " and is filling at \(Format.bytes(UInt64(fill))) per hour" }
                     emit(Finding(
                         workload: key, rule: .diskWriter, severity: system.disk == .critical ? .critical : .warn,
@@ -872,7 +923,8 @@ public enum Rules {
                             window: r.diskWriterSeconds,
                             finding: text + ".",
                             numbers: ["written_bytes": Double(wrote), "free_bytes": Double(system.freeBytes),
-                                      "share": (shareTotal ?? 0) > 0 ? Double(wrote) / Double(shareTotal ?? 1) : 0]
+                                      "share": (shareTotal ?? 0) > 0 ? Double(wrote) / Double(shareTotal ?? 1) : 0,
+                                      "free_share": freeShare, "workloads": Double(groupSize)]
                         )
                     ))
                 } else if shareTotal != nil || wrote == 0 {
@@ -1021,18 +1073,31 @@ public enum Rules {
         state.projectionSeconds = r.diskProjectionSeconds
         state.burstSeconds = r.diskBurstSeconds
         let hours = state.levelHoursToFull
+        let floors = r.floors(capacity: input.diskCapacity)
+        state.lowFloorBytes = floors.low
+        state.criticalFloorBytes = floors.critical
+        state.burstSpanSeconds = DiskBurst.span(held, at: at, rules: r)
+        if state.burstSpanSeconds > 0 { state.burstFallBytesPerHour = state.burstFellBytes / state.burstSpanSeconds * 3600 }
         if state.diskMeasured {
-            let floorCritical = free == 0 || free < r.diskCriticalGiB * gib
-            let floorLow = free < r.diskLowGiB * gib
-            let hoursCritical = hours.map { $0 < r.diskCriticalHoursToFull } ?? false
-            let hoursLow = hours.map { $0 < r.diskLowHoursToFull } ?? false
-            if floorCritical || hoursCritical {
-                state.disk = .critical
-                state.diskBasis = floorCritical ? .freeFloor : .timeToFull
-            } else if floorLow || hoursLow {
-                state.disk = .low
-                state.diskBasis = floorLow ? .freeFloor : .timeToFull
+            // Each signal gives a level; the disk's is the highest, and the basis says whose.
+            var criticalHours = hours
+            if state.projection == .burst, let fast = state.burstHoursToFull, fast < r.diskCriticalHoursToFull {
+                state.burstConfirmed = DiskBurst.confirmed(held, rules: r)
+                // A burst that has not held is not evidence of a fill: it sets at most `low`.
+                if !state.burstConfirmed { criticalHours = state.hoursToFull }
             }
+            // A forecast that has not seen free space really fall sets at most `low`.
+            let fell = ReleasedForecast.freeFall(held, since: at - max(r.diskBurstSeconds, r.diskFastSustainSeconds))
+            let realFall = fell >= min(r.diskCriticalFallGiB * gib, r.diskCriticalFallShare * free)
+            let timeCritical = (criticalHours.map { $0 < r.diskCriticalHoursToFull } ?? false) && realFall
+            let timeLevel: SystemState.Disk = timeCritical ? .critical
+                : (hours.map { $0 < r.diskLowHoursToFull } ?? false) || (criticalHours.map { $0 < r.diskCriticalHoursToFull } ?? false)
+                ? .low : .ok
+            let floorLevel: SystemState.Disk = free == 0 || DiskFloor.holds(held, below: floors.critical, rules: r) ? .critical
+                : DiskFloor.holds(held, below: floors.low, rules: r) ? .low : .ok
+            func rank(_ level: SystemState.Disk) -> Int { level == .critical ? 2 : level == .low ? 1 : 0 }
+            state.disk = rank(floorLevel) > rank(timeLevel) ? floorLevel : timeLevel
+            state.diskBasis = state.disk == .ok ? nil : (timeLevel == state.disk ? .timeToFull : .freeFloor)
         }
         state.diskUnheld = state.disk
         // The hold is the folds' own: it keeps a level from flapping in hints and incidents, and
@@ -1053,8 +1118,29 @@ public enum Rules {
         } else {
             state.diskClear = input.diskClear
         }
-        // Hysteresis: a level drops only after it has held lower for `downgrade_after_seconds`
-        // (`diskClearSeconds`), counted in seconds the sampler was watching (🎯T94, the folds' hold).
+        // A `critical` level that drops waits for the lower level to have held for
+        // `diskDowngradeSeconds` of sampled time: a finite download projects a full disk for a
+        // few minutes (15 Dec 2026), and the page that followed was gone before anyone read it.
+        // The published level has no previous level, so it follows the disk.
+        if state.diskMeasured, input.previousDisk == .critical, state.disk != .critical {
+            if let before, now - before.ts <= r.diskGapSeconds {
+                if let lower = input.diskLower {
+                    let watched = DurationClock.watched(samples: input.samples, now: now, since: lower.at, gap: r.diskGapSeconds)
+                    state.diskLower = DiskClear(seconds: lower.seconds + watched.seconds, at: watched.through)
+                } else {
+                    state.diskLower = DiskClear(seconds: 0, at: before.ts)
+                }
+            } else {
+                state.diskLower = input.diskLower
+            }
+            if (state.diskLower?.seconds ?? 0) < r.diskDowngradeSeconds {
+                state.disk = .critical
+                if state.diskBasis == nil || state.diskUnheld != .critical { state.diskBasis = input.previousBasis ?? state.diskBasis }
+            }
+        }
+        // Hysteresis: a level drops from `ok` only after it has held lower for
+        // `downgrade_after_seconds` (`diskClearSeconds`), counted in seconds the sampler was
+        // watching (🎯T94, the folds' hold).
         if state.diskMeasured, state.disk == .ok, let previous = input.previousDisk, previous != .ok,
            (state.diskClear?.seconds ?? 0) < r.diskClearSeconds {
             state.disk = .low
@@ -1068,6 +1154,7 @@ public enum Rules {
             state.disk = input.previousDisk ?? state.disk
             state.diskBasis = input.previousBasis ?? state.diskBasis
             state.diskClear = input.diskClear
+            state.diskLower = input.diskLower
         }
         switch input.dev.forceDiskState {
         // "ok" pins the level, so a journey's starting point does not follow the host's own disk.

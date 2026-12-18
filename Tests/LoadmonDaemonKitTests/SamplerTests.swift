@@ -15,7 +15,7 @@ final class SamplerFixture {
     private var stopped = false
 
     init(config: String = """
-        {"scope":{"only":["owner:sampler-test"]},"locations":{"enabled":false},"profiles":{"enabled":false}}
+        {"scope":{"only":["owner:sampler-test"]},"locations":{"enabled":false},"profiles":{"enabled":false},"rules":{"disk":{"floor_margin_gib":0,"floor_clear_seconds":0,"critical_downgrade_seconds":0,"alarm_free_gib":0,"critical_fall_gib":0},"disk_burst":{"min_samples":0}}}
         """) throws {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         do {

@@ -42,6 +42,50 @@ public struct RuleConfig: Equatable, Sendable {
     /// not flap the census request and Sentinel's hint. It is never a published level.
     public var diskClearSeconds: Double = 1800
     public var diskCriticalHoursToFull: Double = 3
+    /// The floors are the owner's when set (`disk_low_gib`, `disk_critical_gib`, or
+    /// `rules.disk.low_gib`, `critical_gib`). Left alone they scale to the volume's capacity, so a
+    /// 460 GiB disk is not critical for hours at 25 GiB free (work laptop, 18 Dec 2026): never
+    /// above the figures above, and never below `diskFloorMinGiB`. Capacity unknown (0) means the
+    /// figures above.
+    public var diskLowExplicit = false
+    public var diskCriticalExplicit = false
+    public var diskLowShare: Double = 0.10
+    public var diskCriticalShare: Double = 0.03
+    public var diskFloorMinGiB: Double = 10
+    /// A floor's level clears only once free space has stayed `diskFloorMarginGiB` (at most a fifth
+    /// of the floor) above it for `diskFloorClearSeconds` of sampled time. Zero for both is the
+    /// 0.14.0 floor: the level follows the disk at once.
+    public var diskFloorMarginGiB: Double = 2
+    public var diskFloorClearSeconds: Double = 300
+    /// The folds' level (hints, incidents) drops from `critical` only after the lower level has
+    /// held this long, in sampled seconds. The published level follows the disk (🎯T76).
+    public var diskDowngradeSeconds: Double = 600
+    /// A burst sets `critical` only after its condition has held at each of this many consecutive
+    /// samples; short of that it sets at most `low`. Zero is 0.14.0: one sample is enough.
+    public var diskBurstMinSamples = 12
+    /// A forecast sets `critical` only once free space has really fallen: by this many GiB, or this
+    /// share of the free space if that is less, over the last 15 minutes. A finite download that
+    /// the forecast extrapolates to a full disk (10 GiB in 25 minutes, 15 Dec 2026) sets at most
+    /// `low`. Zero is 0.14.0: the forecast alone.
+    public var diskCriticalFallGiB: Double = 10
+    public var diskCriticalFallShare: Double = 0.25
+    /// A hint whenever free space is under this, whatever the level, and again at each halving
+    /// below it. Zero turns it off.
+    public var diskAlarmFreeGiB: Double = 10
+    /// A workload that wrote at least this share of the free space in `diskWriterSeconds` is a
+    /// writer on a low disk, whatever its share of all writes. Zero turns it off.
+    public var diskWriterFreeShare: Double = 0.5
+
+    /// The floors in bytes for a volume of `capacity` bytes.
+    public func floors(capacity: UInt64) -> (low: Double, critical: Double) {
+        let gib = Double(1 << 30)
+        func scaled(_ explicit: Bool, _ configured: Double, _ share: Double) -> Double {
+            guard !explicit, capacity > 0 else { return configured * gib }
+            return min(configured * gib, max(diskFloorMinGiB * gib, share * Double(capacity)))
+        }
+        let critical = scaled(diskCriticalExplicit, diskCriticalGiB, diskCriticalShare)
+        return (max(critical, scaled(diskLowExplicit, diskLowGiB, diskLowShare)), critical)
+    }
     /// The burst projection's window, and how far free space must fall in it to count (🎯T11).
     public var diskBurstSeconds: Double = 300
     public var diskBurstMinGiB: Double = 30
@@ -232,6 +276,26 @@ public struct DaemonConfig: Equatable, Sendable {
             try rules.number("cpu_busy_seconds", &r.cpuBusySeconds)
             try rules.number("disk_low_gib", &r.diskLowGiB)
             try rules.number("disk_critical_gib", &r.diskCriticalGiB)
+            if rules.has("disk_low_gib") { r.diskLowExplicit = true }
+            if rules.has("disk_critical_gib") { r.diskCriticalExplicit = true }
+            if let o = try rules.object("disk") {
+                try o.number("low_gib", &r.diskLowGiB)
+                try o.number("critical_gib", &r.diskCriticalGiB)
+                if o.has("low_gib") { r.diskLowExplicit = true }
+                if o.has("critical_gib") { r.diskCriticalExplicit = true }
+                try o.number("low_hours_to_full", &r.diskLowHoursToFull)
+                try o.number("critical_hours_to_full", &r.diskCriticalHoursToFull)
+                try o.number("alarm_free_gib", &r.diskAlarmFreeGiB)
+                try o.number("floor_margin_gib", &r.diskFloorMarginGiB)
+                try o.number("floor_clear_seconds", &r.diskFloorClearSeconds)
+                try o.number("critical_downgrade_seconds", &r.diskDowngradeSeconds)
+                try o.number("critical_fall_gib", &r.diskCriticalFallGiB)
+                try o.number("critical_fall_share", &r.diskCriticalFallShare)
+                try o.number("critical_share", &r.diskCriticalShare)
+                try o.number("low_share", &r.diskLowShare)
+                try o.number("floor_min_gib", &r.diskFloorMinGiB)
+            }
+            guard r.diskCriticalHoursToFull <= r.diskLowHoursToFull else { throw ConfigError.bad("rules.disk.critical_hours_to_full") }
             try rules.number("unattributed_seconds", &r.unattributedSeconds)
             if let o = try rules.object("orphan") {
                 try o.number("idle_seconds", &r.orphanIdleSeconds)
@@ -275,6 +339,9 @@ public struct DaemonConfig: Equatable, Sendable {
                 try o.number("min_gib", &r.diskBurstMinGiB)
                 try o.number("sustain_seconds", &r.diskBurstSustainSeconds)
                 try o.number("projected_min_gib", &r.diskBurstProjectedMinGiB)
+                var samples = Double(r.diskBurstMinSamples)
+                try o.number("min_samples", &samples)
+                r.diskBurstMinSamples = Int(samples)
             }
             if let o = try rules.object("disk_writer") {
                 try o.number("share", &r.diskWriterShare)
@@ -282,6 +349,7 @@ public struct DaemonConfig: Equatable, Sendable {
                 try o.number("free_drop_gib", &r.diskWriterFreeDropGiB)
                 try o.number("seconds", &r.diskWriterSeconds)
                 try o.number("min_gib", &r.diskWriterMinGiB)
+                try o.number("free_share", &r.diskWriterFreeShare)
             }
             config.rules = r
         }
@@ -454,6 +522,8 @@ public struct DaemonConfig: Equatable, Sendable {
         }
 
         var keys: [String] { object.keys.sorted() }
+
+        func has(_ key: String) -> Bool { value(key) != nil }
 
         private func value(_ key: String) -> Any? {
             guard let value = object[key], !(value is NSNull) else { return nil }

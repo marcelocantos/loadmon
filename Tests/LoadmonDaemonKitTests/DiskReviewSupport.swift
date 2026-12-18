@@ -38,8 +38,12 @@ final class ReviewSampler {
         var level: Int { disk.level }
     }
 
-    init() throws {
-        fixture = try SamplerFixture()
+    /// The volume's capacity in GiB, which the floors scale to.
+    let capacityGiB: UInt64
+
+    init(config: String? = nil, capacityGiB: UInt64 = 2000) throws {
+        self.capacityGiB = capacityGiB
+        fixture = try config.map { try SamplerFixture(config: $0) } ?? SamplerFixture()
         daemon = fixture.daemon
         sample(nil, baseline: true)
     }
@@ -60,7 +64,7 @@ final class ReviewSampler {
         let bytes = free.map { UInt64(max(0, $0) * Double(1 << 30)) }
         let now = fixture.start + Double(offset)
         daemon.tick(reading: reading, now: now, source: fixture.kernel) { _ in
-            bytes.map { VolumeSpace(freeBytes: $0, totalBytes: 2000 << 30, usedPercent: 0) }
+            bytes.map { VolumeSpace(freeBytes: $0, totalBytes: capacityGiB << 30, usedPercent: 0) }
         }
         // A sampler's first tick is its baseline: it records nothing.
         guard !baseline else { return }
@@ -187,5 +191,25 @@ final class ReviewSampler {
             return "+\(offset + later) s: memory \(said), 0.14.0 level \(was.memory)"
         }
         return nil
+    }
+}
+
+
+extension RuleConfig {
+    /// The level rules as 0.14.0 had them: a floor that follows the disk at once, a burst that
+    /// counts on one sample, no downgrade delay and no alarm. The differential oracle holds the
+    /// forecast to this setting; what the build adds is tested on its own (`DiskLevelTests`).
+    static var released: RuleConfig {
+        var rules = RuleConfig()
+        rules.diskFloorMarginGiB = 0
+        rules.diskFloorClearSeconds = 0
+        rules.diskDowngradeSeconds = 0
+        rules.diskBurstMinSamples = 0
+        rules.diskCriticalFallGiB = 0
+        rules.diskAlarmFreeGiB = 0
+        // 0.14.0's floors were the same on every disk.
+        rules.diskLowExplicit = true
+        rules.diskCriticalExplicit = true
+        return rules
     }
 }

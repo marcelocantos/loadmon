@@ -101,7 +101,7 @@ struct DiskComparison {
     /// Of the stale ones, those at which 0.14.0 forecast a level from its old readings.
     var staleAlarms = 0
 
-    init(_ story: DiskStory, rules: RuleConfig = RuleConfig()) {
+    init(_ story: DiskStory, rules: RuleConfig = .released) {
         var points: [SysPoint] = []
         var reference: [Reference014.Point] = []
         var lastRead: Double?
