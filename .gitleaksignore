@@ -1,0 +1,5 @@
+# Reviewed 2026-12-19: fake fixtures and false positives, exact file:rule:line (never a real credential;
+# rotate those instead). Commit-less, so a rebase does not invalidate them.
+docs/analysis/sampling-correctness-2026-11-22/results/pueue-1645-smoke.log:generic-api-key:11
+docs/analysis/sampling-correctness-2026-11-22/results/pueue-1656-full.log:generic-api-key:11
+docs/analysis/sampling-correctness-2026-11-22/results/pueue-1674-rerun.log:generic-api-key:11
