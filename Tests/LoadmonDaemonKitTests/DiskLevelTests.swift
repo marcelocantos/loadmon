@@ -76,6 +76,9 @@ private func falling(start: Double, fromGiB: Double, perHour: Double) -> (Double
 
     var eager = RuleConfig()
     eager.diskBurstMinGiB = 1
+    // These tests are about the sustain hold; the real-fall guard (DiskFeedbackTests) is off here.
+    eager.diskCriticalFallGiB = 0
+    eager.diskCriticalFallShare = 0
     let atOnce = level(at: t0, freeAt: download, rules: eager)
     #expect(atOnce.disk == .critical)
     #expect(atOnce.diskBasis == .timeToFull)
@@ -106,6 +109,7 @@ private func falling(start: Double, fromGiB: Double, perHour: Double) -> (Double
 @Test func aLevelDropsOnlyAfterTheDowngradeHold() {
     var rules = RuleConfig()
     rules.diskClearSeconds = 600
+    rules.diskDowngradeSeconds = 0 // the critical hold has its own tests (DiskFeedbackTests)
     let flat = { (_: Double) in 100 * gib }
     let held = level(at: t0, freeAt: flat, rules: rules, previous: .critical,
                      clear: DiskClear(seconds: 100, at: t0 - 100), basis: .timeToFull)
