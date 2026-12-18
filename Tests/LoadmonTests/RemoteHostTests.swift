@@ -43,7 +43,7 @@ private let monkeyMan = PeerInfo(id: "monkey-man", name: "Monkey Man", ssh: "mon
         machine: MachineLoad(seconds: 900, ncpu: 16, ramBytes: 128 * gib, usedCores: 3, unobservedCores: 0, loadAverage: 4,
                              cpuBusy: false, memPercent: 40, memState: "ok", swapBytes: 0, diskBusyPercent: 2),
         loads: [WorkloadLoad(key: "app:Local", kind: "app", title: "Local", cores: 2)], limit: 12)
-    model.values = [10, 20, 30, 40]
+    model.meters.activity = [10, 20, 30, 40]
     model.peers = [monkeyMan]
     #expect(model.endpoint == .local)
     #expect(model.hostName == "This Mac")
@@ -57,7 +57,7 @@ private let monkeyMan = PeerInfo(id: "monkey-man", name: "Monkey Man", ssh: "mon
     #expect(model.reading == nil)
     #expect(model.bins.isEmpty)
     // The menu-bar meters stay this Mac's.
-    #expect(model.values == [10, 20, 30, 40])
+    #expect(model.meters.activity == [10, 20, 30, 40])
     // A peer's home is unknown, so its paths are not shortened with this Mac's.
     #expect(model.home == "")
 

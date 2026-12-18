@@ -205,6 +205,40 @@ func retryingRolledBackFoldsDoesNotReuseUncommittedTextIDs(reusedIDs: Int) throw
     #expect(occupancy.externalPercent == 90)
 }
 
+@Test func externalVolumeIsTheFullestOneThatIsNotABackup() {
+    let volume = { DriveOccupancy.APFS.Device(DeviceIdentifier: $0, CapacityReserve: nil) }
+    let backup = DriveOccupancy.APFS.Device(DeviceIdentifier: "timemachine", CapacityReserve: nil, Roles: ["Backup"])
+    let apfs = DriveOccupancy.APFS(Containers: [
+        .init(CapacityCeiling: 1_000, CapacityFree: 10, PhysicalStores: [volume("internal")],
+              Volumes: [volume("data")]),
+        .init(CapacityCeiling: 4_000, CapacityFree: 0, PhysicalStores: [volume("external")],
+              Volumes: [volume("storage"), backup]),
+    ])
+    func mount(_ device: String, available: UInt64, path: String, userVisible: Bool = true,
+               isAPFS: Bool = true) -> DriveOccupancy.Mount {
+        .init(device: device, isAPFS: isAPFS, totalBytes: 1_000, freeBytes: available, availableBytes: available,
+              path: path, userVisible: userVisible)
+    }
+    let location = { (device: String) -> String? in
+        device == "internal" ? "Internal" : device == "image" ? "File" : "External"
+    }
+    var mounts = [mount("data", available: 10, path: "/System/Volumes/Data"),
+                  mount("storage", available: 80, path: "/Volumes/Storage"),
+                  mount("timemachine", available: 20, path: "/Volumes/Time Machine"),
+                  mount("image", available: 0, path: "/Volumes/Installer", isAPFS: false),
+                  mount("readonly", available: 0, path: "/Volumes/Camera", userVisible: false, isAPFS: false)]
+    #expect(DriveOccupancy.summarize(apfs: apfs, mounts: mounts, location: location).externalVolume
+        == .init(name: "Storage", percent: 92))
+    // A fuller stick takes over, whatever its file system.
+    mounts.append(mount("stick", available: 50, path: "/Volumes/Stick", isAPFS: false))
+    #expect(DriveOccupancy.summarize(apfs: apfs, mounts: mounts, location: location).externalVolume?.name == "Stick")
+    // Only the backup volume left mounted: nothing to warn about.
+    mounts.removeAll { $0.device == "storage" || $0.device == "stick" }
+    let unmounted = DriveOccupancy.summarize(apfs: apfs, mounts: mounts, location: location)
+    #expect(unmounted.externalVolume == nil)
+    #expect(unmounted.externalPercent != nil)
+}
+
 @Test(arguments: [UInt64(0), 100])
 func storageCountsUnusedReservationsWithoutDoubleCountingSharedSpace(shared: UInt64) {
     let apfs = DriveOccupancy.APFS(Containers: [

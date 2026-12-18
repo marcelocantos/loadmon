@@ -9,18 +9,22 @@ import SwiftUI
 private let version = "0.15.0"
 
 enum Palette {
-    /// The first four are the menu-bar meters. Memory and disk used are graph-only.
+    /// The first five are menu-bar meters, with disk used (internal and external) as the sixth,
+    /// split bar. Storage is two tones of one hue there and in the popover.
     static let channels: [(name: String, r: CGFloat, g: CGFloat, b: CGFloat)] = [
         ("CPU", 0.30, 0.55, 1.0),
         ("GPU", 0.69, 0.42, 1.0),
         ("Net", 0.24, 0.72, 0.60),
         ("Int", 0.88, 0.64, 0.23),
         ("Mem", 0.93, 0.36, 0.45),
-        ("Int", 0.60, 0.60, 0.62),
+        ("Int", 0.66, 0.78, 0.94),
         ("Ext", 0.60, 0.30, 0.13),
         ("Ext", 0.36, 0.48, 0.64),
     ]
-    static let meters = 4
+    /// Indexes into `channels` of memory and the two storage tones.
+    static let memory = 4
+    static let internalStorage = 5
+    static let externalStorage = 7
     /// Indexes into `channels` of the two disk I/O lines: orange internal, brown external (🎯T32).
     static let internalDiskIO = 3
     static let externalDiskIO = 6
@@ -48,8 +52,10 @@ enum Main {
                 Menu-bar load monitor. Launch the app with no arguments.
 
                 --help-agent:
-                The status item is four meters: CPU, GPU, network, disk I/O. Click opens an
-                NSPopover. Every figure comes from the loadmon daemon's API on
+                The status item is six meters: CPU, GPU, network, disk I/O, memory in use, and
+                storage (wider and split: internal volume on the left, the fullest external
+                volume other than a backup on the right, faded when none is mounted). Click
+                opens an NSPopover. Every figure comes from the loadmon daemon's API on
                 http://127.0.0.1:18746 (LaunchAgent com.marcelocantos.loadmon). The app reads no
                 files and samples nothing itself. When config.json lists `peers`, the popover
                 header has a host picker: choosing another Mac shows that Mac's own API through
@@ -78,7 +84,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var pendingURLs: [URL] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        let item = NSStatusBar.system.statusItem(withLength: 28)
+        let item = NSStatusBar.system.statusItem(withLength: MeterImage.width + 6)
         item.button?.target = self
         item.button?.action = #selector(click)
         item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
@@ -215,16 +221,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private func redraw() {
         syncSystemProbeState()
-        let values = model.values
         if let popover, popover.isShown {
             popover.contentSize = NSSize(width: Panel.width, height: Panel.height(focused: model.focus != nil))
         }
-        statusItem?.button?.image = MeterImage.make(values: values, offline: model.localDown)
-        let text = model.localDown
-            ? "Loadmon daemon is not running"
-            : zip(["CPU", "GPU", "Net", "Internal disk I/O"], values)
-                .map { "\($0.0) \(RateFormat.percent($0.1))" }
-                .joined(separator: ", ")
+        statusItem?.button?.image = MeterImage.make(model.meters, offline: model.localDown)
+        let text = model.localDown ? "Loadmon daemon is not running" : model.meters.summary
         toolTip.text = text
         if let button = statusItem?.button {
             toolTip.attach(to: button)
@@ -234,11 +235,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 }
 
+/// What the menu bar shows: always this Mac. A nil level has no reading.
+struct Meters: Equatable {
+    /// CPU, GPU, network and disk I/O, in `Palette.channels` order.
+    var activity: [Double] = [0, 0, 0, 0]
+    var memory: Double?
+    var internalUsed: Double?
+    var externalUsed: Double?
+    var externalName: String?
+
+    var summary: String {
+        var parts = zip(["CPU", "GPU", "Net", "Internal disk I/O"], activity)
+            .map { "\($0.0) \(RateFormat.percent($0.1))" }
+        parts.append("Memory \(memory.map { RateFormat.percent($0) } ?? "—")")
+        parts.append("Internal storage \(internalUsed.map { RateFormat.percent($0) } ?? "—")")
+        if let externalUsed {
+            parts.append("\(externalName ?? "External") storage \(RateFormat.percent(externalUsed))")
+        } else {
+            parts.append("External storage —")
+        }
+        return parts.joined(separator: ", ")
+    }
+}
+
 enum MeterImage {
+    static let height: CGFloat = 16
+    private static let barWidth: CGFloat = 3
+    private static let gap: CGFloat = 2
+    /// About 30% thicker than a meter, and even so each half lands on whole Retina pixels.
+    private static let storageWidth: CGFloat = 4
+    private static let maxH: CGFloat = 14
+    /// Five plain meters and the storage bar, with a point to either side.
+    static let width: CGFloat = 2 + 5 * (barWidth + gap) + storageWidth
+
     /// `offline` draws empty tracks with a slash: the daemon is not answering.
-    static func make(values: [Double], offline: Bool = false) -> NSImage {
-        let width: CGFloat = 22
-        let height: CGFloat = 16
+    static func make(_ meters: Meters, offline: Bool = false) -> NSImage {
         let scale: CGFloat = 2
         guard let rep = NSBitmapImageRep(
             bitmapDataPlanes: nil,
@@ -261,33 +292,20 @@ enum MeterImage {
         let transform = NSAffineTransform()
         transform.scale(by: scale)
         transform.concat()
-        let barWidth: CGFloat = 3
-        let gap: CGFloat = 2
-        let maxH: CGFloat = 14
         let colors = Palette.nsColors
-        for index in 0..<min(Palette.meters, values.count) {
-            let x = 1 + CGFloat(index) * (barWidth + gap)
-            if offline {
-                let track = NSBezierPath(roundedRect: NSRect(x: x, y: 1, width: barWidth, height: maxH), xRadius: 1, yRadius: 1)
-                NSColor.white.withAlphaComponent(0.18).setFill()
-                track.fill()
-                continue
-            }
-            let track = NSBezierPath(roundedRect: NSRect(x: x, y: 1, width: barWidth, height: maxH), xRadius: 1, yRadius: 1)
-            NSColor.white.withAlphaComponent(0.28).setFill()
-            track.fill()
-            let fraction = CGFloat(min(100, max(0, values[index])) / 100)
-            let barH = fraction > 0 ? max(1, maxH * fraction) : 0
-            if barH > 0 {
-                let fill = NSBezierPath(roundedRect: NSRect(x: x, y: 1, width: barWidth, height: barH), xRadius: 1, yRadius: 1)
-                colors[index].setFill()
-                fill.fill()
-            }
+        let levels: [Double?] = meters.activity.map { $0 } + [meters.memory]
+        let channels = [0, 1, 2, Palette.internalDiskIO, Palette.memory]
+        for (index, (level, channel)) in zip(levels, channels).enumerated() {
+            let track = NSRect(x: 1 + CGFloat(index) * (barWidth + gap), y: 1, width: barWidth, height: maxH)
+            NSColor.white.withAlphaComponent(offline ? 0.18 : 0.28).setFill()
+            rounded(track).fill()
+            if !offline { fill(level, in: track, color: colors[channel]) }
         }
+        drawStorage(x: 1 + 5 * (barWidth + gap), meters: meters, offline: offline, colors: colors)
         if offline {
             let slash = NSBezierPath()
             slash.move(to: NSPoint(x: 1, y: 1))
-            slash.line(to: NSPoint(x: width - 3, y: maxH + 1))
+            slash.line(to: NSPoint(x: width - 1, y: maxH + 1))
             slash.lineWidth = 1.5
             NSColor.white.withAlphaComponent(0.8).setStroke()
             slash.stroke()
@@ -301,11 +319,46 @@ enum MeterImage {
         image.isTemplate = false
         return image
     }
+
+    private static func rounded(_ rect: NSRect) -> NSBezierPath {
+        NSBezierPath(roundedRect: rect, xRadius: 1, yRadius: 1)
+    }
+
+    private static func fillHeight(_ level: Double) -> CGFloat {
+        let fraction = CGFloat(min(100, max(0, level)) / 100)
+        return fraction > 0 ? max(1, maxH * fraction) : 0
+    }
+
+    private static func fill(_ level: Double?, in track: NSRect, color: NSColor) {
+        guard let level, fillHeight(level) > 0 else { return }
+        color.setFill()
+        rounded(NSRect(x: track.minX, y: track.minY, width: track.width, height: fillHeight(level))).fill()
+    }
+
+    /// One bar, internal on the left and external on the right, with no line between them.
+    /// A half with no reading (nothing external mounted) keeps only a faint track.
+    private static func drawStorage(x: CGFloat, meters: Meters, offline: Bool, colors: [NSColor]) {
+        NSGraphicsContext.saveGraphicsState()
+        rounded(NSRect(x: x, y: 1, width: storageWidth, height: maxH)).addClip()
+        let halves = [(meters.internalUsed, colors[Palette.internalStorage]),
+                      (meters.externalUsed, colors[Palette.externalStorage])]
+        for (side, (level, color)) in halves.enumerated() {
+            let half = NSRect(x: x + CGFloat(side) * storageWidth / 2, y: 1, width: storageWidth / 2, height: maxH)
+            NSColor.white.withAlphaComponent(offline ? 0.18 : level == nil ? 0.10 : 0.28).setFill()
+            half.fill(using: .sourceOver)
+            if !offline, let level {
+                color.setFill()
+                NSRect(x: half.minX, y: half.minY, width: half.width, height: fillHeight(level))
+                    .fill(using: .sourceOver)
+            }
+        }
+        NSGraphicsContext.restoreGraphicsState()
+    }
 }
 
 final class DashboardModel: ObservableObject {
     /// The menu-bar meters. Always this Mac, whichever machine the popover shows.
-    @Published var values: [Double] = [0, 0, 0, 0]
+    @Published var meters = Meters()
     /// This Mac's daemon did not answer the last status request. The meters draw offline.
     @Published var localDown = false
     /// This Mac's daemon reports a connected root probe.
@@ -495,7 +548,9 @@ final class DashboardModel: ObservableObject {
         guard let fetched else { return }
         localAnswered = true
         localRootProbe = fetched.rootProbe
-        values = [fetched.cpu, fetched.gpu, fetched.net, fetched.diskIO]
+        meters = Meters(activity: [fetched.cpu, fetched.gpu, fetched.net, fetched.diskIO], memory: fetched.mem,
+                        internalUsed: fetched.internalDiskUsed, externalUsed: fetched.externalVolumeUsed,
+                        externalName: fetched.externalVolumeName)
     }
 
     private func applyStatus(_ fetched: DaemonStatus?) {

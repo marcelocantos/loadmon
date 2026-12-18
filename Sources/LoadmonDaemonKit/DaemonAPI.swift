@@ -234,6 +234,8 @@ public struct DaemonAPI {
             body["link_mbps"] = tick.linkMbps
             body["interface"] = tick.interface
             body["disk_device"] = tick.diskDevice
+            body["external_volume_used"] = tick.externalVolume.map { $0.percent as Any } ?? NSNull()
+            body["external_volume_name"] = tick.externalVolume.map { $0.name as Any } ?? NSNull()
         } else {
             body["ts"] = NSNull()
         }

@@ -33,6 +33,8 @@ public struct SystemTick: Equatable, Sendable {
     var cpuMeasured = true
     var memoryMeasured = true
     var volumeBytes: UInt64 = 0
+    /// Live only, for the menu bar. History keeps the whole drive's `externalDiskUsed`.
+    var externalVolume: DriveOccupancy.Volume?
 }
 
 /// Counter deltas survive a late sweep, but the shape of a burst within it is unknown.
@@ -993,7 +995,8 @@ public final class Daemon: @unchecked Sendable {
             volumeMeasured: volume != nil,
             cpuMeasured: cpuMeasured,
             memoryMeasured: memory.measured,
-            volumeBytes: volumeTotal
+            volumeBytes: volumeTotal,
+            externalVolume: occupancy.externalVolume
         )
 
         var processes: (byID: [ProcID: LiveProcess], loads: [ProcessDemand], ranked: [ProcessDemand], tree: [ProcessNode])?

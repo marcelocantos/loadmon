@@ -19,6 +19,9 @@ public struct DaemonStatus: Equatable, Sendable {
     public var externalDiskIO: Double?
     public var internalDiskUsed: Double?
     public var externalDiskUsed: Double?
+    /// The fullest external volume other than a backup one. Nil when none is mounted.
+    public var externalVolumeUsed: Double?
+    public var externalVolumeName: String?
     public var mem: Double
     public var diskUsed: Double
     public var netBytesPerSec: Double
@@ -32,7 +35,10 @@ public struct DaemonStatus: Equatable, Sendable {
     public init(cpu: Double, gpu: Double, net: Double, diskIO: Double, mem: Double, diskUsed: Double,
                 netBytesPerSec: Double, diskBytesPerSec: Double, linkMbps: Double, interface: String,
                 diskDevice: String, api: Int, rootProbe: Bool = false, externalDiskIO: Double? = nil,
-                internalDiskUsed: Double? = nil, externalDiskUsed: Double? = nil) {
+                internalDiskUsed: Double? = nil, externalDiskUsed: Double? = nil,
+                externalVolumeUsed: Double? = nil, externalVolumeName: String? = nil) {
+        self.externalVolumeUsed = externalVolumeUsed
+        self.externalVolumeName = externalVolumeName
         self.cpu = cpu
         self.gpu = gpu
         self.net = net
@@ -237,7 +243,9 @@ public enum DaemonClient {
             rootProbe: object["root_probe"] as? Bool ?? false,
             externalDiskIO: (object["external_disk_io"] as? NSNumber)?.doubleValue,
             internalDiskUsed: (object["internal_disk_used"] as? NSNumber)?.doubleValue,
-            externalDiskUsed: (object["external_disk_used"] as? NSNumber)?.doubleValue
+            externalDiskUsed: (object["external_disk_used"] as? NSNumber)?.doubleValue,
+            externalVolumeUsed: (object["external_volume_used"] as? NSNumber)?.doubleValue,
+            externalVolumeName: object["external_volume_name"] as? String
         )
     }
 

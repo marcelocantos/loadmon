@@ -8,12 +8,21 @@ import IOKit
 struct DriveOccupancy: Sendable {
     var internalPercent: Double?
     var externalPercent: Double?
+    /// The fullest external volume someone can fill up. `externalPercent` blends every volume on
+    /// the drive, Time Machine included, so it can read well short of full while one is out of space.
+    var externalVolume: Volume?
+
+    struct Volume: Equatable, Sendable {
+        var name: String
+        var percent: Double
+    }
 
     /// APFS volumes share their container's capacity. Read it once per container.
     struct APFS: Decodable {
         struct Device: Decodable {
             let DeviceIdentifier: String
             let CapacityReserve: UInt64?
+            var Roles: [String]? = nil
         }
 
         struct Container: Decodable {
@@ -32,6 +41,9 @@ struct DriveOccupancy: Sendable {
         let totalBytes: UInt64
         let freeBytes: UInt64
         let availableBytes: UInt64
+        var path = ""
+        /// Writable and shown in Finder. Installer images and system volumes are neither.
+        var userVisible = true
     }
 
     static func measure(home: String) -> DriveOccupancy {
@@ -54,10 +66,14 @@ struct DriveOccupancy: Sendable {
             let fileSystem = withUnsafeBytes(of: mount.f_fstypename) {
                 String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self)
             }
+            let path = withUnsafeBytes(of: mount.f_mntonname) {
+                String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self)
+            }
             let block = UInt64(mount.f_bsize)
             return Mount(device: String(source.dropFirst("/dev/".count)), isAPFS: fileSystem == "apfs",
                          totalBytes: mount.f_blocks * block, freeBytes: mount.f_bfree * block,
-                         availableBytes: mount.f_bavail * block)
+                         availableBytes: mount.f_bavail * block, path: path,
+                         userVisible: mount.f_flags & UInt32(MNT_RDONLY | MNT_DONTBROWSE) == 0)
         }
         return summarize(apfs: apfs, mounts: mounts) { device in
             guard let match = IOBSDNameMatching(kIOMainPortDefault, 0, device) else { return nil }
@@ -96,7 +112,23 @@ struct DriveOccupancy: Sendable {
         for mount in mounted.values where !mount.isAPFS {
             add(location(mount.device), total: mount.totalBytes, free: mount.freeBytes)
         }
+        // A Time Machine volume fills itself and prunes, so its fullness warns of nothing.
+        let backups = Set(apfs.Containers.flatMap(\.Volumes).filter { $0.Roles?.contains("Backup") == true }
+            .map(\.DeviceIdentifier))
+        var external = Set<String>()
+        for container in apfs.Containers
+        where container.PhysicalStores.allSatisfy({ location($0.DeviceIdentifier) == "External" }) {
+            external.formUnion(container.Volumes.map(\.DeviceIdentifier))
+        }
+        let fullest = mounted.values
+            .filter { $0.userVisible && $0.totalBytes > 0 && $0.availableBytes <= $0.totalBytes
+                && !backups.contains($0.device)
+                && ($0.isAPFS ? external.contains($0.device) : location($0.device) == "External") }
+            .map { Volume(name: URL(fileURLWithPath: $0.path).lastPathComponent,
+                          percent: 100 * Double($0.totalBytes - $0.availableBytes) / Double($0.totalBytes)) }
+            .max { ($0.percent, $1.name) < ($1.percent, $0.name) }
         return DriveOccupancy(internalPercent: totals["Internal"].map { 100 * $0.used / $0.capacity },
-                              externalPercent: totals["External"].map { 100 * $0.used / $0.capacity })
+                              externalPercent: totals["External"].map { 100 * $0.used / $0.capacity },
+                              externalVolume: fullest)
     }
 }
