@@ -1978,7 +1978,6 @@ good configuration and is reported on `/health` as `config=bad`.
   },
   "rules": {
     "clear_after_seconds": 300,
-    "mem_pressure": {"clear_after_seconds": 1800},
     "cooldown_seconds": 3600,
     "cpu_busy_percent": 85,
     "cpu_busy_seconds": 300,
@@ -1989,7 +1988,7 @@ good configuration and is reported on `/health` as `config=bad`.
     "orphan": {"idle_seconds": 600, "min_cores": 0.25, "min_gib": 2, "floor_cores": 0.25, "floor_gib": 2, "persist_seconds": 0},
     "cpu_contention": {"share": 0.5},
     "cpu_runaway": {"cores": 2, "seconds": 7200},
-    "mem_pressure": {"min_ram_share": 0.10},
+    "mem_pressure": {"min_ram_share": 0.10, "clear_after_seconds": 1800},
     "mem_growth": {"rise_gib": 8, "seconds": 1800, "min_gib": 16},
     "memory": {"ram_share": 0.5, "swap_growth_gib": 4},
     "disk_writer": {"share": 0.5, "min_gib": 1, "written_gib": 20, "free_drop_gib": 10, "seconds": 3600},
