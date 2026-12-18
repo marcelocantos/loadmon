@@ -134,15 +134,16 @@ private struct Flow {
     #expect(flow.hints.count == 1)
 }
 
-@Test func aFootprintThatDoublesIsAHintAndSoIsAHigherSeverity() throws {
+@Test func aFootprintThatDoublesIsAHintAndSoIsAHigherSeverityOnARuleWithItsOwnMagnitude() throws {
     var flow = Flow(policy: try ownersPolicy())
     for _ in 0..<3 { flow.fold(true, footprint: 24.6 * gib) }
     for _ in 0..<6 { flow.fold(false) }
     for _ in 0..<3 { flow.fold(true, footprint: 50 * gib) }
     #expect(flow.hints.count == 2)
     for _ in 0..<6 { flow.fold(false) }
+    // Pressure going critical at the footprint already hinted is the trigger moving, not news.
     for _ in 0..<3 { flow.fold(true, footprint: 50 * gib, severity: .critical) }
-    #expect(flow.hints.count == 3, "a rise in severity always hints")
+    #expect(flow.hints.count == 2)
 }
 
 @Test func withoutNotifyEveryOpenIsStillAHint() throws {
@@ -236,4 +237,44 @@ private func held(_ gibs: Double) -> Sampled<WorkloadFold> { .observed(WorkloadF
         let result = CommandRunner.run(["/usr/bin/true"], stdin: payload, timeout: 5, home: NSTemporaryDirectory())
         #expect(result.status == 0)
     }
+}
+
+/// Item 3.2, ruled by the owner: the system pressure level is only the trigger. A flat footprint under
+/// warn and critical flicker is one situation, whether the flicker is inside one incident or across ids.
+@Test func aFlatFootprintUnderWarnAndCriticalFlickerIsOneHint() throws {
+    var flow = Flow(policy: try ownersPolicy())
+    for cycle in 0..<6 {
+        // Inside one incident the level flips warn, critical, warn.
+        flow.fold(true, severity: .warn)
+        flow.fold(true, severity: cycle % 2 == 0 ? .critical : .warn)
+        flow.fold(true, severity: .warn)
+        for _ in 0..<6 { flow.fold(false) }
+        // And a return after the cooldown opens straight at critical.
+        flow.fold(true, severity: .critical)
+        flow.fold(true, severity: .critical)
+        for _ in 0..<6 { flow.fold(false) }
+    }
+    #expect(flow.ids.count >= 4, "the rig must manufacture new ids, or it proves nothing")
+    #expect(flow.hints == [SentinelHint(kind: .incidentOpened, id: "1")])
+}
+
+@Test func aBiggerFootprintAtCriticalIsStillAnEscalation() throws {
+    var flow = Flow(policy: try ownersPolicy())
+    for _ in 0..<3 { flow.fold(true, footprint: 24.6 * gib, severity: .warn) }
+    flow.fold(true, footprint: 50 * gib, severity: .critical)
+    #expect(flow.hints.map(\.kind) == [.incidentOpened, .incidentChanged])
+}
+
+@Test func aSeverityRiseOnARuleWithItsOwnMagnitudeStillHintsInsideTheBand() throws {
+    var flow = Flow(policy: try ownersPolicy())
+    for _ in 0..<3 { flow.fold(true, severity: .warn, rule: .diskWriter) }
+    flow.fold(true, severity: .critical, rule: .diskWriter)
+    #expect(flow.hints.map(\.kind) == [.incidentOpened, .incidentChanged])
+}
+
+@Test func aMemPressureCloseIsAnnouncedAtTheSeverityThePersonWasTold() throws {
+    var flow = Flow(policy: try ownersPolicy())
+    for _ in 0..<3 { flow.fold(true, severity: .critical) }
+    for _ in 0..<6 { flow.fold(false) }
+    #expect(flow.hints.map(\.kind) == [.incidentOpened, .incidentClosed])
 }

@@ -1041,7 +1041,11 @@ sen event --source loadmon --kind <kind> --id <id>
   risen, or the magnitude has grown by `materiality`. The memory rules
   (`mem_pressure`, `memory`) are judged on the workload's footprint, and a
   footprint within 5% of the last hint is the same situation however small
-  `materiality` is; system pressure is only the trigger.
+  `materiality` is; system pressure is only the trigger. So for `mem_pressure`
+  a change of the pressure level (warn to critical) is not an escalation: it
+  hints only when the footprint has grown by `materiality`, and its close is
+  announced at the severity last hinted, not the level at the close. Every rule
+  whose severity comes from its own magnitude still hints on any rise.
   `rules.mem_pressure.clear_after_seconds` (default: `clear_after_seconds`)
   makes the clear sustained, in sampled seconds.
 - `hints.detail` (default `off`) is how a consumer opts into the facts on the

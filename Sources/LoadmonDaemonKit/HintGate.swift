@@ -85,7 +85,7 @@ extension HintDecision {
             if let rule = policy.rules[incident.rule], !rule.passes(incident, now: now) { continue }
             let kind: SentinelHint.Kind
             if let previous = incident.lastHinted {
-                guard incident.severity == previous.severity,
+                guard incident.severity == previous.severity || incident.rule == .memPressure,
                       policy.materiallyWorse(incident, than: previous, rulesConfig: rules) else { continue }
                 kind = .incidentChanged
             } else if policy.rules[incident.rule] != nil {

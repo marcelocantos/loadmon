@@ -37,11 +37,14 @@ public struct NotifyPolicy: Equatable, Sendable {
     func allows(_ event: IncidentEvent, incident: Incident, now: Double, rulesConfig: RuleConfig,
                 hintAge: Double? = nil) -> Bool {
         if ignoreLostBaseline, Magnitude.lostBaseline(incident) { return false }
-        if escalation(event, incident: incident) { return true }
+        if escalation(event, incident: incident, rulesConfig: rulesConfig) { return true }
         if let rule = rules[incident.rule], !rule.passes(incident, now: now) { return false }
         switch event.kind {
         case .resolve:
-            return onResolve?.contains(incident.severity) ?? true
+            // mem_pressure's severity is the pressure level at the close, a trigger. The close is
+            // announced at the severity the person was last told.
+            let told = incident.rule == .memPressure ? (incident.lastHinted?.severity ?? incident.severity) : incident.severity
+            return onResolve?.contains(told) ?? true
         case .opened, .reopened:
             // A reopen keeps its id; a new id for the same (rule, workload) inherits the situation's
             // last hint. Either way it is news only if the situation is new, expired or worse.
@@ -56,14 +59,22 @@ public struct NotifyPolicy: Equatable, Sendable {
     }
 
     /// A rise in severity. It hints even when the reopen window, the rule bar or materiality would not.
-    func escalation(_ event: IncidentEvent, incident: Incident) -> Bool {
+    /// `mem_pressure` is the exception: its severity is the system pressure level, which is only the
+    /// trigger (item 3.2 of the 18 Dec feedback), so a rise counts only when the footprint has grown
+    /// by `materiality` since the last hint. Every rule whose severity comes from its own magnitude
+    /// keeps the plain rule.
+    func escalation(_ event: IncidentEvent, incident: Incident, rulesConfig: RuleConfig = RuleConfig()) -> Bool {
         guard event.kind == .severity || event.kind == .reopened || event.kind == .opened else { return false }
+        var rose = false
         if event.kind == .severity, case let .string(from)? = event.detail["from"],
            let previous = Severity(rawValue: from), incident.severity > previous {
-            return true
+            rose = true
         }
-        if let hinted = incident.lastHinted, incident.severity > hinted.severity { return true }
-        return false
+        if let hinted = incident.lastHinted, incident.severity > hinted.severity { rose = true }
+        guard rose else { return false }
+        guard incident.rule == .memPressure else { return true }
+        guard let hinted = incident.lastHinted else { return true }
+        return materiallyWorse(incident, than: hinted, rulesConfig: rulesConfig)
     }
 
     func materiallyWorse(_ incident: Incident, than previous: LastHinted, rulesConfig: RuleConfig) -> Bool {
