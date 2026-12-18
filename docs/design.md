@@ -1031,6 +1031,19 @@ sen event --source loadmon --kind <kind> --id <id>
   `ignore_lost_baseline` drops a `mem_growth` whose start is 0. A hint the
   policy withholds is counted, and `/v1/health` reports it as
   `sentinel_hints.suppressed`. With no `notify` key, none of this runs.
+- A situation is one record per (rule, workload), not per incident id. The
+  book keeps what was last hinted about the pair, and a new id for the same
+  pair (a reopen after the cooldown, a return after a flicker) inherits it, so
+  `/v1/incidents/{id}` shows `last_hinted` on the new id too. Its age is
+  sampled seconds: a sleep, a dark wake or a restart does not age it, and it
+  expires after `reopen_same_situation_seconds` of sampled time. A reopen or a
+  new id is a hint only when the situation is new or expired, the severity has
+  risen, or the magnitude has grown by `materiality`. The memory rules
+  (`mem_pressure`, `memory`) are judged on the workload's footprint, and a
+  footprint within 5% of the last hint is the same situation however small
+  `materiality` is; system pressure is only the trigger.
+  `rules.mem_pressure.clear_after_seconds` (default: `clear_after_seconds`)
+  makes the clear sustained, in sampled seconds.
 - `hints.detail` (default `off`) is how a consumer opts into the facts on the
   hint, so it does not have to read them back. `stdin` writes one JSON object
   on standard input and leaves the argv unchanged. `flag` appends
@@ -1965,6 +1978,7 @@ good configuration and is reported on `/health` as `config=bad`.
   },
   "rules": {
     "clear_after_seconds": 300,
+    "mem_pressure": {"clear_after_seconds": 1800},
     "cooldown_seconds": 3600,
     "cpu_busy_percent": 85,
     "cpu_busy_seconds": 300,
