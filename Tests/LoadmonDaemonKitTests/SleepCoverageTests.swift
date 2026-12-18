@@ -106,10 +106,12 @@ private let small = bytes(0.020) // 20 MiB, under the ledger's 64 MiB reporting 
 /// Above the reporting line, below every memory threshold: a real low reading.
 private let low = bytes(1)
 
-private func machine(_ extra: String = "") throws -> SleepMachine {
+/// `memory: "ok"` also pins the host-wide triggers of the one-sample `memory` rule. The tests of that
+/// rule use it, so the host's own memory pressure (the laptop running them) cannot keep it firing.
+private func machine(_ extra: String = "", memory: String = "warn") throws -> SleepMachine {
     try SleepMachine(config: """
     {"sen_path":"","profiles":{"enabled":false},"locations":{"enabled":false},\
-    "dev":{"force_memory_state":"warn"}\(extra)}
+    "dev":{"force_memory_state":"\(memory)"}\(extra)}
     """)
 }
 
@@ -431,7 +433,7 @@ private func machine(_ extra: String = "") throws -> SleepMachine {
 
 @Test(arguments: [2, 5, 10, 15, 30, 60])
 func fullyObservedMemoryKeepsReleaseTiming(cadence: Int) throws {
-    let rig = try machine()
+    let rig = try machine(memory: "ok")
     defer { rig.close() }
     let high = ProcessInfo.processInfo.physicalMemory
     rig.boot(bytes: high)
@@ -510,7 +512,7 @@ func sparseLevelsStillRevealGrowth(cadence: Int) throws {
 }
 
 @Test func restartFreezesTheClearAndCooldownAtTheirSampledAges() throws {
-    let rig = try machine(#", "rules": {"clear_after_seconds": 300, "cooldown_seconds": 120}"#)
+    let rig = try machine(#", "rules": {"clear_after_seconds": 300, "cooldown_seconds": 120}"#, memory: "ok")
     defer { rig.close() }
     let high = ProcessInfo.processInfo.physicalMemory
     rig.boot(bytes: high)
@@ -531,7 +533,7 @@ func sparseLevelsStillRevealGrowth(cadence: Int) throws {
 }
 @Test func cooldownExpiryUsesOnlyObservedTimeAcrossRestarts() throws {
     for age in [120, 121] {
-        let rig = try machine(#", "rules": {"clear_after_seconds": 60, "cooldown_seconds": 120}"#)
+        let rig = try machine(#", "rules": {"clear_after_seconds": 60, "cooldown_seconds": 120}"#, memory: "ok")
         defer { rig.close() }
         let high = ProcessInfo.processInfo.physicalMemory
         rig.boot(bytes: high)
