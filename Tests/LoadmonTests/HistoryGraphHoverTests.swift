@@ -47,11 +47,12 @@ private func changedColumns(_ a: NSBitmapImageRep, _ b: NSBitmapImageRep, xs: Cl
 @Test func groupedSystemLegendKeepsItsLayoutAsReadingsChange() throws {
     let model = DashboardModel()
     let width = Panel.width - 2 * Panel.padding
-    func renderLegend(_ value: Double?, proposedWidth: CGFloat? = nil) throws -> CGImage {
+    func renderLegend(_ value: Double?, proposedWidth: CGFloat? = nil, volumeName: String = "Storage") throws -> CGImage {
         model.reading = value.map {
             DaemonStatus(cpu: $0, gpu: $0, net: $0, diskIO: $0, mem: $0, diskUsed: $0,
                          netBytesPerSec: 0, diskBytesPerSec: 0, linkMbps: 0, interface: "", diskDevice: "",
-                         api: 2, externalDiskIO: $0, internalDiskUsed: $0, externalDiskUsed: $0)
+                         api: 2, externalDiskIO: $0, internalDiskUsed: $0, externalDiskUsed: $0,
+                         externalVolumeUsed: $0, externalVolumeName: volumeName)
         }
         let legend = Dashboard(model: model).graphLegend
             .environment(\.colorScheme, .light)
@@ -75,19 +76,46 @@ private func changedColumns(_ a: NSBitmapImageRep, _ b: NSBitmapImageRep, xs: Cl
     let ideal = try renderLegend(0)
     let image = try renderLegend(0, proposedWidth: width)
     let markers = markerColumns(image)
-    #expect(image.width == ideal.width)
-    #expect(image.height == ideal.height)
-    #expect(Int(width * 2) - ideal.width >= 24)
+    // The named volume and the distinct history label must stay inside the popover.
+    #expect(image.width <= Int(width * 2))
+    #expect(image.height >= ideal.height)
     #expect(!markers.isEmpty)
-    for reading in [100.0, 20.0, 1.5, nil] {
+    for reading in [100.0, 20.0, 1.5] {
         let variant = try renderLegend(reading, proposedWidth: width)
         #expect(variant.width == image.width)
         #expect(variant.height == image.height)
         #expect(markerColumns(variant) == markers)
     }
-    if let dir = ProcessInfo.processInfo.environment["LOADMON_RENDER_DIR"],
-       let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) {
-        try png.write(to: URL(fileURLWithPath: dir).appendingPathComponent("system-legend.png"))
+    // No reading drops the volume name, so the legend may be narrower; it must still fit.
+    let empty = try renderLegend(nil, proposedWidth: width)
+    #expect(empty.width <= Int(width * 2))
+    #expect(empty.height == image.height)
+    // Volume names come from the system and can be far longer than "Storage".
+    // Overflow started around 23 characters at the previous tip.
+    for length in [25, 35, 80] {
+        let longName = String(repeating: "N", count: length)
+        let longIdeal = try renderLegend(0, volumeName: longName)
+        let long = try renderLegend(0, proposedWidth: width, volumeName: longName)
+        #expect(long.width <= Int(width * 2),
+                "legend width \(long.width) px exceeds \(Int(width * 2)) px for a \(length)-character volume name")
+        #expect(long.height >= longIdeal.height)
+        for reading in [100.0, 20.0, 1.5] {
+            let variant = try renderLegend(reading, proposedWidth: width, volumeName: longName)
+            #expect(variant.width == long.width)
+            #expect(variant.height == long.height)
+        }
+    }
+    if let dir = ProcessInfo.processInfo.environment["LOADMON_RENDER_DIR"] {
+        if let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) {
+            try png.write(to: URL(fileURLWithPath: dir).appendingPathComponent("system-legend.png"))
+        }
+        if let png = NSBitmapImageRep(cgImage: ideal).representation(using: .png, properties: [:]) {
+            try png.write(to: URL(fileURLWithPath: dir).appendingPathComponent("system-legend-ideal.png"))
+        }
+        let long = try renderLegend(0, proposedWidth: width, volumeName: "Seagate Backup Plus Drive 5TB USB!!")
+        if let png = NSBitmapImageRep(cgImage: long).representation(using: .png, properties: [:]) {
+            try png.write(to: URL(fileURLWithPath: dir).appendingPathComponent("system-legend-long-name.png"))
+        }
     }
 }
 

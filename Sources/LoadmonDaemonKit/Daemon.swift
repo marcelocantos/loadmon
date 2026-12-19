@@ -33,7 +33,7 @@ public struct SystemTick: Equatable, Sendable {
     var cpuMeasured = true
     var memoryMeasured = true
     var volumeBytes: UInt64 = 0
-    /// Live only, for the menu bar. History keeps the whole drive's `externalDiskUsed`.
+    /// Live only, for the menu bar and the popover's External Storage. History keeps the whole drive's `externalDiskUsed`.
     var externalVolume: DriveOccupancy.Volume?
 }
 

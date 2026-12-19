@@ -1177,8 +1177,9 @@ updates them each tick.
 `self` is the daemon's own cumulative usage; `loadmonctl selfcheck` uses it.
 `external_volume_used` and `external_volume_name` (both `null` when there is
 none) are the fullest mounted external volume other than a Time Machine one.
-The menu bar's storage bar uses them for its external half, because
-`external_disk_used` averages the whole drive, backup volume included.
+The menu bar's storage bar and the popover's live External Storage use them,
+because `external_disk_used` averages the whole drive, backup volume included.
+History stores only that blend, labelled External drive (all volumes).
 
 ### 13.4 Pressure
 
