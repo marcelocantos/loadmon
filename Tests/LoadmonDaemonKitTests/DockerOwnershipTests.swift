@@ -346,7 +346,7 @@ private func recordedHistory(owners: Bool) -> DockerCPUHistory {
 @Test func aProcessConnectedToASocketIsFoundByTheSocketsPeerPath() throws {
     let path = "/tmp/lm-\(UUID().uuidString.prefix(8)).sock"
     let listener = socket(AF_UNIX, SOCK_STREAM, 0)
-    let client = socket(AF_UNIX, SOCK_STREAM, 0)
+    var client = socket(AF_UNIX, SOCK_STREAM, 0)
     defer {
         close(client)
         close(listener)
@@ -363,9 +363,21 @@ private func recordedHistory(owners: Bool) -> DockerCPUHistory {
     let connected = withUnsafePointer(to: &address) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(client, $0, length) } }
     #expect(connected == 0)
 
+    // The whole suite shares this process, which can hold thousands of descriptors, and the search
+    // reads only the first `fdLimit` of them. Crowd the table so that shows up when run alone too,
+    // and ask the search to read them all: its limit is about docker CLIs, not this test host.
+    var held: [Int32] = []
+    defer { held.forEach { close($0) } }
+    for _ in 0..<DockerSocketClients.fdLimit { held.append(dup(listener)) }
+    #expect(!held.contains { $0 < 0 })
+    let moved = fcntl(client, F_DUPFD, (held.max() ?? 0) + 1)
+    try #require(moved >= 0)
+    close(client)
+    client = moved
+
     let me = getpid()
-    #expect(DockerSocketClients.connected(to: [path], among: [me]) == [me])
-    #expect(DockerSocketClients.connected(to: ["/tmp/other.sock"], among: [me]).isEmpty)
+    #expect(DockerSocketClients.connected(to: [path], among: [me], budget: 60, descriptors: .max) == [me])
+    #expect(DockerSocketClients.connected(to: ["/tmp/other.sock"], among: [me], budget: 60, descriptors: .max).isEmpty)
     #expect(DockerSocketClients.connected(to: [], among: [me]).isEmpty)
     #expect(DockerSocketClients.connected(to: [path], among: [], budget: 1).isEmpty)
 }

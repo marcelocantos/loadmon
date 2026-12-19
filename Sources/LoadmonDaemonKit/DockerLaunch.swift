@@ -27,22 +27,22 @@ enum DockerSocketClients {
 
     /// The pids among `processes` with a socket connected to one of `paths`, in the order given.
     static func connected(to paths: Set<String>, among processes: [Int32],
-                          budget: Double = budgetSeconds) -> [Int32] {
+                          budget: Double = budgetSeconds, descriptors: Int = fdLimit) -> [Int32] {
         guard !paths.isEmpty else { return [] }
         let deadline = DispatchTime.now() + budget
         var found: [Int32] = []
         for pid in processes.prefix(processLimit) where pid > 0 {
             if DispatchTime.now() > deadline { break }
-            if holdsConnection(pid, to: paths) { found.append(pid) }
+            if holdsConnection(pid, to: paths, descriptors: descriptors) { found.append(pid) }
         }
         return found
     }
 
-    private static func holdsConnection(_ pid: Int32, to paths: Set<String>) -> Bool {
+    private static func holdsConnection(_ pid: Int32, to paths: Set<String>, descriptors: Int) -> Bool {
         let stride = MemoryLayout<proc_fdinfo>.stride
         let needed = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
         guard needed > 0 else { return false }
-        let capacity = min(Int(needed) / stride + 8, fdLimit)
+        let capacity = min(Int(needed) / stride + 8, descriptors)
         var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: capacity)
         let got = fds.withUnsafeMutableBytes { buffer in
             proc_pidinfo(pid, PROC_PIDLISTFDS, 0, buffer.baseAddress, Int32(buffer.count))
