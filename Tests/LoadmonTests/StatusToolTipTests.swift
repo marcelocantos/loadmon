@@ -40,9 +40,9 @@ private let externalColumns = 56...59
     // The split: each half has its own height, and they meet with no divider or blended column.
     for x in internalColumns { #expect(abs(try filled(icon, x) - 25) <= 1, "internal column \(x)") }
     for x in externalColumns { #expect(abs(try filled(icon, x) - 8) <= 1, "external column \(x)") }
-    // 8 pixels against a meter's 6: a third thicker.
-    #expect(try alpha(icon, 51) == 0)
-    #expect(try alpha(icon, 60) == 0)
+    // 8 pixels against a meter's 6: a third thicker. The plate fills the icon.
+    #expect(try alpha(icon, 51) > 0.9)
+    #expect(try alpha(icon, 60) > 0.9)
     #expect(icon.size.width == MeterImage.width)
 }
 
@@ -50,39 +50,88 @@ private let externalColumns = 56...59
 @Test func statusIconFadesTheHalfWithNoVolume() throws {
     let icon = MeterImage.make(Meters(memory: 50, internalUsed: 90, externalUsed: nil))
     for x in externalColumns { #expect(try filled(icon, x) == 0) }
-    #expect(try alpha(icon, 57) > 0)
-    #expect(try alpha(icon, 57) < alpha(icon, 53))
-    #expect(try alpha(icon, 57) < 0.15)
+    #expect(try alpha(icon, 57) > 0.9)
+    // The absent half is a fainter track than the filled internal half.
+    let absent = try trackDistance(icon, 57)
+    let present = try trackDistance(icon, 53)
+    #expect(absent < present)
     #expect(try filled(icon, 53) > 20)
+}
+
+@MainActor
+private func trackDistance(_ icon: NSImage, _ x: Int) throws -> CGFloat {
+    let bitmap = try #require(icon.representations.first as? NSBitmapImageRep)
+    let plate = try #require(bitmap.colorAt(x: bitmap.pixelsWide / 2, y: 2)?.usingColorSpace(.sRGB))
+    var farthest = CGFloat.zero
+    for y in 0..<bitmap.pixelsHigh {
+        guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+        let chroma = max(color.redComponent, color.greenComponent, color.blueComponent)
+            - min(color.redComponent, color.greenComponent, color.blueComponent)
+        if chroma > 0.15 { continue }
+        let distance = abs(color.redComponent - plate.redComponent)
+            + abs(color.greenComponent - plate.greenComponent)
+            + abs(color.blueComponent - plate.blueComponent)
+        farthest = max(farthest, distance)
+    }
+    return farthest
 }
 
 @MainActor
 private func fillRGB(_ icon: NSImage, _ x: Int) throws -> (CGFloat, CGFloat, CGFloat) {
     let bitmap = try #require(icon.representations.first as? NSBitmapImageRep)
-    for y in (0..<bitmap.pixelsHigh).reversed() {
+    var best: (CGFloat, CGFloat, CGFloat)?
+    var bestChroma: CGFloat = 0.15
+    for y in 0..<bitmap.pixelsHigh {
         guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
         let brightest = max(color.redComponent, color.greenComponent, color.blueComponent)
         let dimmest = min(color.redComponent, color.greenComponent, color.blueComponent)
-        if color.alphaComponent > 0.5 && brightest - dimmest > 0.15 {
-            return (color.redComponent, color.greenComponent, color.blueComponent)
+        let chroma = brightest - dimmest
+        if color.alphaComponent > 0.5 && chroma > bestChroma {
+            bestChroma = chroma
+            best = (color.redComponent, color.greenComponent, color.blueComponent)
         }
     }
+    if let best { return best }
     Issue.record("no fill in column \(x)")
     return (0, 0, 0)
 }
 
 @MainActor
-@Test func darkMenuBarExternalStorageIsCreamAndLightBarKeepsOlive() throws {
+@Test func menuBarStorageMatchesTheGraphPaletteOnTheGraphPlate() throws {
     let meters = Meters(memory: 50, internalUsed: 90, externalUsed: 80)
     let dark = MeterImage.make(meters, appearance: NSAppearance(named: .darkAqua))
     let light = MeterImage.make(meters, appearance: NSAppearance(named: .aqua))
     let darkExt = try fillRGB(dark, 57)
     let lightExt = try fillRGB(light, 57)
     let darkInt = try fillRGB(dark, 53)
-    // Cream #F3E9B5 on the dark bar; olive #5F7000 on the light bar. Internal stays lime.
-    #expect(darkExt.0 > 0.90 && darkExt.1 > 0.85 && darkExt.2 > 0.60)
-    #expect(lightExt.0 < 0.45 && lightExt.1 < 0.50 && lightExt.2 < 0.10)
-    #expect(darkInt.1 > darkInt.0 && darkInt.2 < 0.10)
+    let lightInt = try fillRGB(light, 53)
+    // Internal #408600, external #8C7800, the same on both plates.
+    #expect(abs(darkInt.0 - 64.0 / 255.0) < 0.04 && abs(darkInt.1 - 134.0 / 255.0) < 0.04 && darkInt.2 < 0.05,
+            "dark internal \(darkInt)")
+    #expect(abs(lightInt.0 - 64.0 / 255.0) < 0.04 && abs(lightInt.1 - 134.0 / 255.0) < 0.04 && lightInt.2 < 0.05,
+            "light internal \(lightInt)")
+    #expect(abs(darkExt.0 - 140.0 / 255.0) < 0.04 && abs(darkExt.1 - 120.0 / 255.0) < 0.04 && darkExt.2 < 0.05,
+            "dark external \(darkExt)")
+    #expect(abs(lightExt.0 - darkExt.0) < 0.03 && abs(lightExt.1 - darkExt.1) < 0.03,
+            "light external \(lightExt) dark \(darkExt)")
+    let darkPlate = try plateRGB(dark)
+    let lightPlate = try plateRGB(light)
+    #expect(darkPlate.0 < 0.20 && darkPlate.1 < 0.20 && darkPlate.2 < 0.20)
+    #expect(lightPlate.0 > 0.90 && lightPlate.1 > 0.90 && lightPlate.2 > 0.90)
+    if let dir = ProcessInfo.processInfo.environment["LOADMON_RENDER_DIR"] {
+        for (name, icon) in [("menubar-dark", dark), ("menubar-light", light)] {
+            let bitmap = try #require(icon.representations.first as? NSBitmapImageRep)
+            let png = try #require(bitmap.representation(using: .png, properties: [:]))
+            try png.write(to: URL(fileURLWithPath: dir).appendingPathComponent("\(name).png"))
+        }
+    }
+}
+
+@MainActor
+private func plateRGB(_ icon: NSImage) throws -> (CGFloat, CGFloat, CGFloat) {
+    let bitmap = try #require(icon.representations.first as? NSBitmapImageRep)
+    let color = try #require(bitmap.colorAt(x: bitmap.pixelsWide / 2, y: 2)?.usingColorSpace(.sRGB))
+    return (color.redComponent, color.greenComponent, color.blueComponent)
 }
 
 @MainActor
