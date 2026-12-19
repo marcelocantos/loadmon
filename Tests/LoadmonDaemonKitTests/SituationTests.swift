@@ -5,7 +5,7 @@ import Foundation
 @testable import LoadmonDaemonKit
 import Testing
 
-/// The work-laptop feedback of 18 Dec 2026, items 3 to 6. One class of fault: a situation's identity
+/// The 18 Dec 2026 feedback, items 3 to 6. One class of fault: a situation's identity
 /// and history lived in the incident id and the wall clock, so flicker and gaps manufactured new
 /// situations. The book now keeps one record per (rule, workload), judged in sampled seconds.
 

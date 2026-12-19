@@ -217,7 +217,7 @@ targets:
     - rules.mem_pressure.clear_after_seconds sustains the clear; a situation's last hint ages in sampled seconds and survives a restart.
     - hints.detail stdin to a child that never reads it cannot crash the daemon.
     - Deployed, with loadmon and Sentinel confirmed running and Sentinel receiving hints.
-    context: 'Items 3, 4, 5, 6, 7 and 9 of the 18 Dec 2026 work-laptop feedback. One class: a situation''s identity and history lived in the incident id and the wall clock. Builds on hint-requests (🎯T90 to 🎯T94).'
+    context: 'Items 3, 4, 5, 6, 7 and 9 of the 18 Dec 2026 feedback. One class: a situation''s identity and history lived in the incident id and the wall clock. Builds on hint-requests (🎯T90 to 🎯T94).'
     depends_on:
     - T90
     - T91
@@ -235,7 +235,7 @@ targets:
     - A workload, or one project's workloads together, that wrote half of the free space in the window is a disk_writer incident whatever its share of all writes
     - Detector.record takes no lock a fold holds; a late tick leaves a sample_gap row; the disk-tree walker slows while fseventsd drops events
     - A write that fails for want of space gives back a reserve and retries, and a failed incident step is kept and written in order
-    context: 'Item 2 of docs/feedback/2026-12-18-work-laptop.md. Class: the monitor goes quiet exactly when the resource it monitors is exhausted. Rule: send from memory before writing; set aside space for what must be written.'
+    context: 'Item 2 of docs/feedback/2026-12-18.md. Class: the monitor goes quiet exactly when the resource it monitors is exhausted. Rule: send from memory before writing; set aside space for what must be written.'
     tags:
     - disk
     - sentinel
@@ -250,7 +250,7 @@ targets:
     acceptance:
     - A disk_writer whose cwd is / or the home directory links only what it holds open; any other cwd links a growing directory only at most two levels away
     - Ledger byte counters treat a decrease, or a rise no volume could write, as nothing written (DiskLevelTests); stored rows checked for wrapped values
-    context: Item 8 of docs/feedback/2026-12-18-work-laptop.md.
+    context: Item 8 of docs/feedback/2026-12-18.md.
     tags:
     - disk
     - accounting
@@ -2348,7 +2348,7 @@ targets:
     - On an awake machine with full coverage, incident open, resolve and reopen land on the same minutes as the wall-clock book. A measured 20 MiB workload resolves a memory incident, and the return to a large footprint alerts again.
     - The health projection starts again when its directory already exists. If it cannot start or its listener stops, /v1/health says so.
     context: |-
-      Work laptop, loadmon 0.14.0, 14–16 Dec 2026. Docker stayed at 24.6 GiB. Incidents #36 (mem_growth) and #40 (mem_pressure) resolved on dark wakes and reopened about 24 minutes later with mem_start_bytes 0 and the text “grew from 0 KiB”. A dark wake is about 2 seconds, so its fold can lack the VM. Rules.swift counted that as 0, which cleared the pair, and Incidents.swift measured clear_after_seconds on the wall clock, so the next wake had already passed 300 seconds. The daemon had not restarted.
+      A laptop, loadmon 0.14.0, 14–16 Dec 2026. Docker stayed at 24.6 GiB. Incidents #36 (mem_growth) and #40 (mem_pressure) resolved on dark wakes and reopened about 24 minutes later with mem_start_bytes 0 and the text “grew from 0 KiB”. A dark wake is about 2 seconds, so its fold can lack the VM. Rules.swift counted that as 0, which cleared the pair, and Incidents.swift measured clear_after_seconds on the wall clock, so the next wake had already passed 300 seconds. The daemon had not restarted.
 
       Achieved 2026-12-16: swift test --skip LoadmonJourneyTests passed, 394 tests, including aMissingWorkloadFoldIsNotZeroMemoryAndASleepDoesNotResolve. make supervise installed the release binary: pid 19014, GET /health writer=user, installed=2026-12-16T01:40:19Z, schema=18. A gap is three fold intervals or a fold with no system sample; clears wait 60 seconds after it. There is no IOKit sleep notification. A restart while a clear is in progress keeps the timer only when the stored elapsed is within three samples; a longer hole resets that timer instead of resolving.
 

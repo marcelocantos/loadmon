@@ -114,7 +114,7 @@ level, or something it keeps for itself.
 
 ## What changed in the level, and what did not (18 Dec 2026)
 
-The owner's work-laptop feedback ([feedback/2026-12-18-work-laptop.md](feedback/2026-12-18-work-laptop.md))
+The owner's 18 Dec 2026 feedback ([feedback/2026-12-18.md](feedback/2026-12-18.md))
 asked for the false criticals and the flaps to go, and for the one real
 exhaustion not to be silent. That moves the bar above for the **level**, on
 purpose and in the named places only. The **forecast** (`ReleasedForecast`:

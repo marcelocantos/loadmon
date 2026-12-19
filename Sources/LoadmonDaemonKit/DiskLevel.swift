@@ -5,7 +5,7 @@ import Foundation
 
 private let gib = Double(1 << 30)
 
-// The disk level's persistence and basis (work laptop feedback, 18 Dec 2026, item 1). The class
+// The disk level's persistence and basis (18 Dec 2026 feedback, item 1). The class
 // of fault is "a level decided from one signal, without saying which and without persistence":
 // every false critical was a free-space floor crossed at 25 GiB with nothing filling, read at
 // first as a time-to-full bug, and every flap was one sample either side of a line. The rule that
@@ -83,7 +83,7 @@ enum DiskBurst {
     }
 }
 
-/// The free-space alarm (work laptop feedback, item 2): one hint when free space first falls
+/// The free-space alarm (18 Dec 2026 feedback, item 2): one hint when free space first falls
 /// under the alarm floor, and one more each time it halves, whatever the level. The class is "the
 /// monitor goes quiet exactly when the resource it monitors is exhausted": a level hints on a
 /// change of level, and the disk that ran from 27 GiB to 0.11 GiB never left `critical`.

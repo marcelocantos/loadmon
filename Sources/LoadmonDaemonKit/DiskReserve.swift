@@ -4,7 +4,7 @@
 import Darwin
 import Foundation
 
-/// Space held back for the moment the disk is full (work laptop feedback, 18 Dec 2026, item 2.4).
+/// Space held back for the moment the disk is full (18 Dec 2026 feedback, item 2.4).
 /// On 17 Dec the disk reached 0.11 GiB free, the incident store failed with "database or disk is
 /// full in COMMIT", and the monitor said nothing: the record of the alarm needed the space the
 /// alarm was about. A file of real blocks sits in the data directory, and the first write that

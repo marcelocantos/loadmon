@@ -44,7 +44,7 @@ public struct RuleConfig: Equatable, Sendable {
     public var diskCriticalHoursToFull: Double = 3
     /// The floors are the owner's when set (`disk_low_gib`, `disk_critical_gib`, or
     /// `rules.disk.low_gib`, `critical_gib`). Left alone they scale to the volume's capacity, so a
-    /// 460 GiB disk is not critical for hours at 25 GiB free (work laptop, 18 Dec 2026): never
+    /// 460 GiB disk is not critical for hours at 25 GiB free (a laptop, 18 Dec 2026): never
     /// above the figures above, and never below `diskFloorMinGiB`. Capacity unknown (0) means the
     /// figures above.
     public var diskLowExplicit = false

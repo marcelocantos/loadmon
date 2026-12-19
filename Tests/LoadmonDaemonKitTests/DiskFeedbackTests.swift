@@ -5,7 +5,7 @@ import Foundation
 @testable import LoadmonDaemonKit
 import Testing
 
-// The work laptop's feedback of 18 Dec 2026, items 1, 2 and 8, replayed with the owner's own
+// The 18 Dec 2026 feedback, items 1, 2 and 8, replayed with the owner's own
 // numbers. Each replay runs twice: with `RuleConfig.released` (the level rules as 0.14.0 and
 // 0.15.0 had them, which is the "before"), where it shows the fault, and with the build's
 // defaults, where it does not.
