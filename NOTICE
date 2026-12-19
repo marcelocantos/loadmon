@@ -160,3 +160,11 @@ SQLite
     May you do good and not evil.
     May you find forgiveness for yourself and forgive others.
     May you share freely, never taking more than you give.
+
+--------------------------------------------------------------------------------
+
+IEEE MA-L (OUI) public registry
+  https://standards-oui.ieee.org/oui/oui.csv
+  Organisation names and assigned prefixes, a selection of which is embedded
+  in Sources/LoadmonKit/NetworkVendors.swift. Assignments are published by the
+  IEEE Registration Authority.

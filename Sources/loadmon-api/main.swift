@@ -6,7 +6,7 @@ import Foundation
 import LoadmonDaemonKit
 import LoadmonKit
 
-let version = "0.15.0"
+let version = "0.16.0"
 
 if CommandLine.arguments.dropFirst().first == "router" {
     guard Array(CommandLine.arguments.dropFirst()) == ["router", "login"] else {
