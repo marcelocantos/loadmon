@@ -929,7 +929,7 @@ shorter than the window, still does not count (🎯T25).
 | `mem_pressure` | memory state is `warn` or `critical`, and the workload has the largest footprint and holds at least 10% of `ram` | condition false | warn, or critical when memory is critical |
 | `mem_growth` | footprint rose at least 8 GiB across the last 30 minute rows, no row fell more than 10% below the one before, and it now holds at least 16 GiB | footprint below 16 GiB or fell 10% | warn |
 | `memory` | on one sample, a process's footprint is at least half of `ram`, or one workload's processes together are, or memory pressure is at least 2, or swap has grown by at least 4 GiB since the previous sample. Names the heaviest process that itself crossed, otherwise the heaviest process in the heaviest such workload, otherwise the heaviest process. Runs on every sample, not at the fold | none of those hold | warn, or critical when pressure is at least 4 or the named footprint is at least `ram` |
-| `mem_runaway` | on every sample: a process whose name is not in `vm_names` holds at least 32 GiB for 10 minutes, or at least 48 GiB on this sample; or a process alive for an hour is more than 4 GiB above its name's baseline and the windowed minimum footprint has risen by at least 256 MiB. A name in `model_names` warns on either absolute line. Once open, the incident stays while the process remains above baseline plus the warn margin. Runs on every sample, not at the fold. The text names the process, footprint, growth rate, projected time until memory is full, and what to do | the process is no longer above that margin, and is not on an absolute line | warn at 4 GiB above baseline; critical at 8 GiB above baseline, or on either absolute line except for `model_names` |
+| `mem_runaway` | on every sample, skipping `vm_names`: a process holds at least 32 GiB for 10 minutes, or at least 48 GiB on this sample; or a process alive for an hour whose 15-minute floor has left its name's baseline, and a significant Theil–Sen rise on a 5 min / 15 min / 1 h / 4 h / 16 h / 64 h window projects the 32 GiB line inside `k` times that window. Hourly windows drop the process's first hour. A window counts only when the recent half also rises by 256 MiB. Warn uses `k=4`, critical `k=1`. Once open, the incident stays while a window is still a significant rise, or an absolute line holds. Runs on every sample, not at the fold. The text names the process, footprint, growth rate, projected time until the hold line and until memory is full, and what to do | the rise is no longer significant, and the process is not on an absolute line | warn when hours-to-hold < 4·W; critical when hours-to-hold < 1·W, or on either absolute line |
 | `disk_writer` | disk state is `low` or `critical`, and the workload wrote at least 50% of all attributed bytes and at least 1 GiB in the last 60 minutes, with 60 minutes of history; or it wrote at least 20 GiB in 60 minutes while free space fell at least 10 GiB | condition false | warn, or critical when disk is critical |
 
 Section 24 adds `disk_retained`, whose workload is a project, and lets a
@@ -2016,7 +2016,7 @@ good configuration and is reported on `/health` as `config=bad`.
     "memory": {"ram_share": 0.5, "swap_growth_gib": 4},
     "mem_runaway": {"hold_gib": 32, "hold_seconds": 600, "immediate_gib": 48,
                     "daemon_warn_gib": 4, "daemon_critical_gib": 8, "rise_seconds": 3600,
-                    "baseline_seconds": 86400,
+                    "baseline_seconds": 86400, "warn_horizon_k": 4, "critical_horizon_k": 1,
                     "vm_names": ["prl_vm_app", "qemu-system-aarch64",
                                  "qemu-system-aarch64-headless", "qemu-system-xtensa", "emulator",
                                  "OrbStack Helper", "com.apple.Virtualization.VirtualMachine"],
@@ -2745,6 +2745,24 @@ Add a dated line here whenever the build departs from this document or a
   and `com.apple.Virtualization.VirtualMachine` are VMs. Local model runners
   warn on the absolute lines. `baseline_seconds` is the lookback floor and
   the wait before a never-seen name takes a typical of its own history.
+
+- 2026-12-19: `mem_runaway` projects hours until the 32 GiB line from a
+  Theil–Sen slope of the rolling minimum, on windows of 5 min, 15 min, 1 h,
+  4 h, 16 h and 64 h. A window fires only when at least 70% of pairs rise,
+  and only forecasts a horizon of `k` times its length (`k=4` warn, `k=1`
+  critical). The 32/48 GiB lines apply to every name, VMs included.
+  Projection still skips `vm_names`. A name's baseline leaves out the
+  instance being judged and any instance that already opened a
+  `mem_runaway` incident, and uses the lower median. A never-seen name
+  freezes the lower median of its first six hourly minima.
+
+- 2026-12-19: hourly windows drop each process's first hour. A window
+  also needs a 256 MiB rise in its recent half, so a step and a flat
+  tail is not a leak. An even Theil–Sen slope count averages the two
+  middle pairs. An open incident closes when the rise is no longer
+  significant, unless an absolute line holds. `vm_names` skip the
+  32/48 GiB lines again: VM memory is reserved by design. Model
+  runners still go critical on those lines.
 
 ## 22. Owner gates
 

@@ -45,6 +45,9 @@ public enum CommandRunner {
         }
         // A child that never reads its stdin (`sen event` ignores it) may be gone before this write.
         // The throwing form reports the broken pipe; the old `write(_:)` raised an Objective-C exception.
+        // The test process does not ignore SIGPIPE, so a closed pipe must not kill it either.
+        let writeFD = inPipe.fileHandleForWriting.fileDescriptor
+        _ = fcntl(writeFD, F_SETNOSIGPIPE, 1)
         if let input { try? inPipe.fileHandleForWriting.write(contentsOf: Data(input.utf8)) }
         try? inPipe.fileHandleForWriting.close()
         // Read output concurrently so a chatty child cannot block on a full pipe.

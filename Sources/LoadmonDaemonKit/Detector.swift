@@ -142,6 +142,20 @@ public final class Detector: @unchecked Sendable {
     private var runawayHeld: [String: Double] = [:]
     /// Per-name baseline in bytes, seeded from stored hourly history.
     private var runawayBaselines: [String: UInt64] = [:]
+    /// Long-lived instance typicals, so a name's baseline can exclude the
+    /// instance being judged and any instance that already ran away.
+    private var runawayTypicals: [RunawayInstanceTypical] = []
+    /// The same typicals, keyed by process name, so a sample does not scan
+    /// every instance of every name.
+    private var runawayTypicalsByName: [String: [RunawayInstanceTypical]] = [:]
+    /// Process ids that have already opened a `mem_runaway` incident.
+    private var runawayLeaked: Set<String> = []
+    /// Never-seen process ids: footprint frozen once the process has been alive an hour.
+    private var runawayFrozen: [String: UInt64] = [:]
+    /// When each process id was first seen, for the never-seen freeze.
+    private var runawayBorn: [String: Double] = [:]
+    /// Running minimum of the current hour, keyed by process id.
+    private var runawayHourMin: [String: FootprintPoint] = [:]
     /// Workload that last owned each process id, so a missed sample can keep a hold.
     private var runawayOwner: [String: String] = [:]
     /// When each process id was last present in a sample.
@@ -218,6 +232,9 @@ public final class Detector: @unchecked Sendable {
     /// what it is walking and what it will walk next, so a fold does not queue a walk twice.
     private enum Walker { case idle, walking(String, then: [String]) }
     private var walker = Walker.idle
+    /// Last time each project's measure line was written, so a walk that cannot
+    /// settle does not fill the log.
+    private var measureLoggedAt: [String: Double] = [:]
     private var projectMembers: [String: [String]] = [:]
     /// Each workload's project when last seen live, kept for an hour: a workload whose processes
     /// all ended within one fold still has that fold's load counted toward its project's run.
@@ -248,6 +265,11 @@ public final class Detector: @unchecked Sendable {
         self.persist = persistTimed ?? { rows, events, _, _ in persist(rows, events) }
         hints = SentinelEvents(home: home)
         book = IncidentBook(open: stored.open, lastResolved: stored.lastResolved, nextID: stored.nextID)
+        for incident in stored.open + stored.lastResolved where incident.rule == .memRunaway {
+            for process in incident.processes where !process.id.isEmpty {
+                runawayLeaked.insert(process.id)
+            }
+        }
         self.resolver = resolver ?? ProjectResolver(home: home)
         self.measure = measure
         self.measureQueue = measureQueue
@@ -269,14 +291,68 @@ public final class Detector: @unchecked Sendable {
         runawayBaselines = next
     }
 
+    /// Seed instance typicals so a baseline can leave out the process being judged.
+    public func seedRunawayTypicals(_ rows: [RunawayInstanceTypical], leaked: Set<String> = []) {
+        lock.lock()
+        defer { lock.unlock() }
+        runawayTypicals = rows
+        var indexed: [String: [RunawayInstanceTypical]] = [:]
+        for row in rows { indexed[row.name, default: []].append(row) }
+        runawayTypicalsByName = indexed
+        runawayLeaked.formUnion(leaked)
+        var byName: [String: [Int]] = [:]
+        for row in rows where !runawayLeaked.contains(row.id) {
+            byName[row.name, default: []].append(row.typicalMiB)
+        }
+        var next = runawayBaselines
+        for (name, values) in byName {
+            if let baseline = MemRunaway.baseline(of: values) { next[name] = baseline }
+        }
+        runawayBaselines = next
+    }
+
+    /// How many process ids the runaway rule is still holding history for.
+    func runawayTrackedProcesses() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return Set(runawayHistory.keys)
+            .union(runawayHourly.keys)
+            .union(runawayHeld.keys)
+            .union(runawaySeen.keys)
+            .count
+    }
+
+    public func seedRunawayLeaked(_ ids: Set<String>) {
+        lock.lock()
+        defer { lock.unlock() }
+        runawayLeaked.formUnion(ids)
+    }
+
+    /// Seed hourly minimum footprints so a long window survives a restart.
+    public func seedRunawayHourly(_ hourly: [String: [FootprintPoint]]) {
+        lock.lock()
+        defer { lock.unlock() }
+        for (id, series) in hourly where !series.isEmpty {
+            let sorted = series.sorted { $0.ts < $1.ts }
+            runawayHourly[id] = sorted
+            if let last = sorted.last {
+                runawayHourMin[id] = last
+                if runawaySeen[id] == nil { runawaySeen[id] = last.ts }
+            }
+            if runawayBorn[id] == nil, let first = sorted.first { runawayBorn[id] = first.ts }
+        }
+    }
+
     /// Seed per-process footprint history from stored minute rows, so a restart
     /// does not forget an hour of rise or close a leak that is still above baseline.
     public func seedRunawayHistory(_ history: [String: [FootprintPoint]], held: [String: Double] = [:]) {
         lock.lock()
         defer { lock.unlock() }
         for (id, series) in history where !series.isEmpty {
-            runawayHistory[id] = series.sorted { $0.ts < $1.ts }
-            if let last = series.last { runawaySeen[id] = last.ts }
+            let sorted = series.sorted { $0.ts < $1.ts }
+            runawayHistory[id] = sorted
+            if let first = sorted.first { runawayBorn[id] = first.ts }
+            if let last = sorted.last { runawaySeen[id] = last.ts }
         }
         for (id, seconds) in held { runawayHeld[id] = seconds }
     }
@@ -406,10 +482,24 @@ public final class Detector: @unchecked Sendable {
         for (pair, incident) in book.open where pair.rule == .memRunaway {
             if let workload = pair.workload { holding[workload] = incident.severity }
         }
+        var baselines: [String: UInt64] = [:]
+        for process in processes {
+            let id = process.id.isEmpty ? "\(process.pid):\(process.name)" : process.id
+            if let baseline = runawayBaseline(for: process.name, id: id) {
+                baselines[id] = baseline
+            }
+        }
         let runaway = MemRunaway.outcome(now: now, processes: processes, history: runawayHistory,
-                                         baselines: runawayBaselines, held: runawayHeld, ramBytes: ramBytes,
-                                         memPercent: samples.last?.mem ?? 0, rules: config.rules, scope: config.scope,
-                                         tickSeconds: tickSeconds, holding: holding)
+                                         hourly: runawayHourly, baselines: baselines, held: runawayHeld,
+                                         ramBytes: ramBytes, memPercent: samples.last?.mem ?? 0,
+                                         rules: config.rules, scope: config.scope,
+                                         tickSeconds: tickSeconds, holding: holding, born: runawayBorn)
+        for finding in runaway.findings {
+            if let offender = runaway.offenders.first(where: { $0.workload == finding.workload }) {
+                let id = offender.id.isEmpty ? "\(offender.pid):\(offender.name)" : offender.id
+                runawayLeaked.insert(id)
+            }
+        }
         var evaluation = Evaluation(system: system, findings: [], clears: [], loaded: [])
         mergeMemory(outcome, into: &evaluation)
         mergeRunaway(runaway, into: &evaluation, live: Set(processes.map(\.workload)), now: now)
@@ -836,36 +926,80 @@ public final class Detector: @unchecked Sendable {
             runawayHistory[id] = series
             runawayOwner[id] = process.workload
             runawaySeen[id] = now
+            if runawayBorn[id] == nil { runawayBorn[id] = series.first?.ts ?? now }
             var hourly = runawayHourly[id] ?? []
-            if hourly.last.map({ now - $0.ts >= 3600 }) ?? true {
-                hourly.append(FootprintPoint(ts: now, bytes: process.memBytes))
+            if var current = runawayHourMin[id], now - current.ts < 3600 {
+                if process.memBytes < current.bytes { current.bytes = process.memBytes }
+                runawayHourMin[id] = current
+                if hourly.isEmpty {
+                    hourly.append(current)
+                } else {
+                    hourly[hourly.count - 1] = current
+                }
+            } else {
+                if let current = runawayHourMin[id] {
+                    if hourly.isEmpty || hourly.last?.ts != current.ts {
+                        hourly.append(current)
+                    } else {
+                        hourly[hourly.count - 1] = current
+                    }
+                }
+                let point = FootprintPoint(ts: now, bytes: process.memBytes)
+                runawayHourMin[id] = point
+                hourly.append(point)
             }
-            hourly.removeAll { $0.ts < now - rules.memRunawayBaselineSeconds }
+            hourly.removeAll { $0.ts < now - MemRunawayRule.hourlyKeepSeconds }
             runawayHourly[id] = hourly
-            if hold > 0, process.memBytes >= hold, !MemRunaway.isVM(process.name, rules: rules) {
+            if hold > 0, process.memBytes >= hold {
                 runawayHeld[id] = (runawayHeld[id] ?? 0) + covered
             } else {
                 runawayHeld[id] = 0
             }
-            // A never-seen name does not take its first reading as a lifetime baseline.
-            // Once this process has `baseline_seconds` of its own history, its typical
-            // footprint can stand in until the stored lookback names it.
-            if runawayBaselines[process.name] == nil,
-               let first = hourly.first, now - first.ts + 0.5 >= rules.memRunawayBaselineSeconds {
-                if let typical = MemRunaway.typical(of: hourly.map { Int($0.bytes >> 20) }) {
-                    runawayBaselines[process.name] = UInt64(typical) << 20
-                }
+            // A never-seen name freezes its own typical after six hourly points,
+            // so a later leak is judged against the size it had settled at.
+            if runawayFrozen[id] == nil,
+               hourly.filter({ $0.bytes > 0 }).count >= MemRunawayRule.baselineMinHours,
+               runawayBaseline(for: process.name, id: id) == nil,
+               let frozen = MemRunaway.baseline(of: hourly.map { Int($0.bytes >> 20) }) {
+                runawayFrozen[id] = frozen
             }
         }
-        for id in Array(runawayHistory.keys) where !live.contains(id) {
-            let last = runawaySeen[id] ?? runawayHistory[id]?.last?.ts ?? 0
+        // History, hourly seeds and held state can each name a process the
+        // others do not: a restart seeds 65 h of hourly rows for processes that
+        // have already exited, and those ids never appear in runawayHistory.
+        let known = Set(runawayHistory.keys)
+            .union(runawayHourly.keys)
+            .union(runawayHeld.keys)
+            .union(runawaySeen.keys)
+            .union(runawayBorn.keys)
+            .union(runawayFrozen.keys)
+            .union(runawayHourMin.keys)
+        for id in known where !live.contains(id) {
+            let last = runawaySeen[id] ?? runawayHistory[id]?.last?.ts ?? runawayHourly[id]?.last?.ts ?? 0
             if now - last <= grace { continue }
             runawayHistory[id] = nil
             runawayHeld[id] = nil
             runawayOwner[id] = nil
             runawaySeen[id] = nil
             runawayHourly[id] = nil
+            runawayHourMin[id] = nil
+            runawayBorn[id] = nil
+            runawayFrozen[id] = nil
         }
+    }
+
+    /// Baseline for one process: other long-lived instances of the name, leaving
+    /// out this id and any instance that already ran away. A never-seen name
+    /// uses the typical frozen after six hourly points. The name-level fallback
+    /// is only for tests that seed no instance typicals: once typicals exist,
+    /// a lone instance must not become its own baseline.
+    private func runawayBaseline(for name: String, id: String) -> UInt64? {
+        let named = runawayTypicalsByName[name] ?? []
+        let peers = named.filter { $0.id != id && !runawayLeaked.contains($0.id) }.map(\.typicalMiB)
+        if let baseline = MemRunaway.baseline(of: peers) { return baseline }
+        if let frozen = runawayFrozen[id] { return frozen }
+        if !named.isEmpty { return nil }
+        return runawayBaselines[name]
     }
 
     /// Called under `lock`.
@@ -969,13 +1103,20 @@ public final class Detector: @unchecked Sendable {
                 let started = Date().timeIntervalSince1970
                 let bytes = self.measure(project)
                 let took = Date().timeIntervalSince1970 - started
-                fputs("loadmon: measured \(project): \(bytes.map { Format.bytes($0) } ?? "failed") in \(String(format: "%.1f", took)) s\n", stderr)
                 let config = self.configFile.config.profiles
                 self.lock.lock()
+                let lastLog = self.measureLoggedAt[project] ?? -.infinity
+                if started - lastLog >= 60 {
+                    fputs("loadmon: measured \(project): \(bytes.map { Format.bytes($0) } ?? "failed") in \(String(format: "%.1f", took)) s\n", stderr)
+                    self.measureLoggedAt[project] = started
+                }
                 let step = self.profiles.measured(project, bytes: bytes, startedAt: started, config: config)
                 var next: String?
                 if case .walking(_, var then) = self.walker {
-                    for again in step.measure where !then.contains(again) { then.append(again) }
+                    // A size that did not settle is retried on the next fold, not
+                    // in a tight loop: fold clocks in tests can sit ahead of the
+                    // wall clock the walker stamps, and spinning wrote gigabytes.
+                    for again in step.measure where again != project && !then.contains(again) { then.append(again) }
                     if !then.isEmpty { next = then.removeFirst() }
                     self.walker = next.map { .walking($0, then: then) } ?? .idle
                 } else {
