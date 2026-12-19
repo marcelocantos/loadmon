@@ -60,7 +60,7 @@ public enum MemRunawayRule {
     public static let trendMaxPoints = 32
     /// Parallels, OrbStack, Apple Virtualization guests, and the Android / qemu
     /// guests this Mac runs. An explicit list, not a guess from the name.
-    /// Projection skips these names; the 32/48 GiB lines still apply.
+    /// VM memory is reserved by design, so these names skip the whole rule.
     public static let vmNames = [
         "prl_vm_app",
         "qemu-system-aarch64",
@@ -112,25 +112,29 @@ public enum MemRunaway {
     /// is the hourly minimum footprint of that id. `baselines` is keyed by process
     /// id, in bytes. `held` is how long each process id has stayed at or above
     /// `holdGiB`, in sampled seconds. `holding` is the severity of an already-open
-    /// incident for that workload: once open, the incident stays while the floor
-    /// remains above the baseline.
+    /// incident for that workload: once open, the incident stays while a window
+    /// is still a significant rise, or an absolute line holds. `born` is when
+    /// each id was first seen, so hourly windows can drop the first hour.
     public static func outcome(now: Double, processes: [MemoryProcess], history: [String: [FootprintPoint]],
                                hourly: [String: [FootprintPoint]] = [:],
                                baselines: [String: UInt64], held: [String: Double], ramBytes: UInt64,
                                memPercent: Double, rules: RuleConfig, scope: ScopeConfig,
-                               tickSeconds: Double, holding: [String: Severity] = [:]) -> MemRunawayOutcome {
+                               tickSeconds: Double, holding: [String: Severity] = [:],
+                               born: [String: Double] = [:]) -> MemRunawayOutcome {
         let eligible = processes.filter { scope.includes($0.workload) }
         var byWorkload: [String: Finding] = [:]
         var offenders: [String: MemoryProcess] = [:]
         var seen = Set<String>()
         for process in eligible {
             seen.insert(process.workload)
+            guard !isVM(process.name, rules: rules) else { continue }
             let id = process.id.isEmpty ? "\(process.pid):\(process.name)" : process.id
             guard let finding = judge(now: now, process: process, history: history[id] ?? [],
                                       hourly: hourly[id] ?? [],
                                       baseline: baselines[id] ?? baselines[process.name], held: held[id] ?? 0,
                                       ramBytes: ramBytes, memPercent: memPercent, rules: rules,
-                                      tickSeconds: tickSeconds, holding: holding[process.workload])
+                                      tickSeconds: tickSeconds, holding: holding[process.workload],
+                                      born: born[id])
             else { continue }
             if let have = byWorkload[process.workload] {
                 if finding.severity < have.severity { continue }
@@ -199,7 +203,11 @@ public enum MemRunaway {
         }
         guard !slopes.isEmpty, pairs > 0 else { return nil }
         slopes.sort()
-        return (slopes[slopes.count / 2], Double(rising) / Double(pairs))
+        let mid = slopes.count / 2
+        let slope = slopes.count.isMultiple(of: 2)
+            ? (slopes[mid - 1] + slopes[mid]) / 2
+            : slopes[mid]
+        return (slope, Double(rising) / Double(pairs))
     }
 
     /// Rolling minimum over `sub` seconds, so a spike does not lift the floor.
@@ -224,7 +232,24 @@ public enum MemRunaway {
     /// or the soonest horizon is still beyond warn.
     public static func projection(now: Double, current: UInt64, history: [FootprintPoint],
                                   hourly: [FootprintPoint], limit: UInt64,
-                                  warnK: Double, criticalK: Double) -> MemRunawayProjection? {
+                                  warnK: Double, criticalK: Double, born: Double? = nil) -> MemRunawayProjection? {
+        significant(now: now, current: current, history: history, hourly: hourly, limit: limit,
+                    warnK: warnK, criticalK: criticalK, born: born, requireHorizon: true)
+    }
+
+    /// True when some window is still a rising leak, even if the hold line is
+    /// farther away than the warn horizon. Used to keep an open incident.
+    public static func rising(now: Double, current: UInt64, history: [FootprintPoint],
+                              hourly: [FootprintPoint], limit: UInt64, born: Double? = nil) -> Bool {
+        significant(now: now, current: current, history: history, hourly: hourly, limit: limit,
+                    warnK: MemRunawayRule.warnHorizonK, criticalK: MemRunawayRule.criticalHorizonK,
+                    born: born, requireHorizon: false) != nil
+    }
+
+    static func significant(now: Double, current: UInt64, history: [FootprintPoint],
+                            hourly: [FootprintPoint], limit: UInt64,
+                            warnK: Double, criticalK: Double, born: Double?,
+                            requireHorizon: Bool) -> MemRunawayProjection? {
         guard current < limit, warnK > 0 else { return nil }
         var best: MemRunawayProjection?
         func consider(window: Double, points: [FootprintPoint], sub: Double) {
@@ -234,19 +259,21 @@ public enum MemRunaway {
             else { return }
             let floor = sub > 0 ? rollingMinimum(thin(slice, limit: MemRunawayRule.trendMaxPoints), sub: sub) : slice
             guard let trend = trend(of: floor), trend.slope > 0,
-                  trend.rising + 1e-12 >= MemRunawayRule.risingPairFraction
+                  trend.rising + 1e-12 >= MemRunawayRule.risingPairFraction,
+                  recentRise(floor, now: now, window: window)
             else { return }
             let hours = Double(limit - current) / trend.slope
             let windowHours = window / 3600
-            let severity: Severity?
+            let severity: Severity
             if hours < criticalK * windowHours {
                 severity = .critical
             } else if hours < warnK * windowHours {
                 severity = .warn
+            } else if requireHorizon {
+                return
             } else {
-                severity = nil
+                severity = .warn
             }
-            guard let severity else { return }
             let candidate = MemRunawayProjection(hoursToHold: hours, windowSeconds: window,
                                                  slopeBytesPerHour: trend.slope, severity: severity)
             if let have = best {
@@ -258,10 +285,26 @@ public enum MemRunaway {
         for window in MemRunawayRule.sampleWindows {
             consider(window: window, points: history, sub: max(60, window / 6))
         }
+        let settled = hourlyAfterStartup(hourly, born: born ?? history.first?.ts ?? hourly.first?.ts)
         for window in MemRunawayRule.hourlyWindows {
-            consider(window: window, points: hourly, sub: 0)
+            consider(window: window, points: settled, sub: 0)
         }
         return best
+    }
+
+    /// Drop each process's first hour from the hourly windows. Startup load is
+    /// ordinary; a leak is a rise that continues after that.
+    static func hourlyAfterStartup(_ hourly: [FootprintPoint], born: Double?) -> [FootprintPoint] {
+        guard let born else { return hourly }
+        return hourly.filter { $0.ts + 0.5 >= born + 3600 }
+    }
+
+    /// The recent half of the window must itself rise by a material amount, so
+    /// one step and a flat tail is not a leak.
+    static func recentRise(_ points: [FootprintPoint], now: Double, window: Double) -> Bool {
+        let recent = points.filter { $0.ts + 0.5 >= now - window / 2 }
+        guard let first = recent.first, let last = recent.last, last.ts > first.ts else { return false }
+        return last.bytes >= first.bytes &+ MemRunawayRule.materialRiseBytes
     }
 
     static func thin(_ points: [FootprintPoint], limit: Int) -> [FootprintPoint] {
@@ -282,7 +325,7 @@ public enum MemRunaway {
     static func judge(now: Double, process: MemoryProcess, history: [FootprintPoint],
                       hourly: [FootprintPoint], baseline: UInt64?,
                       held: Double, ramBytes: UInt64, memPercent: Double, rules: RuleConfig,
-                      tickSeconds: Double, holding: Severity? = nil) -> Finding? {
+                      tickSeconds: Double, holding: Severity? = nil, born: Double? = nil) -> Finding? {
         let bytes = process.memBytes
         let holdBytes = UInt64(rules.memRunawayHoldGiB * gib)
         let immediateBytes = UInt64(rules.memRunawayImmediateGiB * gib)
@@ -299,10 +342,9 @@ public enum MemRunaway {
         }
         let series = history.filter { $0.ts <= now }
         let hours = hourly.isEmpty ? hourlyMinima(from: series) : hourly.filter { $0.ts <= now }
-        let lifetime = series.first.map { now - $0.ts } ?? 0
-        let vm = isVM(process.name, rules: rules)
+        let lifetime = (born ?? series.first?.ts).map { now - $0 } ?? 0
         var projected: MemRunawayProjection?
-        if !vm, holdBytes > 0, bytes < holdBytes, lifetime + 0.5 >= rules.memRunawayRiseSeconds {
+        if holdBytes > 0, bytes < holdBytes, lifetime + 0.5 >= rules.memRunawayRiseSeconds {
             let floor = recentFloor(now: now, current: bytes, history: series)
             let leftOrdinary: Bool
             if let baseline, baseline > 0 {
@@ -313,7 +355,7 @@ public enum MemRunaway {
             if leftOrdinary {
                 projected = projection(now: now, current: bytes, history: series, hourly: hours,
                                        limit: holdBytes, warnK: rules.memRunawayWarnHorizonK,
-                                       criticalK: rules.memRunawayCriticalHorizonK)
+                                       criticalK: rules.memRunawayCriticalHorizonK, born: born ?? series.first?.ts)
                 if let projected {
                     if projected.severity == .critical {
                         severity = .critical
@@ -323,10 +365,12 @@ public enum MemRunaway {
                     reasons.append("daemon")
                 }
             }
-            if severity == nil, let holding, leftOrdinary {
+            let stillRising = leftOrdinary && rising(now: now, current: bytes, history: series, hourly: hours,
+                                                     limit: holdBytes, born: born ?? series.first?.ts)
+            if severity == nil, let holding, stillRising {
                 severity = holding
                 reasons.append("daemon")
-            } else if let holding, holding > (severity ?? .info), leftOrdinary {
+            } else if let holding, holding > (severity ?? .info), stillRising {
                 severity = holding
                 if !reasons.contains("daemon") { reasons.append("daemon") }
             }

@@ -130,8 +130,9 @@ private func stamp(_ ts: Double) -> String {
     let baseline = 2500 << 20 as UInt64
     var history: [FootprintPoint] = []
     var hits: [(Double, Severity)] = []
-    // 2.2 GiB/h from 2.5 GiB, sampled every minute for eight hours.
-    for minute in 0...480 {
+    // 2.2 GiB/h from 2.5 GiB. Hourly windows drop the first hour, so the 16 h
+    // window that goes critical needs nine hours of life.
+    for minute in 0...600 {
         let now = Double(minute * 60)
         let bytes = baseline + UInt64(Double(minute) / 60 * 2.2 * Double(gib))
         history.append(FootprintPoint(ts: now, bytes: bytes))
@@ -149,7 +150,7 @@ private func stamp(_ ts: Double) -> String {
     #expect(critical != nil)
     #expect((warn?.0 ?? 0) >= 3600)
     #expect((critical?.0 ?? 0) >= (warn?.0 ?? 0))
-    #expect((critical?.0 ?? 0) <= 8 * 3600)
+    #expect((critical?.0 ?? 0) <= 10 * 3600)
 }
 
 @Test func incidentTextNamesTheProcessFootprintRateProjectionAndAction() {
@@ -194,8 +195,7 @@ private func stamp(_ ts: Double) -> String {
     #expect(regexHits.contains { $0.severity == .critical })
     #expect(!jagoHits.isEmpty)
     #expect(jagoHits.contains { $0.severity == .critical })
-    #expect(!prlHits.isEmpty)
-    #expect(prlHits.contains { $0.severity == .critical })
+    #expect(prlHits.isEmpty)
 
     // Printed so the gate log carries the replay times the report needs.
     for (name, hits) in [("BDLDaemon", bdlHits), ("git", gitHits), ("regex", regexHits),
@@ -404,24 +404,24 @@ private func feed(_ detector: Detector, ts: Double, name: String, bytes: UInt64,
     #expect(MemRunaway.typical(of: [2400, 2410, 2500, 88000]) == 2400)
 }
 
-@Test func anOrbStackHelperAbove32GiBStillCrossesTheAbsoluteLine() {
+@Test func anOrbStackHelperIsIgnoredEvenAbove32GiB() {
     let proc = process("OrbStack Helper", pid: 2317, mib: 34 * 1024, workload: "app:OrbStack", id: "orb")
     let outcome = MemRunaway.outcome(now: 700, processes: [proc],
                                      history: ["orb": [FootprintPoint(ts: 0, bytes: proc.memBytes),
                                                        FootprintPoint(ts: 700, bytes: proc.memBytes)]],
                                      baselines: [:], held: ["orb": 700], ramBytes: ram, memPercent: 50,
                                      rules: RuleConfig(), scope: ScopeConfig(), tickSeconds: 5)
-    #expect(outcome.findings.first?.severity == .critical)
+    #expect(outcome.findings.isEmpty)
 }
 
-@Test func aVmOnTheExplicitListStillCrossesTheAbsoluteLine() {
+@Test func aVmOnTheExplicitListIsIgnoredEvenWhenHeldAbove32GiB() {
     let proc = process("prl_vm_app", pid: 1094, mib: 34 * 1024, workload: "app:Parallels_Desktop", id: "vm")
     let outcome = MemRunaway.outcome(now: 700, processes: [proc],
                                      history: ["vm": [FootprintPoint(ts: 0, bytes: proc.memBytes),
                                                       FootprintPoint(ts: 700, bytes: proc.memBytes)]],
                                      baselines: [:], held: ["vm": 700], ramBytes: ram, memPercent: 50,
                                      rules: RuleConfig(), scope: ScopeConfig(), tickSeconds: 5)
-    #expect(outcome.findings.first?.severity == .critical)
+    #expect(outcome.findings.isEmpty)
 }
 
 private func runSeededLeak(mibPerHour: Double, hours: Int) throws -> (warn: Double?, crit: Double?, at32: Double) {
@@ -511,4 +511,127 @@ private func runSeededLeak(mibPerHour: Double, hours: Int) throws -> (warn: Doub
     }
     #expect(secondWarn != nil)
     #expect(abs((secondWarn ?? 99) - (firstWarn ?? 0)) < 2)
+}
+
+private func runPattern(hours: Int, typicalMiB: Int, name: String = "p",
+                        body: (Int) -> Int) throws -> (first: Double?, openAtEnd: Bool, closed: Double?) {
+    let sink = HintSink()
+    let detector = try makeDetector(sink)
+    detector.seedRunawayTypicals([RunawayInstanceTypical(id: "peer", name: name, typicalMiB: typicalMiB)])
+    var first: Double?
+    var closed: Double?
+    var wasOpen = false
+    var openAtEnd = false
+    for minute in 0..<(hours * 60) {
+        let ts = Double(1_000_000 + minute * 60)
+        feed(detector, ts: ts, name: name, bytes: UInt64(max(1, body(minute))) << 20, id: "new")
+        let open = detector.openIncidents().contains { $0.rule == .memRunaway }
+        if open, first == nil { first = Double(minute) / 60 }
+        if wasOpen, !open, closed == nil { closed = Double(minute) / 60 }
+        wasOpen = open
+        openAtEnd = open
+    }
+    return (first, openAtEnd, closed)
+}
+
+@Test func aLoadThenFlatIsNotALeak() throws {
+    let hit = try runPattern(hours: 40, typicalMiB: 443) { minute in
+        if minute < 2 { return 443 + minute * ((13 * 1024 - 443) / 2) }
+        return 13 * 1024 + minute / 60
+    }
+    print("repro A load-then-flat: first \(hit.first.map { String(format: "h%.1f", $0) } ?? "never") openAtEnd \(hit.openAtEnd) closed \(hit.closed.map { String(format: "h%.1f", $0) } ?? "never")")
+    #expect(!hit.openAtEnd)
+}
+
+@Test func aLateLoadThenFlatIsNotALeak() throws {
+    for jitter in [0, 1] {
+        let hit = try runPattern(hours: 40, typicalMiB: 2900) { minute in
+            let loaded = minute < 360 ? 2900 : min(13_180, 2900 + (minute - 360) * 2000)
+            return loaded + jitter * minute / 60
+        }
+        print("repro B late-load jitter \(jitter): first \(hit.first.map { String(format: "h%.1f", $0) } ?? "never") openAtEnd \(hit.openAtEnd) closed \(hit.closed.map { String(format: "h%.1f", $0) } ?? "never")")
+        #expect(!hit.openAtEnd)
+    }
+}
+
+@Test func aDailySawtoothClosesAndDoesNotStayOpen() throws {
+    let hit = try runPattern(hours: 72, typicalMiB: 2048) { minute in
+        let hour = Double(minute) / 60
+        let phase = hour.truncatingRemainder(dividingBy: 24)
+        let triangle = phase < 12 ? phase / 12 : (24 - phase) / 12
+        return 2048 + Int(triangle * 8 * 1024)
+    }
+    print("sawtooth 8 GiB daily: first \(hit.first.map { String(format: "h%.1f", $0) } ?? "never") openAtEnd \(hit.openAtEnd) closed \(hit.closed.map { String(format: "h%.1f", $0) } ?? "never")")
+    #expect(!hit.openAtEnd)
+}
+
+@Test func zeroDriftRandomWalksStayQuiet() throws {
+    var warned = 0
+    for seed in 1...5 {
+        var state = UInt64(seed) &* 0x9E37_79B9_7F4A_7C15
+        func next() -> Int {
+            state = state &* 6_364_136_223_846_793_005 &+ 1
+            return Int((state >> 33) % 201) - 100
+        }
+        var mib = 4096
+        var series = [Int](repeating: 4096, count: 48 * 60)
+        for minute in 0..<(48 * 60) {
+            if minute % 60 == 0 { mib = max(2048, min(8192, mib + next())) }
+            series[minute] = mib
+        }
+        let hit = try runPattern(hours: 48, typicalMiB: 4096) { series[$0] }
+        if hit.first != nil { warned += 1 }
+        print("random walk seed \(seed): first \(hit.first.map { String(format: "h%.1f", $0) } ?? "never") openAtEnd \(hit.openAtEnd)")
+    }
+    print("random walks warned \(warned) of 5")
+    #expect(warned == 0)
+}
+
+@Test func aDaemonBaselineLeavesOutTheJudgedInstance() throws {
+    let sink = HintSink()
+    let detector = try makeDetector(sink)
+    detector.seedRunawayBaselines(["leaky": [18_000, 2048]])
+    detector.seedRunawayTypicals([
+        RunawayInstanceTypical(id: "new", name: "leaky", typicalMiB: 18_000),
+        RunawayInstanceTypical(id: "peer", name: "leaky", typicalMiB: 2048),
+    ])
+    var warn: Double?
+    for minute in 0..<(16 * 60) {
+        let ts = Double(2_000_000 + minute * 60)
+        let bytes = 2 * gib + UInt64(Double(minute) / 60 * 1024 * 1_048_576)
+        feed(detector, ts: ts, name: "leaky", bytes: bytes, id: "new")
+        if warn == nil, detector.openIncidents().contains(where: { $0.rule == .memRunaway }) {
+            warn = Double(minute) / 60
+        }
+    }
+    #expect(warn != nil)
+}
+
+@Test func restartSeedingDropsDeadProcessHourlyRows() throws {
+    let sink = HintSink()
+    let detector = try makeDetector(sink)
+    var hourly: [String: [FootprintPoint]] = [:]
+    for i in 0..<200 {
+        hourly["dead-\(i)"] = [FootprintPoint(ts: 100, bytes: 100 << 20)]
+    }
+    detector.seedRunawayHourly(hourly)
+    detector.seedRunawayBaselines(["live": [512]])
+    #expect(detector.runawayTrackedProcesses() == 200)
+    feed(detector, ts: 200, name: "live", bytes: 512 << 20, id: "live")
+    feed(detector, ts: 400, name: "live", bytes: 512 << 20, id: "live")
+    #expect(detector.runawayTrackedProcesses() == 1)
+    #expect(detector.openIncidents().filter { $0.rule == .memRunaway }.isEmpty)
+}
+
+@Test func evenSlopeCountAveragesTheTwoMiddlePairs() {
+    let points = [
+        FootprintPoint(ts: 0, bytes: 100),
+        FootprintPoint(ts: 3600, bytes: 200),
+        FootprintPoint(ts: 7200, bytes: 400),
+        FootprintPoint(ts: 10_800, bytes: 500),
+    ]
+    let trend = MemRunaway.trend(of: points)
+    #expect(trend != nil)
+    // Pairs: 100, 150, 133.3, 200, 150, 100. Sorted middles 133.3 and 150 average 141.67.
+    #expect(abs((trend?.slope ?? 0) - 141.666) < 1)
 }
