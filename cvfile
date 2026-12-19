@@ -3,4 +3,5 @@
 
 # The Makefile owns the Swift test selection and the serial daemon journeys.
 !gate [pool: default]:
+    confidential-check
     make test
