@@ -142,6 +142,13 @@ public final class Detector: @unchecked Sendable {
     private var runawayHeld: [String: Double] = [:]
     /// Per-name baseline in bytes, seeded from stored hourly history.
     private var runawayBaselines: [String: UInt64] = [:]
+    /// Workload that last owned each process id, so a missed sample can keep a hold.
+    private var runawayOwner: [String: String] = [:]
+    /// When each process id was last present in a sample.
+    private var runawaySeen: [String: Double] = [:]
+    /// One footprint an hour per process, kept for `baseline_seconds`, so a
+    /// never-seen name can form a typical without storing a day of 5 s samples.
+    private var runawayHourly: [String: [FootprintPoint]] = [:]
     /// The disk level at the last evaluation; a change is a hint to Sentinel.
     private var diskLevel: SystemState.Disk?
     /// How long the forecast alone (floors and projections) has read `ok`, in watched time, if
@@ -250,15 +257,28 @@ public final class Detector: @unchecked Sendable {
     }
 
     /// Seed per-name baselines from stored hourly footprints. Called at start and
-    /// whenever the daemon refreshes the lookback.
+    /// whenever the daemon refreshes the lookback. `hourly` maps a name to each
+    /// long-lived instance's typical footprint, in MiB.
     public func seedRunawayBaselines(_ hourly: [String: [Int]]) {
         lock.lock()
         defer { lock.unlock() }
-        var next: [String: UInt64] = [:]
+        var next = runawayBaselines
         for (name, values) in hourly {
             if let baseline = MemRunaway.baseline(of: values) { next[name] = baseline }
         }
         runawayBaselines = next
+    }
+
+    /// Seed per-process footprint history from stored minute rows, so a restart
+    /// does not forget an hour of rise or close a leak that is still above baseline.
+    public func seedRunawayHistory(_ history: [String: [FootprintPoint]], held: [String: Double] = [:]) {
+        lock.lock()
+        defer { lock.unlock() }
+        for (id, series) in history where !series.isEmpty {
+            runawayHistory[id] = series.sorted { $0.ts < $1.ts }
+            if let last = series.last { runawaySeen[id] = last.ts }
+        }
+        for (id, seconds) in held { runawayHeld[id] = seconds }
     }
 
     /// Seeds the system history after a restart: the samples 0.14.0 seeded, which the daemon
@@ -382,13 +402,17 @@ public final class Detector: @unchecked Sendable {
                                           rules: config.rules, scope: config.scope, tickSeconds: tickSeconds, dev: config.dev)
         memoryExplainsPressure = outcome.finding != nil
         noteRunaway(processes, now: now, covered: accept ? tickCovered : 0, rules: config.rules)
+        var holding: [String: Severity] = [:]
+        for (pair, incident) in book.open where pair.rule == .memRunaway {
+            if let workload = pair.workload { holding[workload] = incident.severity }
+        }
         let runaway = MemRunaway.outcome(now: now, processes: processes, history: runawayHistory,
                                          baselines: runawayBaselines, held: runawayHeld, ramBytes: ramBytes,
                                          memPercent: samples.last?.mem ?? 0, rules: config.rules, scope: config.scope,
-                                         tickSeconds: tickSeconds)
+                                         tickSeconds: tickSeconds, holding: holding)
         var evaluation = Evaluation(system: system, findings: [], clears: [], loaded: [])
         mergeMemory(outcome, into: &evaluation)
-        mergeRunaway(runaway, into: &evaluation)
+        mergeRunaway(runaway, into: &evaluation, live: Set(processes.map(\.workload)), now: now)
         evaluation.clears = evaluation.clears.filter { !unread.contains($0.workload ?? "") }
         var only: Set<RuleName> = [.memory, .memRunaway]
         if outcome.finding != nil || !runaway.findings.isEmpty { only.insert(.unattributed) }
@@ -801,6 +825,7 @@ public final class Detector: @unchecked Sendable {
     private func noteRunaway(_ processes: [MemoryProcess], now: Double, covered: Double, rules: RuleConfig) {
         let hold = UInt64(rules.memRunawayHoldGiB * MemRunaway.gib)
         let keep = max(rules.memRunawayHoldSeconds, rules.memRunawayRiseSeconds) + 120
+        let grace = max(tickSeconds * 2, 15)
         var live = Set<String>()
         for process in processes {
             let id = process.id.isEmpty ? "\(process.pid):\(process.name)" : process.id
@@ -809,23 +834,43 @@ public final class Detector: @unchecked Sendable {
             series.append(FootprintPoint(ts: now, bytes: process.memBytes))
             series.removeAll { $0.ts < now - keep }
             runawayHistory[id] = series
+            runawayOwner[id] = process.workload
+            runawaySeen[id] = now
+            var hourly = runawayHourly[id] ?? []
+            if hourly.last.map({ now - $0.ts >= 3600 }) ?? true {
+                hourly.append(FootprintPoint(ts: now, bytes: process.memBytes))
+            }
+            hourly.removeAll { $0.ts < now - rules.memRunawayBaselineSeconds }
+            runawayHourly[id] = hourly
             if hold > 0, process.memBytes >= hold, !MemRunaway.isVM(process.name, rules: rules) {
                 runawayHeld[id] = (runawayHeld[id] ?? 0) + covered
             } else {
                 runawayHeld[id] = 0
             }
-            if runawayBaselines[process.name] == nil, process.memBytes > 0 {
-                runawayBaselines[process.name] = process.memBytes
+            // A never-seen name does not take its first reading as a lifetime baseline.
+            // Once this process has `baseline_seconds` of its own history, its typical
+            // footprint can stand in until the stored lookback names it.
+            if runawayBaselines[process.name] == nil,
+               let first = hourly.first, now - first.ts + 0.5 >= rules.memRunawayBaselineSeconds {
+                if let typical = MemRunaway.typical(of: hourly.map { Int($0.bytes >> 20) }) {
+                    runawayBaselines[process.name] = UInt64(typical) << 20
+                }
             }
         }
-        for id in runawayHistory.keys where !live.contains(id) {
+        for id in Array(runawayHistory.keys) where !live.contains(id) {
+            let last = runawaySeen[id] ?? runawayHistory[id]?.last?.ts ?? 0
+            if now - last <= grace { continue }
             runawayHistory[id] = nil
             runawayHeld[id] = nil
+            runawayOwner[id] = nil
+            runawaySeen[id] = nil
+            runawayHourly[id] = nil
         }
     }
 
     /// Called under `lock`.
-    private func mergeRunaway(_ outcome: MemRunawayOutcome, into evaluation: inout Evaluation) {
+    private func mergeRunaway(_ outcome: MemRunawayOutcome, into evaluation: inout Evaluation,
+                              live: Set<String>, now: Double) {
         let open = book.open.keys.filter { $0.rule == .memRunaway }
         let firing = Set(outcome.findings.map(\.pair))
         if !outcome.findings.isEmpty {
@@ -833,8 +878,19 @@ public final class Detector: @unchecked Sendable {
             evaluation.findings.append(contentsOf: outcome.findings)
             evaluation.clears.insert(PairKey(workload: nil, rule: .unattributed))
         }
-        for pair in open where !firing.contains(pair) { evaluation.clears.insert(pair) }
-        evaluation.clears.formUnion(outcome.clears)
+        let grace = max(tickSeconds * 2, 15)
+        var missed = Set<String>()
+        for (id, seen) in runawaySeen where now - seen <= grace {
+            if let workload = runawayOwner[id], !live.contains(workload) { missed.insert(workload) }
+        }
+        for pair in open where !firing.contains(pair) {
+            if let workload = pair.workload, missed.contains(workload) { continue }
+            evaluation.clears.insert(pair)
+        }
+        evaluation.clears.formUnion(outcome.clears.filter { clear in
+            guard let workload = clear.workload else { return true }
+            return !missed.contains(workload)
+        })
     }
 
     /// Called under `lock`.

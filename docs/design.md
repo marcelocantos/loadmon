@@ -929,7 +929,7 @@ shorter than the window, still does not count (🎯T25).
 | `mem_pressure` | memory state is `warn` or `critical`, and the workload has the largest footprint and holds at least 10% of `ram` | condition false | warn, or critical when memory is critical |
 | `mem_growth` | footprint rose at least 8 GiB across the last 30 minute rows, no row fell more than 10% below the one before, and it now holds at least 16 GiB | footprint below 16 GiB or fell 10% | warn |
 | `memory` | on one sample, a process's footprint is at least half of `ram`, or one workload's processes together are, or memory pressure is at least 2, or swap has grown by at least 4 GiB since the previous sample. Names the heaviest process that itself crossed, otherwise the heaviest process in the heaviest such workload, otherwise the heaviest process. Runs on every sample, not at the fold | none of those hold | warn, or critical when pressure is at least 4 or the named footprint is at least `ram` |
-| `mem_runaway` | on every sample: a process whose name is not in `vm_names` holds at least 32 GiB for 10 minutes, or at least 48 GiB on this sample; or a process alive for an hour is more than 4 GiB above its name's baseline and still rising. Runs on every sample, not at the fold. The text names the process, footprint, growth rate, projected time until memory is full, and what to do | none of those hold | warn at 4 GiB above baseline; critical at 8 GiB above baseline, or on either absolute line |
+| `mem_runaway` | on every sample: a process whose name is not in `vm_names` holds at least 32 GiB for 10 minutes, or at least 48 GiB on this sample; or a process alive for an hour is more than 4 GiB above its name's baseline and the windowed minimum footprint has risen by at least 256 MiB. A name in `model_names` warns on either absolute line. Once open, the incident stays while the process remains above baseline plus the warn margin. Runs on every sample, not at the fold. The text names the process, footprint, growth rate, projected time until memory is full, and what to do | the process is no longer above that margin, and is not on an absolute line | warn at 4 GiB above baseline; critical at 8 GiB above baseline, or on either absolute line except for `model_names` |
 | `disk_writer` | disk state is `low` or `critical`, and the workload wrote at least 50% of all attributed bytes and at least 1 GiB in the last 60 minutes, with 60 minutes of history; or it wrote at least 20 GiB in 60 minutes while free space fell at least 10 GiB | condition false | warn, or critical when disk is critical |
 
 Section 24 adds `disk_retained`, whose workload is a project, and lets a
@@ -2018,7 +2018,10 @@ good configuration and is reported on `/health` as `config=bad`.
                     "daemon_warn_gib": 4, "daemon_critical_gib": 8, "rise_seconds": 3600,
                     "baseline_seconds": 86400,
                     "vm_names": ["prl_vm_app", "qemu-system-aarch64",
-                                 "qemu-system-aarch64-headless", "qemu-system-xtensa", "emulator"]},
+                                 "qemu-system-aarch64-headless", "qemu-system-xtensa", "emulator",
+                                 "OrbStack Helper", "com.apple.Virtualization.VirtualMachine"],
+                    "model_names": ["ollama", "llama-server", "llama-cli", "LM Studio",
+                                    "LM Studio Helper", "mlx", "mlx_lm.server", "mlx-lm"]},
     "disk_writer": {"share": 0.5, "min_gib": 1, "written_gib": 20, "free_drop_gib": 10, "free_share": 0.5, "seconds": 3600},
     "unattributed_seconds": 900
   },
@@ -2732,6 +2735,16 @@ Add a dated line here whenever the build departs from this document or a
   has exited is not found; `requester.name` is read but not used; past samples
   (`at`) are not folded; a restart of the emulator under a new AVD name is a new
   workload.
+
+- 2026-12-19: `mem_runaway` no longer treats two endpoint samples as "rising
+  for an hour". It requires the windowed minimum footprint to rise by at least
+  256 MiB, holds an open incident while the process stays above baseline plus
+  the warn margin, seeds that history from stored minute rows after a restart,
+  and takes each name's baseline as the median of long-lived instances'
+  typical footprints, refreshed after each hourly rollup. `OrbStack Helper`
+  and `com.apple.Virtualization.VirtualMachine` are VMs. Local model runners
+  warn on the absolute lines. `baseline_seconds` is the lookback floor and
+  the wait before a never-seen name takes a typical of its own history.
 
 ## 22. Owner gates
 

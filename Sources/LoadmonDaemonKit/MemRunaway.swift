@@ -28,14 +28,33 @@ public enum MemRunawayRule {
     public static let daemonRiseSeconds = 3600.0
     public static let baselineSeconds = 86_400.0
     public static let baselineLookbackSeconds = 7 * 86_400.0
-    /// Parallels and the Android / qemu guests this Mac runs. An explicit list,
-    /// not a guess from the name.
+    /// A rise has to lift the windowed minimum by this much. Endpoint jitter of a
+    /// few mebibytes is not a leak.
+    public static let materialRiseBytes: UInt64 = 256 << 20
+    /// An instance needs this many hourly samples before it contributes a typical.
+    public static let baselineMinHours = 6
+    /// Parallels, OrbStack, Apple Virtualization guests, and the Android / qemu
+    /// guests this Mac runs. An explicit list, not a guess from the name.
     public static let vmNames = [
         "prl_vm_app",
         "qemu-system-aarch64",
         "qemu-system-aarch64-headless",
         "qemu-system-xtensa",
         "emulator",
+        "OrbStack Helper",
+        "com.apple.Virtualization.VirtualMachine",
+    ]
+    /// Local model runners on this 128 GB Mac. Crossing an absolute line is a
+    /// warning: loading a model is ordinary work here, not a runaway.
+    public static let modelNames = [
+        "ollama",
+        "llama-server",
+        "llama-cli",
+        "LM Studio",
+        "LM Studio Helper",
+        "mlx",
+        "mlx_lm.server",
+        "mlx-lm",
     ]
 }
 
@@ -57,11 +76,13 @@ public enum MemRunaway {
 
     /// Judge every live process. `history` is keyed by `MemoryProcess.id`. `baselines`
     /// is keyed by process name, in bytes. `held` is how long each process id has
-    /// stayed at or above `holdGiB`, in sampled seconds.
+    /// stayed at or above `holdGiB`, in sampled seconds. `holding` is the severity of
+    /// an already-open incident for that workload: once open, the incident stays
+    /// while the process remains above baseline plus the warn margin.
     public static func outcome(now: Double, processes: [MemoryProcess], history: [String: [FootprintPoint]],
                                baselines: [String: UInt64], held: [String: Double], ramBytes: UInt64,
                                memPercent: Double, rules: RuleConfig, scope: ScopeConfig,
-                               tickSeconds: Double) -> MemRunawayOutcome {
+                               tickSeconds: Double, holding: [String: Severity] = [:]) -> MemRunawayOutcome {
         let eligible = processes.filter { scope.includes($0.workload) }
         var byWorkload: [String: Finding] = [:]
         var offenders: [String: MemoryProcess] = [:]
@@ -73,12 +94,12 @@ public enum MemRunaway {
             guard let finding = judge(now: now, process: process, history: history[id] ?? [],
                                       baseline: baselines[process.name], held: held[id] ?? 0,
                                       ramBytes: ramBytes, memPercent: memPercent, rules: rules,
-                                      tickSeconds: tickSeconds)
+                                      tickSeconds: tickSeconds, holding: holding[process.workload])
             else { continue }
             if let have = byWorkload[process.workload] {
+                if finding.severity < have.severity { continue }
                 let haveBytes = have.evidence.numbers["mem_bytes"] ?? 0
-                if Double(process.memBytes) < haveBytes { continue }
-                if Double(process.memBytes) == haveBytes, finding.severity <= have.severity { continue }
+                if finding.severity == have.severity, Double(process.memBytes) <= haveBytes { continue }
             }
             byWorkload[process.workload] = finding
             offenders[process.workload] = process
@@ -96,37 +117,64 @@ public enum MemRunaway {
         rules.memRunawayVMNames.contains(name)
     }
 
-    /// 25th percentile of hourly footprints. A leak that fills a minority of the
-    /// lookback does not lift the baseline; a process whose ordinary size grew does.
-    public static func baseline(of hourlyMiB: [Int]) -> UInt64? {
+    public static func isModel(_ name: String, rules: RuleConfig) -> Bool {
+        rules.memRunawayModelNames.contains(name)
+    }
+
+    /// 25th percentile of one instance's hourly footprints. A leak that fills a
+    /// minority of the lookback does not lift that instance's typical.
+    public static func typical(of hourlyMiB: [Int]) -> Int? {
         let values = hourlyMiB.filter { $0 > 0 }.sorted()
         guard !values.isEmpty else { return nil }
         let index = min(values.count - 1, max(0, Int((Double(values.count - 1) * 0.25).rounded(.down))))
-        return UInt64(values[index]) << 20
+        return values[index]
+    }
+
+    /// Median of each instance's typical footprint. Many tiny copies of a name
+    /// do not pull the baseline toward zero.
+    public static func baseline(of instanceTypicalMiB: [Int]) -> UInt64? {
+        let values = instanceTypicalMiB.filter { $0 > 0 }.sorted()
+        guard !values.isEmpty else { return nil }
+        return UInt64(values[values.count / 2]) << 20
+    }
+
+    /// True when the later half's minimum footprint sits at least `material`
+    /// above the earlier half's minimum. Two endpoints cannot say this: jitter
+    /// on a flat process lifts one sample without lifting the floor.
+    public static func materialRise(now: Double, current: UInt64, history: [FootprintPoint],
+                                    window: Double, material: UInt64 = MemRunawayRule.materialRiseBytes) -> Bool {
+        let series = history.filter { $0.ts <= now }
+        let start = now - window
+        let mid = now - window / 2
+        let earlier = series.filter { $0.ts >= start && $0.ts < mid }.map(\.bytes)
+        var later = series.filter { $0.ts >= mid && $0.ts <= now }.map(\.bytes)
+        later.append(current)
+        guard let earlierMin = earlier.min(), let laterMin = later.min() else { return false }
+        return laterMin >= earlierMin &+ material
     }
 
     static func judge(now: Double, process: MemoryProcess, history: [FootprintPoint], baseline: UInt64?,
                       held: Double, ramBytes: UInt64, memPercent: Double, rules: RuleConfig,
-                      tickSeconds: Double) -> Finding? {
+                      tickSeconds: Double, holding: Severity? = nil) -> Finding? {
         let bytes = process.memBytes
         let holdBytes = UInt64(rules.memRunawayHoldGiB * gib)
         let immediateBytes = UInt64(rules.memRunawayImmediateGiB * gib)
+        let model = isModel(process.name, rules: rules)
         var severity: Severity?
         var reasons: [String] = []
         if holdBytes > 0, bytes >= holdBytes {
             if immediateBytes > 0, bytes >= immediateBytes {
-                severity = .critical
+                severity = model ? .warn : .critical
                 reasons.append("immediate")
             } else if held + 0.5 >= rules.memRunawayHoldSeconds {
-                severity = .critical
+                severity = model ? .warn : .critical
                 reasons.append("held")
             }
         }
         let series = history.filter { $0.ts <= now }
         let rise = rules.memRunawayRiseSeconds
-        let earlier = series.last { $0.ts <= now - rise + 0.5 }
         let lifetime = series.first.map { now - $0.ts } ?? 0
-        let rising = earlier.map { bytes > $0.bytes } ?? false
+        let rising = materialRise(now: now, current: bytes, history: series, window: rise)
         if let baseline, baseline > 0, lifetime + 0.5 >= rise, rising {
             let above = Double(bytes) - Double(baseline)
             if above >= rules.memRunawayDaemonCriticalGiB * gib {
@@ -135,6 +183,19 @@ public enum MemRunaway {
             } else if above >= rules.memRunawayDaemonWarnGiB * gib {
                 if severity == nil { severity = .warn }
                 reasons.append("daemon")
+            }
+        }
+        if severity == nil, let holding, let baseline, baseline > 0 {
+            let margin = UInt64(max(0, rules.memRunawayDaemonWarnGiB) * gib)
+            if bytes >= baseline &+ margin {
+                severity = holding
+                reasons.append("daemon")
+            }
+        } else if let holding, holding > (severity ?? .info), let baseline, baseline > 0 {
+            let margin = UInt64(max(0, rules.memRunawayDaemonWarnGiB) * gib)
+            if bytes >= baseline &+ margin {
+                severity = holding
+                if !reasons.contains("daemon") { reasons.append("daemon") }
             }
         }
         guard let severity else { return nil }
@@ -161,7 +222,9 @@ public enum MemRunaway {
             parts.append("the machine has about \(Format.bytes(UInt64(remaining))) of RAM left")
         }
         let action: String
-        if reasons.contains("daemon") {
+        if model, reasons.contains("immediate") || reasons.contains("held") {
+            action = "A local model runner holding this much is ordinary on this Mac; stop it if the machine is paging."
+        } else if reasons.contains("daemon") {
             action = "Restart or update \(TextSafety.clean(process.name)); a leak this size will keep growing."
         } else {
             action = "Stop this process, then find why it allocated this much."

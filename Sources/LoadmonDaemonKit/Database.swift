@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Foundation
+import LoadmonKit
 
 /// One five-second system row. Percentages are 0-100.
 public struct SysSample: Equatable, Sendable {
@@ -770,13 +771,15 @@ public final class Database: @unchecked Sendable {
         return rows
     }
 
-    /// Hourly footprints by process name, for the runaway-memory baseline.
+    /// Per-instance typical hourly footprints by process name, for the runaway-memory
+    /// baseline. Each value is one long-lived instance's 25th percentile; short-lived
+    /// copies of the same name are left out so they cannot pull the baseline to zero.
     public func hourlyFootprintsByName(from: Int64, to: Int64) -> [String: [Int]] {
-        var out: [String: [Int]] = [:]
+        var byInstance: [String: [Int64: [Int]]] = [:]
         read { db in
             try db.run(
                 """
-                SELECT n.value, s.mem_mb
+                SELECT n.value, p.id, s.mem_mb
                 FROM proc_1h AS s
                 JOIN proc AS p ON p.id = s.proc_id
                 JOIN text_value AS n ON n.id = p.name_id
@@ -784,7 +787,43 @@ public final class Database: @unchecked Sendable {
                 """,
                 [.int(from), .int(to)]
             ) { row in
-                out[row.text(0), default: []].append(Int(row.int(1)))
+                let name = row.text(0)
+                let pid = row.int(1)
+                byInstance[name, default: [:]][pid, default: []].append(Int(row.int(2)))
+            }
+        }
+        var out: [String: [Int]] = [:]
+        for (name, instances) in byInstance {
+            var typicals: [Int] = []
+            for (_, hours) in instances where hours.filter({ $0 > 0 }).count >= MemRunawayRule.baselineMinHours {
+                if let typical = MemRunaway.typical(of: hours) { typicals.append(typical) }
+            }
+            if !typicals.isEmpty { out[name] = typicals }
+        }
+        return out
+    }
+
+    /// Minute footprints of processes seen in `[from, to)`, keyed by process id text.
+    /// Used to seed runaway history after a restart so an hour-long leak is still visible.
+    public func recentProcFootprints(from: Int64, to: Int64) -> [String: [FootprintPoint]] {
+        var out: [String: [FootprintPoint]] = [:]
+        read { db in
+            try db.run(
+                """
+                SELECT p.pid, p.start_us, s.ts, s.mem_mb
+                FROM proc_1m AS s
+                JOIN proc AS p ON p.id = s.proc_id
+                WHERE s.ts >= ? AND s.ts < ?
+                ORDER BY s.ts
+                """,
+                [.int(from), .int(to)]
+            ) { row in
+                let startUs = UInt64(row.int(1))
+                let key = ProcessKey.make(pid: Int32(truncatingIfNeeded: row.int(0)),
+                                          startSeconds: startUs / 1_000_000,
+                                          startMicroseconds: startUs % 1_000_000).text
+                let bytes = UInt64(max(0, row.int(3))) << 20
+                out[key, default: []].append(FootprintPoint(ts: Double(row.int(2)), bytes: bytes))
             }
         }
         return out

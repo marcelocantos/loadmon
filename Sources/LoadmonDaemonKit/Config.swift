@@ -124,6 +124,7 @@ public struct RuleConfig: Equatable, Sendable {
     public var memRunawayRiseSeconds: Double = MemRunawayRule.daemonRiseSeconds
     public var memRunawayBaselineSeconds: Double = MemRunawayRule.baselineSeconds
     public var memRunawayVMNames: [String] = MemRunawayRule.vmNames
+    public var memRunawayModelNames: [String] = MemRunawayRule.modelNames
     public var diskWriterShare: Double = 0.5
     public var diskWriterWrittenGiB: Double = 20
     public var diskWriterFreeDropGiB: Double = 10
@@ -347,6 +348,7 @@ public struct DaemonConfig: Equatable, Sendable {
                 try o.number("rise_seconds", &r.memRunawayRiseSeconds)
                 try o.number("baseline_seconds", &r.memRunawayBaselineSeconds)
                 if let names = try o.strings("vm_names") { r.memRunawayVMNames = names }
+                if let names = try o.strings("model_names") { r.memRunawayModelNames = names }
             }
             guard r.memRunawayDaemonCriticalGiB >= r.memRunawayDaemonWarnGiB else {
                 throw ConfigError.bad("rules.mem_runaway.daemon_critical_gib")

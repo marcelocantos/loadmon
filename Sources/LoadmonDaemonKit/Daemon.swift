@@ -232,7 +232,18 @@ public final class Daemon: @unchecked Sendable {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
         writerFD = fd
-        database = try Database(path: options.databasePath)
+        var writerReady = false
+        var openedDatabase: Database?
+        defer {
+            if !writerReady {
+                openedDatabase?.close()
+                flock(fd, LOCK_UN)
+                Darwin.close(fd)
+            }
+        }
+        let opened = try Database(path: options.databasePath)
+        openedDatabase = opened
+        database = opened
         configFile = ConfigFile(path: (options.dataDirectory as NSString).appendingPathComponent("config.json"),
                                 development: options.development, home: options.home)
         let config = configFile.config
@@ -408,9 +419,8 @@ public final class Daemon: @unchecked Sendable {
         )
         volumeTotal = HostProbe.volume(options.home)?.totalBytes ?? 0
         detector.setDiskCapacity(volumeTotal)
-        let baselineUntil = Int64(now)
-        let baselineFrom = baselineUntil - Int64(MemRunawayRule.baselineLookbackSeconds)
-        detector.seedRunawayBaselines(database.hourlyFootprintsByName(from: baselineFrom, to: baselineUntil))
+        refreshRunawayBaselines(now: now)
+        seedRunawayHistory(now: now)
         let since = Int64(now - Defaults.graphSeconds)
         let recent = database.recentSamples(since: since)
         history = recent.map { sample in
@@ -435,6 +445,41 @@ public final class Daemon: @unchecked Sendable {
             let used = volumeTotal > read.diskFreeBytes ? 100 * Double(volumeTotal - read.diskFreeBytes) / Double(volumeTotal) : 0
             lastVolumeReading = VolumeSpace(freeBytes: read.diskFreeBytes, totalBytes: volumeTotal, usedPercent: used)
         }
+        writerReady = true
+    }
+
+    /// Rebuild per-name runaway baselines from the stored lookback. Called at start
+    /// and after each hourly rollup, matching `Detector.seedRunawayBaselines`.
+    private func refreshRunawayBaselines(now: Double) {
+        let until = Int64(now)
+        let lookback = max(configFile.config.rules.memRunawayBaselineSeconds, MemRunawayRule.baselineLookbackSeconds)
+        let from = until - Int64(lookback)
+        detector.seedRunawayBaselines(database.hourlyFootprintsByName(from: from, to: until))
+    }
+
+    /// Restore the last rise-window of minute footprints so a restart does not
+    /// close a leak that is still above its baseline.
+    private func seedRunawayHistory(now: Double) {
+        let rise = configFile.config.rules.memRunawayRiseSeconds
+        let until = Int64(now) + 60
+        let from = Int64(now - max(rise, configFile.config.rules.memRunawayHoldSeconds) - 120)
+        let history = database.recentProcFootprints(from: from, to: until)
+        var held: [String: Double] = [:]
+        let holdBytes = UInt64(configFile.config.rules.memRunawayHoldGiB * MemRunaway.gib)
+        for (id, series) in history {
+            var seconds = 0.0
+            var previous: Double?
+            for point in series {
+                if holdBytes > 0, point.bytes >= holdBytes {
+                    seconds += previous.map { min(60, max(0, point.ts - $0)) } ?? 0
+                } else {
+                    seconds = 0
+                }
+                previous = point.ts
+            }
+            if seconds > 0 { held[id] = seconds }
+        }
+        detector.seedRunawayHistory(history, held: held)
     }
 
     /// Records when collection of each history root began, once per configuration change.
@@ -1234,6 +1279,7 @@ public final class Daemon: @unchecked Sendable {
             do {
                 try database.hourly(now: at)
                 pendingHourlyAt = nil
+                refreshRunawayBaselines(now: Double(at))
             } catch {
                 failures.append("hourly history: \(error)")
             }

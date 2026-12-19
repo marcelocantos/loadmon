@@ -1,6 +1,7 @@
 // Copyright 2026 Marcelo Cantos
 // SPDX-License-Identifier: Apache-2.0
 
+import Darwin
 import Foundation
 @testable import LoadmonDaemonKit
 import Testing
@@ -54,10 +55,11 @@ private func replay(_ rows: [MinuteRow], name: String, pid: Int32, workload: Str
         } else {
             held[id] = 0
         }
-        if baselines[name] == nil { baselines[name] = proc.memBytes }
+        var holding: [String: Severity] = [:]
+        if let lastSeverity { holding[workload] = lastSeverity }
         let outcome = MemRunaway.outcome(now: now, processes: [proc], history: history, baselines: baselines,
                                          held: held, ramBytes: ram, memPercent: 50, rules: rules,
-                                         scope: ScopeConfig(), tickSeconds: 60)
+                                         scope: ScopeConfig(), tickSeconds: 60, holding: holding)
         if let finding = outcome.findings.first {
             if lastSeverity != finding.severity {
                 hits.append(ReplayHit(ts: now, severity: finding.severity, finding: finding.evidence.finding))
@@ -209,6 +211,9 @@ private func stamp(_ ts: Double) -> String {
     #expect(config.rules.memRunawayDaemonCriticalGiB == 6)
     #expect(config.rules.memRunawayRiseSeconds == 1800)
     #expect(config.rules.memRunawayVMNames == ["prl_vm_app"])
+    #expect(RuleConfig().memRunawayVMNames.contains("OrbStack Helper"))
+    #expect(RuleConfig().memRunawayVMNames.contains("com.apple.Virtualization.VirtualMachine"))
+    #expect(RuleConfig().memRunawayModelNames.contains("llama-server"))
     #expect(throws: DaemonConfig.ConfigError.self) {
         try DaemonConfig.parse(Data(#"{"rules":{"mem_runaway":{"daemon_warn_gib":8,"daemon_critical_gib":4}}}"#.utf8),
                                development: false, home: "/Users/x")
@@ -219,7 +224,7 @@ private func stamp(_ ts: Double) -> String {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent("loadmon-runaway-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     let path = root.appendingPathComponent("config.json").path
-    try #"{"sen_path":"","profiles":{"enabled":false},"locations":{"enabled":false}}"#
+    try #"{"sen_path":"/usr/bin/true","profiles":{"enabled":false},"locations":{"enabled":false}}"#
         .write(toFile: path, atomically: true, encoding: .utf8)
     final class Sink: @unchecked Sendable {
         var events: [IncidentEvent] = []
@@ -239,9 +244,153 @@ private func stamp(_ ts: Double) -> String {
     detector.observeMemory([MemoryProcess(workload: "t3:git", pid: 26950, name: "git",
                                           memBytes: 81 * gib, id: "g")])
     let opened = sink.events.filter { $0.kind == .opened }
-    #expect(opened.count >= 1)
+    #expect(opened.contains { event in
+        detector.openIncidents().contains { $0.id == event.incidentID && $0.rule == .memRunaway }
+    })
     let runaway = detector.openIncidents().first { $0.rule == .memRunaway }
     #expect(runaway?.severity == .critical)
     #expect(runaway?.evidence.finding.contains("git") == true)
     #expect(runaway?.evidence.finding.contains("Stop this process") == true)
+    #expect(runaway?.lastHinted?.severity == .critical)
+    #expect(runaway?.lastHinted != nil)
+}
+
+private func makeDetector(_ sink: HintSink, stored: (open: [Incident], lastResolved: [Incident], nextID: Int64) = ([], [], 1)) throws -> Detector {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("loadmon-runaway-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let path = root.appendingPathComponent("config.json").path
+    try #"{"sen_path":"/usr/bin/true","profiles":{"enabled":false},"locations":{"enabled":false}}"#
+        .write(toFile: path, atomically: true, encoding: .utf8)
+    let detector = Detector(configFile: ConfigFile(path: path, development: true, home: root.path),
+                            development: true, home: root.path, ncpu: 16, ramBytes: ram, tickSeconds: 5,
+                            stored: stored, persist: { incidents, events in
+                                sink.incidents.append(contentsOf: incidents)
+                                sink.events.append(contentsOf: events)
+                            })
+    detector.readOffenderArguments = { _ in nil }
+    return detector
+}
+
+private final class HintSink: @unchecked Sendable {
+    var events: [IncidentEvent] = []
+    var incidents: [Incident] = []
+}
+
+private func feed(_ detector: Detector, ts: Double, name: String, bytes: UInt64, id: String = "p",
+                  workload: String = "svc:x", pid: Int32 = 7) {
+    detector.record(SysSample(ts: Int64(ts), cpu: 10, gpu: 0, net: 0, diskIO: 0, mem: 40, memPressure: 1,
+                              swapBytes: 0, diskFreeBytes: 400 << 30, diskUsed: 1, netBytes: 0, diskBytes: 0))
+    detector.observeMemory([MemoryProcess(workload: workload, pid: pid, name: name, memBytes: bytes, id: id)])
+}
+
+@Test func aFlatProcessWithJitterDoesNotGoCritical() throws {
+    let sink = HintSink()
+    let detector = try makeDetector(sink)
+    detector.seedRunawayBaselines(["Unity": [2048]])
+    for i in 0..<1000 {
+        feed(detector, ts: Double(100 + i * 5), name: "Unity", bytes: 12 * gib + (UInt64(i % 7) << 20))
+    }
+    #expect(detector.openIncidents().filter { $0.rule == .memRunaway }.isEmpty)
+}
+
+@Test func aSpikyProcessDoesNotOpenARunaway() throws {
+    let sink = HintSink()
+    let detector = try makeDetector(sink)
+    detector.seedRunawayBaselines(["spike": [512]])
+    for i in 0..<1000 {
+        let high = i % 40 == 0
+        feed(detector, ts: Double(100 + i * 5), name: "spike", bytes: high ? 12 * gib : 600 << 20)
+    }
+    #expect(detector.openIncidents().filter { $0.rule == .memRunaway }.isEmpty)
+}
+
+@Test func aRestartMidLeakKeepsTheIncidentOpen() throws {
+    let sink = HintSink()
+    let first = try makeDetector(sink)
+    first.seedRunawayBaselines(["BDLDaemon": [2500]])
+    var history: [FootprintPoint] = []
+    let baseline = 2500 << 20 as UInt64
+    // Climb ~2.2 GiB/h so the daemon path opens, then restart while still high.
+    for minute in 0...150 {
+        let now = Double(100 + minute * 60)
+        let bytes = baseline + UInt64(Double(minute) / 60 * 2.2 * Double(gib))
+        history.append(FootprintPoint(ts: now, bytes: bytes))
+        feed(first, ts: now, name: "BDLDaemon", bytes: bytes, id: "bdl", workload: "app:CoreSecurity", pid: 68328)
+    }
+    let opened = try #require(first.openIncidents().first { $0.rule == .memRunaway })
+    let sink2 = HintSink()
+    let second = try makeDetector(sink2, stored: ([opened], [], opened.id + 1))
+    second.seedRunawayBaselines(["BDLDaemon": [2500]])
+    second.seedRunawayHistory(["bdl": history])
+    let last = history.last!
+    // Still above baseline plus the warn margin, no longer rising.
+    feed(second, ts: last.ts + 60, name: "BDLDaemon", bytes: last.bytes, id: "bdl",
+         workload: "app:CoreSecurity", pid: 68328)
+    let kept = second.openIncidents().first { $0.rule == .memRunaway }
+    #expect(kept?.id == opened.id)
+    #expect(kept?.severity == opened.severity)
+}
+
+@Test func aModelLoadWarnsRatherThanGoingCritical() throws {
+    let sink = HintSink()
+    let detector = try makeDetector(sink)
+    for i in 0..<200 {
+        feed(detector, ts: Double(100 + i * 5), name: "llama-server", bytes: 40 * gib, id: "llm")
+    }
+    let incident = detector.openIncidents().first { $0.rule == .memRunaway }
+    #expect(incident?.severity == .warn)
+    #expect(incident?.evidence.finding.contains("llama-server") == true)
+}
+
+@Test func oneMissedSampleDoesNotWipeRunawayHistory() throws {
+    let sink = HintSink()
+    let detector = try makeDetector(sink)
+    detector.seedRunawayBaselines(["BDLDaemon": [2500]])
+    let baseline = 2500 << 20 as UInt64
+    var history: [FootprintPoint] = []
+    for minute in 0...150 {
+        let now = Double(100 + minute * 60)
+        let bytes = baseline + UInt64(Double(minute) / 60 * 2.2 * Double(gib))
+        history.append(FootprintPoint(ts: now, bytes: bytes))
+    }
+    detector.seedRunawayHistory(["bdl": history])
+    let last = history.last!
+    feed(detector, ts: last.ts + 5, name: "BDLDaemon", bytes: last.bytes + (50 << 20), id: "bdl",
+         workload: "app:CoreSecurity", pid: 68328)
+    #expect(detector.openIncidents().contains { $0.rule == .memRunaway })
+    let missAt = last.ts + 10
+    detector.record(SysSample(ts: Int64(missAt), cpu: 10, gpu: 0, net: 0, diskIO: 0, mem: 40, memPressure: 1,
+                              swapBytes: 0, diskFreeBytes: 400 << 30, diskUsed: 1, netBytes: 0, diskBytes: 0))
+    detector.observeMemory([])
+    feed(detector, ts: missAt + 5, name: "BDLDaemon", bytes: last.bytes + (80 << 20), id: "bdl",
+         workload: "app:CoreSecurity", pid: 68328)
+    #expect(detector.openIncidents().contains { $0.rule == .memRunaway })
+}
+
+@Test func aFailedDaemonInitReleasesTheWriterLock() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("loadmon-lock-\(UUID().uuidString)")
+    let dbDir = root.appendingPathComponent("loadmon.sqlite")
+    try FileManager.default.createDirectory(at: dbDir, withIntermediateDirectories: true)
+    #expect(throws: Error.self) {
+        _ = try Daemon(options: DaemonOptions(dataDirectory: root.path, home: root.path, development: true))
+    }
+    let fd = open(dbDir.path + ".writer.lock", O_RDWR)
+    #expect(fd >= 0)
+    #expect(flock(fd, LOCK_EX | LOCK_NB) == 0)
+    close(fd)
+}
+
+@Test func tinyInstancesDoNotSetANearZeroBaseline() {
+    #expect(MemRunaway.baseline(of: [24, 24, 13198, 13200]) == UInt64(13198) << 20)
+    #expect(MemRunaway.typical(of: [2400, 2410, 2500, 88000]) == 2400)
+}
+
+@Test func anOrbStackHelperIsIgnoredEvenAbove32GiB() {
+    let proc = process("OrbStack Helper", pid: 2317, mib: 34 * 1024, workload: "app:OrbStack", id: "orb")
+    let outcome = MemRunaway.outcome(now: 700, processes: [proc],
+                                     history: ["orb": [FootprintPoint(ts: 0, bytes: proc.memBytes),
+                                                       FootprintPoint(ts: 700, bytes: proc.memBytes)]],
+                                     baselines: [:], held: ["orb": 700], ramBytes: ram, memPercent: 50,
+                                     rules: RuleConfig(), scope: ScopeConfig(), tickSeconds: 5)
+    #expect(outcome.findings.isEmpty)
 }
