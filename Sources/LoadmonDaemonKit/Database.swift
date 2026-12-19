@@ -775,11 +775,21 @@ public final class Database: @unchecked Sendable {
     /// baseline. Each value is one long-lived instance's 25th percentile; short-lived
     /// copies of the same name are left out so they cannot pull the baseline to zero.
     public func hourlyFootprintsByName(from: Int64, to: Int64) -> [String: [Int]] {
-        var byInstance: [String: [Int64: [Int]]] = [:]
+        var out: [String: [Int]] = [:]
+        for row in runawayInstanceTypicals(from: from, to: to) {
+            out[row.name, default: []].append(row.typicalMiB)
+        }
+        return out
+    }
+
+    /// Long-lived instance typicals, keyed by process id text, so a baseline can
+    /// leave out the instance being judged.
+    public func runawayInstanceTypicals(from: Int64, to: Int64) -> [RunawayInstanceTypical] {
+        var byInstance: [Int64: (id: String, name: String, hours: [Int])] = [:]
         read { db in
             try db.run(
                 """
-                SELECT n.value, p.id, s.mem_mb
+                SELECT n.value, p.id, p.pid, p.start_us, s.mem_mb
                 FROM proc_1h AS s
                 JOIN proc AS p ON p.id = s.proc_id
                 JOIN text_value AS n ON n.id = p.name_id
@@ -787,18 +797,69 @@ public final class Database: @unchecked Sendable {
                 """,
                 [.int(from), .int(to)]
             ) { row in
-                let name = row.text(0)
-                let pid = row.int(1)
-                byInstance[name, default: [:]][pid, default: []].append(Int(row.int(2)))
+                let procID = row.int(1)
+                if byInstance[procID] == nil {
+                    let startUs = UInt64(row.int(3))
+                    let key = ProcessKey.make(pid: Int32(truncatingIfNeeded: row.int(2)),
+                                              startSeconds: startUs / 1_000_000,
+                                              startMicroseconds: startUs % 1_000_000).text
+                    byInstance[procID] = (key, row.text(0), [])
+                }
+                byInstance[procID]?.hours.append(Int(row.int(4)))
             }
         }
-        var out: [String: [Int]] = [:]
-        for (name, instances) in byInstance {
-            var typicals: [Int] = []
-            for (_, hours) in instances where hours.filter({ $0 > 0 }).count >= MemRunawayRule.baselineMinHours {
-                if let typical = MemRunaway.typical(of: hours) { typicals.append(typical) }
+        var out: [RunawayInstanceTypical] = []
+        for (_, instance) in byInstance where instance.hours.filter({ $0 > 0 }).count >= MemRunawayRule.baselineMinHours {
+            if let typical = MemRunaway.typical(of: instance.hours) {
+                out.append(RunawayInstanceTypical(id: instance.id, name: instance.name, typicalMiB: typical))
             }
-            if !typicals.isEmpty { out[name] = typicals }
+        }
+        return out
+    }
+
+    /// Hourly minimum footprints, keyed by process id text. Used to seed the
+    /// long projection windows after a restart.
+    public func hourlyMinFootprints(from: Int64, to: Int64) -> [String: [FootprintPoint]] {
+        var buckets: [String: [Int64: Int]] = [:]
+        read { db in
+            try db.run(
+                """
+                SELECT p.pid, p.start_us, s.ts, s.mem_mb
+                FROM proc_1m AS s
+                JOIN proc AS p ON p.id = s.proc_id
+                WHERE s.ts >= ? AND s.ts < ?
+                """,
+                [.int(from), .int(to)]
+            ) { row in
+                let startUs = UInt64(row.int(1))
+                let key = ProcessKey.make(pid: Int32(truncatingIfNeeded: row.int(0)),
+                                          startSeconds: startUs / 1_000_000,
+                                          startMicroseconds: startUs % 1_000_000).text
+                let hour = row.int(2) / 3600 * 3600
+                let mb = Int(row.int(3))
+                if let have = buckets[key]?[hour] {
+                    buckets[key]?[hour] = min(have, mb)
+                } else {
+                    buckets[key, default: [:]][hour] = mb
+                }
+            }
+        }
+        var out: [String: [FootprintPoint]] = [:]
+        for (id, hours) in buckets {
+            out[id] = hours.keys.sorted().map { hour in
+                FootprintPoint(ts: Double(hour), bytes: UInt64(max(0, hours[hour] ?? 0)) << 20)
+            }
+        }
+        return out
+    }
+
+    /// Process ids named on a stored `mem_runaway` incident.
+    public func runawayLeakedProcessIDs() -> Set<String> {
+        var out = Set<String>()
+        for incident in incidents(openOnly: false, workload: nil, limit: 10_000) where incident.rule == .memRunaway {
+            for process in incident.processes where !process.id.isEmpty {
+                out.insert(process.id)
+            }
         }
         return out
     }

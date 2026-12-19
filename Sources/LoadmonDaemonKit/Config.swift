@@ -123,6 +123,8 @@ public struct RuleConfig: Equatable, Sendable {
     public var memRunawayDaemonCriticalGiB: Double = MemRunawayRule.daemonCriticalGiB
     public var memRunawayRiseSeconds: Double = MemRunawayRule.daemonRiseSeconds
     public var memRunawayBaselineSeconds: Double = MemRunawayRule.baselineSeconds
+    public var memRunawayWarnHorizonK: Double = MemRunawayRule.warnHorizonK
+    public var memRunawayCriticalHorizonK: Double = MemRunawayRule.criticalHorizonK
     public var memRunawayVMNames: [String] = MemRunawayRule.vmNames
     public var memRunawayModelNames: [String] = MemRunawayRule.modelNames
     public var diskWriterShare: Double = 0.5
@@ -347,11 +349,18 @@ public struct DaemonConfig: Equatable, Sendable {
                 try o.number("daemon_critical_gib", &r.memRunawayDaemonCriticalGiB)
                 try o.number("rise_seconds", &r.memRunawayRiseSeconds)
                 try o.number("baseline_seconds", &r.memRunawayBaselineSeconds)
+                try o.number("warn_horizon_k", &r.memRunawayWarnHorizonK)
+                try o.number("critical_horizon_k", &r.memRunawayCriticalHorizonK)
                 if let names = try o.strings("vm_names") { r.memRunawayVMNames = names }
                 if let names = try o.strings("model_names") { r.memRunawayModelNames = names }
             }
             guard r.memRunawayDaemonCriticalGiB >= r.memRunawayDaemonWarnGiB else {
                 throw ConfigError.bad("rules.mem_runaway.daemon_critical_gib")
+            }
+            guard r.memRunawayWarnHorizonK > 0, r.memRunawayCriticalHorizonK > 0,
+                  r.memRunawayCriticalHorizonK <= r.memRunawayWarnHorizonK
+            else {
+                throw ConfigError.bad("rules.mem_runaway.critical_horizon_k")
             }
             if let o = try rules.object("disk") {
                 try o.number("low_hours_to_full", &r.diskLowHoursToFull)

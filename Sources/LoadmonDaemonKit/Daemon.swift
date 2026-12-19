@@ -455,6 +455,8 @@ public final class Daemon: @unchecked Sendable {
         let lookback = max(configFile.config.rules.memRunawayBaselineSeconds, MemRunawayRule.baselineLookbackSeconds)
         let from = until - Int64(lookback)
         detector.seedRunawayBaselines(database.hourlyFootprintsByName(from: from, to: until))
+        detector.seedRunawayTypicals(database.runawayInstanceTypicals(from: from, to: until),
+                                     leaked: database.runawayLeakedProcessIDs())
     }
 
     /// Restore the last rise-window of minute footprints so a restart does not
@@ -480,6 +482,9 @@ public final class Daemon: @unchecked Sendable {
             if seconds > 0 { held[id] = seconds }
         }
         detector.seedRunawayHistory(history, held: held)
+        let hourlyFrom = Int64(now - MemRunawayRule.hourlyKeepSeconds)
+        detector.seedRunawayHourly(database.hourlyMinFootprints(from: hourlyFrom, to: until))
+        detector.seedRunawayLeaked(database.runawayLeakedProcessIDs())
     }
 
     /// Records when collection of each history root began, once per configuration change.

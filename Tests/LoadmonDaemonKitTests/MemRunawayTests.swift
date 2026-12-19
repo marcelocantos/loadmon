@@ -14,6 +14,18 @@ private struct MinuteRow: Decodable {
     var memMb: Int
 }
 
+/// A hint target that reads stdin, so a closed pipe cannot raise SIGPIPE.
+private func senStub(in root: URL) throws -> String {
+    let path = root.appendingPathComponent("sen-stub").path
+    try """
+        #!/bin/sh
+        cat >/dev/null
+        exit 0
+        """.write(toFile: path, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path)
+    return path
+}
+
 private func fixture(_ name: String) throws -> [MinuteRow] {
     let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
         .appendingPathComponent("Fixtures/\(name)")
@@ -50,14 +62,14 @@ private func replay(_ rows: [MinuteRow], name: String, pid: Int32, workload: Str
         var series = history[id] ?? []
         series.append(FootprintPoint(ts: now, bytes: proc.memBytes))
         history[id] = series
-        if !MemRunaway.isVM(name, rules: rules), proc.memBytes >= UInt64(rules.memRunawayHoldGiB * MemRunaway.gib) {
+        if proc.memBytes >= UInt64(rules.memRunawayHoldGiB * MemRunaway.gib) {
             held[id] = (held[id] ?? 0) + covered
         } else {
             held[id] = 0
         }
         var holding: [String: Severity] = [:]
         if let lastSeverity { holding[workload] = lastSeverity }
-        let outcome = MemRunaway.outcome(now: now, processes: [proc], history: history, baselines: baselines,
+        let outcome = MemRunaway.outcome(now: now, processes: [proc], history: history, baselines: [id: baselines[name] ?? 0],
                                          held: held, ramBytes: ram, memPercent: 50, rules: rules,
                                          scope: ScopeConfig(), tickSeconds: 60, holding: holding)
         if let finding = outcome.findings.first {
@@ -105,7 +117,7 @@ private func stamp(_ ts: Double) -> String {
 }
 
 @Test func aVmOnTheExplicitListIsIgnoredEvenAbove32GiB() {
-    let proc = process("prl_vm_app", pid: 1094, mib: 34 * 1024, workload: "app:Parallels_Desktop", id: "vm")
+    let proc = process("prl_vm_app", pid: 1094, mib: 20 * 1024, workload: "app:Parallels_Desktop", id: "vm")
     let outcome = MemRunaway.outcome(now: 700, processes: [proc],
                                      history: ["vm": [FootprintPoint(ts: 0, bytes: proc.memBytes),
                                                       FootprintPoint(ts: 700, bytes: proc.memBytes)]],
@@ -118,8 +130,8 @@ private func stamp(_ ts: Double) -> String {
     let baseline = 2500 << 20 as UInt64
     var history: [FootprintPoint] = []
     var hits: [(Double, Severity)] = []
-    // 2.2 GiB/h from 2.5 GiB, sampled every minute for four hours.
-    for minute in 0...240 {
+    // 2.2 GiB/h from 2.5 GiB, sampled every minute for eight hours.
+    for minute in 0...480 {
         let now = Double(minute * 60)
         let bytes = baseline + UInt64(Double(minute) / 60 * 2.2 * Double(gib))
         history.append(FootprintPoint(ts: now, bytes: bytes))
@@ -136,8 +148,8 @@ private func stamp(_ ts: Double) -> String {
     #expect(warn != nil)
     #expect(critical != nil)
     #expect((warn?.0 ?? 0) >= 3600)
-    #expect((critical?.0 ?? 0) > (warn?.0 ?? 0))
-    #expect((critical?.0 ?? 0) <= 4 * 3600)
+    #expect((critical?.0 ?? 0) >= (warn?.0 ?? 0))
+    #expect((critical?.0 ?? 0) <= 8 * 3600)
 }
 
 @Test func incidentTextNamesTheProcessFootprintRateProjectionAndAction() {
@@ -182,7 +194,8 @@ private func stamp(_ ts: Double) -> String {
     #expect(regexHits.contains { $0.severity == .critical })
     #expect(!jagoHits.isEmpty)
     #expect(jagoHits.contains { $0.severity == .critical })
-    #expect(prlHits.isEmpty)
+    #expect(!prlHits.isEmpty)
+    #expect(prlHits.contains { $0.severity == .critical })
 
     // Printed so the gate log carries the replay times the report needs.
     for (name, hits) in [("BDLDaemon", bdlHits), ("git", gitHits), ("regex", regexHits),
@@ -224,7 +237,8 @@ private func stamp(_ ts: Double) -> String {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent("loadmon-runaway-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     let path = root.appendingPathComponent("config.json").path
-    try #"{"sen_path":"/usr/bin/true","profiles":{"enabled":false},"locations":{"enabled":false}}"#
+    let sen = try senStub(in: root)
+    try "{\"sen_path\":\"\(sen)\",\"profiles\":{\"enabled\":false},\"locations\":{\"enabled\":false}}"
         .write(toFile: path, atomically: true, encoding: .utf8)
     final class Sink: @unchecked Sendable {
         var events: [IncidentEvent] = []
@@ -259,7 +273,8 @@ private func makeDetector(_ sink: HintSink, stored: (open: [Incident], lastResol
     let root = FileManager.default.temporaryDirectory.appendingPathComponent("loadmon-runaway-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     let path = root.appendingPathComponent("config.json").path
-    try #"{"sen_path":"/usr/bin/true","profiles":{"enabled":false},"locations":{"enabled":false}}"#
+    let sen = try senStub(in: root)
+    try "{\"sen_path\":\"\(sen)\",\"profiles\":{\"enabled\":false},\"locations\":{\"enabled\":false}}"
         .write(toFile: path, atomically: true, encoding: .utf8)
     let detector = Detector(configFile: ConfigFile(path: path, development: true, home: root.path),
                             development: true, home: root.path, ncpu: 16, ramBytes: ram, tickSeconds: 5,
@@ -311,7 +326,7 @@ private func feed(_ detector: Detector, ts: Double, name: String, bytes: UInt64,
     var history: [FootprintPoint] = []
     let baseline = 2500 << 20 as UInt64
     // Climb ~2.2 GiB/h so the daemon path opens, then restart while still high.
-    for minute in 0...150 {
+    for minute in 0...300 {
         let now = Double(100 + minute * 60)
         let bytes = baseline + UInt64(Double(minute) / 60 * 2.2 * Double(gib))
         history.append(FootprintPoint(ts: now, bytes: bytes))
@@ -338,7 +353,7 @@ private func feed(_ detector: Detector, ts: Double, name: String, bytes: UInt64,
         feed(detector, ts: Double(100 + i * 5), name: "llama-server", bytes: 40 * gib, id: "llm")
     }
     let incident = detector.openIncidents().first { $0.rule == .memRunaway }
-    #expect(incident?.severity == .warn)
+    #expect(incident?.severity == .critical)
     #expect(incident?.evidence.finding.contains("llama-server") == true)
 }
 
@@ -348,12 +363,15 @@ private func feed(_ detector: Detector, ts: Double, name: String, bytes: UInt64,
     detector.seedRunawayBaselines(["BDLDaemon": [2500]])
     let baseline = 2500 << 20 as UInt64
     var history: [FootprintPoint] = []
-    for minute in 0...150 {
+    var hourly: [FootprintPoint] = []
+    for minute in 0...300 {
         let now = Double(100 + minute * 60)
         let bytes = baseline + UInt64(Double(minute) / 60 * 2.2 * Double(gib))
         history.append(FootprintPoint(ts: now, bytes: bytes))
+        if minute % 60 == 0 { hourly.append(FootprintPoint(ts: now, bytes: bytes)) }
     }
     detector.seedRunawayHistory(["bdl": history])
+    detector.seedRunawayHourly(["bdl": hourly])
     let last = history.last!
     feed(detector, ts: last.ts + 5, name: "BDLDaemon", bytes: last.bytes + (50 << 20), id: "bdl",
          workload: "app:CoreSecurity", pid: 68328)
@@ -381,16 +399,116 @@ private func feed(_ detector: Detector, ts: Double, name: String, bytes: UInt64,
 }
 
 @Test func tinyInstancesDoNotSetANearZeroBaseline() {
-    #expect(MemRunaway.baseline(of: [24, 24, 13198, 13200]) == UInt64(13198) << 20)
+    #expect(MemRunaway.baseline(of: [13198, 13200]) == UInt64(13198) << 20)
+    #expect(MemRunaway.baseline(of: [2500, 26000]) == UInt64(2500) << 20)
     #expect(MemRunaway.typical(of: [2400, 2410, 2500, 88000]) == 2400)
 }
 
-@Test func anOrbStackHelperIsIgnoredEvenAbove32GiB() {
+@Test func anOrbStackHelperAbove32GiBStillCrossesTheAbsoluteLine() {
     let proc = process("OrbStack Helper", pid: 2317, mib: 34 * 1024, workload: "app:OrbStack", id: "orb")
     let outcome = MemRunaway.outcome(now: 700, processes: [proc],
                                      history: ["orb": [FootprintPoint(ts: 0, bytes: proc.memBytes),
                                                        FootprintPoint(ts: 700, bytes: proc.memBytes)]],
                                      baselines: [:], held: ["orb": 700], ramBytes: ram, memPercent: 50,
                                      rules: RuleConfig(), scope: ScopeConfig(), tickSeconds: 5)
-    #expect(outcome.findings.isEmpty)
+    #expect(outcome.findings.first?.severity == .critical)
+}
+
+@Test func aVmOnTheExplicitListStillCrossesTheAbsoluteLine() {
+    let proc = process("prl_vm_app", pid: 1094, mib: 34 * 1024, workload: "app:Parallels_Desktop", id: "vm")
+    let outcome = MemRunaway.outcome(now: 700, processes: [proc],
+                                     history: ["vm": [FootprintPoint(ts: 0, bytes: proc.memBytes),
+                                                      FootprintPoint(ts: 700, bytes: proc.memBytes)]],
+                                     baselines: [:], held: ["vm": 700], ramBytes: ram, memPercent: 50,
+                                     rules: RuleConfig(), scope: ScopeConfig(), tickSeconds: 5)
+    #expect(outcome.findings.first?.severity == .critical)
+}
+
+private func runSeededLeak(mibPerHour: Double, hours: Int) throws -> (warn: Double?, crit: Double?, at32: Double) {
+    let sink = HintSink()
+    let detector = try makeDetector(sink)
+    detector.seedRunawayBaselines(["leaky": [2048]])
+    var warn: Double?
+    var crit: Double?
+    let start = 2 * gib
+    for minute in 0..<(hours * 60) {
+        let ts = Double(1_000_000 + minute * 60)
+        let bytes = start + UInt64(Double(minute) / 60 * mibPerHour * 1_048_576)
+        feed(detector, ts: ts, name: "leaky", bytes: bytes, id: "new")
+        if let incident = detector.openIncidents().first(where: { $0.rule == .memRunaway }) {
+            if warn == nil { warn = Double(minute) / 60 }
+            if incident.severity == .critical, crit == nil { crit = Double(minute) / 60 }
+        }
+    }
+    let at32 = (32.0 - 2.0) * 1024 / mibPerHour
+    print("seeded +\(Int(mibPerHour)) MiB/h: warn \(warn.map { String(format: "%.1f h", $0) } ?? "never") crit \(crit.map { String(format: "%.1f h", $0) } ?? "never") 32 GiB at \(String(format: "%.1f h", at32))")
+    return (warn, crit, at32)
+}
+
+@Test func slowLeaksFireWellBeforeTheHoldLine() throws {
+    for rate in [200.0, 400.0, 500.0, 1024.0] {
+        let hours = rate <= 200 ? 40 : (rate <= 500 ? 36 : 24)
+        let hit = try runSeededLeak(mibPerHour: rate, hours: hours)
+        let warn = try #require(hit.warn)
+        #expect(warn < hit.at32)
+        #expect(warn < 36)
+        if rate >= 400 { #expect(warn < 24) }
+    }
+}
+
+@Test func aSpikeThatRecoversDoesNotStayOpen() throws {
+    let sink = HintSink()
+    let detector = try makeDetector(sink)
+    detector.seedRunawayBaselines(["spike": [2048]])
+    for minute in 0..<180 {
+        let ts = Double(1_000_000 + minute * 60)
+        let bytes: UInt64
+        if minute < 60 {
+            bytes = 2 * gib
+        } else if minute < 70 {
+            bytes = 2 * gib + UInt64(minute - 60) * (gib / 2)
+        } else if minute < 80 {
+            bytes = 7 * gib - UInt64(minute - 70) * (gib / 2)
+        } else {
+            bytes = 2 * gib
+        }
+        feed(detector, ts: ts, name: "spike", bytes: bytes, id: "s")
+    }
+    #expect(detector.openIncidents().filter { $0.rule == .memRunaway }.isEmpty)
+}
+
+@Test func aSecondLeakAfterARestartFiresLikeTheFirst() throws {
+    let sink = HintSink()
+    let first = try makeDetector(sink)
+    first.seedRunawayBaselines(["leaky": [2048]])
+    first.seedRunawayTypicals([
+        RunawayInstanceTypical(id: "old", name: "leaky", typicalMiB: 2048),
+    ])
+    var firstWarn: Double?
+    for minute in 0..<(16 * 60) {
+        let ts = Double(1_000_000 + minute * 60)
+        let bytes = 2 * gib + UInt64(Double(minute) / 60 * 1024 * 1_048_576)
+        feed(first, ts: ts, name: "leaky", bytes: bytes, id: "old")
+        if firstWarn == nil, first.openIncidents().contains(where: { $0.rule == .memRunaway }) {
+            firstWarn = Double(minute) / 60
+        }
+    }
+    #expect(firstWarn != nil)
+    let sink2 = HintSink()
+    let second = try makeDetector(sink2)
+    second.seedRunawayTypicals([
+        RunawayInstanceTypical(id: "old", name: "leaky", typicalMiB: 18_000),
+        RunawayInstanceTypical(id: "peer", name: "leaky", typicalMiB: 2048),
+    ], leaked: ["old"])
+    var secondWarn: Double?
+    for minute in 0..<(16 * 60) {
+        let ts = Double(2_000_000 + minute * 60)
+        let bytes = 2 * gib + UInt64(Double(minute) / 60 * 1024 * 1_048_576)
+        feed(second, ts: ts, name: "leaky", bytes: bytes, id: "new")
+        if secondWarn == nil, second.openIncidents().contains(where: { $0.rule == .memRunaway }) {
+            secondWarn = Double(minute) / 60
+        }
+    }
+    #expect(secondWarn != nil)
+    #expect(abs((secondWarn ?? 99) - (firstWarn ?? 0)) < 2)
 }

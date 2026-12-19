@@ -142,6 +142,17 @@ public final class Detector: @unchecked Sendable {
     private var runawayHeld: [String: Double] = [:]
     /// Per-name baseline in bytes, seeded from stored hourly history.
     private var runawayBaselines: [String: UInt64] = [:]
+    /// Long-lived instance typicals, so a name's baseline can exclude the
+    /// instance being judged and any instance that already ran away.
+    private var runawayTypicals: [RunawayInstanceTypical] = []
+    /// Process ids that have already opened a `mem_runaway` incident.
+    private var runawayLeaked: Set<String> = []
+    /// Never-seen process ids: footprint frozen once the process has been alive an hour.
+    private var runawayFrozen: [String: UInt64] = [:]
+    /// When each process id was first seen, for the never-seen freeze.
+    private var runawayBorn: [String: Double] = [:]
+    /// Running minimum of the current hour, keyed by process id.
+    private var runawayHourMin: [String: FootprintPoint] = [:]
     /// Workload that last owned each process id, so a missed sample can keep a hold.
     private var runawayOwner: [String: String] = [:]
     /// When each process id was last present in a sample.
@@ -248,6 +259,11 @@ public final class Detector: @unchecked Sendable {
         self.persist = persistTimed ?? { rows, events, _, _ in persist(rows, events) }
         hints = SentinelEvents(home: home)
         book = IncidentBook(open: stored.open, lastResolved: stored.lastResolved, nextID: stored.nextID)
+        for incident in stored.open + stored.lastResolved where incident.rule == .memRunaway {
+            for process in incident.processes where !process.id.isEmpty {
+                runawayLeaked.insert(process.id)
+            }
+        }
         self.resolver = resolver ?? ProjectResolver(home: home)
         self.measure = measure
         self.measureQueue = measureQueue
@@ -269,14 +285,49 @@ public final class Detector: @unchecked Sendable {
         runawayBaselines = next
     }
 
+    /// Seed instance typicals so a baseline can leave out the process being judged.
+    public func seedRunawayTypicals(_ rows: [RunawayInstanceTypical], leaked: Set<String> = []) {
+        lock.lock()
+        defer { lock.unlock() }
+        runawayTypicals = rows
+        runawayLeaked.formUnion(leaked)
+        var byName: [String: [Int]] = [:]
+        for row in rows where !runawayLeaked.contains(row.id) {
+            byName[row.name, default: []].append(row.typicalMiB)
+        }
+        var next = runawayBaselines
+        for (name, values) in byName {
+            if let baseline = MemRunaway.baseline(of: values) { next[name] = baseline }
+        }
+        runawayBaselines = next
+    }
+
+    public func seedRunawayLeaked(_ ids: Set<String>) {
+        lock.lock()
+        defer { lock.unlock() }
+        runawayLeaked.formUnion(ids)
+    }
+
+    /// Seed hourly minimum footprints so a long window survives a restart.
+    public func seedRunawayHourly(_ hourly: [String: [FootprintPoint]]) {
+        lock.lock()
+        defer { lock.unlock() }
+        for (id, series) in hourly where !series.isEmpty {
+            runawayHourly[id] = series.sorted { $0.ts < $1.ts }
+            if let last = series.last { runawayHourMin[id] = last }
+        }
+    }
+
     /// Seed per-process footprint history from stored minute rows, so a restart
     /// does not forget an hour of rise or close a leak that is still above baseline.
     public func seedRunawayHistory(_ history: [String: [FootprintPoint]], held: [String: Double] = [:]) {
         lock.lock()
         defer { lock.unlock() }
         for (id, series) in history where !series.isEmpty {
-            runawayHistory[id] = series.sorted { $0.ts < $1.ts }
-            if let last = series.last { runawaySeen[id] = last.ts }
+            let sorted = series.sorted { $0.ts < $1.ts }
+            runawayHistory[id] = sorted
+            if let first = sorted.first { runawayBorn[id] = first.ts }
+            if let last = sorted.last { runawaySeen[id] = last.ts }
         }
         for (id, seconds) in held { runawayHeld[id] = seconds }
     }
@@ -406,10 +457,24 @@ public final class Detector: @unchecked Sendable {
         for (pair, incident) in book.open where pair.rule == .memRunaway {
             if let workload = pair.workload { holding[workload] = incident.severity }
         }
+        var baselines: [String: UInt64] = [:]
+        for process in processes {
+            let id = process.id.isEmpty ? "\(process.pid):\(process.name)" : process.id
+            if let baseline = runawayBaseline(for: process.name, id: id) {
+                baselines[id] = baseline
+            }
+        }
         let runaway = MemRunaway.outcome(now: now, processes: processes, history: runawayHistory,
-                                         baselines: runawayBaselines, held: runawayHeld, ramBytes: ramBytes,
-                                         memPercent: samples.last?.mem ?? 0, rules: config.rules, scope: config.scope,
+                                         hourly: runawayHourly, baselines: baselines, held: runawayHeld,
+                                         ramBytes: ramBytes, memPercent: samples.last?.mem ?? 0,
+                                         rules: config.rules, scope: config.scope,
                                          tickSeconds: tickSeconds, holding: holding)
+        for finding in runaway.findings {
+            if let offender = runaway.offenders.first(where: { $0.workload == finding.workload }) {
+                let id = offender.id.isEmpty ? "\(offender.pid):\(offender.name)" : offender.id
+                runawayLeaked.insert(id)
+            }
+        }
         var evaluation = Evaluation(system: system, findings: [], clears: [], loaded: [])
         mergeMemory(outcome, into: &evaluation)
         mergeRunaway(runaway, into: &evaluation, live: Set(processes.map(\.workload)), now: now)
@@ -836,25 +901,42 @@ public final class Detector: @unchecked Sendable {
             runawayHistory[id] = series
             runawayOwner[id] = process.workload
             runawaySeen[id] = now
+            if runawayBorn[id] == nil { runawayBorn[id] = series.first?.ts ?? now }
             var hourly = runawayHourly[id] ?? []
-            if hourly.last.map({ now - $0.ts >= 3600 }) ?? true {
-                hourly.append(FootprintPoint(ts: now, bytes: process.memBytes))
+            if var current = runawayHourMin[id], now - current.ts < 3600 {
+                if process.memBytes < current.bytes { current.bytes = process.memBytes }
+                runawayHourMin[id] = current
+                if hourly.isEmpty {
+                    hourly.append(current)
+                } else {
+                    hourly[hourly.count - 1] = current
+                }
+            } else {
+                if let current = runawayHourMin[id] {
+                    if hourly.isEmpty || hourly.last?.ts != current.ts {
+                        hourly.append(current)
+                    } else {
+                        hourly[hourly.count - 1] = current
+                    }
+                }
+                let point = FootprintPoint(ts: now, bytes: process.memBytes)
+                runawayHourMin[id] = point
+                hourly.append(point)
             }
-            hourly.removeAll { $0.ts < now - rules.memRunawayBaselineSeconds }
+            hourly.removeAll { $0.ts < now - MemRunawayRule.hourlyKeepSeconds }
             runawayHourly[id] = hourly
-            if hold > 0, process.memBytes >= hold, !MemRunaway.isVM(process.name, rules: rules) {
+            if hold > 0, process.memBytes >= hold {
                 runawayHeld[id] = (runawayHeld[id] ?? 0) + covered
             } else {
                 runawayHeld[id] = 0
             }
-            // A never-seen name does not take its first reading as a lifetime baseline.
-            // Once this process has `baseline_seconds` of its own history, its typical
-            // footprint can stand in until the stored lookback names it.
-            if runawayBaselines[process.name] == nil,
-               let first = hourly.first, now - first.ts + 0.5 >= rules.memRunawayBaselineSeconds {
-                if let typical = MemRunaway.typical(of: hourly.map { Int($0.bytes >> 20) }) {
-                    runawayBaselines[process.name] = UInt64(typical) << 20
-                }
+            // A never-seen name freezes its own typical after six hourly points,
+            // so a later leak is judged against the size it had settled at.
+            if runawayFrozen[id] == nil,
+               hourly.filter({ $0.bytes > 0 }).count >= MemRunawayRule.baselineMinHours,
+               runawayBaseline(for: process.name, id: id) == nil,
+               let frozen = MemRunaway.baseline(of: hourly.map { Int($0.bytes >> 20) }) {
+                runawayFrozen[id] = frozen
             }
         }
         for id in Array(runawayHistory.keys) where !live.contains(id) {
@@ -865,7 +947,22 @@ public final class Detector: @unchecked Sendable {
             runawayOwner[id] = nil
             runawaySeen[id] = nil
             runawayHourly[id] = nil
+            runawayHourMin[id] = nil
+            runawayBorn[id] = nil
+            runawayFrozen[id] = nil
         }
+    }
+
+    /// Baseline for one process: other long-lived instances of the name, leaving
+    /// out this id and any instance that already ran away. A never-seen name
+    /// uses the typical frozen after six hourly points.
+    private func runawayBaseline(for name: String, id: String) -> UInt64? {
+        let peers = runawayTypicals.filter {
+            $0.name == name && $0.id != id && !runawayLeaked.contains($0.id)
+        }.map(\.typicalMiB)
+        if let baseline = MemRunaway.baseline(of: peers) { return baseline }
+        if let frozen = runawayFrozen[id] { return frozen }
+        return runawayBaselines[name]
     }
 
     /// Called under `lock`.
