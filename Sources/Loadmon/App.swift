@@ -10,8 +10,8 @@ private let version = "0.15.0"
 
 enum Palette {
     /// The first five are menu-bar meters, with disk used (internal and external) as the sixth,
-    /// split bar. Storage is two tones of one hue there and in the popover: lime, kept
-    /// away from compute, memory, network, disk I/O and the usage colours.
+    /// split bar. The popover keeps two tones of lime. The dark menu bar draws external
+    /// storage in cream: the olive is invisible on that bar.
     static let channels: [(name: String, r: CGFloat, g: CGFloat, b: CGFloat)] = [
         ("CPU", 0.30, 0.55, 1.0),
         ("GPU", 0.69, 0.42, 1.0),
@@ -22,6 +22,8 @@ enum Palette {
         ("Ext", 0.60, 0.30, 0.13),
         ("Ext", 0.373, 0.439, 0.000),
     ]
+    /// Cream for the external half of the menu-bar storage meter on a dark bar.
+    static let menuBarExternalDark: (r: CGFloat, g: CGFloat, b: CGFloat) = (0.953, 0.914, 0.710)
     /// Menu-bar meters, in the popover legend's order: CPU, GPU, memory, network, disk I/O.
     /// Storage follows as the split bar. The pad widget uses the same order.
     static let meterChannels = [0, 1, memory, 2, internalDiskIO]
@@ -39,6 +41,21 @@ enum Palette {
 
     static var colors: [Color] {
         channels.map { Color(red: Double($0.r), green: Double($0.g), blue: Double($0.b)) }
+    }
+
+    static func menuBarIsDark(_ appearance: NSAppearance?) -> Bool {
+        let appearance = appearance ?? NSAppearance(named: .darkAqua)!
+        return appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+    }
+
+    /// External storage on the menu bar: cream on a dark bar, olive on a light one.
+    static func menuBarExternalStorage(for appearance: NSAppearance?) -> NSColor {
+        if menuBarIsDark(appearance) {
+            return NSColor(srgbRed: menuBarExternalDark.r, green: menuBarExternalDark.g,
+                           blue: menuBarExternalDark.b, alpha: 1)
+        }
+        let olive = channels[externalStorage]
+        return NSColor(srgbRed: olive.r, green: olive.g, blue: olive.b, alpha: 1)
     }
 }
 
@@ -86,6 +103,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var timer: Timer?
     private let toolTip = StatusToolTip()
     private var pendingURLs: [URL] = []
+    private var appearanceObservation: NSKeyValueObservation?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let item = NSStatusBar.system.statusItem(withLength: MeterImage.width + 6)
@@ -93,6 +111,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         item.button?.action = #selector(click)
         item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         statusItem = item
+        appearanceObservation = item.button?.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
+            self?.redraw()
+        }
 
         let popover = NSPopover()
         popover.behavior = .transient
@@ -228,7 +249,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if let popover, popover.isShown {
             popover.contentSize = NSSize(width: Panel.width, height: Panel.height(focused: model.focus != nil))
         }
-        statusItem?.button?.image = MeterImage.make(model.meters, offline: model.localDown)
+        statusItem?.button?.image = MeterImage.make(
+            model.meters, offline: model.localDown, appearance: statusItem?.button?.effectiveAppearance)
         let text = model.localDown ? "Loadmon daemon is not running" : model.meters.summary
         toolTip.text = text
         if let button = statusItem?.button {
@@ -274,7 +296,8 @@ enum MeterImage {
     static let width: CGFloat = 2 + 5 * (barWidth + gap) + storageWidth
 
     /// `offline` draws empty tracks with a slash: the daemon is not answering.
-    static func make(_ meters: Meters, offline: Bool = false) -> NSImage {
+    /// `appearance` is the status item's: a dark menu bar uses cream for external storage.
+    static func make(_ meters: Meters, offline: Bool = false, appearance: NSAppearance? = nil) -> NSImage {
         let scale: CGFloat = 2
         guard let rep = NSBitmapImageRep(
             bitmapDataPlanes: nil,
@@ -297,7 +320,8 @@ enum MeterImage {
         let transform = NSAffineTransform()
         transform.scale(by: scale)
         transform.concat()
-        let colors = Palette.nsColors
+        var colors = Palette.nsColors
+        colors[Palette.externalStorage] = Palette.menuBarExternalStorage(for: appearance)
         let levels: [Double?] = [
             meters.activity[0], meters.activity[1], meters.memory, meters.activity[2], meters.activity[3],
         ]

@@ -57,6 +57,35 @@ private let externalColumns = 56...59
 }
 
 @MainActor
+private func fillRGB(_ icon: NSImage, _ x: Int) throws -> (CGFloat, CGFloat, CGFloat) {
+    let bitmap = try #require(icon.representations.first as? NSBitmapImageRep)
+    for y in (0..<bitmap.pixelsHigh).reversed() {
+        guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+        let brightest = max(color.redComponent, color.greenComponent, color.blueComponent)
+        let dimmest = min(color.redComponent, color.greenComponent, color.blueComponent)
+        if color.alphaComponent > 0.5 && brightest - dimmest > 0.15 {
+            return (color.redComponent, color.greenComponent, color.blueComponent)
+        }
+    }
+    Issue.record("no fill in column \(x)")
+    return (0, 0, 0)
+}
+
+@MainActor
+@Test func darkMenuBarExternalStorageIsCreamAndLightBarKeepsOlive() throws {
+    let meters = Meters(memory: 50, internalUsed: 90, externalUsed: 80)
+    let dark = MeterImage.make(meters, appearance: NSAppearance(named: .darkAqua))
+    let light = MeterImage.make(meters, appearance: NSAppearance(named: .aqua))
+    let darkExt = try fillRGB(dark, 57)
+    let lightExt = try fillRGB(light, 57)
+    let darkInt = try fillRGB(dark, 53)
+    // Cream #F3E9B5 on the dark bar; olive #5F7000 on the light bar. Internal stays lime.
+    #expect(darkExt.0 > 0.90 && darkExt.1 > 0.85 && darkExt.2 > 0.60)
+    #expect(lightExt.0 < 0.45 && lightExt.1 < 0.50 && lightExt.2 < 0.10)
+    #expect(darkInt.1 > darkInt.0 && darkInt.2 < 0.10)
+}
+
+@MainActor
 @Test func offlineStatusIconPaintsNoLevels() throws {
     let icon = MeterImage.make(Meters(activity: [90, 90, 90, 90], memory: 90, internalUsed: 90, externalUsed: 90),
                                offline: true)
