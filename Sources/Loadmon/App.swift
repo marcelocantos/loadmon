@@ -9,18 +9,21 @@ import SwiftUI
 private let version = "0.15.0"
 
 enum Palette {
-    /// The first five are menu-bar meters, with disk used (internal and external) as the sixth,
-    /// split bar. Storage is two tones of one hue there and in the popover.
+    /// Shared with the popover graph, the menu-bar meters, and the Jevons pad.
+    /// Storage is `#408600` / `#8C7800`: similar weight on the graph plate.
     static let channels: [(name: String, r: CGFloat, g: CGFloat, b: CGFloat)] = [
         ("CPU", 0.30, 0.55, 1.0),
         ("GPU", 0.69, 0.42, 1.0),
         ("Net", 0.24, 0.72, 0.60),
         ("Int", 0.88, 0.64, 0.23),
         ("Mem", 0.93, 0.36, 0.45),
-        ("Int", 0.66, 0.78, 0.94),
+        ("Int", 64.0 / 255.0, 134.0 / 255.0, 0),
         ("Ext", 0.60, 0.30, 0.13),
-        ("Ext", 0.36, 0.48, 0.64),
+        ("Ext", 140.0 / 255.0, 120.0 / 255.0, 0),
     ]
+    /// Menu-bar meters, in the popover legend's order: CPU, GPU, memory, network, disk I/O.
+    /// Storage follows as the split bar. The pad widget uses the same order.
+    static let meterChannels = [0, 1, memory, 2, internalDiskIO]
     /// Indexes into `channels` of memory and the two storage tones.
     static let memory = 4
     static let internalStorage = 5
@@ -35,6 +38,50 @@ enum Palette {
 
     static var colors: [Color] {
         channels.map { Color(red: Double($0.r), green: Double($0.g), blue: Double($0.b)) }
+    }
+
+    static func resolvedAppearance(_ appearance: NSAppearance?) -> NSAppearance {
+        appearance ?? NSAppearance.currentDrawing()
+    }
+
+    static func menuBarIsDark(_ appearance: NSAppearance?) -> Bool {
+        resolvedAppearance(appearance).bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+    }
+
+    /// The popover graph's fill: window background with the 3% primary wash
+    /// `HistoryGraph` draws. Light `#F9F9F9`, dark `#242424`.
+    static func graphBackground(for appearance: NSAppearance?) -> NSColor {
+        let appearance = resolvedAppearance(appearance)
+        var result = NSColor.white
+        appearance.performAsCurrentDrawingAppearance {
+            let base = NSColor.windowBackgroundColor.usingColorSpace(.sRGB)!
+            let wash = NSColor.labelColor.usingColorSpace(.sRGB)!
+            let alpha = wash.alphaComponent * 0.03
+            result = NSColor(
+                srgbRed: wash.redComponent * alpha + base.redComponent * (1 - alpha),
+                green: wash.greenComponent * alpha + base.greenComponent * (1 - alpha),
+                blue: wash.blueComponent * alpha + base.blueComponent * (1 - alpha),
+                alpha: 1
+            )
+        }
+        return result
+    }
+
+    static var graphBackground: Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            graphBackground(for: appearance)
+        })
+    }
+
+    /// Empty meter tracks and the offline slash, readable on the graph plate.
+    static func meterTrack(for appearance: NSAppearance?, absent: Bool = false, offline: Bool = false) -> NSColor {
+        let ink: NSColor = menuBarIsDark(appearance) ? .white : .black
+        let alpha: CGFloat = offline ? 0.18 : absent ? 0.10 : 0.28
+        return ink.withAlphaComponent(alpha)
+    }
+
+    static func meterSlash(for appearance: NSAppearance?) -> NSColor {
+        (menuBarIsDark(appearance) ? NSColor.white : NSColor.black).withAlphaComponent(0.8)
     }
 }
 
@@ -52,7 +99,7 @@ enum Main {
                 Menu-bar load monitor. Launch the app with no arguments.
 
                 --help-agent:
-                The status item is six meters: CPU, GPU, network, disk I/O, memory in use, and
+                The status item is six meters: CPU, GPU, memory in use, network, disk I/O, and
                 storage (wider and split: internal volume on the left, the fullest external
                 volume other than a backup on the right, faded when none is mounted). Click
                 opens an NSPopover. Every figure comes from the loadmon daemon's API on
@@ -82,6 +129,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var timer: Timer?
     private let toolTip = StatusToolTip()
     private var pendingURLs: [URL] = []
+    private var appearanceObservation: NSKeyValueObservation?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let item = NSStatusBar.system.statusItem(withLength: MeterImage.width + 6)
@@ -89,6 +137,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         item.button?.action = #selector(click)
         item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         statusItem = item
+        appearanceObservation = item.button?.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
+            self?.redraw()
+        }
 
         let popover = NSPopover()
         popover.behavior = .transient
@@ -224,7 +275,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if let popover, popover.isShown {
             popover.contentSize = NSSize(width: Panel.width, height: Panel.height(focused: model.focus != nil))
         }
-        statusItem?.button?.image = MeterImage.make(model.meters, offline: model.localDown)
+        statusItem?.button?.image = MeterImage.make(
+            model.meters, offline: model.localDown, appearance: statusItem?.button?.effectiveAppearance)
         let text = model.localDown ? "Loadmon daemon is not running" : model.meters.summary
         toolTip.text = text
         if let button = statusItem?.button {
@@ -245,9 +297,13 @@ struct Meters: Equatable {
     var externalName: String?
 
     var summary: String {
-        var parts = zip(["CPU", "GPU", "Net", "Internal disk I/O"], activity)
-            .map { "\($0.0) \(RateFormat.percent($0.1))" }
-        parts.append("Memory \(memory.map { RateFormat.percent($0) } ?? "—")")
+        var parts = [
+            "CPU \(RateFormat.percent(activity[0]))",
+            "GPU \(RateFormat.percent(activity[1]))",
+            "Memory \(memory.map { RateFormat.percent($0) } ?? "—")",
+            "Net \(RateFormat.percent(activity[2]))",
+            "Internal disk I/O \(RateFormat.percent(activity[3]))",
+        ]
         parts.append("Internal storage \(internalUsed.map { RateFormat.percent($0) } ?? "—")")
         parts.append("External storage \(Self.externalVolumeText(used: externalUsed, name: externalName))")
         return parts.joined(separator: ", ")
@@ -271,7 +327,8 @@ enum MeterImage {
     static let width: CGFloat = 2 + 5 * (barWidth + gap) + storageWidth
 
     /// `offline` draws empty tracks with a slash: the daemon is not answering.
-    static func make(_ meters: Meters, offline: Bool = false) -> NSImage {
+    /// `appearance` picks the graph plate: light or dark, matching the popover.
+    static func make(_ meters: Meters, offline: Bool = false, appearance: NSAppearance? = nil) -> NSImage {
         let scale: CGFloat = 2
         guard let rep = NSBitmapImageRep(
             bitmapDataPlanes: nil,
@@ -294,22 +351,27 @@ enum MeterImage {
         let transform = NSAffineTransform()
         transform.scale(by: scale)
         transform.concat()
+        Palette.graphBackground(for: appearance).setFill()
+        NSBezierPath(roundedRect: NSRect(x: 0, y: 0, width: width, height: height), xRadius: 3, yRadius: 3).fill()
         let colors = Palette.nsColors
-        let levels: [Double?] = meters.activity.map { $0 } + [meters.memory]
-        let channels = [0, 1, 2, Palette.internalDiskIO, Palette.memory]
-        for (index, (level, channel)) in zip(levels, channels).enumerated() {
-            let track = NSRect(x: 1 + CGFloat(index) * (barWidth + gap), y: 1, width: barWidth, height: maxH)
-            NSColor.white.withAlphaComponent(offline ? 0.18 : 0.28).setFill()
-            rounded(track).fill()
-            if !offline { fill(level, in: track, color: colors[channel]) }
+        let track = Palette.meterTrack(for: appearance, offline: offline)
+        let levels: [Double?] = [
+            meters.activity[0], meters.activity[1], meters.memory, meters.activity[2], meters.activity[3],
+        ]
+        for (index, (level, channel)) in zip(levels, Palette.meterChannels).enumerated() {
+            let bar = NSRect(x: 1 + CGFloat(index) * (barWidth + gap), y: 1, width: barWidth, height: maxH)
+            track.setFill()
+            rounded(bar).fill()
+            if !offline { fill(level, in: bar, color: colors[channel]) }
         }
-        drawStorage(x: 1 + 5 * (barWidth + gap), meters: meters, offline: offline, colors: colors)
+        drawStorage(x: 1 + 5 * (barWidth + gap), meters: meters, offline: offline, colors: colors,
+                    appearance: appearance)
         if offline {
             let slash = NSBezierPath()
             slash.move(to: NSPoint(x: 1, y: 1))
             slash.line(to: NSPoint(x: width - 1, y: maxH + 1))
             slash.lineWidth = 1.5
-            NSColor.white.withAlphaComponent(0.8).setStroke()
+            Palette.meterSlash(for: appearance).setStroke()
             slash.stroke()
         }
         NSGraphicsContext.restoreGraphicsState()
@@ -339,14 +401,15 @@ enum MeterImage {
 
     /// One bar, internal on the left and external on the right, with no line between them.
     /// A half with no reading (nothing external mounted) keeps only a faint track.
-    private static func drawStorage(x: CGFloat, meters: Meters, offline: Bool, colors: [NSColor]) {
+    private static func drawStorage(x: CGFloat, meters: Meters, offline: Bool, colors: [NSColor],
+                                    appearance: NSAppearance?) {
         NSGraphicsContext.saveGraphicsState()
         rounded(NSRect(x: x, y: 1, width: storageWidth, height: maxH)).addClip()
         let halves = [(meters.internalUsed, colors[Palette.internalStorage]),
                       (meters.externalUsed, colors[Palette.externalStorage])]
         for (side, (level, color)) in halves.enumerated() {
             let half = NSRect(x: x + CGFloat(side) * storageWidth / 2, y: 1, width: storageWidth / 2, height: maxH)
-            NSColor.white.withAlphaComponent(offline ? 0.18 : level == nil ? 0.10 : 0.28).setFill()
+            Palette.meterTrack(for: appearance, absent: level == nil, offline: offline).setFill()
             half.fill(using: .sourceOver)
             if !offline, let level {
                 color.setFill()
@@ -2114,7 +2177,7 @@ struct HistoryGraph: View {
             hoverX = x
             onTogglePin?(TimeScale.age(fraction: Double((x - plot.minX) / plot.width)))
         }
-        .background(focused ? Color.accentColor.opacity(0.08) : Color.primary.opacity(0.03))
+        .background(focused ? Color.accentColor.opacity(0.08) : Palette.graphBackground)
         .clipShape(RoundedRectangle(cornerRadius: 8))
         }
     }

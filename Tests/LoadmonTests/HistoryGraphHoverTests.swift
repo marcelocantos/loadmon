@@ -27,6 +27,24 @@ private func render(hoverX: CGFloat?, bins: [SeriesBin]? = nil, hidden: Set<Int>
        let png = rep.representation(using: .png, properties: [:]) {
         let name = hoverX.map { "graph-hover-\(Int($0)).png" } ?? "graph.png"
         try png.write(to: URL(fileURLWithPath: dir).appendingPathComponent(name))
+        if hoverX == nil {
+            let storage = (0..<TimeScale.columns).map { i in
+                SeriesBin(cpu: 30 + 20 * sin(Double(i) / 20), mem: 60, count: 1,
+                          internalDiskUsed: 84, externalDiskUsed: 92)
+            }
+            for (scheme, file) in [(ColorScheme.light, "graph-storage-light.png"),
+                                   (.dark, "graph-storage-dark.png")] {
+                let plated = HistoryGraph(bins: storage)
+                    .frame(width: size.width, height: size.height)
+                    .environment(\.colorScheme, scheme)
+                let platedRenderer = ImageRenderer(content: plated)
+                platedRenderer.scale = 2
+                if let cg = platedRenderer.cgImage,
+                   let platedPng = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:]) {
+                    try platedPng.write(to: URL(fileURLWithPath: dir).appendingPathComponent(file))
+                }
+            }
+        }
     }
     return rep
 }
