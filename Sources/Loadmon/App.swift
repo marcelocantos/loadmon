@@ -249,9 +249,14 @@ struct Meters: Equatable {
             .map { "\($0.0) \(RateFormat.percent($0.1))" }
         parts.append("Memory \(memory.map { RateFormat.percent($0) } ?? "—")")
         parts.append("Internal storage \(internalUsed.map { RateFormat.percent($0) } ?? "—")")
-        let external = externalUsed.map { RateFormat.percent($0) } ?? "—"
-        parts.append("External storage \(external)" + (externalName.map { " (\($0))" } ?? ""))
+        parts.append("External storage \(Self.externalVolumeText(used: externalUsed, name: externalName))")
         return parts.joined(separator: ", ")
+    }
+
+    /// Percent and volume name as the menu-bar tooltip writes them. `—` when none is mounted.
+    static func externalVolumeText(used: Double?, name: String?) -> String {
+        let percent = used.map { RateFormat.percent($0) } ?? "—"
+        return percent + (name.map { " (\($0))" } ?? "")
     }
 }
 
@@ -1346,14 +1351,40 @@ struct Dashboard: View {
             }
             legendPair("Storage") {
                 legendButton(5, label: "Internal Storage")
-                legendButton(7, label: "External Storage")
+                liveExternalStorageLegend
+                // History stores the drive blend, not the fullest volume, so this series
+                // cannot share the live External Storage name.
+                legendButton(7, label: Self.historyExternalDriveLabel, name: Self.historyExternalDriveLabel,
+                             percent: historyExternalDrivePercent)
             }
         }
     }
 
-    private func legendButton(_ index: Int, label: String? = nil) -> some View {
-        let name = Palette.channels[index].name
-        let percent = legendPercent(index)
+    /// Live fullest external volume, named as the menu-bar tooltip names it.
+    private var liveExternalStorageLegend: some View {
+        let text = liveExternalStorageReading
+        let name = model.daemonDown ? nil : model.reading?.externalVolumeName
+        return HStack(spacing: 3) {
+            Circle()
+                .fill(Palette.colors[Palette.externalStorage])
+                .frame(width: 7, height: 7)
+            Text("Ext").font(.caption)
+            legendReading(legendPercent(Palette.externalStorage))
+            if let name {
+                Text("(\(name))").font(.caption)
+            }
+        }
+        .fixedSize()
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("External Storage")
+        .accessibilityValue(text)
+        .help("External storage \(text)")
+    }
+
+    private func legendButton(_ index: Int, label: String? = nil, name: String? = nil,
+                              percent: String? = nil) -> some View {
+        let name = name ?? Palette.channels[index].name
+        let percent = percent ?? legendPercent(index)
         return Button {
             if hidden.contains(index) { hidden.remove(index) } else { hidden.insert(index) }
         } label: {
@@ -1425,13 +1456,28 @@ struct Dashboard: View {
         .padding(.top, 8)
     }
 
-    private func legendPercent(_ index: Int) -> String {
+    /// History series for the whole external drive. Distinct from live External Storage.
+    static let historyExternalDriveLabel = "External drive (all volumes)"
+
+    func legendPercent(_ index: Int) -> String {
         guard let reading = model.reading, !model.daemonDown else { return "—" }
         let values: [Double?] = [
             reading.cpu, reading.gpu, reading.net, reading.diskIO, reading.mem, reading.internalDiskUsed,
-            reading.externalDiskIO, reading.externalDiskUsed,
+            reading.externalDiskIO, reading.externalVolumeUsed,
         ]
         return values[index].map { RateFormat.percent($0) } ?? "—"
+    }
+
+    /// Live External Storage: fullest non-backup volume, named as the tooltip names it.
+    var liveExternalStorageReading: String {
+        guard let reading = model.reading, !model.daemonDown else { return "—" }
+        return Meters.externalVolumeText(used: reading.externalVolumeUsed, name: reading.externalVolumeName)
+    }
+
+    /// Live blend of every external volume, matching the history series.
+    var historyExternalDrivePercent: String {
+        guard let reading = model.reading, !model.daemonDown else { return "—" }
+        return reading.externalDiskUsed.map { RateFormat.percent($0) } ?? "—"
     }
 
     private func focusPercent(_ focus: ProcessFocus, _ index: Int) -> String {

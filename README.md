@@ -1,6 +1,6 @@
 # Loadmon
 
-Menu-bar monitor for CPU, GPU, network, disk I/O, memory and disk space. The status item is six meters: CPU, GPU, network, disk I/O, memory in use, and storage. The storage bar is wider and split: the internal drive on the left and, on the right, the fullest external volume other than a Time Machine one (faded when none is mounted). That right half is one volume's fullness, so it can differ from the popover's **Storage Ext**, which is the whole external drive. Clicking the status item opens a popover, not a window.
+Menu-bar monitor for CPU, GPU, network, disk I/O, memory and disk space. The status item is six meters: CPU, GPU, network, disk I/O, memory in use, and storage. The storage bar is wider and split: the internal drive on the left and, on the right, the fullest external volume other than a Time Machine one (faded when none is mounted). The popover's live **External Storage** is that same volume, named as the tooltip names it. The history graph cannot store that volume figure, so its external line is the whole drive, labelled **External drive (all volumes)**. Clicking the status item opens a popover, not a window.
 
 Two programs make it up. `loadmon-api` is the daemon: it runs under launchd as the user (LaunchAgent `com.marcelocantos.loadmon`), samples the machine and every process every five seconds, keeps the history in `~/Library/Application Support/Loadmon/loadmon.sqlite`, and serves a loopback API on `127.0.0.1:18746`. `Loadmon` is the menu-bar app; every figure it shows comes from that API. If the daemon is not answering, the meters show a slash. The design and the plan for the rest of it are in [docs/design.md](docs/design.md).
 
@@ -13,7 +13,8 @@ The graph's vertical axis is 0–100%. The horizontal axis is logarithmic in age
 - **Network** — bytes on the default-route interface against its current link rate. Wi-Fi is treated as half duplex (`in + out`). The legend shows the rate in MB/s, because a quiet link is a small percent of a multi-gigabit PHY.
 - **Disk** — the menu-bar meter shows internal drive activity. The popover's shared graph has an orange line for the internal drive and a brown line for all external physical drives combined. Both show command service time capped at 100%. The popover also shows the internal transfer rate in MB/s.
 - **Mem** — RAM in use, against all of RAM. The daemon also records the kernel's memory-pressure level and swap in use.
-- **Storage Int / Ext** — used capacity on mounted internal and external physical storage. Each APFS container's shared free space is counted once. Space still writable within a volume's reservation counts as free. Older readings based on allocated capacity are blank.
+- **Storage Int** — used capacity on mounted internal physical storage. Each APFS container's shared free space is counted once. Space still writable within a volume's reservation counts as free. Older readings based on allocated capacity are blank.
+- **External Storage** — live fullness of the fullest mounted external volume other than a Time Machine one, the same figure as the menu bar. **External drive (all volumes)** is the history blend of every mounted external volume, backup included, so it can read well short of full while one volume is out of space.
 
 ## Process score
 

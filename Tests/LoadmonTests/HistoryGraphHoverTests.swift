@@ -51,7 +51,8 @@ private func changedColumns(_ a: NSBitmapImageRep, _ b: NSBitmapImageRep, xs: Cl
         model.reading = value.map {
             DaemonStatus(cpu: $0, gpu: $0, net: $0, diskIO: $0, mem: $0, diskUsed: $0,
                          netBytesPerSec: 0, diskBytesPerSec: 0, linkMbps: 0, interface: "", diskDevice: "",
-                         api: 2, externalDiskIO: $0, internalDiskUsed: $0, externalDiskUsed: $0)
+                         api: 2, externalDiskIO: $0, internalDiskUsed: $0, externalDiskUsed: $0,
+                         externalVolumeUsed: $0, externalVolumeName: "Storage")
         }
         let legend = Dashboard(model: model).graphLegend
             .environment(\.colorScheme, .light)
@@ -75,16 +76,20 @@ private func changedColumns(_ a: NSBitmapImageRep, _ b: NSBitmapImageRep, xs: Cl
     let ideal = try renderLegend(0)
     let image = try renderLegend(0, proposedWidth: width)
     let markers = markerColumns(image)
-    #expect(image.width == ideal.width)
-    #expect(image.height == ideal.height)
-    #expect(Int(width * 2) - ideal.width >= 24)
+    // The named volume and the distinct history label may wrap at popover width.
+    #expect(image.width <= Int(width * 2))
+    #expect(image.height >= ideal.height)
     #expect(!markers.isEmpty)
-    for reading in [100.0, 20.0, 1.5, nil] {
+    for reading in [100.0, 20.0, 1.5] {
         let variant = try renderLegend(reading, proposedWidth: width)
         #expect(variant.width == image.width)
         #expect(variant.height == image.height)
         #expect(markerColumns(variant) == markers)
     }
+    // No reading drops the volume name, so the legend may be narrower; it must still fit.
+    let empty = try renderLegend(nil, proposedWidth: width)
+    #expect(empty.width <= Int(width * 2))
+    #expect(empty.height == image.height)
     if let dir = ProcessInfo.processInfo.environment["LOADMON_RENDER_DIR"],
        let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) {
         try png.write(to: URL(fileURLWithPath: dir).appendingPathComponent("system-legend.png"))
