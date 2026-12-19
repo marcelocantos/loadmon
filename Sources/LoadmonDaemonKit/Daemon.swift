@@ -176,7 +176,9 @@ public final class Daemon: @unchecked Sendable {
     private let netQueue = DispatchQueue(label: "com.marcelocantos.loadmon.nettop", qos: .utility)
     private var netPolling = false
     private let dbQueue: DispatchQueue
-    private var writerLease: FileHandle?
+    /// The writer lock's descriptor. Kept as a raw fd so `stop` can close it and drop the flock
+    /// before a successor starts; a FileHandle close left the lock held under load.
+    private var writerFD: Int32 = -1
     private let ledgerLock = NSLock()
     private let stateLock = NSLock()
     private var published: DaemonSnapshot
@@ -225,11 +227,11 @@ public final class Daemon: @unchecked Sendable {
         let leasePath = options.databasePath + ".writer.lock"
         let fd = open(leasePath, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, mode_t(S_IRUSR | S_IWUSR))
         guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-        let lease = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            Darwin.close(fd)
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
-        writerLease = lease
+        writerFD = fd
         database = try Database(path: options.databasePath)
         configFile = ConfigFile(path: (options.dataDirectory as NSString).appendingPathComponent("config.json"),
                                 development: options.development, home: options.home)
@@ -406,6 +408,9 @@ public final class Daemon: @unchecked Sendable {
         )
         volumeTotal = HostProbe.volume(options.home)?.totalBytes ?? 0
         detector.setDiskCapacity(volumeTotal)
+        let baselineUntil = Int64(now)
+        let baselineFrom = baselineUntil - Int64(MemRunawayRule.baselineLookbackSeconds)
+        detector.seedRunawayBaselines(database.hourlyFootprintsByName(from: baselineFrom, to: baselineUntil))
         let since = Int64(now - Defaults.graphSeconds)
         let recent = database.recentSamples(since: since)
         history = recent.map { sample in
@@ -500,8 +505,11 @@ public final class Daemon: @unchecked Sendable {
             // Close the lease's descriptor now, so its flock is gone when stop returns; releasing
             // the handle left that to deallocation, and a successor started at once could find the
             // lock still held (EAGAIN).
-            try? writerLease?.close()
-            writerLease = nil
+            if writerFD >= 0 {
+                flock(writerFD, LOCK_UN)
+                Darwin.close(writerFD)
+                writerFD = -1
+            }
         }
     }
 

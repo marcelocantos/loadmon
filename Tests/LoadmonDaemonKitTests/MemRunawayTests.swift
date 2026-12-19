@@ -1,0 +1,247 @@
+// Copyright 2026 Marcelo Cantos
+// SPDX-License-Identifier: Apache-2.0
+
+import Foundation
+@testable import LoadmonDaemonKit
+import Testing
+
+private let ram = UInt64(128) << 30
+private let gib: UInt64 = 1 << 30
+
+private struct MinuteRow: Decodable {
+    var ts: Int64
+    var memMb: Int
+}
+
+private func fixture(_ name: String) throws -> [MinuteRow] {
+    let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        .appendingPathComponent("Fixtures/\(name)")
+    let decoder = JSONDecoder()
+    decoder.keyDecodingStrategy = .convertFromSnakeCase
+    return try decoder.decode([MinuteRow].self, from: Data(contentsOf: url))
+}
+
+private func process(_ name: String, pid: Int32, mib: Int, workload: String, id: String) -> MemoryProcess {
+    MemoryProcess(workload: workload, pid: pid, name: name, memBytes: UInt64(mib) << 20, id: id)
+}
+
+private struct ReplayHit {
+    var ts: Double
+    var severity: Severity
+    var finding: String
+}
+
+/// Walk a stored minute series through the rule, as the daemon would have seen it.
+private func replay(_ rows: [MinuteRow], name: String, pid: Int32, workload: String, id: String,
+                    baselineMiB: Int?, rules: RuleConfig = RuleConfig()) -> [ReplayHit] {
+    var history: [String: [FootprintPoint]] = [:]
+    var held: [String: Double] = [:]
+    var baselines: [String: UInt64] = [:]
+    if let baselineMiB { baselines[name] = UInt64(baselineMiB) << 20 }
+    var hits: [ReplayHit] = []
+    var previous: Double?
+    var lastSeverity: Severity?
+    for row in rows {
+        let now = Double(row.ts)
+        let covered = previous.map { now - $0 } ?? 0
+        previous = now
+        let proc = process(name, pid: pid, mib: row.memMb, workload: workload, id: id)
+        var series = history[id] ?? []
+        series.append(FootprintPoint(ts: now, bytes: proc.memBytes))
+        history[id] = series
+        if !MemRunaway.isVM(name, rules: rules), proc.memBytes >= UInt64(rules.memRunawayHoldGiB * MemRunaway.gib) {
+            held[id] = (held[id] ?? 0) + covered
+        } else {
+            held[id] = 0
+        }
+        if baselines[name] == nil { baselines[name] = proc.memBytes }
+        let outcome = MemRunaway.outcome(now: now, processes: [proc], history: history, baselines: baselines,
+                                         held: held, ramBytes: ram, memPercent: 50, rules: rules,
+                                         scope: ScopeConfig(), tickSeconds: 60)
+        if let finding = outcome.findings.first {
+            if lastSeverity != finding.severity {
+                hits.append(ReplayHit(ts: now, severity: finding.severity, finding: finding.evidence.finding))
+                lastSeverity = finding.severity
+            }
+        } else {
+            lastSeverity = nil
+        }
+    }
+    return hits
+}
+
+private func stamp(_ ts: Double) -> String {
+    let date = Date(timeIntervalSince1970: ts)
+    let formatter = DateFormatter()
+    formatter.locale = Locale(identifier: "en_GB")
+    formatter.timeZone = TimeZone(identifier: "Australia/Sydney")
+    formatter.dateFormat = "yyyy-MM-dd HH:mm"
+    return formatter.string(from: date)
+}
+
+@Test func aHoldAbove32GiBForTenMinutesIsCritical() {
+    var rules = RuleConfig()
+    rules.memRunawayImmediateGiB = 0
+    let proc = process("leaker", pid: 9, mib: 33 * 1024, workload: "svc:leaker", id: "p1")
+    var history = ["p1": [FootprintPoint(ts: 0, bytes: proc.memBytes)]]
+    var held = ["p1": 0.0]
+    var now = 0.0
+    var fired: Finding?
+    while now < 600 {
+        now += 5
+        history["p1"]!.append(FootprintPoint(ts: now, bytes: proc.memBytes))
+        held["p1"] = (held["p1"] ?? 0) + 5
+        let outcome = MemRunaway.outcome(now: now, processes: [proc], history: history, baselines: [:],
+                                         held: held, ramBytes: ram, memPercent: 40, rules: rules,
+                                         scope: ScopeConfig(), tickSeconds: 5)
+        fired = outcome.findings.first
+    }
+    #expect(fired?.severity == .critical)
+    #expect(fired?.rule == .memRunaway)
+    #expect(fired?.evidence.finding.contains("leaker") == true)
+    #expect(fired?.evidence.finding.contains("Stop this process") == true)
+}
+
+@Test func aVmOnTheExplicitListIsIgnoredEvenAbove32GiB() {
+    let proc = process("prl_vm_app", pid: 1094, mib: 34 * 1024, workload: "app:Parallels_Desktop", id: "vm")
+    let outcome = MemRunaway.outcome(now: 700, processes: [proc],
+                                     history: ["vm": [FootprintPoint(ts: 0, bytes: proc.memBytes),
+                                                      FootprintPoint(ts: 700, bytes: proc.memBytes)]],
+                                     baselines: [:], held: ["vm": 700], ramBytes: ram, memPercent: 50,
+                                     rules: RuleConfig(), scope: ScopeConfig(), tickSeconds: 5)
+    #expect(outcome.findings.isEmpty)
+}
+
+@Test func aDaemonLeakWarnsThenGoesCritical() {
+    let baseline = 2500 << 20 as UInt64
+    var history: [FootprintPoint] = []
+    var hits: [(Double, Severity)] = []
+    // 2.2 GiB/h from 2.5 GiB, sampled every minute for four hours.
+    for minute in 0...240 {
+        let now = Double(minute * 60)
+        let bytes = baseline + UInt64(Double(minute) / 60 * 2.2 * Double(gib))
+        history.append(FootprintPoint(ts: now, bytes: bytes))
+        let proc = MemoryProcess(workload: "app:CoreSecurity", pid: 68328, name: "BDLDaemon",
+                                 memBytes: bytes, id: "bdl")
+        let outcome = MemRunaway.outcome(now: now, processes: [proc], history: ["bdl": history],
+                                         baselines: ["BDLDaemon": baseline], held: ["bdl": 0],
+                                         ramBytes: ram, memPercent: 40, rules: RuleConfig(),
+                                         scope: ScopeConfig(), tickSeconds: 60)
+        if let finding = outcome.findings.first { hits.append((now, finding.severity)) }
+    }
+    let warn = hits.first { $0.1 == .warn }
+    let critical = hits.first { $0.1 == .critical }
+    #expect(warn != nil)
+    #expect(critical != nil)
+    #expect((warn?.0 ?? 0) >= 3600)
+    #expect((critical?.0 ?? 0) > (warn?.0 ?? 0))
+    #expect((critical?.0 ?? 0) <= 4 * 3600)
+}
+
+@Test func incidentTextNamesTheProcessFootprintRateProjectionAndAction() {
+    let proc = process("git", pid: 26950, mib: 83138, workload: "t3:git", id: "g")
+    let history = [FootprintPoint(ts: 0, bytes: 260 << 20), FootprintPoint(ts: 60, bytes: proc.memBytes)]
+    let outcome = MemRunaway.outcome(now: 60, processes: [proc], history: ["g": history], baselines: [:],
+                                     held: ["g": 60], ramBytes: ram, memPercent: 70, rules: RuleConfig(),
+                                     scope: ScopeConfig(), tickSeconds: 60)
+    let finding = try! #require(outcome.findings.first)
+    #expect(finding.severity == .critical)
+    #expect(finding.evidence.finding.contains("git (pid 26950)"))
+    #expect(finding.evidence.finding.contains("GiB"))
+    #expect(finding.evidence.finding.contains("growing at"))
+    #expect(finding.evidence.finding.contains("memory fills") || finding.evidence.finding.contains("RAM left"))
+    #expect(finding.evidence.finding.contains("Stop this process"))
+    #expect(finding.evidence.finding.contains("high memory") == false)
+}
+
+@Test func replayOfTheDecemberRunawaysFires() throws {
+    let bdl = try fixture("replay-bdldaemon.json")
+    let git = try fixture("replay-git.json")
+    let regex = try fixture("replay-regex.json")
+    let jago = try fixture("replay-jago.json")
+    let prl = try fixture("replay-prl.json")
+    #expect(bdl.count > 1000)
+    #expect(git.contains { $0.memMb >= 80_000 })
+
+    let bdlHits = replay(bdl, name: "BDLDaemon", pid: 68328, workload: "app:CoreSecurity",
+                         id: "bdl", baselineMiB: 2500)
+    let gitHits = replay(git, name: "git", pid: 26950, workload: "t3:git", id: "git", baselineMiB: 30)
+    let regexHits = replay(regex, name: "regex", pid: 81390, workload: "t3:regex", id: "regex", baselineMiB: 20)
+    let jagoHits = replay(jago, name: "jago.test", pid: 9361, workload: "t3:jago", id: "jago", baselineMiB: 20)
+    let prlHits = replay(prl, name: "prl_vm_app", pid: 1094, workload: "app:Parallels_Desktop",
+                         id: "prl", baselineMiB: 32_000)
+
+    #expect(!bdlHits.isEmpty)
+    #expect(bdlHits.contains { $0.severity == .warn })
+    #expect(bdlHits.contains { $0.severity == .critical })
+    #expect(!gitHits.isEmpty)
+    #expect(gitHits.first?.severity == .critical)
+    #expect(!regexHits.isEmpty)
+    #expect(regexHits.contains { $0.severity == .critical })
+    #expect(!jagoHits.isEmpty)
+    #expect(jagoHits.contains { $0.severity == .critical })
+    #expect(prlHits.isEmpty)
+
+    // Printed so the gate log carries the replay times the report needs.
+    for (name, hits) in [("BDLDaemon", bdlHits), ("git", gitHits), ("regex", regexHits),
+                         ("jago.test", jagoHits), ("prl_vm_app", prlHits)] {
+        if hits.isEmpty {
+            print("replay \(name): never fired")
+        } else {
+            for hit in hits {
+                print("replay \(name): \(hit.severity.rawValue) at \(stamp(hit.ts)) — \(hit.finding)")
+            }
+        }
+    }
+}
+
+@Test func runawayThresholdsParseFromConfig() throws {
+    let json = """
+        {"rules": {"mem_runaway": {"hold_gib": 16, "hold_seconds": 120, "immediate_gib": 24,
+          "daemon_warn_gib": 2, "daemon_critical_gib": 6, "rise_seconds": 1800,
+          "vm_names": ["prl_vm_app"]}}}
+        """
+    let config = try DaemonConfig.parse(Data(json.utf8), development: false, home: "/Users/x")
+    #expect(config.rules.memRunawayHoldGiB == 16)
+    #expect(config.rules.memRunawayHoldSeconds == 120)
+    #expect(config.rules.memRunawayImmediateGiB == 24)
+    #expect(config.rules.memRunawayDaemonWarnGiB == 2)
+    #expect(config.rules.memRunawayDaemonCriticalGiB == 6)
+    #expect(config.rules.memRunawayRiseSeconds == 1800)
+    #expect(config.rules.memRunawayVMNames == ["prl_vm_app"])
+    #expect(throws: DaemonConfig.ConfigError.self) {
+        try DaemonConfig.parse(Data(#"{"rules":{"mem_runaway":{"daemon_warn_gib":8,"daemon_critical_gib":4}}}"#.utf8),
+                               development: false, home: "/Users/x")
+    }
+}
+
+@Test func aDetectorOpensACriticalRunawayAndHintsIt() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("loadmon-runaway-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let path = root.appendingPathComponent("config.json").path
+    try #"{"sen_path":"","profiles":{"enabled":false},"locations":{"enabled":false}}"#
+        .write(toFile: path, atomically: true, encoding: .utf8)
+    final class Sink: @unchecked Sendable {
+        var events: [IncidentEvent] = []
+        var incidents: [Incident] = []
+    }
+    let sink = Sink()
+    let detector = Detector(configFile: ConfigFile(path: path, development: true, home: root.path),
+                            development: true, home: root.path, ncpu: 16, ramBytes: ram, tickSeconds: 5,
+                            stored: ([], [], 1), persist: { incidents, events in
+                                sink.incidents.append(contentsOf: incidents)
+                                sink.events.append(contentsOf: events)
+                            })
+    detector.seedRunawayBaselines(["git": [30]])
+    detector.readOffenderArguments = { _ in ProcessArguments(arguments: ["git", "grep"], truncated: false) }
+    detector.record(SysSample(ts: 100, cpu: 10, gpu: 0, net: 0, diskIO: 0, mem: 70, memPressure: 1, swapBytes: 0,
+                              diskFreeBytes: 400 << 30, diskUsed: 1, netBytes: 0, diskBytes: 0))
+    detector.observeMemory([MemoryProcess(workload: "t3:git", pid: 26950, name: "git",
+                                          memBytes: 81 * gib, id: "g")])
+    let opened = sink.events.filter { $0.kind == .opened }
+    #expect(opened.count >= 1)
+    let runaway = detector.openIncidents().first { $0.rule == .memRunaway }
+    #expect(runaway?.severity == .critical)
+    #expect(runaway?.evidence.finding.contains("git") == true)
+    #expect(runaway?.evidence.finding.contains("Stop this process") == true)
+}

@@ -27,6 +27,8 @@ public enum RuleName: String, Sendable, CaseIterable {
     case memGrowth = "mem_growth"
     /// One sample: a footprint past a share of RAM, pressure level 2, or a swap jump.
     case memory
+    /// A non-VM process holding a huge footprint, or a long-lived process leaking past its baseline.
+    case memRunaway = "mem_runaway"
     case diskWriter = "disk_writer"
     /// A project kept space after its runs (section 24.4). Its workload is `project:<path>`.
     case diskRetained = "disk_retained"
@@ -36,7 +38,7 @@ public enum RuleName: String, Sendable, CaseIterable {
     public var dimension: Dimension {
         switch self {
         case .orphan, .cpuContention, .cpuRunaway, .unattributed: return .cpu
-        case .memPressure, .memGrowth, .memory: return .mem
+        case .memPressure, .memGrowth, .memory, .memRunaway: return .mem
         case .diskWriter, .diskRetained: return .written
         }
     }

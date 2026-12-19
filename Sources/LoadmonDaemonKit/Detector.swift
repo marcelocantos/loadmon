@@ -136,6 +136,12 @@ public final class Detector: @unchecked Sendable {
     private var offenderArguments: (pid: Int32, value: ProcessArguments, reads: Int)?
     /// `KERN_PROCARGS2` for the one pid the memory rule names. Tests replace it.
     public var readOffenderArguments: @Sendable (Int32) -> ProcessArguments? = { KernelProbe.argumentList(pid: $0) }
+    /// Per-process footprint history for `mem_runaway`, keyed by process id.
+    private var runawayHistory: [String: [FootprintPoint]] = [:]
+    /// Sampled seconds each process id has stayed at or above the hold line.
+    private var runawayHeld: [String: Double] = [:]
+    /// Per-name baseline in bytes, seeded from stored hourly history.
+    private var runawayBaselines: [String: UInt64] = [:]
     /// The disk level at the last evaluation; a change is a hint to Sentinel.
     private var diskLevel: SystemState.Disk?
     /// How long the forecast alone (floors and projections) has read `ok`, in watched time, if
@@ -241,6 +247,18 @@ public final class Detector: @unchecked Sendable {
         self.persistRuns = persistRuns
         self.locationAlerts = locationAlerts
         profiles = ProfileBook(runs: runs, historyRuns: configFile.config.profiles.historyRuns)
+    }
+
+    /// Seed per-name baselines from stored hourly footprints. Called at start and
+    /// whenever the daemon refreshes the lookback.
+    public func seedRunawayBaselines(_ hourly: [String: [Int]]) {
+        lock.lock()
+        defer { lock.unlock() }
+        var next: [String: UInt64] = [:]
+        for (name, values) in hourly {
+            if let baseline = MemRunaway.baseline(of: values) { next[name] = baseline }
+        }
+        runawayBaselines = next
     }
 
     /// Seeds the system history after a restart: the samples 0.14.0 seeded, which the daemon
@@ -363,26 +381,26 @@ public final class Detector: @unchecked Sendable {
         let outcome = Rules.memoryOutcome(samples: samples, processes: processes, ramBytes: ramBytes,
                                           rules: config.rules, scope: config.scope, tickSeconds: tickSeconds, dev: config.dev)
         memoryExplainsPressure = outcome.finding != nil
+        noteRunaway(processes, now: now, covered: accept ? tickCovered : 0, rules: config.rules)
+        let runaway = MemRunaway.outcome(now: now, processes: processes, history: runawayHistory,
+                                         baselines: runawayBaselines, held: runawayHeld, ramBytes: ramBytes,
+                                         memPercent: samples.last?.mem ?? 0, rules: config.rules, scope: config.scope,
+                                         tickSeconds: tickSeconds)
         var evaluation = Evaluation(system: system, findings: [], clears: [], loaded: [])
         mergeMemory(outcome, into: &evaluation)
+        mergeRunaway(runaway, into: &evaluation)
         evaluation.clears = evaluation.clears.filter { !unread.contains($0.workload ?? "") }
-        var only: Set<RuleName> = [.memory]
-        if outcome.finding != nil { only.insert(.unattributed) }
+        var only: Set<RuleName> = [.memory, .memRunaway]
+        if outcome.finding != nil || !runaway.findings.isEmpty { only.insert(.unattributed) }
         let hadCooldown = book.hasCooldown
         var step = book.step(now: now + labelOffset, evaluation: evaluation, live: Set(processes.map(\.workload)).union(unread),
                              rules: config.rules, only: only, sampled: accept ? tickCovered : 0,
                              acceptClears: accept, covered: tickCovered)
         if let offender = outcome.offender {
-            let args = arguments(for: offender)
-            let row = EvidenceProcess(
-                id: offender.id, pid: offender.pid, name: TextSafety.clean(offender.name),
-                cpuCores: 0, memBytes: offender.memBytes, writtenBytes: 0,
-                cwd: TextSafety.clean(offender.cwd), argv: args.arguments, argvTruncated: args.truncated)
-            for index in step.changed.indices where step.changed[index].isOpen && step.changed[index].rule == .memory
-                && step.changed[index].workload == offender.workload {
-                step.changed[index].processes = [row]
-                book.setProcesses(step.changed[index].id, [row])
-            }
+            attachOffender(offender, rule: .memory, to: &step)
+        }
+        for offender in runaway.offenders {
+            attachOffender(offender, rule: .memRunaway, to: &step)
         }
         let senPath = config.senPath
         let outgoing = step.changed.isEmpty ? [] : hintIncidents(&step, config: config, now: now + labelOffset)
@@ -677,7 +695,7 @@ public final class Detector: @unchecked Sendable {
         }
         // Only a tick judges the one-sample rule. A fold with no verdict would otherwise
         // reset its clear every minute. Memory still explains pressure to unattributed.
-        let foldRules = Set(RuleName.allCases).subtracting([.memory])
+        let foldRules = Set(RuleName.allCases).subtracting(IncidentBook.tickRules)
         linkDirectories(&evaluation, batch: batch, now: label ?? now, window: config.rules.diskWriterSeconds)
         // A project incident stands while its alert does, and clears when the alert is gone.
         let alertKeys = Set(alerts.map(\.key))
@@ -778,13 +796,68 @@ public final class Detector: @unchecked Sendable {
         }
     }
 
+    /// Called under `lock`. Records this sample's footprints and how long each process
+    /// has stayed at or above the hold line.
+    private func noteRunaway(_ processes: [MemoryProcess], now: Double, covered: Double, rules: RuleConfig) {
+        let hold = UInt64(rules.memRunawayHoldGiB * MemRunaway.gib)
+        let keep = max(rules.memRunawayHoldSeconds, rules.memRunawayRiseSeconds) + 120
+        var live = Set<String>()
+        for process in processes {
+            let id = process.id.isEmpty ? "\(process.pid):\(process.name)" : process.id
+            live.insert(id)
+            var series = runawayHistory[id] ?? []
+            series.append(FootprintPoint(ts: now, bytes: process.memBytes))
+            series.removeAll { $0.ts < now - keep }
+            runawayHistory[id] = series
+            if hold > 0, process.memBytes >= hold, !MemRunaway.isVM(process.name, rules: rules) {
+                runawayHeld[id] = (runawayHeld[id] ?? 0) + covered
+            } else {
+                runawayHeld[id] = 0
+            }
+            if runawayBaselines[process.name] == nil, process.memBytes > 0 {
+                runawayBaselines[process.name] = process.memBytes
+            }
+        }
+        for id in runawayHistory.keys where !live.contains(id) {
+            runawayHistory[id] = nil
+            runawayHeld[id] = nil
+        }
+    }
+
+    /// Called under `lock`.
+    private func mergeRunaway(_ outcome: MemRunawayOutcome, into evaluation: inout Evaluation) {
+        let open = book.open.keys.filter { $0.rule == .memRunaway }
+        let firing = Set(outcome.findings.map(\.pair))
+        if !outcome.findings.isEmpty {
+            evaluation.findings.removeAll { $0.rule == .unattributed }
+            evaluation.findings.append(contentsOf: outcome.findings)
+            evaluation.clears.insert(PairKey(workload: nil, rule: .unattributed))
+        }
+        for pair in open where !firing.contains(pair) { evaluation.clears.insert(pair) }
+        evaluation.clears.formUnion(outcome.clears)
+    }
+
+    /// Called under `lock`.
+    private func attachOffender(_ offender: MemoryProcess, rule: RuleName, to step: inout IncidentStep) {
+        let args = arguments(for: offender)
+        let row = EvidenceProcess(
+            id: offender.id, pid: offender.pid, name: TextSafety.clean(offender.name),
+            cpuCores: 0, memBytes: offender.memBytes, writtenBytes: 0,
+            cwd: TextSafety.clean(offender.cwd), argv: args.arguments, argvTruncated: args.truncated)
+        for index in step.changed.indices where step.changed[index].isOpen && step.changed[index].rule == rule
+            && step.changed[index].workload == offender.workload {
+            step.changed[index].processes = [row]
+            book.setProcesses(step.changed[index].id, [row])
+        }
+    }
+
     /// The offender's arguments, read at most twice while the pid is alive. Called under `lock`.
     private func arguments(for offender: MemoryProcess) -> ProcessArguments {
         if let have = offenderArguments, have.pid == offender.pid, !have.value.arguments.isEmpty || have.reads >= 2 {
             return have.value
         }
         if let saved = book.open.values.lazy.compactMap({ incident -> EvidenceProcess? in
-            guard incident.rule == .memory else { return nil }
+            guard incident.rule == .memory || incident.rule == .memRunaway else { return nil }
             return incident.processes.first { $0.pid == offender.pid && !$0.argv.isEmpty }
         }).first {
             let value = ProcessArguments(arguments: saved.argv, truncated: saved.argvTruncated)

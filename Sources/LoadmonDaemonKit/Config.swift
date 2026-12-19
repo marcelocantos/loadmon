@@ -115,6 +115,15 @@ public struct RuleConfig: Equatable, Sendable {
     /// One sample. See `MemoryRule`.
     public var memoryRAMShare: Double = MemoryRule.ramShare
     public var memorySwapGrowthGiB: Double = MemoryRule.swapGrowthGiB
+    /// Runaway memory. See `MemRunawayRule`.
+    public var memRunawayHoldGiB: Double = MemRunawayRule.holdGiB
+    public var memRunawayHoldSeconds: Double = MemRunawayRule.holdSeconds
+    public var memRunawayImmediateGiB: Double = MemRunawayRule.immediateGiB
+    public var memRunawayDaemonWarnGiB: Double = MemRunawayRule.daemonWarnGiB
+    public var memRunawayDaemonCriticalGiB: Double = MemRunawayRule.daemonCriticalGiB
+    public var memRunawayRiseSeconds: Double = MemRunawayRule.daemonRiseSeconds
+    public var memRunawayBaselineSeconds: Double = MemRunawayRule.baselineSeconds
+    public var memRunawayVMNames: [String] = MemRunawayRule.vmNames
     public var diskWriterShare: Double = 0.5
     public var diskWriterWrittenGiB: Double = 20
     public var diskWriterFreeDropGiB: Double = 10
@@ -329,6 +338,19 @@ public struct DaemonConfig: Equatable, Sendable {
                 try o.number("swap_growth_gib", &r.memorySwapGrowthGiB)
             }
             guard r.memoryRAMShare > 0, r.memoryRAMShare <= 1 else { throw ConfigError.bad("rules.memory.ram_share") }
+            if let o = try rules.object("mem_runaway") {
+                try o.number("hold_gib", &r.memRunawayHoldGiB)
+                try o.number("hold_seconds", &r.memRunawayHoldSeconds)
+                try o.number("immediate_gib", &r.memRunawayImmediateGiB)
+                try o.number("daemon_warn_gib", &r.memRunawayDaemonWarnGiB)
+                try o.number("daemon_critical_gib", &r.memRunawayDaemonCriticalGiB)
+                try o.number("rise_seconds", &r.memRunawayRiseSeconds)
+                try o.number("baseline_seconds", &r.memRunawayBaselineSeconds)
+                if let names = try o.strings("vm_names") { r.memRunawayVMNames = names }
+            }
+            guard r.memRunawayDaemonCriticalGiB >= r.memRunawayDaemonWarnGiB else {
+                throw ConfigError.bad("rules.mem_runaway.daemon_critical_gib")
+            }
             if let o = try rules.object("disk") {
                 try o.number("low_hours_to_full", &r.diskLowHoursToFull)
                 try o.number("critical_hours_to_full", &r.diskCriticalHoursToFull)

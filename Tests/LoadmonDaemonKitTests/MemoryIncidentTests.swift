@@ -116,8 +116,10 @@ private func play(_ episode: Episode, on detector: Detector) {
     let gitDetector = try detector(sink: gitSink, asked: gitAsked, markerFor: git.process.pid)
     play(git, on: gitDetector)
     let opened = gitSink.events.filter { $0.kind == .opened }
-    let openedEvent = try #require(opened.first)
-    #expect(opened.count == 1)
+    let memoryOpened = opened.filter { gitDetector.live($0.incidentID)?.rule == .memory }
+    let openedEvent = try #require(memoryOpened.first)
+    #expect(memoryOpened.count == 1)
+    #expect(opened.contains { gitDetector.live($0.incidentID)?.rule == .memRunaway })
     #expect(openedEvent.ts == 1794887520)
     let incident = gitDetector.live(openedEvent.incidentID)
     #expect(incident?.rule == .memory)
@@ -155,8 +157,10 @@ private func play(_ episode: Episode, on detector: Detector) {
     play(Episode(name: spyder.name, workload: spyder.workload, kind: spyder.kind, process: spyder.process,
                  samples: Array(spyder.samples.dropFirst())), on: spyderDetector)
     let spyderOpened = spyderSink.events.filter { $0.kind == .opened }
-    let spyderEvent = try #require(spyderOpened.first)
-    #expect(spyderOpened.count == 1)
+    let spyderMemory = spyderOpened.filter { spyderDetector.live($0.incidentID)?.rule == .memory }
+    let spyderEvent = try #require(spyderMemory.first)
+    #expect(spyderMemory.count == 1)
+    #expect(spyderOpened.contains { spyderDetector.live($0.incidentID)?.rule == .memRunaway })
     #expect(spyderEvent.ts == 1794696480)
     let spyderIncident = spyderDetector.live(spyderEvent.incidentID)
     #expect(spyderIncident?.workload == "svc:spyder")

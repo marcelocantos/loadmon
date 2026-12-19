@@ -145,8 +145,11 @@ public struct IncidentBook: Sendable {
     private var coveredNow: Double = 0
     private var tickNow: Double = 0
 
+    /// Rules judged on the 5 s sample, not the fold.
+    static let tickRules: Set<RuleName> = [.memory, .memRunaway]
+
     private func clock(_ pair: PairKey) -> Double {
-        pair.rule == .memory ? tickNow : coveredNow
+        IncidentBook.tickRules.contains(pair.rule) ? tickNow : coveredNow
     }
     /// `coveredNow` when the pair last resolved, on the sampled path.
     private var resolvedAtCovered: [PairKey: Double] = [:]
@@ -264,8 +267,8 @@ public struct IncidentBook: Sendable {
             let elapsed = covered ?? (acceptClears ? sampled : 0)
             // Standalone books have no daemon startup date.
             if needsReleaseDates { _ = importReleaseDates(at: now - elapsed, rules: rules) }
-            if only?.contains(.memory) != false { tickNow += elapsed }
-            if only == nil || only?.contains(.memory) == false { coveredNow += elapsed }
+            if only.map({ !$0.isDisjoint(with: IncidentBook.tickRules) }) ?? true { tickNow += elapsed }
+            if only.map({ !$0.isSubset(of: IncidentBook.tickRules) }) ?? true { coveredNow += elapsed }
         }
         for (pair, mark) in resolvedAtCovered where clock(pair) - mark > rules.cooldownSeconds {
             resolvedAtCovered[pair] = nil

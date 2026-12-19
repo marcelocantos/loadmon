@@ -770,6 +770,26 @@ public final class Database: @unchecked Sendable {
         return rows
     }
 
+    /// Hourly footprints by process name, for the runaway-memory baseline.
+    public func hourlyFootprintsByName(from: Int64, to: Int64) -> [String: [Int]] {
+        var out: [String: [Int]] = [:]
+        read { db in
+            try db.run(
+                """
+                SELECT n.value, s.mem_mb
+                FROM proc_1h AS s
+                JOIN proc AS p ON p.id = s.proc_id
+                JOIN text_value AS n ON n.id = p.name_id
+                WHERE s.ts >= ? AND s.ts < ?
+                """,
+                [.int(from), .int(to)]
+            ) { row in
+                out[row.text(0), default: []].append(Int(row.int(1)))
+            }
+        }
+        return out
+    }
+
     /// Workload totals from minute rows (or hour rows for spans past their retention).
     public func workloadTotals(from: Int64, to: Int64) -> [(key: String, kind: String, rule: Int, title: String,
                                                            cpuMs: Int64, peak: Int64, memMB: Int64, readKB: Int64,

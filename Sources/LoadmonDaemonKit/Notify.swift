@@ -96,7 +96,7 @@ enum Magnitude {
     static let gib = 1024.0 * 1024.0 * 1024.0
     /// Rules whose magnitude is the workload's memory footprint, and the band (±5%) inside which it
     /// is the same footprint (item 3 of the 18 Dec feedback).
-    static let footprintRules: Set<RuleName> = [.memPressure, .memory]
+    static let footprintRules: Set<RuleName> = [.memPressure, .memory, .memRunaway]
     static let sameFootprint = 0.05
 
     static func of(_ rule: RuleName, numbers: [String: Double], notify: NotifyRule?, rules: RuleConfig) -> Double? {
@@ -105,7 +105,7 @@ enum Magnitude {
             return numbers["written_bytes"]
         case .diskRetained:
             return numbers["retained_bytes"]
-        case .memPressure, .memory:
+        case .memPressure, .memory, .memRunaway:
             return numbers["mem_bytes"]
         case .memGrowth:
             let end = numbers["mem_bytes"] ?? 0
