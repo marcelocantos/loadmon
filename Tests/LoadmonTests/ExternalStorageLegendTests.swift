@@ -36,16 +36,38 @@ private func sample(blend: Double?, volume: Double?, name: String?) -> DaemonSta
     #expect(dashboard.historyExternalDrivePercent == RateFormat.percent(blend))
     #expect(Dashboard.historyExternalDriveLabel != "External Storage")
 
+    let longName = "Seagate Backup Plus Drive 5TB USB!!"
+    #expect(longName.count == 35)
+    let long = DashboardModel()
+    long.reading = sample(blend: blend, volume: volume, name: longName)
+    #expect(Dashboard(model: long).liveExternalStorageReading == "\(RateFormat.percent(volume)) (\(longName))")
+
     if let dir = ProcessInfo.processInfo.environment["LOADMON_RENDER_DIR"] {
-        let view = Dashboard(model: model)
-            .environment(\.colorScheme, .light)
-            .background(Color.white)
-        let renderer = ImageRenderer(content: view)
-        renderer.scale = 2
-        let image = try #require(renderer.cgImage)
-        let png = try #require(NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]))
-        try png.write(to: URL(fileURLWithPath: dir).appendingPathComponent("popover-external-storage.png"))
+        model.bins = legendBins(blend: blend)
+        try renderPopover(model, name: "popover-external-storage", dir: dir)
+        long.bins = legendBins(blend: blend)
+        try renderPopover(long, name: "popover-external-storage-long-name", dir: dir)
     }
+}
+
+private func legendBins(blend: Double) -> [SeriesBin] {
+    (0..<TimeScale.columns).map { _ in
+        SeriesBin(cpu: 12, gpu: 8, net: 2, disk: 4, mem: 40, diskUsed: 50, count: 1,
+                  externalDiskIO: 3, internalDiskUsed: 50, externalDiskUsed: blend)
+    }
+}
+
+/// ImageRenderer draws the legend text; the AppKit offscreen path left this Dashboard black.
+@MainActor
+private func renderPopover(_ model: DashboardModel, name: String, dir: String) throws {
+    let view = Dashboard(model: model)
+        .environment(\.colorScheme, .light)
+        .background(Color.white)
+    let renderer = ImageRenderer(content: view)
+    renderer.scale = 2
+    let image = try #require(renderer.cgImage)
+    let png = try #require(NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]))
+    try png.write(to: URL(fileURLWithPath: dir).appendingPathComponent(name + ".png"))
 }
 
 @MainActor

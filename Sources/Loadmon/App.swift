@@ -1349,7 +1349,7 @@ struct Dashboard: View {
                 legendButton(3, label: "Internal Disk I/O")
                 legendButton(6, label: "External Disk I/O")
             }
-            legendPair("Storage") {
+            legendPair("Storage", flexible: true) {
                 legendButton(5, label: "Internal Storage")
                 liveExternalStorageLegend
                 // History stores the drive blend, not the fullest volume, so this series
@@ -1361,20 +1361,27 @@ struct Dashboard: View {
     }
 
     /// Live fullest external volume, named as the menu-bar tooltip names it.
+    /// The volume name comes from the system and is truncated in the middle so the
+    /// legend stays inside the popover; help and accessibility keep the full name.
     private var liveExternalStorageLegend: some View {
         let text = liveExternalStorageReading
         let name = model.daemonDown ? nil : model.reading?.externalVolumeName
         return HStack(spacing: 3) {
+            // Hollow: this reading is live, not a history series with a line on the graph.
             Circle()
-                .fill(Palette.colors[Palette.externalStorage])
+                .strokeBorder(Palette.colors[Palette.externalStorage], lineWidth: 1.25)
                 .frame(width: 7, height: 7)
-            Text("Ext").font(.caption)
+            Text("Ext").font(.caption).fixedSize()
             legendReading(legendPercent(Palette.externalStorage))
+                .fixedSize()
             if let name {
-                Text("(\(name))").font(.caption)
+                Text("(\(name))")
+                    .font(.caption)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(name)
             }
         }
-        .fixedSize()
         .accessibilityElement(children: .combine)
         .accessibilityLabel("External Storage")
         .accessibilityValue(text)
@@ -1412,13 +1419,14 @@ struct Dashboard: View {
             .accessibilityLabel(percent)
     }
 
-    private func legendPair<Content: View>(_ heading: String, @ViewBuilder buttons: () -> Content) -> some View {
+    private func legendPair<Content: View>(_ heading: String, flexible: Bool = false,
+                                          @ViewBuilder buttons: () -> Content) -> some View {
         VStack(spacing: 2) {
             Text(heading).font(.caption2.weight(.medium)).foregroundStyle(.secondary)
             Rectangle().fill(Color.secondary.opacity(0.35)).frame(height: 1)
             HStack(spacing: 6, content: buttons)
         }
-        .fixedSize()
+        .fixedSize(horizontal: !flexible, vertical: true)
     }
 
     private func processGraph(_ focus: ProcessFocus) -> some View {
@@ -1429,7 +1437,7 @@ struct Dashboard: View {
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
                     .background(Capsule().fill(Color.accentColor.opacity(0.22)))
-                Text(focus.name).lineLimit(1)
+                Text(focus.name).lineLimit(1).truncationMode(.middle)
                 Text("pid \(focus.pid)").font(.caption).foregroundStyle(.secondary)
             }
             Text(ProcessKey(bytes: focus.id).text)
@@ -1668,7 +1676,7 @@ private struct ProcessOutline: View {
             } label: {
                 HStack(spacing: 8) {
                     VStack(alignment: .leading, spacing: 0) {
-                        Text(node.name).lineLimit(1)
+                        Text(node.name).lineLimit(1).truncationMode(.middle)
                         HStack(spacing: 4) {
                             Text("pid \(node.pid)").font(.caption2).foregroundStyle(.secondary)
                             if includesChildren(node) {
