@@ -32,7 +32,8 @@ private let externalColumns = 56...59
 @MainActor
 @Test func statusIconRendersSixMetersAtTheirMeasuredHeights() throws {
     let icon = MeterImage.make(Meters(activity: [20, 40, 60, 80], memory: 50, internalUsed: 90, externalUsed: 30))
-    for (x, expected) in zip(meterColumns, [6, 11, 17, 22, 14]) {
+    // CPU 20, GPU 40, memory 50, net 60, disk I/O 80: the popover legend's order.
+    for (x, expected) in zip(meterColumns, [6, 11, 14, 17, 22]) {
         let height = try filled(icon, x)
         #expect(abs(height - expected) <= 1, "meter at \(x) rendered \(height) pixels")
     }
@@ -65,7 +66,11 @@ private let externalColumns = 56...59
 @Test func statusSummaryNamesTheExternalVolumeOrSaysThereIsNone() {
     var meters = Meters(memory: 76, internalUsed: 85, externalUsed: 92, externalName: "Storage")
     #expect(meters.summary.hasSuffix("External storage \(RateFormat.percent(92)) (Storage)"))
-    #expect(meters.summary.contains("Memory"))
+    #expect(meters.summary.hasPrefix("CPU "))
+    #expect(meters.summary.contains("GPU "))
+    let memoryAt = meters.summary.range(of: "Memory")!.lowerBound
+    let netAt = meters.summary.range(of: "Net ")!.lowerBound
+    #expect(memoryAt < netAt)
     meters.externalUsed = nil
     meters.externalName = nil
     #expect(meters.summary.hasSuffix("External storage —"))

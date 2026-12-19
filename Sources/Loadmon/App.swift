@@ -10,17 +10,21 @@ private let version = "0.15.0"
 
 enum Palette {
     /// The first five are menu-bar meters, with disk used (internal and external) as the sixth,
-    /// split bar. Storage is two tones of one hue there and in the popover.
+    /// split bar. Storage is two tones of one hue there and in the popover: lime, kept
+    /// away from compute, memory, network, disk I/O and the usage colours.
     static let channels: [(name: String, r: CGFloat, g: CGFloat, b: CGFloat)] = [
         ("CPU", 0.30, 0.55, 1.0),
         ("GPU", 0.69, 0.42, 1.0),
         ("Net", 0.24, 0.72, 0.60),
         ("Int", 0.88, 0.64, 0.23),
         ("Mem", 0.93, 0.36, 0.45),
-        ("Int", 0.66, 0.78, 0.94),
+        ("Int", 0.612, 0.722, 0.000),
         ("Ext", 0.60, 0.30, 0.13),
-        ("Ext", 0.36, 0.48, 0.64),
+        ("Ext", 0.373, 0.439, 0.000),
     ]
+    /// Menu-bar meters, in the popover legend's order: CPU, GPU, memory, network, disk I/O.
+    /// Storage follows as the split bar. The pad widget uses the same order.
+    static let meterChannels = [0, 1, memory, 2, internalDiskIO]
     /// Indexes into `channels` of memory and the two storage tones.
     static let memory = 4
     static let internalStorage = 5
@@ -52,7 +56,7 @@ enum Main {
                 Menu-bar load monitor. Launch the app with no arguments.
 
                 --help-agent:
-                The status item is six meters: CPU, GPU, network, disk I/O, memory in use, and
+                The status item is six meters: CPU, GPU, memory in use, network, disk I/O, and
                 storage (wider and split: internal volume on the left, the fullest external
                 volume other than a backup on the right, faded when none is mounted). Click
                 opens an NSPopover. Every figure comes from the loadmon daemon's API on
@@ -245,9 +249,13 @@ struct Meters: Equatable {
     var externalName: String?
 
     var summary: String {
-        var parts = zip(["CPU", "GPU", "Net", "Internal disk I/O"], activity)
-            .map { "\($0.0) \(RateFormat.percent($0.1))" }
-        parts.append("Memory \(memory.map { RateFormat.percent($0) } ?? "—")")
+        var parts = [
+            "CPU \(RateFormat.percent(activity[0]))",
+            "GPU \(RateFormat.percent(activity[1]))",
+            "Memory \(memory.map { RateFormat.percent($0) } ?? "—")",
+            "Net \(RateFormat.percent(activity[2]))",
+            "Internal disk I/O \(RateFormat.percent(activity[3]))",
+        ]
         parts.append("Internal storage \(internalUsed.map { RateFormat.percent($0) } ?? "—")")
         let external = externalUsed.map { RateFormat.percent($0) } ?? "—"
         parts.append("External storage \(external)" + (externalName.map { " (\($0))" } ?? ""))
@@ -290,9 +298,10 @@ enum MeterImage {
         transform.scale(by: scale)
         transform.concat()
         let colors = Palette.nsColors
-        let levels: [Double?] = meters.activity.map { $0 } + [meters.memory]
-        let channels = [0, 1, 2, Palette.internalDiskIO, Palette.memory]
-        for (index, (level, channel)) in zip(levels, channels).enumerated() {
+        let levels: [Double?] = [
+            meters.activity[0], meters.activity[1], meters.memory, meters.activity[2], meters.activity[3],
+        ]
+        for (index, (level, channel)) in zip(levels, Palette.meterChannels).enumerated() {
             let track = NSRect(x: 1 + CGFloat(index) * (barWidth + gap), y: 1, width: barWidth, height: maxH)
             NSColor.white.withAlphaComponent(offline ? 0.18 : 0.28).setFill()
             rounded(track).fill()
