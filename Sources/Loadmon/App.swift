@@ -21,9 +21,9 @@ enum Palette {
         ("Ext", 0.60, 0.30, 0.13),
         ("Ext", 140.0 / 255.0, 120.0 / 255.0, 0),
     ]
-    /// Menu-bar meters, in the popover legend's order: CPU, GPU, memory, network, disk I/O.
-    /// Storage follows as the split bar. The pad widget uses the same order.
-    static let meterChannels = [0, 1, memory, 2, internalDiskIO]
+    /// Plain menu-bar meters, in the popover legend's order: CPU, GPU, memory, network.
+    /// Disk I/O and storage follow as split bars. The pad widget uses the same order.
+    static let meterChannels = [0, 1, memory, 2]
     /// Indexes into `channels` of memory and the two storage tones.
     static let memory = 4
     static let internalStorage = 5
@@ -99,9 +99,11 @@ enum Main {
                 Menu-bar load monitor. Launch the app with no arguments.
 
                 --help-agent:
-                The status item is six meters: CPU, GPU, memory in use, network, disk I/O, and
-                storage (wider and split: internal volume on the left, the fullest external
-                volume other than a backup on the right, faded when none is mounted). Click
+                The status item is six meters: CPU, GPU, memory in use, network, disk I/O and
+                storage. The last two are wider and split: the internal disk on the left and the
+                external disk on the right. The right half of disk I/O is the busy share of all
+                external drives; the right half of storage is the fullest non-backup volume. Each
+                right half is faded when the daemon reports no external reading (null). Click
                 opens an NSPopover. Every figure comes from the loadmon daemon's API on
                 http://127.0.0.1:18746 (LaunchAgent com.marcelocantos.loadmon). The app reads no
                 files and samples nothing itself. When config.json lists `peers`, the popover
@@ -289,8 +291,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
 /// What the menu bar shows: always this Mac. A nil level has no reading.
 struct Meters: Equatable {
-    /// CPU, GPU, network and disk I/O, in `Palette.channels` order.
+    /// CPU, GPU, network and internal disk I/O, in `Palette.channels` order.
     var activity: [Double] = [0, 0, 0, 0]
+    /// Busy percent of the external disks. Nil when the daemon measures none (JSON null); 0 is a
+    /// mounted drive that is idle.
+    var externalDiskIO: Double?
     var memory: Double?
     var internalUsed: Double?
     var externalUsed: Double?
@@ -303,6 +308,7 @@ struct Meters: Equatable {
             "Memory \(memory.map { RateFormat.percent($0) } ?? "—")",
             "Net \(RateFormat.percent(activity[2]))",
             "Internal disk I/O \(RateFormat.percent(activity[3]))",
+            "External disk I/O \(externalDiskIO.map { RateFormat.percent($0) } ?? "—")",
         ]
         parts.append("Internal storage \(internalUsed.map { RateFormat.percent($0) } ?? "—")")
         parts.append("External storage \(Self.externalVolumeText(used: externalUsed, name: externalName))")
@@ -321,10 +327,10 @@ enum MeterImage {
     private static let barWidth: CGFloat = 3
     private static let gap: CGFloat = 2
     /// About 30% thicker than a meter, and even so each half lands on whole Retina pixels.
-    private static let storageWidth: CGFloat = 4
+    private static let splitWidth: CGFloat = 4
     private static let maxH: CGFloat = 14
-    /// Five plain meters and the storage bar, with a point to either side.
-    static let width: CGFloat = 2 + 5 * (barWidth + gap) + storageWidth
+    /// Four plain meters, then the two split bars (disk I/O, storage), with a point to either side.
+    static let width: CGFloat = 2 + 4 * (barWidth + gap) + (splitWidth + gap) + splitWidth
 
     /// `offline` draws empty tracks with a slash: the daemon is not answering.
     /// `appearance` picks the graph plate: light or dark, matching the popover.
@@ -355,17 +361,20 @@ enum MeterImage {
         NSBezierPath(roundedRect: NSRect(x: 0, y: 0, width: width, height: height), xRadius: 3, yRadius: 3).fill()
         let colors = Palette.nsColors
         let track = Palette.meterTrack(for: appearance, offline: offline)
-        let levels: [Double?] = [
-            meters.activity[0], meters.activity[1], meters.memory, meters.activity[2], meters.activity[3],
-        ]
+        let levels: [Double?] = [meters.activity[0], meters.activity[1], meters.memory, meters.activity[2]]
         for (index, (level, channel)) in zip(levels, Palette.meterChannels).enumerated() {
             let bar = NSRect(x: 1 + CGFloat(index) * (barWidth + gap), y: 1, width: barWidth, height: maxH)
             track.setFill()
             rounded(bar).fill()
             if !offline { fill(level, in: bar, color: colors[channel]) }
         }
-        drawStorage(x: 1 + 5 * (barWidth + gap), meters: meters, offline: offline, colors: colors,
-                    appearance: appearance)
+        let ioX = 1 + 4 * (barWidth + gap)
+        drawSplit(x: ioX, left: (meters.activity[3], colors[Palette.internalDiskIO]),
+                  right: (meters.externalDiskIO, colors[Palette.externalDiskIO]),
+                  offline: offline, appearance: appearance)
+        drawSplit(x: ioX + splitWidth + gap, left: (meters.internalUsed, colors[Palette.internalStorage]),
+                  right: (meters.externalUsed, colors[Palette.externalStorage]),
+                  offline: offline, appearance: appearance)
         if offline {
             let slash = NSBezierPath()
             slash.move(to: NSPoint(x: 1, y: 1))
@@ -399,16 +408,15 @@ enum MeterImage {
         rounded(NSRect(x: track.minX, y: track.minY, width: track.width, height: fillHeight(level))).fill()
     }
 
-    /// One bar, internal on the left and external on the right, with no line between them.
-    /// A half with no reading (nothing external mounted) keeps only a faint track.
-    private static func drawStorage(x: CGFloat, meters: Meters, offline: Bool, colors: [NSColor],
-                                    appearance: NSAppearance?) {
+    /// One bar, internal on the left and external on the right, with no line between them. Disk I/O
+    /// and storage are drawn the same way. A half with no reading (nothing external mounted) keeps
+    /// only a faint track.
+    private static func drawSplit(x: CGFloat, left: (Double?, NSColor), right: (Double?, NSColor),
+                                  offline: Bool, appearance: NSAppearance?) {
         NSGraphicsContext.saveGraphicsState()
-        rounded(NSRect(x: x, y: 1, width: storageWidth, height: maxH)).addClip()
-        let halves = [(meters.internalUsed, colors[Palette.internalStorage]),
-                      (meters.externalUsed, colors[Palette.externalStorage])]
-        for (side, (level, color)) in halves.enumerated() {
-            let half = NSRect(x: x + CGFloat(side) * storageWidth / 2, y: 1, width: storageWidth / 2, height: maxH)
+        rounded(NSRect(x: x, y: 1, width: splitWidth, height: maxH)).addClip()
+        for (side, (level, color)) in [left, right].enumerated() {
+            let half = NSRect(x: x + CGFloat(side) * splitWidth / 2, y: 1, width: splitWidth / 2, height: maxH)
             Palette.meterTrack(for: appearance, absent: level == nil, offline: offline).setFill()
             half.fill(using: .sourceOver)
             if !offline, let level {
@@ -613,7 +621,8 @@ final class DashboardModel: ObservableObject {
         guard let fetched else { return }
         localAnswered = true
         localRootProbe = fetched.rootProbe
-        meters = Meters(activity: [fetched.cpu, fetched.gpu, fetched.net, fetched.diskIO], memory: fetched.mem,
+        meters = Meters(activity: [fetched.cpu, fetched.gpu, fetched.net, fetched.diskIO],
+                        externalDiskIO: fetched.externalDiskIO, memory: fetched.mem,
                         internalUsed: fetched.internalDiskUsed, externalUsed: fetched.externalVolumeUsed,
                         externalName: fetched.externalVolumeName)
     }

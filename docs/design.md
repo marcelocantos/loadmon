@@ -1154,7 +1154,9 @@ Columns on the existing log time axis (`TimeScale`), newest last.
 
 A column with no data is `null`. `disk_io` reports the internal drive and
 `external_disk_io` combines the service time of all measured physical external
-drives, capped at 100 percent of the sample interval. Storage occupancy is
+drives, capped at 100 percent of the sample interval. With no external drive
+measured it is `null`, not 0: an idle drive and no drive are different facts,
+and the menu bar fades the external half of the I/O bar on `null`. Storage occupancy is
 capacity-weighted within each drive group. For APFS, free space includes each
 container's unallocated capacity and the additional space that macOS reports as
 writable within each mounted volume's reservation. Other physical file systems

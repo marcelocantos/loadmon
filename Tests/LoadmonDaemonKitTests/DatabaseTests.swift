@@ -152,6 +152,16 @@ func retryingRolledBackFoldsDoesNotReuseUncommittedTextIDs(reusedIDs: Int) throw
     #expect(columns.first! == nil)
 }
 
+/// No external drive is a missing measurement, not an idle drive: the empty set the probe returns
+/// must come out nil, or every consumer shows an external disk at 0%.
+@Test func externalDiskIOIsNilForNoDriveAndZeroForAnIdleOne() {
+    #expect(Daemon.externalDiskIO(current: [:], previous: [:], wall: 5) == nil)
+    #expect(Daemon.externalDiskIO(current: [:], previous: [1: 100], wall: 5) == nil)
+    #expect(Daemon.externalDiskIO(current: nil, previous: [:], wall: 5) == nil)
+    #expect(Daemon.externalDiskIO(current: [1: 100], previous: [1: 100], wall: 5) == 0)
+    #expect(Daemon.externalDiskIO(current: [1: 100], previous: [:], wall: 5) == 0)
+}
+
 @Test func externalDiskHistorySurvivesRestartAndIgnoresLifetimeCounters() throws {
     let measured = Daemon.externalDiskIO(
         current: [1: 130, 2: 250, 3: 5_000, 4: 1],
