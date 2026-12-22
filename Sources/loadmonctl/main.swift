@@ -7,7 +7,7 @@ import LoadmonKit
 
 /// A thin client of the Loadmon daemon's loopback API. Section 14 of docs/design.md.
 
-let version = "0.16.0"
+let version = "0.17.0"
 
 enum Exit {
     static let ok: Int32 = 0
