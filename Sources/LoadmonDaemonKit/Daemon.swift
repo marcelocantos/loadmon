@@ -1391,8 +1391,11 @@ public final class Daemon: @unchecked Sendable {
 
     // MARK: Helpers
 
+    /// Nil when no external drive is measured: an empty set is not a drive that was idle, and
+    /// publishing 0 for it would draw an idle external disk where none exists. A drive that
+    /// is present but new this interval reads 0, because it is there and nothing has moved.
     static func externalDiskIO(current: [UInt64: UInt64]?, previous: [UInt64: UInt64]?, wall: UInt64) -> Double? {
-        guard let current, let previous, wall > 0 else { return nil }
+        guard let current, !current.isEmpty, let previous, wall > 0 else { return nil }
         // Skip a new driver's lifetime counter. Unplugging another drive does not
         // affect deltas from drives that were present across the whole interval.
         let service = current.reduce(0.0) { sum, device in

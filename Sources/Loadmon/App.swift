@@ -100,9 +100,10 @@ enum Main {
 
                 --help-agent:
                 The status item is six meters: CPU, GPU, memory in use, network, disk I/O and
-                storage. The last two are wider and split: the internal disk on the left, the
-                external disk (storage: the fullest non-backup volume) on the right, faded when
-                none is mounted. Click
+                storage. The last two are wider and split: the internal disk on the left and the
+                external disk on the right. The right half of disk I/O is the busy share of all
+                external drives; the right half of storage is the fullest non-backup volume. Each
+                right half is faded when the daemon reports no external reading (null). Click
                 opens an NSPopover. Every figure comes from the loadmon daemon's API on
                 http://127.0.0.1:18746 (LaunchAgent com.marcelocantos.loadmon). The app reads no
                 files and samples nothing itself. When config.json lists `peers`, the popover
@@ -292,7 +293,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 struct Meters: Equatable {
     /// CPU, GPU, network and internal disk I/O, in `Palette.channels` order.
     var activity: [Double] = [0, 0, 0, 0]
-    /// Busy percent of the external disks. Nil when none is mounted.
+    /// Busy percent of the external disks. Nil when the daemon measures none (JSON null); 0 is a
+    /// mounted drive that is idle.
     var externalDiskIO: Double?
     var memory: Double?
     var internalUsed: Double?

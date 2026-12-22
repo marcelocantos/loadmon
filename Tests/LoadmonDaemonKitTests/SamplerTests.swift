@@ -43,12 +43,16 @@ final class SamplerFixture {
     private(set) var lastTick: Double = 1_800_000_000
     var pressure: SystemState { daemon.detector.pressure(at: lastTick) }
 
-    func tick(_ offset: UInt64, readVolume: (String) -> VolumeSpace? = HostProbe.volume) {
+    /// `externalServiceTime` is the probe's per-drive service time: `[:]` is what the probe returns
+    /// with no external drive attached, nil is a probe that could not read the registry.
+    func tick(_ offset: UInt64, externalServiceTime: [UInt64: UInt64]? = nil,
+              readVolume: (String) -> VolumeSpace? = HostProbe.volume) {
         lastTick = start + Double(offset)
         let reading = SystemReading(mono: offset * 1_000_000_000, cpuBusy: 0, cpuTotal: 0,
                                     gpuDevice: 0, gpuTimeByPid: [:], diskReadTime: 0, diskWriteTime: 0,
                                     diskReadBytes: 0, diskWriteBytes: 0, diskDevice: "", netRx: 0, netTx: 0,
-                                    netIface: "", linkMbps: 0, wifi: false)
+                                    netIface: "", linkMbps: 0, wifi: false,
+                                    externalDiskServiceTime: externalServiceTime)
         daemon.tick(reading: reading, now: start + Double(offset), source: kernel, readVolume: readVolume)
     }
 }
@@ -1114,4 +1118,31 @@ func memoryAndRateUnitsAgreeAcrossAPIConsumers(elapsed: Double) throws {
     fixture.tick(1205) { _ in space }
     #expect(fixture.pressure.diskProbe == .fresh)
     #expect(fixture.pressure.diskReport == "ok")
+}
+
+/// The status the menu bar and the Jevons pad read: `external_disk_io` is null with no external
+/// drive and a number once one is measured, so a drive that is idle (0) is not mistaken for none.
+@Test func statusPublishesNullExternalDiskIOWhenNoExternalDriveIsPresent() throws {
+    let fixture = try SamplerFixture()
+    defer { fixture.close() }
+    let api = DaemonAPI(daemon: fixture.daemon, disk: { nil })
+    func externalDiskIO(at offset: Double) throws -> Any? {
+        let reply = api.reply(method: "GET", target: "/v1/ui/status", now: fixture.start + offset)
+        let body = try #require(try JSONSerialization.jsonObject(with: reply.body) as? [String: Any])
+        #expect(body.keys.contains("external_disk_io"), "the key is always present")
+        return body["external_disk_io"]
+    }
+    // The probe's real value for nothing attached is an empty map, not nil.
+    fixture.tick(0, externalServiceTime: [:])
+    fixture.tick(5, externalServiceTime: [:])
+    #expect(try externalDiskIO(at: 5) is NSNull)
+    // A drive appears: present but new, so idle.
+    fixture.tick(10, externalServiceTime: [7: 1_000])
+    #expect((try externalDiskIO(at: 10) as? NSNumber)?.doubleValue == 0)
+    // A second of service time in five seconds is 20 percent.
+    fixture.tick(15, externalServiceTime: [7: 1_000 + 1_000_000_000])
+    #expect((try externalDiskIO(at: 15) as? NSNumber)?.doubleValue == 20)
+    // Unplugged again: null, not an idle drive.
+    fixture.tick(20, externalServiceTime: [:])
+    #expect(try externalDiskIO(at: 20) is NSNull)
 }

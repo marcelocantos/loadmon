@@ -73,6 +73,17 @@ private let externalColumns = 58...61
     #expect(try trackDistance(icon, 47) < trackDistance(icon, 43))
 }
 
+/// An idle external drive (0) and no external drive (nil) are different facts: only the second fades.
+@MainActor
+@Test func statusIconTellsAnIdleExternalDiskFromNone() throws {
+    let idle = MeterImage.make(Meters(activity: [0, 0, 0, 60], externalDiskIO: 0, memory: 50, internalUsed: 90))
+    let none = MeterImage.make(Meters(activity: [0, 0, 0, 60], externalDiskIO: nil, memory: 50, internalUsed: 90))
+    #expect(try trackDistance(idle, 47) > trackDistance(none, 47))
+    #expect(try trackDistance(idle, 47) == trackDistance(idle, 43))
+    #expect(Meters(externalDiskIO: 0).summary.contains("External disk I/O \(RateFormat.percent(0)), "))
+    #expect(Meters(externalDiskIO: nil).summary.contains("External disk I/O —, "))
+}
+
 @MainActor
 @Test func menuBarDiskIOKeepsTheGraphsOrangeAndBrown() throws {
     let icon = MeterImage.make(Meters(activity: [0, 0, 0, 80], externalDiskIO: 70, memory: 50))
@@ -162,8 +173,8 @@ private func plateRGB(_ icon: NSImage) throws -> (CGFloat, CGFloat, CGFloat) {
 
 @MainActor
 @Test func offlineStatusIconPaintsNoLevels() throws {
-    let icon = MeterImage.make(Meters(activity: [90, 90, 90, 90], memory: 90, internalUsed: 90, externalUsed: 90),
-                               offline: true)
+    let icon = MeterImage.make(Meters(activity: [90, 90, 90, 90], externalDiskIO: 90, memory: 90,
+                                      internalUsed: 90, externalUsed: 90), offline: true)
     for x in meterColumns + Array(internalIOColumns) + Array(externalIOColumns) + Array(internalColumns)
         + Array(externalColumns) { #expect(try filled(icon, x) == 0) }
 }
