@@ -6,7 +6,7 @@ import LoadmonKit
 import ServiceManagement
 import SwiftUI
 
-private let version = "0.17.0"
+private let version = "0.19.0"
 
 enum Palette {
     /// Shared with the popover graph, the menu-bar meters, and the Jevons pad.
