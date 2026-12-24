@@ -549,11 +549,29 @@ public final class LocationMonitor: @unchecked Sendable {
         return result.stdout
     }
 
+    static let spyderAuthHeader = "X-Spyder-Local-Auth"
+
+    /// spyder's owner gate refuses `sim_inventory` and `sim_leases` from a caller that does not show its
+    /// local credential: the contents of `$SPYDER_DATA_DIR/local-auth`, else `~/.spyder/local-auth`
+    /// (mode 0600). Read at each call, sent only to this Mac, and nil when the file is missing or malformed,
+    /// so spyder's own refusal is what the status line shows.
+    static func spyderCredential(for url: URL, environment: [String: String] = ProcessInfo.processInfo.environment,
+                                 home: String = NSHomeDirectory()) -> String? {
+        guard let host = url.host, ["127.0.0.1", "localhost", "::1"].contains(host) else { return nil }
+        let base = environment["SPYDER_DATA_DIR"].flatMap { $0.isEmpty ? nil : $0 }
+            ?? (home as NSString).appendingPathComponent(".spyder")
+        guard let text = try? String(contentsOfFile: (base as NSString).appendingPathComponent("local-auth"), encoding: .utf8)
+        else { return nil }
+        let credential = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return credential.range(of: "^[0-9a-f]{64}$", options: .regularExpression) == nil ? nil : credential
+    }
+
     static func post(_ url: String) -> Result<Data, FetchFailure> {
         guard let endpoint = URL(string: url) else { return .failure(FetchFailure("bad url \(url)")) }
         var request = URLRequest(url: endpoint, timeoutInterval: fetchTimeout)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if let credential = spyderCredential(for: endpoint) { request.setValue(credential, forHTTPHeaderField: spyderAuthHeader) }
         request.httpBody = Data("{}".utf8)
         let done = DispatchSemaphore(value: 0)
         var outcome: Result<Data, FetchFailure> = .failure(FetchFailure("no answer"))
@@ -565,7 +583,8 @@ public final class LocationMonitor: @unchecked Sendable {
             }
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             guard status == 200, let data else {
-                outcome = .failure(FetchFailure("HTTP \(status)"))
+                outcome = .failure(FetchFailure(status == 403
+                    ? "HTTP 403: spyder wants its local-auth credential (`spyder local-auth`)" : "HTTP \(status)"))
                 return
             }
             outcome = .success(data)

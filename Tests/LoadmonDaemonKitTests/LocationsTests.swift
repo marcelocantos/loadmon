@@ -447,6 +447,27 @@ private func touch(_ path: String) {
     }
 }
 
+@Test func spyderSeesTheLocalCredentialOnlyOnThisMac() throws {
+    let dir = NSTemporaryDirectory() + "loadmon-spyder-auth-\(UUID().uuidString)"
+    try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(atPath: dir) }
+    let credential = String(repeating: "ab", count: 32)
+    let local = URL(string: "http://127.0.0.1:3030/api/v1/sim_inventory")!
+    let elsewhere = URL(string: "http://192.168.1.5:3030/api/v1/sim_inventory")!
+    // No file: no header, so spyder's own refusal is what shows.
+    #expect(LocationMonitor.spyderCredential(for: local, environment: ["SPYDER_DATA_DIR": dir], home: "/nonexistent") == nil)
+    try (credential + "\n").write(toFile: dir + "/local-auth", atomically: true, encoding: .utf8)
+    #expect(LocationMonitor.spyderCredential(for: local, environment: ["SPYDER_DATA_DIR": dir], home: "/nonexistent") == credential)
+    // The home default is ~/.spyder.
+    try FileManager.default.createDirectory(atPath: dir + "/.spyder", withIntermediateDirectories: true)
+    try credential.write(toFile: dir + "/.spyder/local-auth", atomically: true, encoding: .utf8)
+    #expect(LocationMonitor.spyderCredential(for: local, environment: [:], home: dir) == credential)
+    // Never to another host, and never a malformed file.
+    #expect(LocationMonitor.spyderCredential(for: elsewhere, environment: ["SPYDER_DATA_DIR": dir], home: dir) == nil)
+    try "not a credential".write(toFile: dir + "/local-auth", atomically: true, encoding: .utf8)
+    #expect(LocationMonitor.spyderCredential(for: local, environment: ["SPYDER_DATA_DIR": dir], home: "/nonexistent") == nil)
+}
+
 // MARK: The overview's census excerpt
 
 @Test func theCensusExcerptRanksBySizeAloneAndHidesNothing() {
